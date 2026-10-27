@@ -1393,18 +1393,59 @@ pub const ThriftyApp = struct {
             try self.paintFrame();
             return;
         }
+        // /usage: la banda de cache de la sesión y la de la ÚLTIMA llamada
+        // facturada. El badge del footer sólo promedia la sesión; después de
+        // compactar hace falta ver si ESA petición pegó al cache.
         if (is_usage) {
             const cum = self.cumulativeTokens();
+            const fresh = cum.uncached();
+            var in_buf: [16]u8 = undefined;
+            var out_buf: [16]u8 = undefined;
+            var cached_buf: [16]u8 = undefined;
+            var fresh_buf: [16]u8 = undefined;
+            var pct_buf: [8]u8 = undefined;
+            var last_prompt_buf: [16]u8 = undefined;
+            var last_completion_buf: [16]u8 = undefined;
+            var last_cached_buf: [16]u8 = undefined;
+            var last_pct_buf: [8]u8 = undefined;
+
+            var cache_line: []const u8 = "";
+            if (cum.cached + fresh > 0) {
+                cache_line = try std.fmt.allocPrint(self.alloc, "  cached {s} {s} · fresh {s}\n", .{
+                    ui_render.compactTokenCount(cum.cached, &cached_buf),
+                    percentText(&pct_buf, cum.hitPercent()),
+                    ui_render.compactTokenCount(fresh, &fresh_buf),
+                });
+            }
+            defer {
+                if (cache_line.len > 0) self.alloc.free(cache_line);
+            }
+
+            var last_line: []const u8 = "";
+            if (self.lastCallTokens()) |last| {
+                last_line = try std.fmt.allocPrint(self.alloc, "  last call ↑{s} ↓{s} · cached {s} {s}\n", .{
+                    ui_render.compactTokenCount(last.prompt, &last_prompt_buf),
+                    ui_render.compactTokenCount(last.completion, &last_completion_buf),
+                    ui_render.compactTokenCount(last.cached, &last_cached_buf),
+                    percentText(&last_pct_buf, last.hitPercent()),
+                });
+            }
+            defer {
+                if (last_line.len > 0) self.alloc.free(last_line);
+            }
+
             const card = try std.fmt.allocPrint(
                 self.alloc,
-                "{s}usage{s}\n  {d} calls · ${d:.2} · ↑{d} ↓{d}\n\n",
+                "{s}usage{s}\n  {d} calls · ${d:.2} · ↑{s} ↓{s}\n{s}{s}\n",
                 .{
                     ui_render.subtitle_style,
                     ui_render.reset_style,
                     self.usage_turns,
                     self.total_cost,
-                    cum.prompt,
-                    cum.completion,
+                    ui_render.compactTokenCount(cum.prompt, &in_buf),
+                    ui_render.compactTokenCount(cum.completion, &out_buf),
+                    cache_line,
+                    last_line,
                 },
             );
             defer self.alloc.free(card);
@@ -3062,7 +3103,45 @@ pub const ThriftyApp = struct {
         pub fn uncached(self: TokenTotals) u64 {
             return @max(self.prompt -| self.cached, self.cache_miss);
         }
+
+        /// Porcentaje cacheado de lo publicado: `cached / (cached + uncached)`,
+        /// redondeado al alza en el empate medio. Sin entrada no hay tasa: una
+        /// tasa sobre nada no es cero, es desconocida (Maka).
+        pub fn hitPercent(self: TokenTotals) ?u8 {
+            const total = self.cached + self.uncached();
+            if (total == 0) return null;
+            return @intCast((self.cached * 200 + total) / (total * 2));
+        }
     };
+
+    /// Uso de UN mensaje facturado, o null si no trae ninguna métrica: el
+    /// prompt del usuario, las observaciones de bash y el system prompt viajan
+    /// sin `extra`. El uso viaja en el mensaje que devolvió la llamada, no en
+    /// un rol: en el camino FormatError ese mensaje lleva rol `user`.
+    fn usageOf(msg: std.json.Value) ?TokenTotals {
+        if (msg != .object) return null;
+        const extra = msg.object.get("extra") orelse return null;
+        if (extra != .object) return null;
+        const has = extra.object.get("prompt_tokens") != null or
+            extra.object.get("completion_tokens") != null or
+            extra.object.get("cached_tokens") != null or
+            extra.object.get("cache_miss_tokens") != null;
+        if (!has) return null;
+        var out = TokenTotals{};
+        if (extra.object.get("prompt_tokens")) |v| {
+            if (v == .integer and v.integer > 0) out.prompt = @intCast(v.integer);
+        }
+        if (extra.object.get("completion_tokens")) |v| {
+            if (v == .integer and v.integer > 0) out.completion = @intCast(v.integer);
+        }
+        if (extra.object.get("cached_tokens")) |v| {
+            if (v == .integer and v.integer > 0) out.cached = @intCast(v.integer);
+        }
+        if (extra.object.get("cache_miss_tokens")) |v| {
+            if (v == .integer and v.integer > 0) out.cache_miss = @intCast(v.integer);
+        }
+        return out;
+    }
 
     /// Suma `extra.prompt_tokens` / `extra.completion_tokens` /
     /// `extra.cached_tokens` de CADA llamada facturada.
@@ -3075,30 +3154,32 @@ pub const ThriftyApp = struct {
     pub fn cumulativeTokens(self: *const ThriftyApp) TokenTotals {
         var out = TokenTotals{};
         for (self.messages.items) |m| {
-            if (m != .object) continue;
-            const extra = m.object.get("extra") orelse continue;
-            if (extra != .object) continue;
-            // Un mensaje es una llamada facturada si trae cualquier métrica de
-            // uso; el prompt del usuario, las observaciones de bash y el
-            // system prompt viajan sin `extra`.
-            if (extra.object.get("prompt_tokens") == null and
-                extra.object.get("completion_tokens") == null and
-                extra.object.get("cached_tokens") == null and
-                extra.object.get("cache_miss_tokens") == null) continue;
-            if (extra.object.get("prompt_tokens")) |v| {
-                if (v == .integer and v.integer > 0) out.prompt +|= @intCast(v.integer);
-            }
-            if (extra.object.get("completion_tokens")) |v| {
-                if (v == .integer and v.integer > 0) out.completion +|= @intCast(v.integer);
-            }
-            if (extra.object.get("cached_tokens")) |v| {
-                if (v == .integer and v.integer > 0) out.cached +|= @intCast(v.integer);
-            }
-            if (extra.object.get("cache_miss_tokens")) |v| {
-                if (v == .integer and v.integer > 0) out.cache_miss +|= @intCast(v.integer);
-            }
+            const u = usageOf(m) orelse continue;
+            out.prompt +|= u.prompt;
+            out.completion +|= u.completion;
+            out.cached +|= u.cached;
+            out.cache_miss +|= u.cache_miss;
         }
         return out;
+    }
+
+    /// Porcentaje con gramática de porcentaje o "-" cuando no hay tasa.
+    fn percentText(buf: []u8, pct: ?u8) []const u8 {
+        const p = pct orelse return "-";
+        return std.fmt.bufPrint(buf, "{d}%", .{p}) catch "-";
+    }
+
+    /// Uso de la ÚLTIMA llamada facturada, o null si no hubo ninguna. Es la
+    /// medición honesta de si el prefijo se reusó: el acumulado de la sesión
+    /// promedia turnos fríos y calientes y esconde el efecto de una
+    /// compactación.
+    pub fn lastCallTokens(self: *const ThriftyApp) ?TokenTotals {
+        var i = self.messages.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (usageOf(self.messages.items[i])) |u| return u;
+        }
+        return null;
     }
 
     /// Prompt de la ÚLTIMA llamada facturada: lo que ocupa el contexto AHORA.

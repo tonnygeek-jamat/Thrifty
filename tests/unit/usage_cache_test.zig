@@ -21,6 +21,13 @@ const ui_render = tui.render;
 const testing = std.testing;
 
 /// Mensaje con el `extra` que persiste el modelo (litellm.zig).
+fn message(alloc: std.mem.Allocator, role: []const u8, content: []const u8) !std.json.Value {
+    var obj: std.json.ObjectMap = .empty;
+    try obj.put(alloc, "role", .{ .string = role });
+    try obj.put(alloc, "content", .{ .string = content });
+    return .{ .object = obj };
+}
+
 /// `cached == null` reproduce un mensaje de versión vieja (sin el campo).
 fn billedMessage(
     alloc: std.mem.Allocator,
@@ -375,4 +382,56 @@ test "sin cifra verificada no se inventa denominador" {
     // Lo que sigue sin fuente no se inventa.
     try testing.expectEqual(@as(?u32, null), cw.lookup("zai/modelo-inexistente-xyz"));
     try testing.expectEqual(@as(?u32, null), cw.lookup(""));
+}
+
+// ---------------------------------------------------------------------------
+// /usage como instrumento: sesión y ÚLTIMA llamada
+//
+// El badge del footer ya publica la banda acumulada, pero es un promedio de la
+// sesión: después de compactar no dice si ESA petición pegó al cache. La
+// tarjeta de /usage expone las dos: el acumulado y la última llamada facturada,
+// que es la que mide si el prefijo se reusó.
+// ---------------------------------------------------------------------------
+
+test "/usage publica la banda de cache de la sesión y la de la última llamada" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const msgs = [_]std.json.Value{
+        try message(alloc, "user", "hola"),
+        try billedMessage(alloc, "assistant", 20_000, 10, 0),
+        try message(alloc, "user", "otra"),
+        try billedMessage(alloc, "assistant", 24_000, 10, 16_000),
+    };
+    var app = try appWith(alloc, &msgs);
+    defer app.deinit();
+
+    for ("/usage") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+
+    const text = try app.transcriptTextForTesting(alloc);
+    // Sesión: cached 16k sobre 44k de entrada total → 36%.
+    try testing.expect(std.mem.indexOf(u8, text, "cached 16k 36% · fresh 28k") != null);
+    // Última llamada: 16k de 24k → 67%.
+    try testing.expect(std.mem.indexOf(u8, text, "last call ↑24k ↓10 · cached 16k 67%") != null);
+}
+
+test "/usage sin llamadas no inventa bandas de cache" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const msgs = [_]std.json.Value{};
+    var app = try appWith(alloc, &msgs);
+    defer app.deinit();
+
+    for ("/usage") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+
+    const text = try app.transcriptTextForTesting(alloc);
+    try testing.expect(std.mem.indexOf(u8, text, "0 calls") != null);
+    // Una tasa sobre nada no es cero: es desconocida (Maka).
+    try testing.expect(std.mem.indexOf(u8, text, "cached") == null);
+    try testing.expect(std.mem.indexOf(u8, text, "last call") == null);
 }

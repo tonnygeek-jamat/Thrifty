@@ -449,7 +449,7 @@ pub const subagent_status_width: u16 = 200;
 /// Compact token counts for the footer: `999`, `4.3k`, `12k`, `1.2M`. One
 /// decimal at the order of magnitude the number is in, dropped when it is a
 /// zero.
-fn compactTokenCount(value: u64, out: []u8) []const u8 {
+pub fn compactTokenCount(value: u64, out: []u8) []const u8 {
     if (value >= 1_000_000) {
         const tenths = (value + 50_000) / 100_000;
         if (tenths % 10 == 0) return std.mem.print(out, "{d}M", .{tenths / 10}) catch "?";
