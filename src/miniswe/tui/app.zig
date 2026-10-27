@@ -1323,6 +1323,9 @@ pub const ThriftyApp = struct {
             }
             const owned = try self.alloc.dupe(u8, text);
             const turn: types.UserTurn = .{ .text = @constCast(owned), .images = @constCast(images) };
+            // fx (BlockGapPolicy): el turno del usuario es un bloque más: una
+            // fila en blanco lo separa de lo anterior.
+            try self.ensureBlankLineBefore();
             self.last_user_entry = self.shell.writeUserPromptCard(
                 self.alloc,
                 &self.metrics,
@@ -2566,6 +2569,10 @@ pub const ThriftyApp = struct {
             if (!isSubmitCommand(result.cmd)) count += 1;
         }
         if (count == 0) return;
+        // fx (BlockGapPolicy.gapBetween): un bloque y el siguiente se separan
+        // con UNA fila en blanco; dentro del bloque (las filas del mismo paso
+        // de herramientas) no hay hueco.
+        try self.ensureBlankLineBefore();
 
         const entries = try scratch.alloc(transcript_blocks.TranscriptEntry, count);
         const details = try scratch.alloc(transcript_blocks.ToolDetailRecord, count);
@@ -2795,6 +2802,7 @@ pub const ThriftyApp = struct {
     /// Notice de error de API/transporte: "API: <error>" en rojo. La TUI
     /// sigue viva (fx pinta status de peligro, no muere).
     fn writeApiErrorNotice(self: *ThriftyApp, err: anyerror) !void {
+        try self.ensureBlankLineBefore();
         const row = try std.fmt.allocPrint(self.alloc, "{s}API: {s} — el turno se cerró; reintenta{s}\n", .{
             ui_render.red_style,
             @errorName(err),
@@ -2806,6 +2814,7 @@ pub const ThriftyApp = struct {
     /// Exit del arnés al agotar el límite de pasos (default.py query():
     /// LimitsExceeded). Visible, nunca silencio.
     fn writeLimitsNotice(self: *ThriftyApp) !void {
+        try self.ensureBlankLineBefore();
         const row = try std.fmt.allocPrint(self.alloc, "{s}LimitsExceeded — paso máximo alcanzado; el turno se cerró{s}\n", .{
             ui_render.warning_style,
             ui_render.reset_style,
@@ -2814,6 +2823,7 @@ pub const ThriftyApp = struct {
     }
 
     fn writeNotice(self: *ThriftyApp, text: []const u8) !void {
+        try self.ensureBlankLineBefore();
         const row = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}\n", .{ ui_render.red_style, text, ui_render.reset_style });
         try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, row, true, .unknown_raw);
     }
@@ -3021,6 +3031,7 @@ pub const ThriftyApp = struct {
     /// (lifecycleTerminalLine .cancelled): "■ Cancelled · What can tx do
     /// differently?" en warning_style, class turn_cancellation.
     fn writeCancellationNotice(self: *ThriftyApp) !void {
+        try self.ensureBlankLineBefore();
         const row = try std.fmt.allocPrint(self.alloc, "{s}■ Cancelled · What can tx do differently?{s}\n", .{
             ui_render.warning_style,
             ui_render.reset_style,
