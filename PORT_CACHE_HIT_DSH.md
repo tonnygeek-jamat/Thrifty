@@ -268,6 +268,15 @@ indican un upstream Vertex, donde cliproxy sólo emite `cache_read_input_tokens`
 si `cachedContentTokenCount > 0`. No se pudo distinguir entre "no hubo hit" y
 "el hit se perdió en la ruta".
 
+**Corrida en vivo (sesiones reales de la TUI, `gemini-3.8-flash` vía la misma
+cliproxy).** Aquí el cache **sí llega**, pero tarde: en dos sesiones de 24 y 28
+llamadas, las primeras ~20 devolvieron `cached_tokens: 0` aunque el prefijo ya
+pasaba de 13 000 tokens; desde ahí el campo aparece y la sesión termina en
+**82% y 86%** de hit. No está aislada la causa (afinidad de credencial con
+`round-robin`, o el proveedor poblando el cache con retraso): se registra el
+hecho medido, no una teoría. Es la primera evidencia empírica de que el split
+que publica el footer es real y no un artefacto de los dobles de test.
+
 ## 7. Lo que NO se portó, y por qué
 
 - **Breakpoint en los tools**: cliproxy documenta que un breakpoint en el system
@@ -280,6 +289,13 @@ si `cachedContentTokenCount > 0`. No se pudo distinguir entre "no hubo hit" y
 - **`call-config` congelado**: Thrifty ya no cambia provider/model a media
   conversación sin que el usuario lo pida (`/model`, `/effort`), así que no había
   nada que congelar.
+- **El cinturón de observación (el tope al estilo `grep` de DSH)**: medido y
+  descartado. El template de `default.yaml` ya acota a 10 000 caracteres con
+  cabeza + cola + `elided_chars` y una instrucción de cómo acotar el comando; en
+  60 observaciones reales el máximo fue 10.6 KiB. Se implementó un fusible de
+  código (64 KiB / 4000 líneas) con sus contratos, y el contrato de integración
+  —un `cat` de 1.2 MB por el `LocalEnvironment` real— lo delató: el mensaje ya
+  llegaba en 10 327 bytes, el fusible no tenía nada que cortar. Revertido.
 
 ## 8. Cómo medirlo
 
@@ -295,7 +311,8 @@ si `cachedContentTokenCount > 0`. No se pudo distinguir entre "no hubo hit" y
 
 - Con Anthropic vía **cliproxy** (ruta Vertex) el mensaje `usage` llega sin
   métricas de cache en todas las pruebas hechas: la TUI mostrará `cached 0 0%`
-  aunque el proveedor cobre cacheado. Es del gateway, no del cliente.
+  aunque el proveedor cobre cacheado. Es de la *ruta*, no del cliente: **Gemini
+  por la misma cliproxy sí reporta** (ver §6.3, y allí el "llega tarde").
 - El camino de resumen reusado puede mandar un request más grande que los 30K de
   la transcripción. Se paga a precio de cache-hit, pero si el cache está frío
   (proceso nuevo, credencial distinta, TTL vencido) sale más caro. La guarda
@@ -315,4 +332,9 @@ si `cachedContentTokenCount > 0`. No se pudo distinguir entre "no hubo hit" y
   `integration:compaction-app`, `unit:usage-cache`, `unit:cache-control`,
   `unit:litellm-model`, `integration:usage-cache` y `e2e:usage-cache`.
 - Repo: `tonnygeek-jamat/Thrifty`, rama `main`, commits `e3c0cca`, `e85d2c6`,
-  `b30dd8e`, `47891c5`, `58b7c89`.
+  `b30dd8e`, `47891c5`, `58b7c89` (port), `27a7b9b` (este registro),
+  `d0f4f5b` (el breakpoint de cabeza es inerte), `29a732a` (guardián del
+  system prompt, `unit:template`).
+- Evidencia en vivo del split de cache: §6.3. Lo que sigue sin construirse es la
+  **serie histórica** de hit por turno: `/usage` publica la última llamada, no
+  una gráfica.
