@@ -254,3 +254,83 @@ test "slice + filtro encadenados: {{ s[:5] | tojson }} produce JSON citado" {
     try std.testing.expectEqualStrings("\"abcde\"", try render(a, "{{ s[:5] | tojson }}", "{\"s\":\"abcdefghij\"}"));
     try std.testing.expectEqualStrings("\"fghij\"", try render(a, "{{ s[-5:] | tojson }}", "{\"s\":\"abcdefghij\"}"));
 }
+
+// ---------------------------------------------------------------------------
+// Invariante de cache: el system prompt no depende de nada volátil
+//
+// El proveedor cachea por PREFIJO. Si el system prompt cambia entre turnos, el
+// cache se cae desde el token 0 y cada request paga la conversación entera a
+// precio de entrada nueva. La regla del harness de DeepSeek es "lo que cambia
+// seguido se ANEXA como mensaje user al final" (time-context, avisos de
+// skills); este contrato fija la otra mitad: nada volátil en la cabeza.
+//
+// Se renderiza la plantilla REAL que reparte la TUI (builtin mini.yaml) con dos
+// juegos de variables que difieren en todo lo que se le podría colar -- reloj,
+// fecha, hora, cwd, rama, sesión, host, usuario, modelo, costo, contador de
+// llamadas -- y se exige el mismo texto byte a byte.
+//
+// Ver PORT_CACHE_HIT_DSH.md.
+// ---------------------------------------------------------------------------
+
+fn systemPromptVars(a: std.mem.Allocator, vary: bool) !std.json.Value {
+    var v: std.json.ObjectMap = .empty;
+    // Las que el binario pasa de verdad (mini_tui.zig).
+    try v.put(a, "task", .{ .string = if (vary) "otra tarea" else "" });
+    try v.put(a, "n_model_calls", .{ .integer = if (vary) 42 else 0 });
+    try v.put(a, "model_cost", .{ .float = if (vary) 1.23 else 0 });
+    try v.put(a, "elapsed_seconds", .{ .integer = if (vary) 999 else 0 });
+    try v.put(a, "model_name", .{ .string = if (vary) "openai/gpt-5" else "zai/glm-5.3-flash" });
+    // Sinks volátiles plausibles: si alguien los usa arriba, esto truena.
+    try v.put(a, "now", .{ .string = if (vary) "1980-01-01T00:00:00Z" else "2026-10-27T00:48:00Z" });
+    try v.put(a, "timestamp", .{ .string = if (vary) "1980-01-01T00:00:00Z" else "2026-10-27T00:48:00Z" });
+    try v.put(a, "date", .{ .string = if (vary) "1980-01-01" else "2026-10-27" });
+    try v.put(a, "time", .{ .string = if (vary) "00:00" else "00:48" });
+    try v.put(a, "cwd", .{ .string = if (vary) "/home/otro/proyecto" else "/Users/tonnydev/Documents/TonnyDev/Thrifty" });
+    try v.put(a, "git_branch", .{ .string = if (vary) "dev" else "main" });
+    try v.put(a, "session_id", .{ .string = if (vary) "sesion-b" else "sesion-a" });
+    try v.put(a, "hostname", .{ .string = if (vary) "otra-maquina" else "mbp-de-tonny" });
+    try v.put(a, "user", .{ .string = if (vary) "otro" else "tonnydev" });
+    return .{ .object = v };
+}
+
+fn systemTemplateOf(cfg: std.json.Value) ![]const u8 {
+    if (cfg != .object) return error.ConfigSinAgent;
+    const agent = cfg.object.get("agent") orelse return error.ConfigSinAgent;
+    if (agent != .object) return error.ConfigSinAgent;
+    const tpl = agent.object.get("system_template") orelse return error.ConfigSinAgent;
+    if (tpl != .string) return error.ConfigSinAgent;
+    return tpl.string;
+}
+
+test "el system prompt del arnés no se mueve con el reloj, el cwd ni el modelo" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var env = try helpers.makeEnv(a, &[_][2][]const u8{.{ "MSWEA_CONFIG_DIR", "/nonexistent-dir-xyz" }});
+    const cfg = try miniswe.config.getConfigFromSpec(a, "builtin:mini.yaml", &env);
+    const tpl = try systemTemplateOf(cfg);
+
+    const one = try template.render(a, tpl, try systemPromptVars(a, false));
+    const two = try template.render(a, tpl, try systemPromptVars(a, true));
+    if (!std.mem.eql(u8, one, two)) {
+        std.debug.print("\nsystem prompt A: {s}\nsystem prompt B: {s}\n", .{ one, two });
+    }
+    try std.testing.expectEqualStrings(one, two);
+
+    // Ningún placeholder sin resolver: si la plantilla pide una variable que
+    // el arnés no pasa, sale {{...}} literal, el modelo lee llaves y el
+    // prefijo cambia en cuanto alguien llene esa variable.
+    try std.testing.expect(std.mem.indexOf(u8, one, "{{") == null);
+}
+
+test "el guardián muerde: una plantilla volátil SÍ cambia con esos dos juegos" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const tpl = "cwd={{cwd}} now={{now}} modelo={{model_name}}";
+    const one = try template.render(a, tpl, try systemPromptVars(a, false));
+    const two = try template.render(a, tpl, try systemPromptVars(a, true));
+    try std.testing.expect(!std.mem.eql(u8, one, two));
+}

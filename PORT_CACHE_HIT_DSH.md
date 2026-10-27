@@ -200,10 +200,14 @@ for ([_][]const u8{ "prompt_tokens", "completion_tokens", "cached_tokens", "cach
 | `unit:cache-control` | la cabeza lleva su breakpoint y la cola el suyo, el medio intacto; un `system` solo recibe UNA marca; aplicar dos veces no acumula |
 | `unit:litellm-model` | `prepareMessagesForApi` con `system` deja marca en cabeza y cola |
 | `integration:usage-cache` | el turno con respuesta de texto factura `cached = 12288` (el bug del cierre conversacional) |
-| `e2e:usage-cache` | el binario real publica `16.4k/1M 1%` en un PTY de 120 columnas |
+| `unit:template` | **guardián de la invariante**: el system prompt de `builtin:mini.yaml` sale idéntico con reloj, fecha, cwd, rama, sesión, host, usuario, modelo y costo distintos; y no queda ningún `{{...}}` sin resolver |
 
 Para que los contratos puedan afirmar qué viaja de verdad, el doble determinista
 captura los mensajes de la última query (`DeterministicGen.last_messages`).
+
+El guardián de `unit:template` se verificó al revés: metiendo `cwd={{cwd}}` en el
+`system_template` de `mini.yaml` la suite falla con los dos renders impresos, y
+al revertirlo vuelve a verde. Un test que no puede fallar no protege nada.
 
 ## 6. Compatibilidad con cliproxy (analizada en su código)
 
