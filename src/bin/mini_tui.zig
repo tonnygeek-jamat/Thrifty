@@ -155,6 +155,36 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         return 2;
     }
 
+    // Gate de Grepy (MSWEA_SEARCH_TOOL): o el buscador puede trabajar en
+    // este proyecto, o el proceso no arranca. Sin fallback ni modo
+    // degradado: la bandera encendida es una promesa, no un deseo.
+    if (env.get("MSWEA_SEARCH_TOOL")) |tool| {
+        if (std.mem.eql(u8, tool, "grepy")) {
+            const facts = miniswe.grepy.collectFacts(a) catch |e| {
+                std.debug.print("Grepy could not verify this project: {s}\n", .{@errorName(e)});
+                return 1;
+            };
+            switch (miniswe.grepy.verdict(facts)) {
+                .ok => {},
+                .codegraph_inactive, .codegraph_missing => {
+                    std.debug.print("Grepy is not supported in this project. Disable Grepy (MSWEA_SEARCH_TOOL=bash) and try again.\n", .{});
+                    return 1;
+                },
+                .zg_missing => {
+                    std.debug.print("Grepy needs its search engine installed. Run `Grepy install` (or disable Grepy).\n", .{});
+                    return 1;
+                },
+                .zg_not_indexed => {
+                    std.debug.print("Grepy has no index for this project yet. Run `Grepy index` (or disable Grepy).\n", .{});
+                    return 1;
+                },
+                .rg_missing => {
+                    std.debug.print("Grepy needs ripgrep for exact searches. Install ripgrep (or disable Grepy).\n", .{});
+                    return 1;
+                },
+            }
+        }
+    }
     // estado del terminal real
     var state: tui.shell_runtime.TerminalState = .{ .stdin_fd = 0 };
     state.ensureInteractive() catch |e| {

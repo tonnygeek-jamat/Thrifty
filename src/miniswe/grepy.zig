@@ -199,3 +199,57 @@ pub fn verdict(f: Facts) Verdict {
     if (!f.rg_present) return .rg_missing;
     return .ok;
 }
+
+// ---------------------------------------------------------------------------
+// Runner de arranque: comprueba el entorno real y para si no se puede.
+// ---------------------------------------------------------------------------
+
+const procrun = @import("procrun.zig");
+const fsutil = @import("fsutil.zig");
+
+fn shellEnv(alloc: std.mem.Allocator) ![]const ?[*:0]const u8 {
+    var list: std.ArrayList(?[*:0]const u8) = .empty;
+    var i: usize = 0;
+    while (std.c.environ[i]) |e| : (i += 1) try list.append(alloc, e);
+    return list.items;
+}
+
+fn whichShell(alloc: std.mem.Allocator, envp: []const ?[*:0]const u8, name: []const u8) !bool {
+    const cmd = try std.fmt.allocPrint(alloc, "command -v {s} >/dev/null 2>&1", .{name});
+    const res = try procrun.runSession(alloc, &[_][]const u8{ "/bin/sh", "-c", cmd }, "", envp, 10, true);
+    return res.returncode == 0;
+}
+
+fn codegraphStatusText(alloc: std.mem.Allocator, envp: []const ?[*:0]const u8, cwd: []const u8) ![]const u8 {
+    const res = try procrun.runSession(alloc, &[_][]const u8{ "/bin/sh", "-c", "codegraph status" }, cwd, envp, 20, true);
+    return res.output;
+}
+
+/// Hechos REALES del arranque. Sin binarios no se inventa nada.
+pub fn collectFacts(alloc: std.mem.Allocator) !Facts {
+    const envp = try shellEnv(alloc);
+    const cwd = try fsutil.getCwd(alloc);
+    const rg = try whichShell(alloc, envp, "rg");
+    const zg = try whichShell(alloc, envp, "zg");
+    const cg = try whichShell(alloc, envp, "codegraph");
+    var state: CodegraphState = .unknown;
+    var files: u64 = 0;
+    if (cg) {
+        const text = codegraphStatusText(alloc, envp, cwd) catch "";
+        state = parseCodegraphStatus(text);
+        files = parseFileCount(text) orelse 0;
+    }
+    const index_path = try std.fmt.allocPrint(alloc, "{s}/.zvec-grep/index.zvec", .{cwd});
+    const zg_indexed = blk: {
+        const f = fsutil.readFileAlloc(alloc, index_path) catch break :blk false;
+        break :blk f.len > 0;
+    };
+    return .{
+        .codegraph = state,
+        .files = files,
+        .zg_indexed = zg_indexed,
+        .rg_present = rg,
+        .zg_present = zg,
+        .codegraph_present = cg,
+    };
+}
