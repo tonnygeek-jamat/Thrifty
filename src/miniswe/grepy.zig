@@ -208,9 +208,14 @@ const procrun = @import("procrun.zig");
 const fsutil = @import("fsutil.zig");
 
 fn shellEnv(alloc: std.mem.Allocator) ![]const ?[*:0]const u8 {
+    // std.c.environ es un puntero terminado en nulo ([*:null]): se recorre
+    // hasta el centinela, con indice acotado por el.
     var list: std.ArrayList(?[*:0]const u8) = .empty;
     var i: usize = 0;
     while (std.c.environ[i]) |e| : (i += 1) try list.append(alloc, e);
+    // procrun castea el slice a [*:null] para posix_spawn: sin el centinela
+    // el kernel lee basura. LocalEnvironment tambien lo añade.
+    try list.append(alloc, null);
     return list.items;
 }
 
@@ -239,11 +244,9 @@ pub fn collectFacts(alloc: std.mem.Allocator) !Facts {
         state = parseCodegraphStatus(text);
         files = parseFileCount(text) orelse 0;
     }
+    // El indice es un DIRECTORIO (.zvec-grep/index.zvec/), no un archivo.
     const index_path = try std.fmt.allocPrint(alloc, "{s}/.zvec-grep/index.zvec", .{cwd});
-    const zg_indexed = blk: {
-        const f = fsutil.readFileAlloc(alloc, index_path) catch break :blk false;
-        break :blk f.len > 0;
-    };
+    const zg_indexed = fsutil.fileExists(alloc, index_path);
     return .{
         .codegraph = state,
         .files = files,
