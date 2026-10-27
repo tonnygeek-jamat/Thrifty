@@ -15,6 +15,7 @@ pub const yaml = @import("miniswe/yaml.zig");
 pub const template = @import("miniswe/template.zig");
 pub const exceptions = @import("miniswe/exceptions.zig");
 pub const message = @import("miniswe/message.zig");
+pub const grepy = @import("miniswe/grepy.zig");
 pub const config = @import("miniswe/config.zig");
 pub const log = @import("miniswe/utils/log.zig");
 pub const models = @import("miniswe/models.zig");

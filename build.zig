@@ -17,6 +17,7 @@ const contracts = [_]Contract{
     .{ .name = "yaml", .path = "tests/unit/yaml_test.zig", .kind = .unit },
     .{ .name = "template", .path = "tests/unit/template_test.zig", .kind = .unit },
     .{ .name = "usage-series", .path = "tests/unit/usage_series_test.zig", .kind = .unit },
+    .{ .name = "grepy", .path = "tests/unit/grepy_test.zig", .kind = .unit },
     .{ .name = "exceptions", .path = "tests/unit/exceptions_test.zig", .kind = .unit },
     .{ .name = "message", .path = "tests/unit/message_test.zig", .kind = .unit },
     .{ .name = "config", .path = "tests/unit/config_test.zig", .kind = .unit },
