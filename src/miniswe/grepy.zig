@@ -256,3 +256,83 @@ pub fn collectFacts(alloc: std.mem.Allocator) !Facts {
         .codegraph_present = cg,
     };
 }
+
+// ---------------------------------------------------------------------------
+// Primer arranque: instalar el motor y construir el indice, avisando.
+// ---------------------------------------------------------------------------
+
+/// Version fijada del motor: instalar "latest" en cada arranque seria una
+/// loteria. Se instala esta y se verifica despues.
+pub const engine_package = "@zvec/zvec-grep@0.2.2";
+pub const graph_package = "@colbymchenry/codegraph";
+
+
+fn exec(alloc: std.mem.Allocator, envp: []const ?[*:0]const u8, cwd: []const u8, cmd: []const u8, timeout_s: u32) !procrun.SessionResult {
+    return procrun.runSession(alloc, &[_][]const u8{ "/bin/sh", "-c", cmd }, cwd, envp, timeout_s, true);
+}
+
+fn packageManager(alloc: std.mem.Allocator, envp: []const ?[*:0]const u8) ![]const u8 {
+    if (try whichShell(alloc, envp, "npm")) return "npm";
+    if (try whichShell(alloc, envp, "pnpm")) return "pnpm";
+    if (try whichShell(alloc, envp, "bun")) return "bun";
+    return error.NoPackageManager;
+}
+
+/// Instala lo que falte. Devuelve false si no se pudo: el llamador para.
+/// La salida va a stderr, que es la terminal del usuario.
+pub fn ensureBinaries(alloc: std.mem.Allocator) !bool {
+    const envp = try shellEnv(alloc);
+    var ok = true;
+    const need = [_]struct { bin: []const u8, pkg: []const u8, label: []const u8 }{
+        .{ .bin = "zg", .pkg = engine_package, .label = "search engine" },
+        .{ .bin = "codegraph", .pkg = graph_package, .label = "code graph" },
+    };
+    for (need) |item| {
+        if (try whichShell(alloc, envp, item.bin)) continue;
+        std.debug.print("Grepy is not installed \u{2014} installing the {s} ({s})...\n", .{ item.label, item.pkg });
+        const pm = packageManager(alloc, envp) catch {
+            std.debug.print("Grepy install failed \u{2014} no npm, pnpm or bun on PATH.\n", .{});
+            return false;
+        };
+        const cmd = try std.fmt.allocPrint(alloc, "{s} install -g {s}", .{ pm, item.pkg });
+        const res = exec(alloc, envp, "", cmd, 600) catch {
+            std.debug.print("Grepy install failed \u{2014} could not run {s}.\n", .{pm});
+            return false;
+        };
+        if (res.returncode != 0) {
+            std.debug.print("Grepy install failed \u{2014} {s} exited with {d}:\n{s}\n", .{ pm, res.returncode, res.output });
+            return false;
+        }
+        std.debug.print("\u{2713} Grepy installed ({s}).\n", .{item.pkg});
+        if (!try whichShell(alloc, envp, item.bin)) {
+            std.debug.print("Grepy install failed \u{2014} {s} is still not on PATH.\n", .{item.bin});
+            ok = false;
+        }
+    }
+    return ok;
+}
+
+/// Construye el indice si falta. Devuelve false si no se pudo.
+pub fn ensureIndex(alloc: std.mem.Allocator) !bool {
+    const envp = try shellEnv(alloc);
+    const cwd = try fsutil.getCwd(alloc);
+    const index_path = try std.fmt.allocPrint(alloc, "{s}/.zvec-grep/index.zvec", .{cwd});
+    if (fsutil.fileExists(alloc, index_path)) return true;
+    std.debug.print("\u{23f3} Building the Grepy index \u{2014} first run here, this takes a few seconds...\n", .{});
+    const started = fsutil.nowF64();
+    const res = exec(alloc, envp, cwd, "zg index", 900) catch {
+        std.debug.print("\u{2717} Grepy index failed \u{2014} could not run the engine.\n", .{});
+        return false;
+    };
+    if (res.returncode != 0) {
+        std.debug.print("\u{2717} Grepy index failed \u{2014} exit {d}:\n{s}\n", .{ res.returncode, res.output });
+        return false;
+    }
+    if (!fsutil.fileExists(alloc, index_path)) {
+        std.debug.print("\u{2717} Grepy index failed \u{2014} the engine reported success but no index exists.\n", .{});
+        return false;
+    }
+    const secs = fsutil.nowF64() - started;
+    std.debug.print("\u{2713} Grepy index ready \u{00b7} {d:.1}s\n", .{secs});
+    return true;
+}

@@ -160,30 +160,44 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     // degradado: la bandera encendida es una promesa, no un deseo.
     const search_tool = miniswe.models.litellm.parseSearchTool(env.get("MSWEA_SEARCH_TOOL") orelse "bash");
     if (search_tool == .grepy) {
-        {
-            const facts = miniswe.grepy.collectFacts(a) catch |e| {
+        // 1) Motor instalado (se instala solo si falta, avisando en terminal).
+        const installed = miniswe.grepy.ensureBinaries(a) catch |e| {
+            std.debug.print("Grepy could not verify this project: {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        if (!installed) return 1;
+        // 2) Hechos reales del proyecto.
+        var facts = miniswe.grepy.collectFacts(a) catch |e| {
+            std.debug.print("Grepy could not verify this project: {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        // 3) Indice: se construye solo si el proyecto es soportado y falta.
+        if (miniswe.grepy.verdict(facts) == .zg_not_indexed) {
+            if (!(miniswe.grepy.ensureIndex(a) catch false)) return 1;
+            facts = miniswe.grepy.collectFacts(a) catch |e| {
                 std.debug.print("Grepy could not verify this project: {s}\n", .{@errorName(e)});
                 return 1;
             };
-            switch (miniswe.grepy.verdict(facts)) {
-                .ok => {},
-                .codegraph_inactive, .codegraph_missing => {
-                    std.debug.print("Grepy is not supported in this project. Disable Grepy (MSWEA_SEARCH_TOOL=bash) and try again.\n", .{});
-                    return 1;
-                },
-                .zg_missing => {
-                    std.debug.print("Grepy needs its search engine installed. Run `Grepy install` (or disable Grepy).\n", .{});
-                    return 1;
-                },
-                .zg_not_indexed => {
-                    std.debug.print("Grepy has no index for this project yet. Run `Grepy index` (or disable Grepy).\n", .{});
-                    return 1;
-                },
-                .rg_missing => {
-                    std.debug.print("Grepy needs ripgrep for exact searches. Install ripgrep (or disable Grepy).\n", .{});
-                    return 1;
-                },
-            }
+        }
+        // 4) Veredicto final: o funciona o no se arranca.
+        switch (miniswe.grepy.verdict(facts)) {
+            .ok => {},
+            .codegraph_inactive, .codegraph_missing => {
+                std.debug.print("Grepy is not supported in this project. Disable Grepy (MSWEA_SEARCH_TOOL=bash) and try again.\n", .{});
+                return 1;
+            },
+            .zg_missing => {
+                std.debug.print("Grepy needs its search engine installed. Disable Grepy (MSWEA_SEARCH_TOOL=bash) and try again.\n", .{});
+                return 1;
+            },
+            .zg_not_indexed => {
+                std.debug.print("Grepy could not build its index for this project. Disable Grepy (MSWEA_SEARCH_TOOL=bash) and try again.\n", .{});
+                return 1;
+            },
+            .rg_missing => {
+                std.debug.print("Grepy needs ripgrep for exact searches. Install ripgrep (or disable Grepy).\n", .{});
+                return 1;
+            },
         }
     }
     // estado del terminal real
