@@ -5,6 +5,12 @@
 El badge del footer no inventa nada: es el split tipo factura de Maka, portado
 al fork **tx** de fx y de ahí a Thrifty.
 
+Las **optimizaciones** que hacen que ese cache pegue (prefijo reusado en el
+resumen, cabeza estable al compactar, breakpoint en el system prompt, medición
+por llamada) tienen su propio registro en
+[`PORT_CACHE_HIT_DSH.md`](PORT_CACHE_HIT_DSH.md). Este documento cubre sólo la
+facturación.
+
 - **Maka** (`apps/desktop/src/renderer/application/contracts/session-inspector/session-inspector-overview-model.ts`,
   `usageTokenSplit`): bandas `cacheRead` / `cacheMiss` / `output`; el total es
   la suma de las filas dibujadas ("the legend and its total cannot disagree");
