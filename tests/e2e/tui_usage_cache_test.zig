@@ -104,6 +104,10 @@ const Scenario = struct {
     payload: []const u8,
     needle: []const u8,
     port: u16,
+    /// Columnas del PTY. El badge contrae la ventana antes que las bandas
+    /// (render.zig "drops the window size before it drops a band"), así que
+    /// ver el denominador real exige una fila donde quepa entero.
+    cols: u16 = 80,
 };
 
 /// Corre el binario real hasta que el frame contiene `needle` (o vence el
@@ -163,7 +167,7 @@ fn runScenario(alloc: std.mem.Allocator, s: Scenario) ![]const u8 {
         .CLOEXEC = true,
     }, 0);
     defer closeFd(&threaded, slave_fd);
-    var ws: std.posix.winsize = .{ .row = 24, .col = 80, .xpixel = 0, .ypixel = 0 };
+    var ws: std.posix.winsize = .{ .row = 24, .col = s.cols, .xpixel = 0, .ypixel = 0 };
     _ = std.c.ioctl(master_fd, tiocswinsz, &ws);
 
     // --- binario real ---
@@ -222,8 +226,12 @@ test "el binario real publica la banda de cache que reporta el proveedor" {
 
     const frame = try runScenario(alloc, .{
         .payload = PAYLOAD_WITH_CACHE,
-        .needle = "cached 12.3k 75%",
+        // Se espera al badge COMPLETO: a 80 columnas el badge contrae
+        // `ctx 1%` y el denominador desaparece, que es justo lo que este
+        // contrato quiere ver.
+        .needle = "16.4k/1M 1%",
         .port = 18793,
+        .cols = 120,
     });
     try std.testing.expect(std.mem.indexOf(u8, frame, "cached 12.3k 75%") != null);
     try std.testing.expect(std.mem.indexOf(u8, frame, "cached 0 0%") == null);

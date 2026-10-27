@@ -1876,7 +1876,13 @@ pub const ThriftyApp = struct {
                             if (x == .object) {
                                 var summary_extra: std.json.ObjectMap = .empty;
                                 var has_tokens = false;
-                                for ([_][]const u8{ "prompt_tokens", "completion_tokens" }) |key| {
+                                // CONTRATO_CACHE_TOKENS: las CUATRO cifras del
+                                // uso viajan juntas. Copiar sólo prompt y
+                                // completion dejaba cached_tokens fuera del
+                                // historial y el badge publicaba cached 0 0%
+                                // en toda respuesta conversacional, que es
+                                // justo donde el cache se nota.
+                                for ([_][]const u8{ "prompt_tokens", "completion_tokens", "cached_tokens", "cache_miss_tokens" }) |key| {
                                     if (x.object.get(key)) |value| {
                                         try summary_extra.put(self.alloc, key, value);
                                         has_tokens = true;
