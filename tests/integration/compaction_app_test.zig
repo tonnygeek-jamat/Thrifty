@@ -453,12 +453,11 @@ test "espaciado: un markdown pegado se pinta con bloques separados" {
     const a = arena.allocator();
 
     const app = try app_mod.ThriftyApp.init(a, .{
-        .reply_values = &.{try message(a, "assistant",
-            "## Caracteristicas\n" ++
-                "- **Tamano**: 3474 km.\n" ++
-                "- **Gravedad**: 6 veces menor.\n" ++
-                "### Datos\n" ++
-                "Texto pegado al titulo.\n")},
+        .reply_values = &.{try message(a, "assistant", "## Caracteristicas\n" ++
+            "- **Tamano**: 3474 km.\n" ++
+            "- **Gravedad**: 6 veces menor.\n" ++
+            "### Datos\n" ++
+            "Texto pegado al titulo.\n")},
         .env = .{ .local = try root.environments.local.LocalEnvironment.init(a, .{}) },
     });
     defer app.deinit();
@@ -472,3 +471,112 @@ test "espaciado: un markdown pegado se pinta con bloques separados" {
     try testing.expect(std.mem.indexOf(u8, text, "Tamano") != null);
 }
 
+// ---------- cache del proveedor: cabeza estable + resumen con prefijo ----------
+
+/// App con el system prompt del arnés en el mensaje 0 (como en producción:
+/// mini_tui lo renderiza una vez y lo pasa en las opciones).
+fn newAppWithSystem(
+    alloc: std.mem.Allocator,
+    context_window: ?u32,
+    system_prompt: []const u8,
+) !*app_mod.ThriftyApp {
+    return app_mod.ThriftyApp.init(alloc, .{
+        .reply_values = &.{},
+        .context_window = context_window,
+        .system_prompt = system_prompt,
+        .env = .{ .local = try root.environments.local.LocalEnvironment.init(alloc, .{}) },
+    });
+}
+
+/// Modelo que responde un texto fijo y recuerda los mensajes que recibió.
+fn replyModel(alloc: std.mem.Allocator, text: []const u8) !*root.models.test_models.DeterministicModel {
+    var outs = std.json.Array.init(alloc);
+    try outs.append(try root.models.test_models.makeOutput(alloc, text, .{ .array = std.json.Array.init(alloc) }, 0));
+    return root.models.test_models.DeterministicModel.init(alloc, .{ .outputs = outs.items });
+}
+
+test "compactar: la vista enviada conserva el system prompt del arnés" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var app = try newAppWithSystem(a, 64_000, "REGLAS DEL ARNÉS: usa bash");
+    defer app.deinit();
+    try app.messages.append(a, try message(a, "user", try filler(a, 30_000)));
+    try app.messages.append(a, try message(a, "assistant", try filler(a, 30_000)));
+    try app.messages.append(a, try message(a, "user", "petición nueva"));
+
+    const changed = try app.runCompaction(null, null);
+    try testing.expect(changed);
+
+    const sent = try app.queryMessagesJsonForTesting(a);
+    // Los mensajes van serializados por la plantilla del arnés ("clave": valor).
+    const sys_at = std.mem.indexOf(u8, sent, "\"role\": \"system\"");
+    const sum_at = std.mem.indexOf(u8, sent, "Contexto compactado");
+    try testing.expect(sys_at != null);
+    try testing.expect(sum_at != null);
+    // La cabeza va PRIMERO: el prefijo del proveedor no cambia.
+    try testing.expect(sys_at.? < sum_at.?);
+    try testing.expect(std.mem.indexOf(u8, sent, "REGLAS DEL ARNÉS: usa bash") != null);
+}
+
+test "resumen: manda el tramo literal como prefijo y la directiva al final" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var app = try newAppWithSystem(a, 64_000, "REGLAS DEL ARNÉS: usa bash");
+    defer app.deinit();
+    try app.messages.append(a, try message(a, "user", try filler(a, 30_000)));
+    try app.messages.append(a, try message(a, "assistant", try filler(a, 30_000)));
+    try app.messages.append(a, try message(a, "user", "petición nueva"));
+
+    const det = try replyModel(a, "RESUMEN DEL MODELO");
+    const changed = try app.runCompaction(det.interface(), null);
+    try testing.expect(changed);
+
+    const sent = det.base.last_messages;
+    try testing.expect(sent.len >= 2);
+    // 1) La cabeza es el system prompt del arnés, idéntico al de la petición.
+    try testing.expectEqualStrings("system", sent[0].object.get("role").?.string);
+    try testing.expectEqualStrings("REGLAS DEL ARNÉS: usa bash", sent[0].object.get("content").?.string);
+    // 2) El tramo viejo viaja LITERAL: nada de transcripción comprimida.
+    try testing.expectEqualStrings("user", sent[1].object.get("role").?.string);
+    try testing.expectEqual(@as(usize, 30_000), sent[1].object.get("content").?.string.len);
+    // 3) La directiva entra al FINAL, como petición nueva.
+    const last = sent[sent.len - 1];
+    try testing.expectEqualStrings("user", last.object.get("role").?.string);
+    try testing.expect(std.mem.indexOf(u8, last.object.get("content").?.string, "Resume la conversación anterior") != null);
+    // 4) No se usó el camino de la transcripción recortada.
+    for (sent) |m| {
+        if (m.object.get("content")) |c| {
+            if (c == .string) {
+                try testing.expect(std.mem.indexOf(u8, c.string, "--- TRANSCRIPCIÓN ---") == null);
+            }
+        }
+    }
+}
+
+test "resumen: si el prefijo no cabe en la ventana cae a la transcripción" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var app = try newAppWithSystem(a, 64_000, "REGLAS DEL ARNÉS: usa bash");
+    defer app.deinit();
+    // ~200K tokens de tramo: el replay no cabe en una ventana de 64K.
+    try app.messages.append(a, try message(a, "user", try filler(a, 400_000)));
+    try app.messages.append(a, try message(a, "assistant", try filler(a, 400_000)));
+    try app.messages.append(a, try message(a, "user", "petición nueva"));
+
+    const det = try replyModel(a, "RESUMEN DEL MODELO");
+    const changed = try app.runCompaction(det.interface(), null);
+    try testing.expect(changed);
+
+    const sent = det.base.last_messages;
+    try testing.expectEqual(@as(usize, 1), sent.len);
+    const text = sent[0].object.get("content").?.string;
+    try testing.expect(std.mem.indexOf(u8, text, "--- TRANSCRIPCIÓN ---") != null);
+    // El respaldo respeta su presupuesto: nada de mandar 800K caracteres.
+    try testing.expect(text.len < 400_000);
+}

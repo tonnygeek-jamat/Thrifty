@@ -242,3 +242,105 @@ test "overflow: el presupuesto de emergencia es el 10% de la ventana" {
     // En ventanas chicas manda el piso de 8K, no el 10%.
     try testing.expectEqual(compaction.budget.min_keep_tokens, @max(@as(usize, 64_000 / 10), compaction.budget.min_keep_tokens));
 }
+
+// ---------- Cache del proveedor: la cabeza es invariante ----------
+//
+// Lo único que el proveedor cachea es el PREFIJO de la petición. El system
+// prompt del arnés vive en el mensaje 0: reemplazarlo por el resumen (lo que
+// hacía la vista) tiraba el prefijo completo en cada compactación y, de paso,
+// las reglas con las que trabaja el modelo. La cabeza se conserva y el resumen
+// entra DESPUÉS.
+
+test "vista: el system prompt del arnés sobrevive a la compactación" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var items: std.ArrayList(std.json.Value) = .empty;
+    try items.append(a, try message(a, "system", "REGLAS DEL ARNÉS"));
+    try items.append(a, try message(a, "user", "viejo-andrajoso"));
+    try items.append(a, try message(a, "user", "nuevo"));
+
+    var state = compaction.State{};
+    state.summary = try a.dupe(u8, "RESUMEN");
+    state.owned = true;
+    state.first_kept = 2;
+
+    const view = try compaction.view.buildQueryView(a, items.items, state);
+    try testing.expectEqual(@as(usize, 2), view.len);
+    try testing.expectEqualStrings("system", view[0].object.get("role").?.string);
+    try testing.expectEqualStrings("REGLAS DEL ARNÉS", view[0].object.get("content").?.string);
+    const text = view[1].object.get("content").?.string;
+    try testing.expect(std.mem.indexOf(u8, text, "RESUMEN") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "nuevo") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "viejo-andrajoso") == null);
+}
+
+test "vista: aunque se compacte todo, la cabeza del arnés sigue enviándose" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var items: std.ArrayList(std.json.Value) = .empty;
+    try items.append(a, try message(a, "system", "REGLAS DEL ARNÉS"));
+    try items.append(a, try message(a, "user", "viejo-andrajoso"));
+
+    var state = compaction.State{};
+    state.summary = try a.dupe(u8, "RESUMEN");
+    state.owned = true;
+    state.first_kept = 2;
+
+    const view = try compaction.view.buildQueryView(a, items.items, state);
+    try testing.expectEqual(@as(usize, 2), view.len);
+    try testing.expectEqualStrings("system", view[0].object.get("role").?.string);
+    try testing.expectEqualStrings("REGLAS DEL ARNÉS", view[0].object.get("content").?.string);
+    const text = view[1].object.get("content").?.string;
+    try testing.expect(std.mem.indexOf(u8, text, "RESUMEN") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "viejo-andrajoso") == null);
+}
+
+test "vista: el prefijo del resumen coincide con lo que vio el proveedor" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var items: std.ArrayList(std.json.Value) = .empty;
+    try items.append(a, try message(a, "system", "REGLAS DEL ARNÉS"));
+    try items.append(a, try message(a, "user", "u1"));
+    try items.append(a, try message(a, "assistant", "a1"));
+    try items.append(a, try message(a, "user", "u2"));
+    try items.append(a, try message(a, "assistant", "a2"));
+
+    var state = compaction.State{};
+    state.summary = try a.dupe(u8, "RESUMEN");
+    state.owned = true;
+    state.first_kept = 2;
+
+    const view = try compaction.view.buildQueryView(a, items.items, state);
+    const replay = try compaction.view.buildReplayPrefix(a, items.items, state, 4);
+    try testing.expect(replay.len > 0);
+    try testing.expect(replay.len <= view.len);
+    for (replay, 0..) |msg, i| {
+        try testing.expectEqualStrings(view[i].object.get("role").?.string, msg.object.get("role").?.string);
+        try testing.expectEqualStrings(view[i].object.get("content").?.string, msg.object.get("content").?.string);
+    }
+    // El replay termina en el corte: el mensaje del corte (a2) no viaja.
+    try testing.expectEqualStrings("u2", replay[replay.len - 1].object.get("content").?.string);
+}
+
+test "vista: sin resumen vigente el prefijo es el historial hasta el corte" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var items: std.ArrayList(std.json.Value) = .empty;
+    try items.append(a, try message(a, "system", "REGLAS DEL ARNÉS"));
+    try items.append(a, try message(a, "user", "u1"));
+    try items.append(a, try message(a, "assistant", "a1"));
+    try items.append(a, try message(a, "user", "u2"));
+
+    const replay = try compaction.view.buildReplayPrefix(a, items.items, .{}, 2);
+    try testing.expectEqual(@as(usize, 2), replay.len);
+    try testing.expectEqualStrings("system", replay[0].object.get("role").?.string);
+    try testing.expectEqualStrings("u1", replay[1].object.get("content").?.string);
+}

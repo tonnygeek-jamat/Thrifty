@@ -150,6 +150,9 @@ fn DeterministicGen() type {
         const Self = @This();
         config: DeterministicConfig,
         idx: usize = 0,
+        /// Mensajes de la última query. Es una captura para los contratos que
+        /// verifican qué viaja de verdad al proveedor; no se copia ni se cobra.
+        last_messages: []const Value = &.{},
 
         pub const Options = DeterministicConfig;
 
@@ -170,7 +173,7 @@ fn DeterministicGen() type {
         /// query: recorre outputs; /sleep y /warning consumen sin cobrar;
         /// {raise:{error,messages}} propaga el interrupt.
         pub fn query(self: *const Self, alloc: std.mem.Allocator, messages: []const Value, ib: *const exceptions.InterruptBuffer) anyerror!Value {
-            _ = messages;
+            @constCast(self).last_messages = messages;
             while (self.idx < self.config.outputs.len) {
                 const out = self.config.outputs[self.idx];
                 @constCast(self).idx += 1;

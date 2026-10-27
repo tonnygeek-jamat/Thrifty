@@ -1,13 +1,18 @@
-//! Cómo se convierte el historial viejo en texto.
+//! Cómo se le pide al modelo que resuma el historial viejo.
 //!
-//! Dos caminos, mismo contrato:
+//! Tres caminos, mismo contrato de salida:
 //!
-//! - `buildTranscript`: transcripción comprimida que se le manda al modelo
-//!   para que resuma. Usuarios y respuestas finales van literales (recortados);
-//!   los resultados de herramientas sólo dejan una muestra. Si no cabe en el
-//!   presupuesto, se tiran PRIMERO las salidas de herramientas y se conserva
-//!   la cronología (input-fit de Maka): reemplazar el payload mantiene válido
-//!   cada par tool-call/resultado.
+//! - `buildDirective` + prefijo reusado (el camino normal): la directiva entra
+//!   como ÚLTIMO mensaje de usuario después del prefijo literal de la
+//!   conversación. Así la llamada es un prefijo genuino de la petición anterior
+//!   y el proveedor la cobra a precio de cache-hit (misma metodología que el
+//!   harness de DeepSeek), en vez de entrada nueva.
+//! - `transcriptRequest`: respaldo cuando el prefijo no cabe en la ventana.
+//!   Se manda una transcripción comprimida: usuarios y respuestas finales van
+//!   literales (recortados); los resultados de herramientas sólo dejan una
+//!   muestra. Si no cabe en el presupuesto, se tiran PRIMERO las salidas de
+//!   herramientas y se conserva la cronología (input-fit de Maka): reemplazar
+//!   el payload mantiene válido cada par tool-call/resultado.
 //! - `deterministicDigest`: resumen sin modelo, para cuando la llamada falla o
 //!   no hay modelo disponible. Nunca deja la sesión sin contexto.
 const std = @import("std");
@@ -28,6 +33,68 @@ pub const update_prefix =
     "corrige lo que cambió y añade lo nuevo. Responde sólo con el resumen completo.\n";
 
 pub const truncated_marker = "[salida omitida por presupuesto de compactación]";
+
+/// Separador entre la directiva y la transcripción del camino de respaldo.
+pub const transcript_marker = "\n--- TRANSCRIPCIÓN ---\n";
+
+fn userMessage(alloc: std.mem.Allocator, text: []const u8) !std.json.Value {
+    var obj: std.json.ObjectMap = .empty;
+    try obj.put(alloc, "role", .{ .string = "user" });
+    try obj.put(alloc, "content", .{ .string = text });
+    return .{ .object = obj };
+}
+
+/// Instrucción del turno de resumen SIN la transcripción: es el último mensaje
+/// de la petición cuando el prefijo se reusa, y el encabezado de la
+/// transcripción cuando no cabe.
+pub fn buildDirective(
+    alloc: std.mem.Allocator,
+    previous: []const u8,
+    instruction: ?[]const u8,
+) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(alloc, prompt_prefix);
+    if (previous.len > 0) {
+        try out.appendSlice(alloc, "\n--- RESUMEN ANTERIOR ---\n");
+        try out.appendSlice(alloc, previous);
+        try out.appendSlice(alloc, "\n");
+        try out.appendSlice(alloc, update_prefix);
+    }
+    if (instruction) |guide| {
+        if (guide.len > 0) {
+            try out.appendSlice(alloc, "\n--- INSTRUCCIÓN DEL USUARIO ---\n");
+            try out.appendSlice(alloc, guide);
+            try out.appendSlice(alloc, "\n");
+        }
+    }
+    return out.items;
+}
+
+/// Petición que reusa el prefijo de la conversación: los mismos mensajes que
+/// ya vio el proveedor y la directiva como petición nueva al final.
+pub fn appendDirective(
+    alloc: std.mem.Allocator,
+    prefix: []const std.json.Value,
+    directive: []const u8,
+) ![]const std.json.Value {
+    const out = try alloc.alloc(std.json.Value, prefix.len + 1);
+    @memcpy(out[0..prefix.len], prefix);
+    out[prefix.len] = try userMessage(alloc, directive);
+    return out;
+}
+
+/// Petición de respaldo: un solo mensaje de usuario con la directiva y la
+/// transcripción comprimida.
+pub fn transcriptRequest(
+    alloc: std.mem.Allocator,
+    directive: []const u8,
+    transcript: []const u8,
+) ![]const std.json.Value {
+    const text = try std.fmt.allocPrint(alloc, "{s}{s}{s}", .{ directive, transcript_marker, transcript });
+    const out = try alloc.alloc(std.json.Value, 1);
+    out[0] = try userMessage(alloc, text);
+    return out;
+}
 
 pub const BuildOptions = struct {
     /// Presupuesto de entrada del turno de resumen, en tokens.

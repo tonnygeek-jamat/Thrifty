@@ -3317,7 +3317,7 @@ pub const ThriftyApp = struct {
         var confirmed_handles: usize = 0;
         var used_model = false;
         if (model_in) |model| {
-            if (self.summarizeWithModel(tmp, model, dropped, previous, instruction) catch null) |reply| {
+            if (self.summarizeWithModel(tmp, model, dropped, previous, instruction, first_kept) catch null) |reply| {
                 const cleaned = compaction.summary.cleanModelSummary(reply.text);
                 if (cleaned.len > 0) {
                     ledger_for_records = reply.ledger;
@@ -3376,10 +3376,31 @@ pub const ThriftyApp = struct {
         return true;
     }
 
+    /// ¿Cabe el prefijo reusado en la ventana del modelo, dejando aire para el
+    /// resumen de salida? Sin ventana conocida no se arriesga: se manda la
+    /// transcripción, que ya respeta su propio presupuesto.
+    fn replayFitsWindow(
+        self: *const ThriftyApp,
+        messages: []const std.json.Value,
+        directive: []const u8,
+    ) bool {
+        const window: usize = self.opts.context_window orelse return false;
+        if (window == 0) return false;
+        const used = compaction.budget.estimateMessagesTokens(messages) + compaction.budget.estimateTextTokens(directive);
+        const reserve = @max(window / 5, 4_000);
+        return used + reserve <= window;
+    }
+
     /// Pide el resumen al modelo. El arnés contesta `FormatError` cuando la
     /// respuesta no trae tool calls (protocolo de un paso por turno), así que
     /// el texto se recupera del buffer de interrupción, igual que una
     /// respuesta conversacional normal.
+    ///
+    /// La petición reusa el PREFIJO literal de la conversación (cabeza del
+    /// arnés + tramo que se compacta) y deja la directiva como ÚLTIMO mensaje:
+    /// el proveedor sólo cachea prefijos, así que el resumen se paga a precio
+    /// de cache-hit y el modelo ve el tramo entero en vez de un recorte. Si el
+    /// prefijo no cabe en la ventana, cae a la transcripción comprimida.
     fn summarizeWithModel(
         self: *ThriftyApp,
         alloc: std.mem.Allocator,
@@ -3387,32 +3408,21 @@ pub const ThriftyApp = struct {
         dropped: []const std.json.Value,
         previous: []const u8,
         instruction: ?[]const u8,
+        first_kept: usize,
     ) !struct { text: []const u8, ledger: compaction.Ledger } {
-        const handled = try compaction.summary.buildBoundedHandledTranscript(alloc, dropped, .{});
-        const transcript = handled.text;
-        var prompt: std.ArrayList(u8) = .empty;
-        try prompt.appendSlice(alloc, compaction.summary.prompt_prefix);
-        if (previous.len > 0) {
-            try prompt.appendSlice(alloc, "\n--- RESUMEN ANTERIOR ---\n");
-            try prompt.appendSlice(alloc, previous);
-            try prompt.appendSlice(alloc, "\n");
-            try prompt.appendSlice(alloc, compaction.summary.update_prefix);
+        const directive = try compaction.summary.buildDirective(alloc, previous, instruction);
+        var request: []const std.json.Value = undefined;
+        var ledger: compaction.Ledger = undefined;
+        const pruned = try self.imagePrunedMessages(alloc);
+        const replay = try compaction.view.buildReplayPrefix(alloc, pruned, self.compaction_state, first_kept);
+        if (self.replayFitsWindow(replay, directive)) {
+            ledger = try compaction.ledger.build(alloc, dropped, .{});
+            request = try compaction.summary.appendDirective(alloc, replay, directive);
+        } else {
+            const handled = try compaction.summary.buildBoundedHandledTranscript(alloc, dropped, .{});
+            ledger = handled.ledger;
+            request = try compaction.summary.transcriptRequest(alloc, directive, handled.text);
         }
-        if (instruction) |guide| {
-            if (guide.len > 0) {
-                try prompt.appendSlice(alloc, "\n--- INSTRUCCIÓN DEL USUARIO ---\n");
-                try prompt.appendSlice(alloc, guide);
-                try prompt.appendSlice(alloc, "\n");
-            }
-        }
-        try prompt.appendSlice(alloc, "\n--- TRANSCRIPCIÓN ---\n");
-        try prompt.appendSlice(alloc, transcript);
-
-        var user_obj: std.json.ObjectMap = .empty;
-        try user_obj.put(alloc, "role", .{ .string = "user" });
-        try user_obj.put(alloc, "content", .{ .string = prompt.items });
-        const request = try alloc.alloc(std.json.Value, 1);
-        request[0] = .{ .object = user_obj };
 
         var model = model_in;
         // El resumen es trabajo mecánico: se pide al nivel más bajo de
@@ -3430,24 +3440,24 @@ pub const ThriftyApp = struct {
                 if (self.ib.take()) |interrupt| {
                     if (interrupt.messages.len > 0) {
                         if (conversationalAnswerOf(interrupt.messages[0])) |answer| {
-                            return .{ .text = try alloc.dupe(u8, answer), .ledger = handled.ledger };
+                            return .{ .text = try alloc.dupe(u8, answer), .ledger = ledger };
                         }
                     }
                 }
             }
-            return .{ .text = "", .ledger = handled.ledger };
+            return .{ .text = "", .ledger = ledger };
         };
         if (reply == .object) {
             if (reply.object.get("content")) |content| {
                 if (content == .string and content.string.len > 0) {
-                    return .{ .text = try alloc.dupe(u8, content.string), .ledger = handled.ledger };
+                    return .{ .text = try alloc.dupe(u8, content.string), .ledger = ledger };
                 }
             }
         }
         if (conversationalAnswerOf(reply)) |answer| {
-            return .{ .text = try alloc.dupe(u8, answer), .ledger = handled.ledger };
+            return .{ .text = try alloc.dupe(u8, answer), .ledger = ledger };
         }
-        return .{ .text = "", .ledger = handled.ledger };
+        return .{ .text = "", .ledger = ledger };
     }
 
     /// Label de la fila de actividad con la gramática EXACTA de fx

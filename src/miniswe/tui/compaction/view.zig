@@ -4,7 +4,12 @@
 //! `app.messages` conserva la conversación completa (la transcripción visible
 //! no se toca nunca). Aquí se arma la lista que va al proveedor:
 //!
-//!     [mensaje con el resumen] ++ messages[first_kept..]
+//!     [system prompt del arnés] ++ [resumen] ++ messages[first_kept..]
+//!
+//! La CABEZA es política, no historia: el system prompt dice cómo trabajar y
+//! el proveedor sólo cachea el PREFIJO de la petición. Reemplazarlo por el
+//! resumen tiraba el cache completo en el token 0 y dejaba al modelo sin sus
+//! reglas, así que se conserva tal cual y el resumen entra después.
 //!
 //! Si el primer mensaje conservado es del usuario, el resumen se FUNDE con él
 //! en un solo mensaje: así la conversación mantiene la alternancia
@@ -35,6 +40,21 @@ fn userMessage(alloc: std.mem.Allocator, text: []const u8) !std.json.Value {
     return .{ .object = obj };
 }
 
+fn isSystemMessage(msg: std.json.Value) bool {
+    if (msg != .object) return false;
+    const role = msg.object.get("role") orelse return false;
+    if (role != .string) return false;
+    return std.mem.eql(u8, role.string, "system");
+}
+
+/// Cuántos mensajes de sistema encabezan la conversación (el system prompt del
+/// arnés). No se compactan: son la política con la que trabaja el modelo.
+fn leadingSystemCount(messages: []const std.json.Value) usize {
+    var n: usize = 0;
+    while (n < messages.len and isSystemMessage(messages[n])) n += 1;
+    return n;
+}
+
 /// Devuelve el historial de consulta. Cuando no hay compactación vigente
 /// devuelve la MISMA slice recibida: ningún camino existente cambia.
 pub fn buildQueryView(
@@ -47,27 +67,45 @@ pub fn buildQueryView(
     if (cut == 0) return messages;
 
     const block = try summaryBlock(alloc, state.summary);
+    // La cabeza (system prompt) no entra en el corte: se reenvía literal.
+    const head = leadingSystemCount(messages[0..cut]);
 
-    // Todo el historial quedó compactado: sólo viaja el resumen.
+    // Todo el historial quedó compactado: viajan la cabeza y el resumen.
     if (cut >= messages.len) {
-        const only = try alloc.alloc(std.json.Value, 1);
-        only[0] = try userMessage(alloc, block);
-        return only;
+        const out = try alloc.alloc(std.json.Value, head + 1);
+        @memcpy(out[0..head], messages[0..head]);
+        out[head] = try userMessage(alloc, block);
+        return out;
     }
 
     const first = messages[cut];
     const mergeable = slice.roleOf(first) == .user and contentTextOf(first) != null;
+    const tail_start = cut + @as(usize, if (mergeable) 1 else 0);
 
-    const out = try alloc.alloc(std.json.Value, 1 + messages.len - cut - @as(usize, if (mergeable) 1 else 0));
+    const out = try alloc.alloc(std.json.Value, head + 1 + messages.len - tail_start);
+    @memcpy(out[0..head], messages[0..head]);
     if (mergeable) {
         const merged = try std.fmt.allocPrint(alloc, "{s}\n\n{s}", .{ block, contentTextOf(first).? });
-        out[0] = try userMessage(alloc, merged);
-        @memcpy(out[1..], messages[cut + 1 ..]);
+        out[head] = try userMessage(alloc, merged);
     } else {
-        out[0] = try userMessage(alloc, block);
-        @memcpy(out[1..], messages[cut..]);
+        out[head] = try userMessage(alloc, block);
     }
+    @memcpy(out[head + 1 ..], messages[tail_start..]);
     return out;
+}
+
+/// Prefijo literal que la última petición envió hasta `cut`: la cabeza del
+/// arnés, el resumen vigente (si lo hay) y el tramo literal, reconstruido con
+/// el MISMO constructor que la vista. Al ser un prefijo genuino de la petición
+/// anterior, el turno de resumen lee el cache del proveedor en vez de pagar el
+/// tramo completo como entrada nueva.
+pub fn buildReplayPrefix(
+    alloc: std.mem.Allocator,
+    messages: []const std.json.Value,
+    state: state_mod.State,
+    cut: usize,
+) ![]const std.json.Value {
+    return buildQueryView(alloc, messages[0..@min(cut, messages.len)], state);
 }
 
 test "vista: sin compactación devuelve la misma slice" {
