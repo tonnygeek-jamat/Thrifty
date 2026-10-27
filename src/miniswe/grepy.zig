@@ -147,3 +147,55 @@ pub fn buildCommand(alloc: std.mem.Allocator, args: Args) ![]const u8 {
     }
     return out.items;
 }
+
+// ---------------------------------------------------------------------------
+// Preflight: o funciona o no se arranca.
+// ---------------------------------------------------------------------------
+
+pub const CodegraphState = enum { ready, not_initialized, inactive, unknown };
+
+/// Clasifica la salida de `codegraph status`. Solo `ready` puede pasar un
+/// preflight; todo lo desconocido se trata como no usable.
+pub fn parseCodegraphStatus(text: []const u8) CodegraphState {
+    if (std.mem.indexOf(u8, text, "inactive for this workspace") != null) return .inactive;
+    if (std.mem.indexOf(u8, text, "Not initialized") != null) return .not_initialized;
+    if (std.mem.indexOf(u8, text, "Files:") != null) return .ready;
+    return .unknown;
+}
+
+/// Cuenta de archivos indexados (linea `Files: N`), o null si no aparece.
+pub fn parseFileCount(text: []const u8) ?u64 {
+    const key = "Files:";
+    const at = std.mem.indexOf(u8, text, key) orelse return null;
+    var i = at + key.len;
+    while (i < text.len and (text[i] == ' ' or text[i] == '\t')) i += 1;
+    var n: u64 = 0;
+    var digits: usize = 0;
+    while (i < text.len and text[i] >= '0' and text[i] <= '9') : (i += 1) {
+        n = n * 10 + (text[i] - '0');
+        digits += 1;
+    }
+    return if (digits == 0) null else n;
+}
+
+pub const Facts = struct {
+    codegraph: CodegraphState,
+    files: u64,
+    zg_indexed: bool,
+    rg_present: bool,
+    zg_present: bool,
+    codegraph_present: bool,
+};
+
+/// Veredicto del preflight. `ok` es la unica respuesta que permite arrancar;
+/// el resto para el proceso y dice por que.
+pub const Verdict = enum { ok, codegraph_inactive, codegraph_missing, zg_missing, zg_not_indexed, rg_missing };
+
+pub fn verdict(f: Facts) Verdict {
+    if (!f.codegraph_present) return .codegraph_missing;
+    if (f.codegraph != .ready or f.files == 0) return .codegraph_inactive;
+    if (!f.zg_present) return .zg_missing;
+    if (!f.zg_indexed) return .zg_not_indexed;
+    if (!f.rg_present) return .rg_missing;
+    return .ok;
+}

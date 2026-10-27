@@ -79,3 +79,39 @@ test "query vacio y modo desconocido son errores de argumento" {
     try std.testing.expectError(error.InvalidArgs, cmd(a, .{ .query = "", .mode = .exact }));
     try std.testing.expectError(error.InvalidMode, cmd(a, .{ .query = "x", .mode = .unknown }));
 }
+
+// ---------------------------------------------------------------------------
+// Preflight: o funciona o no se arranca. Sin modo degradado.
+// ---------------------------------------------------------------------------
+
+test "codegraph: se reconoce inactivo, sin inicializar y listo" {
+    try std.testing.expectEqual(grepy.CodegraphState.inactive, grepy.parseCodegraphStatus(
+        "●  CodeGraph is inactive for this workspace — searches will return nothing. Use your own file tools here.",
+    ));
+    try std.testing.expectEqual(grepy.CodegraphState.not_initialized, grepy.parseCodegraphStatus(
+        "ℹ Project: /tmp/x\n⚠ Not initialized\nℹ Run \"codegraph init\" to initialize",
+    ));
+    try std.testing.expectEqual(grepy.CodegraphState.ready, grepy.parseCodegraphStatus(
+        "Index Statistics:\n  Files:     42\n  Nodes: 100\n  Edges: 87",
+    ));
+    // Sin ninguna marca reconocible no se asume nada: desconocido.
+    try std.testing.expectEqual(grepy.CodegraphState.unknown, grepy.parseCodegraphStatus(""));
+}
+
+test "codegraph: el conteo de archivos decide si sirve" {
+    try std.testing.expectEqual(@as(?u64, 0), grepy.parseFileCount("  Files:     0"));
+    try std.testing.expectEqual(@as(?u64, 353), grepy.parseFileCount("Files: 353"));
+    try std.testing.expectEqual(@as(?u64, null), grepy.parseFileCount("sin numeros"));
+}
+
+test "veredicto: solo ready con archivos y zg indexado pasa" {
+    try std.testing.expect(grepy.verdict(.{ .codegraph = .ready, .files = 353, .zg_indexed = true, .rg_present = true, .zg_present = true, .codegraph_present = true }) == .ok);
+    // Inactivo: no pasa, aunque exista el binario.
+    try std.testing.expect(grepy.verdict(.{ .codegraph = .inactive, .files = 0, .zg_indexed = true, .rg_present = true, .zg_present = true, .codegraph_present = true }) == .codegraph_inactive);
+    // Ready pero cero archivos: tampoco.
+    try std.testing.expect(grepy.verdict(.{ .codegraph = .ready, .files = 0, .zg_indexed = true, .rg_present = true, .zg_present = true, .codegraph_present = true }) == .codegraph_inactive);
+    // Sin indice de zg: no pasa.
+    try std.testing.expect(grepy.verdict(.{ .codegraph = .ready, .files = 10, .zg_indexed = false, .rg_present = true, .zg_present = true, .codegraph_present = true }) == .zg_not_indexed);
+    // Sin binario: no pasa.
+    try std.testing.expect(grepy.verdict(.{ .codegraph = .ready, .files = 10, .zg_indexed = true, .rg_present = true, .zg_present = false, .codegraph_present = true }) == .zg_missing);
+}
