@@ -53,6 +53,7 @@ const tool_group_projection = @import("transcript/tool_group_projection.zig");
 const user_message_card = @import("assistant/user_message_card.zig");
 const builtins = @import("builtins/commands.zig");
 const command_specs = @import("slash_commands/command_specs.zig");
+const usage_series = @import("usage_series.zig");
 const picker_presentation = @import("footer/picker_presentation.zig");
 const model_menu_presentation = @import("footer/model_menu_presentation.zig");
 const model_cache_runtime = @import("app/model_cache_runtime.zig");
@@ -1434,9 +1435,32 @@ pub const ThriftyApp = struct {
                 if (last_line.len > 0) self.alloc.free(last_line);
             }
 
+            // Serie historica: cuando empezo a pegar el cache y si se sostuvo.
+            // Se deriva del historial, no de una consulta nueva: cero riesgo
+            // de prefijo y cero llamadas de mas.
+            var series_line: []const u8 = "";
+            var pcts: std.ArrayList(u8) = .empty;
+            defer pcts.deinit(self.alloc);
+            try self.collectHitPercents(&pcts);
+            if (pcts.items.len > 0) {
+                const spark = try usage_series.sparkline(self.alloc, pcts.items, usage_series.max_samples_default);
+                defer if (spark.len > 0) self.alloc.free(spark);
+                var first_buf: [8]u8 = undefined;
+                var last_buf: [8]u8 = undefined;
+                const first = std.fmt.bufPrint(&first_buf, "{d}%", .{pcts.items[0]}) catch "?";
+                const last = std.fmt.bufPrint(&last_buf, "{d}%", .{pcts.items[pcts.items.len - 1]}) catch "?";
+                series_line = if (pcts.items[0] == pcts.items[pcts.items.len - 1])
+                    try std.fmt.allocPrint(self.alloc, "  cache hit {s} {s}\n", .{ spark, first })
+                else
+                    try std.fmt.allocPrint(self.alloc, "  cache hit {s} {s}→{s}\n", .{ spark, first, last });
+            }
+            defer {
+                if (series_line.len > 0) self.alloc.free(series_line);
+            }
+
             const card = try std.fmt.allocPrint(
                 self.alloc,
-                "{s}usage{s}\n  {d} calls · ${d:.2} · ↑{s} ↓{s}\n{s}{s}\n",
+                "{s}usage{s}\n  {d} calls · ${d:.2} · ↑{s} ↓{s}\n{s}{s}{s}\n",
                 .{
                     ui_render.subtitle_style,
                     ui_render.reset_style,
@@ -1446,6 +1470,7 @@ pub const ThriftyApp = struct {
                     ui_render.compactTokenCount(cum.completion, &out_buf),
                     cache_line,
                     last_line,
+                    series_line,
                 },
             );
             defer self.alloc.free(card);
@@ -3186,6 +3211,20 @@ pub const ThriftyApp = struct {
             if (usageOf(self.messages.items[i])) |u| return u;
         }
         return null;
+    }
+
+    /// Porcentaje de hit de CADA llamada facturada, en orden cronológico.
+    ///
+    /// Es la tercera vista del cache: el badge promedia la sesión, `last call`
+    /// mide la última petición y esta serie muestra la evolución (cuándo empezó
+    /// a pegar y si se sostuvo). Una llamada sin tasa publicada
+    /// (`hitPercent() == null`, sin entrada) no inventa muestra.
+    fn collectHitPercents(self: *const ThriftyApp, out: *std.ArrayList(u8)) !void {
+        for (self.messages.items) |m| {
+            const u = usageOf(m) orelse continue;
+            const pct = u.hitPercent() orelse continue;
+            try out.append(self.alloc, pct);
+        }
     }
 
     /// Prompt de la ÚLTIMA llamada facturada: lo que ocupa el contexto AHORA.

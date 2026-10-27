@@ -133,12 +133,20 @@ dice si el prefijo se reusó después de compactar. El badge sólo promedia la
 sesión y esconde ese efecto:
 
     usage
-      2 calls · $0.00 · ↑44k ↓20
-      cached 16k 36% · fresh 28k
-      last call ↑24k ↓10 · cached 16k 67%
+      3 calls · $0.00 · ↑64k ↓30
+      cached 32k 50% · fresh 32k
+      last call ↑20k ↓10 · cached 16k 80%
+      cache hit ▁▆▇ 0%→80%
 
 La tasa es `cached / (cached + fresh)`; sin entrada no hay tasa (`-`), no un
 0% inventado.
+
+La tercera línea es la **serie histórica**: un glifo por llamada facturada
+(`▁` 0% … `█` 100%), con el primer y el último valor publicados. Con más
+llamadas que glifos se agrupa en cubetas que promedian su tramo, así que la
+serie conserva la forma (cuándo empezó a pegar el cache) sin crecer. Se deriva
+del historial ya facturado: no consulta al modelo, no añade llamadas y no toca
+el prefijo del cache. Una llamada sin tasa publicada no inventa muestra.
 
 ---
 
@@ -183,6 +191,8 @@ Superficie: `ThriftyApp.cumulativeTokens()`, `ThriftyApp.renderContext()`,
 - `/usage` (tarjeta del transcript): `cached 16k 36% · fresh 28k` de la
   sesión y `last call ↑24k ↓10 · cached 16k 67%` de la última llamada.
 - `/usage` sin llamadas: `0 calls`, sin bandas ni tasa (no se inventa 0%).
+- `/usage` dibuja la serie: `cache hit ▁▆▇ 0%→80%` para tres llamadas de 0%,
+  67% y 80%; con una sola llamada no hay flecha (`cache hit ▇ 80%`).
 
 ---
 

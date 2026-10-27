@@ -435,3 +435,49 @@ test "/usage sin llamadas no inventa bandas de cache" {
     try testing.expect(std.mem.indexOf(u8, text, "cached") == null);
     try testing.expect(std.mem.indexOf(u8, text, "last call") == null);
 }
+
+// ---------------------------------------------------------------------------
+// /usage: la serie historica de hit por llamada
+//
+// El acumulado promedia y `last call` mira solo la ultima peticion. La serie
+// responde la tercera pregunta: cuando empezo a pegar el cache. Se deriva del
+// historial ya facturado, asi que no consulta al modelo ni toca el prefijo.
+// ---------------------------------------------------------------------------
+
+test "/usage dibuja la serie de hit por llamada (0% -> 67% -> 80%)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const msgs = [_]std.json.Value{
+        try billedMessage(alloc, "assistant", 20_000, 10, 0),
+        try billedMessage(alloc, "assistant", 24_000, 10, 16_000),
+        try billedMessage(alloc, "assistant", 20_000, 10, 16_000),
+    };
+    var app = try appWith(alloc, &msgs);
+    defer app.deinit();
+
+    for ("/usage") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+
+    const text = try app.transcriptTextForTesting(alloc);
+    try testing.expect(std.mem.indexOf(u8, text, "cache hit \u{2581}\u{2586}\u{2587} 0%\u{2192}80%") != null);
+}
+
+test "/usage con una sola llamada no inventa flecha ni relleno" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const msgs = [_]std.json.Value{
+        try billedMessage(alloc, "assistant", 20_000, 10, 16_000),
+    };
+    var app = try appWith(alloc, &msgs);
+    defer app.deinit();
+
+    for ("/usage") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+
+    const text = try app.transcriptTextForTesting(alloc);
+    try testing.expect(std.mem.indexOf(u8, text, "cache hit \u{2587} 80%") != null);
+}

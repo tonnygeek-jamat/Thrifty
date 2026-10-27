@@ -303,7 +303,12 @@ que publica el footer es real y no un artefacto de los dobles de test.
    ctx 16.4k/1M 1%`. A 80 columnas contrae a `ctx 1%` (contrato del badge).
 2. **`/usage`** (sesión + última llamada): la línea `last call` es la que dice si
    el prefijo se reusó **ahora**.
-3. **Antes/después de compactar**: correr `/compact` y mirar el `last call` del
+3. **Serie histórica** (`/usage`, tercera línea): `cache hit ▁▆▇ 0%→80%`, un
+   glifo por llamada facturada (`▁` 0% … `█` 100%). Muestra *cuándo* empezó a
+   pegar el cache y si se sostuvo; con más llamadas que glifos agrupa en
+   cubetas promediadas. Se deriva del historial: no añade llamadas ni toca el
+   prefijo.
+4. **Antes/después de compactar**: correr `/compact` y mirar el `last call` del
    turno siguiente. Con la cabeza estable y el prefijo reusado debe subir; un
    `0%` con `prompt > 0` significa que el proveedor no cacheó (o no lo reportó).
 
@@ -335,6 +340,8 @@ que publica el footer es real y no un artefacto de los dobles de test.
   `b30dd8e`, `47891c5`, `58b7c89` (port), `27a7b9b` (este registro),
   `d0f4f5b` (el breakpoint de cabeza es inerte), `29a732a` (guardián del
   system prompt, `unit:template`).
-- Evidencia en vivo del split de cache: §6.3. Lo que sigue sin construirse es la
-  **serie histórica** de hit por turno: `/usage` publica la última llamada, no
-  una gráfica.
+- Evidencia en vivo del split de cache: §6.3.
+- **Serie histórica** construida: `/usage` publica ahora la evolución del hit
+  por llamada (`cache hit ▁▆▇ 0%→80%`), además de la banda de sesión y la
+  última llamada. Contratos: `unit:usage-series` (la serie pura) y dos casos
+  nuevos en `unit:usage-cache` (la tarjeta real).
