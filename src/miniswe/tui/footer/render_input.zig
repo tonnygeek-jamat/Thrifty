@@ -742,6 +742,9 @@ pub fn frameOwnedActivityProjection(
 }
 
 pub fn frameActivityBlink(ctx: RenderContext) ?bool {
+    // Con una herramienta en vuelo el marcador se queda fijo: el parpadeo no
+    // debe ser la única señal de vida mientras corre un comando.
+    if (ctx.stream.activity_label != null) return true;
     if (ctx.compaction.operation) |op| {
         if (op.active() and op.visible(ctx.now_ms)) {
             return activity_status.activityBlinkVisible(activity_status.compactionClock(ctx.stream, op), ctx.now_ms);

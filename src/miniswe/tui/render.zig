@@ -220,6 +220,9 @@ pub const StatuslineItems = struct {
     cached_tokens: u64 = 0,
     uncached_tokens: u64 = 0,
     output_tokens: u64 = 0,
+    /// Compactaciones de contexto en la sesión. Cero = el badge no cambia
+    /// una sola coma respecto al contrato anterior.
+    compaction_count: u32 = 0,
     session_title: ?[]const u8 = null,
 };
 
@@ -569,24 +572,29 @@ pub fn buildUsageBadge(statusline: StatuslineItems, width: u16, out: []u8) []con
         std.mem.print(&context_seg_buf, "ctx {s}/{s} {s}", .{ used_text, total_text, pct_text }) catch ""
     else
         std.mem.print(&context_seg_buf, "ctx {s}", .{used_text}) catch "";
+    var context_compact_buf: [96]u8 = undefined;
+    const context_seg_final = if (statusline.compaction_count > 0)
+        std.mem.print(&context_compact_buf, "{s} ·×{d}", .{ context_seg, statusline.compaction_count }) catch context_seg
+    else
+        context_seg;
     var context_short_buf: [32]u8 = undefined;
     const context_short = if (!has_used)
         ""
     else if (has_total)
         std.mem.print(&context_short_buf, "ctx {s}", .{pct_text}) catch ""
     else
-        context_seg;
+        context_seg_final;
 
     const candidates = [_][]const []const u8{
-        &[_][]const u8{ tokens_pct, context_seg },
+        &[_][]const u8{ tokens_pct, context_seg_final },
         &[_][]const u8{ tokens_pct, context_short },
-        &[_][]const u8{ tokens_plain, context_seg },
+        &[_][]const u8{ tokens_plain, context_seg_final },
         &[_][]const u8{ tokens_plain, context_short },
         &[_][]const u8{ tokens_short, context_short },
         &[_][]const u8{tokens_pct},
         &[_][]const u8{tokens_plain},
         &[_][]const u8{tokens_short},
-        &[_][]const u8{context_seg},
+        &[_][]const u8{context_seg_final},
         &[_][]const u8{context_short},
     };
     const width_limit: usize = width;

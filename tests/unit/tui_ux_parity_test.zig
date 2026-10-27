@@ -113,7 +113,7 @@ fn toolcallReplyWithContent(alloc: std.mem.Allocator, cmd: []const u8, content: 
     return value;
 }
 
-test "un turno simple muestra solo la respuesta (sin actividad de herramientas)" {
+test "un turno simple pinta la actividad de herramientas y la respuesta" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -131,8 +131,8 @@ test "un turno simple muestra solo la respuesta (sin actividad de herramientas)"
 
     const t = try app.transcriptTextForTesting(alloc);
     const plain_t = try stripSgr(alloc, t);
-    // Modo limpio (como fx): la actividad de herramientas NO se pinta.
-    try testing.expect(std.mem.indexOf(u8, plain_t, "● Ran") == null);
+    // fx pinta la actividad: la fila del comando aparece por defecto.
+    try testing.expect(std.mem.indexOf(u8, plain_t, "● Ran echo hola-desde-bash") != null);
     // La salida tampoco invade el transcript (vive en el visor ctrl+o).
     try testing.expect(std.mem.indexOf(u8, t, "│ ") == null);
     // Respuesta final markdown + resumen del turno.
@@ -764,7 +764,7 @@ test "el picker @ filtra archivos del workspace y Tab inserta la ruta" {
     try testing.expect(std.mem.indexOf(u8, app.composerTextForTesting(), "@build.zig") != null);
 }
 
-test "/tools oculta la actividad por defecto y la muestra con on" {
+test "/tools muestra la actividad por defecto y la oculta con off" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -779,21 +779,22 @@ test "/tools oculta la actividad por defecto y la muestra con on" {
     });
     defer app.deinit();
 
-    // Turno 1: por defecto la actividad de herramientas NO se pinta.
+    // Turno 1: por defecto la actividad de herramientas SÍ se pinta (fx).
     for ("tarea") |b| try app.ingestByte(b);
     try app.ingestByte('\r');
     const t0 = try app.transcriptTextForTesting(alloc);
-    try testing.expect(std.mem.indexOf(u8, t0, "● Ran") == null);
+    const plain_t0 = try stripSgr(alloc, t0);
+    try testing.expect(std.mem.indexOf(u8, plain_t0, "● Ran echo uno") != null);
 
-    // /tools on + turno 2: la fila del comando aparece.
-    for ("/tools on") |b| try app.ingestByte(b);
+    // /tools off + turno 2: la fila del comando ya no aparece.
+    for ("/tools off") |b| try app.ingestByte(b);
     try app.ingestByte('\r');
     for ("otra") |b| try app.ingestByte(b);
     try app.ingestByte('\r');
     const t1 = try app.transcriptTextForTesting(alloc);
     const plain_t1 = try stripSgr(alloc, t1);
-    try testing.expect(std.mem.indexOf(u8, plain_t1, "● Ran echo dos") != null);
-    try testing.expect(std.mem.indexOf(u8, plain_t1, "tools on") != null);
+    try testing.expect(std.mem.indexOf(u8, plain_t1, "● Ran echo dos") == null);
+    try testing.expect(std.mem.indexOf(u8, plain_t1, "tools off") != null);
 }
 
 test "el mojibake doblemente codificado se repara al mostrar" {
@@ -1042,4 +1043,74 @@ test "/effort sin argumento abre el menú de niveles del modelo" {
     try testing.expect(picker.effort_stage);
     // Antigravity Sonnet 5.5 declara cinco niveles: auto + 5.
     try testing.expectEqual(@as(usize, 6), picker.item_count);
+}
+
+test "la respuesta del assistant va indentada, envuelta y con los párrafos separados" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const answer =
+        "Primer párrafo de la respuesta, escrito en una sola tirada y con el suficiente texto como para necesitar más de una fila en la anchura del layout.\n" ++
+        "\n" ++
+        "Segundo párrafo, separado del primero por una línea en blanco del modelo.\n";
+    var app = try app_mod.ThriftyApp.init(alloc, .{ .replies = &.{answer} });
+    defer app.deinit();
+
+    for ("hola") |byte| try app.ingestByte(byte);
+    try app.ingestByte('\r');
+
+    const raw = try app.transcriptTextForTesting(alloc);
+    const plain = try stripSgr(alloc, raw);
+
+    // Gutter de 2 columnas en cada párrafo (fx: assistant_wrap.gutterWidth).
+    try testing.expect(std.mem.indexOf(u8, plain, "  Primer párrafo") != null);
+    try testing.expect(std.mem.indexOf(u8, plain, "  Segundo párrafo") != null);
+    // La línea en blanco del modelo sobrevive: los párrafos no se pegan.
+    try testing.expect(std.mem.indexOf(u8, plain, "\n\n  Segundo párrafo") != null);
+
+    // Nada del bloque de respuesta excede la anchura real del layout y toda
+    // fila de continuación arranca con la sangría (nunca a columna cero).
+    var lines = std.mem.splitScalar(u8, plain, '\n');
+    var inside = false;
+    while (lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, "Primer párrafo") != null) inside = true;
+        if (inside and line.len > 0) {
+            // Bytes != columnas: se mide en caracteres (todo aquí es ancho 1).
+            const columns = try std.unicode.utf8CountCodepoints(line);
+            try testing.expect(std.mem.startsWith(u8, line, "  "));
+            try testing.expect(columns <= app.shell.layout.cols);
+        }
+        if (std.mem.indexOf(u8, line, "Segundo párrafo") != null) inside = false;
+    }
+}
+
+test "la fila de actividad dice qué comando corre, en qué fase y sin parpadeo" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var app = try app_mod.ThriftyApp.init(alloc, .{ .replies = &.{"r"} });
+    defer app.deinit();
+
+    app.stream = .{
+        .active = true,
+        .turn_started_ms = app_mod.ThriftyApp.nowMillisForTesting(),
+        .phase = .running,
+    };
+    app.setActivityForTesting("npm test");
+
+    const label = try app.thinkingLabelForTesting(alloc);
+    try testing.expect(std.mem.startsWith(u8, label, "• Running · bash: npm test"));
+    // Con una herramienta en vuelo el marcador no parpadea: es señal de vida.
+    try testing.expect(app.thinkingMarkerVisible(app_mod.ThriftyApp.nowMillisForTesting()));
+
+    // Al volver a esperar al modelo la fase (y la limpieza) se reflejan.
+    app.stream.phase = .thinking;
+    const thinking = try app.thinkingLabelForTesting(alloc);
+    try testing.expect(std.mem.startsWith(u8, thinking, "• Thinking"));
+
+    app.setActivityForTesting("");
+    const bare = try app.thinkingLabelForTesting(alloc);
+    try testing.expect(std.mem.indexOf(u8, bare, "Running") == null);
 }

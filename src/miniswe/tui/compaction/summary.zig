@@ -1,0 +1,372 @@
+//! Cómo se convierte el historial viejo en texto.
+//!
+//! Dos caminos, mismo contrato:
+//!
+//! - `buildTranscript`: transcripción comprimida que se le manda al modelo
+//!   para que resuma. Usuarios y respuestas finales van literales (recortados);
+//!   los resultados de herramientas sólo dejan una muestra. Si no cabe en el
+//!   presupuesto, se tiran PRIMERO las salidas de herramientas y se conserva
+//!   la cronología (input-fit de Maka): reemplazar el payload mantiene válido
+//!   cada par tool-call/resultado.
+//! - `deterministicDigest`: resumen sin modelo, para cuando la llamada falla o
+//!   no hay modelo disponible. Nunca deja la sesión sin contexto.
+const std = @import("std");
+const budget = @import("budget.zig");
+const slice = @import("slice.zig");
+const ledger_mod = @import("ledger.zig");
+
+/// Instrucción fija del turno de resumen. Deliberadamente corta: el resumen es
+/// una llamada facturada, no una segunda conversación.
+pub const prompt_prefix =
+    "Resume la conversación anterior para que otra sesión pueda continuarla sin verla.\n" ++
+    "No uses herramientas. No hagas preguntas. Responde sólo con el resumen.\n" ++
+    "Formato exacto, en markdown, máximo 40 líneas:\n" ++
+    "## Objetivo\n## Decisiones\n## Archivos y comandos tocados\n## Estado actual\n## Pendientes\n";
+
+pub const update_prefix =
+    "Actualiza el resumen existente con lo ocurrido después. Conserva lo que sigue vigente, " ++
+    "corrige lo que cambió y añade lo nuevo. Responde sólo con el resumen completo.\n";
+
+pub const truncated_marker = "[salida omitida por presupuesto de compactación]";
+
+pub const BuildOptions = struct {
+    /// Presupuesto de entrada del turno de resumen, en tokens.
+    max_input_tokens: usize = budget.default_summary_input_tokens,
+    /// Recorte de cada mensaje del usuario.
+    user_chars: usize = 400,
+    /// Recorte de cada respuesta final del assistant.
+    assistant_chars: usize = 600,
+    /// Recorte de cada resultado de herramienta.
+    tool_chars: usize = 200,
+    /// Recorte del argumento de cada tool call.
+    call_chars: usize = 120,
+};
+
+fn contentTextOf(msg: std.json.Value) []const u8 {
+    if (msg != .object) return "";
+    const content = msg.object.get("content") orelse return "";
+    return switch (content) {
+        .string => |s| s,
+        .array => |a| blk: {
+            // Multimodal: se usa el primer bloque de texto.
+            for (a.items) |part| {
+                if (part != .object) continue;
+                const t = part.object.get("text") orelse continue;
+                if (t == .string) break :blk t.string;
+            }
+            break :blk "";
+        },
+        else => "",
+    };
+}
+
+fn toolCallSummary(msg: std.json.Value, max_chars: usize, out: *std.ArrayList(u8), alloc: std.mem.Allocator) !void {
+    if (msg != .object) return;
+    const calls_value = msg.object.get("tool_calls") orelse return;
+    const calls = switch (calls_value) {
+        .array => |a| a,
+        else => return,
+    };
+    for (calls.items) |call| {
+        if (call != .object) continue;
+        const fn_obj = call.object.get("function") orelse continue;
+        if (fn_obj != .object) continue;
+        const name = fn_obj.object.get("name") orelse continue;
+        if (name != .string) continue;
+        try out.appendSlice(alloc, "  $ ");
+        try out.appendSlice(alloc, name.string);
+        if (fn_obj.object.get("arguments")) |args| {
+            if (args == .string and args.string.len > 0) {
+                const clipped = args.string[0..@min(args.string.len, max_chars)];
+                try out.appendSlice(alloc, " ");
+                try out.appendSlice(alloc, clipped);
+                if (clipped.len < args.string.len) try out.appendSlice(alloc, "…");
+            }
+        }
+        try out.appendSlice(alloc, "\n");
+    }
+}
+
+fn clip(text: []const u8, limit: usize) []const u8 {
+    if (text.len <= limit) return text;
+    return text[0..limit];
+}
+
+/// Transcripción comprimida del tramo que se va a compactar.
+/// `include_tool_outputs = false` es el modo de emergencia (input-fit): se
+/// conservan llamadas y cronología, se tiran las salidas.
+pub fn buildTranscript(
+    alloc: std.mem.Allocator,
+    messages: []const std.json.Value,
+    options: BuildOptions,
+    include_tool_outputs: bool,
+) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+
+    for (messages) |msg| {
+        switch (slice.roleOf(msg)) {
+            .user => {
+                const text = contentTextOf(msg);
+                if (text.len == 0) continue;
+                try out.appendSlice(alloc, "U: ");
+                try out.appendSlice(alloc, clip(text, options.user_chars));
+                if (text.len > options.user_chars) try out.appendSlice(alloc, "…");
+                try out.appendSlice(alloc, "\n");
+            },
+            .assistant => {
+                const text = contentTextOf(msg);
+                if (text.len > 0) {
+                    try out.appendSlice(alloc, "A: ");
+                    try out.appendSlice(alloc, clip(text, options.assistant_chars));
+                    if (text.len > options.assistant_chars) try out.appendSlice(alloc, "…");
+                    try out.appendSlice(alloc, "\n");
+                }
+                try toolCallSummary(msg, options.call_chars, &out, alloc);
+            },
+            .tool => {
+                if (!include_tool_outputs) {
+                    try out.appendSlice(alloc, "  -> ");
+                    try out.appendSlice(alloc, truncated_marker);
+                    try out.appendSlice(alloc, "\n");
+                    continue;
+                }
+                const text = contentTextOf(msg);
+                if (text.len == 0) continue;
+                try out.appendSlice(alloc, "  -> ");
+                try out.appendSlice(alloc, clip(text, options.tool_chars));
+                if (text.len > options.tool_chars) try out.appendSlice(alloc, "…");
+                try out.appendSlice(alloc, "\n");
+            },
+            .other => {},
+        }
+    }
+    return out.items;
+}
+
+/// Transcripción que respeta el presupuesto de entrada: primero completa,
+/// luego sin salidas de herramientas, luego recortada por la cabeza.
+pub fn buildBoundedTranscript(
+    alloc: std.mem.Allocator,
+    messages: []const std.json.Value,
+    options: BuildOptions,
+) ![]const u8 {
+    const full = try buildTranscript(alloc, messages, options, true);
+    if (budget.estimateTextTokens(full) <= options.max_input_tokens) return full;
+
+    const trimmed = try buildTranscript(alloc, messages, options, false);
+    if (budget.estimateTextTokens(trimmed) <= options.max_input_tokens) return trimmed;
+
+    // Nada más que recortar sin perder cronología: se queda la cola, que es la
+    // evidencia más reciente.
+    const max_chars = options.max_input_tokens * 4;
+    const head = "[…tramo anterior omitido…]\n";
+    if (trimmed.len <= max_chars) return trimmed;
+    const keep_from = trimmed.len - max_chars + head.len;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.appendSlice(alloc, head);
+    try out.appendSlice(alloc, trimmed[keep_from..]);
+    return out.items;
+}
+
+/// Render del ledger CON handles (`M1`, `T3`): la transcripción que ve el
+/// modelo del resumen, para que pueda citar evidencia verificable.
+pub fn renderLedger(
+    alloc: std.mem.Allocator,
+    ledger: ledger_mod.Ledger,
+    _: BuildOptions,
+    include_tool_outputs: bool,
+) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    for (ledger.entries) |entry| {
+        switch (entry.kind) {
+            .turn, .call => {
+                try out.appendSlice(alloc, entry.handle);
+                try out.appendSlice(alloc, " ");
+                try out.appendSlice(alloc, entry.text);
+                try out.appendSlice(alloc, "\n");
+            },
+            .reply => {
+                try out.appendSlice(alloc, entry.text);
+                try out.appendSlice(alloc, "\n");
+            },
+            .result => {
+                if (!include_tool_outputs) {
+                    try out.appendSlice(alloc, "  ");
+                    try out.appendSlice(alloc, truncated_marker);
+                    try out.appendSlice(alloc, "\n");
+                    continue;
+                }
+                try out.appendSlice(alloc, "  ");
+                try out.appendSlice(alloc, entry.text);
+                try out.appendSlice(alloc, "\n");
+            },
+        }
+    }
+    return out.items;
+}
+
+/// Igual que `buildBoundedTranscript` pero con handles del ledger. Devuelve
+/// también el ledger usado, para poder verificarlo después (`lint.zig`).
+pub fn buildBoundedHandledTranscript(
+    alloc: std.mem.Allocator,
+    messages: []const std.json.Value,
+    options: BuildOptions,
+) !struct { text: []const u8, ledger: ledger_mod.Ledger } {
+    const ledger = try ledger_mod.build(alloc, messages, .{
+        .user_chars = options.user_chars,
+        .assistant_chars = options.assistant_chars,
+        .call_chars = options.call_chars,
+        .result_chars = options.tool_chars,
+    });
+    const full = try renderLedger(alloc, ledger, options, true);
+    if (budget.estimateTextTokens(full) <= options.max_input_tokens) {
+        return .{ .text = full, .ledger = ledger };
+    }
+    const trimmed = try renderLedger(alloc, ledger, options, false);
+    if (budget.estimateTextTokens(trimmed) <= options.max_input_tokens) {
+        return .{ .text = trimmed, .ledger = ledger };
+    }
+    const max_chars = options.max_input_tokens * 4;
+    const head = "[…tramo anterior omitido…]\n";
+    if (trimmed.len <= max_chars) return .{ .text = trimmed, .ledger = ledger };
+    const keep_from = trimmed.len - max_chars + head.len;
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(alloc, head);
+    try out.appendSlice(alloc, trimmed[keep_from..]);
+    return .{ .text = out.items, .ledger = ledger };
+}
+
+/// Resumen sin modelo: garantiza que la sesión nunca se quede sin contexto
+/// aunque la llamada de resumen falle.
+pub fn deterministicDigest(alloc: std.mem.Allocator, messages: []const std.json.Value) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.appendSlice(alloc, "## Peticiones del usuario\n");
+    var requests: usize = 0;
+    for (messages) |msg| {
+        if (slice.roleOf(msg) != .user) continue;
+        const text = contentTextOf(msg);
+        if (text.len == 0) continue;
+        requests += 1;
+        try out.appendSlice(alloc, "- ");
+        try out.appendSlice(alloc, clip(text, 160));
+        if (text.len > 160) try out.appendSlice(alloc, "…");
+        try out.appendSlice(alloc, "\n");
+        if (requests >= 12) {
+            try out.appendSlice(alloc, "- (más peticiones omitidas)\n");
+            break;
+        }
+    }
+    if (requests == 0) try out.appendSlice(alloc, "- (sin peticiones registradas)\n");
+    try out.appendSlice(alloc, "\n## Trabajo intermedio\n");
+    var calls: usize = 0;
+    for (messages) |msg| {
+        if (msg != .object) continue;
+        const tool_calls = msg.object.get("tool_calls") orelse continue;
+        switch (tool_calls) {
+            .array => |a| calls += a.items.len,
+            else => {},
+        }
+    }
+    var line_buf: [96]u8 = undefined;
+    const line = std.fmt.bufPrint(&line_buf, "- {d} tool calls en {d} mensajes\n", .{ calls, messages.len }) catch "";
+    try out.appendSlice(alloc, line);
+    return out.items;
+}
+
+/// Quita cercas de código y espacios del resumen del modelo. Un resumen que
+/// llegó vacío no se acepta: devolver "" obliga al fallback determinista.
+pub fn cleanModelSummary(raw: []const u8) []const u8 {
+    var text = std.mem.trim(u8, raw, " \t\r\n");
+    if (std.mem.startsWith(u8, text, "```")) {
+        const first_newline = std.mem.indexOfScalar(u8, text, '\n') orelse return text;
+        text = text[first_newline + 1 ..];
+        if (std.mem.lastIndexOf(u8, text, "```")) |end| text = text[0..end];
+        text = std.mem.trim(u8, text, " \t\r\n");
+    }
+    return text;
+}
+
+test "transcripción: conserva usuarios literales y resume herramienta" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var items: std.ArrayList(std.json.Value) = .empty;
+    var user: std.json.ObjectMap = .empty;
+    try user.put(a, "role", .{ .string = "user" });
+    try user.put(a, "content", .{ .string = "arregla el bug" });
+    try items.append(a, .{ .object = user });
+
+    var tool: std.json.ObjectMap = .empty;
+    try tool.put(a, "role", .{ .string = "tool" });
+    const big_output = try a.alloc(u8, 700);
+    @memset(big_output, 's');
+    try tool.put(a, "content", .{ .string = big_output });
+    try items.append(a, .{ .object = tool });
+
+    const text = try buildTranscript(a, items.items, .{}, true);
+    try std.testing.expect(std.mem.indexOf(u8, text, "U: arregla el bug") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "-> sss") != null);
+}
+
+test "transcripción: sin salidas de herramienta mantiene la cronología" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var items: std.ArrayList(std.json.Value) = .empty;
+    var tool: std.json.ObjectMap = .empty;
+    try tool.put(a, "role", .{ .string = "tool" });
+    try tool.put(a, "content", .{ .string = "payload enorme" });
+    try items.append(a, .{ .object = tool });
+
+    const text = try buildTranscript(a, items.items, .{}, false);
+    try std.testing.expect(std.mem.indexOf(u8, text, payload: {
+        break :payload truncated_marker;
+    }) != null);
+}
+
+test "digest determinista: lista peticiones y cuenta tool calls" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var items: std.ArrayList(std.json.Value) = .empty;
+    var user: std.json.ObjectMap = .empty;
+    try user.put(a, "role", .{ .string = "user" });
+    try user.put(a, "content", .{ .string = "primera petición" });
+    try items.append(a, .{ .object = user });
+
+    const digest = try deterministicDigest(a, items.items);
+    try std.testing.expect(std.mem.indexOf(u8, digest, "primera petición") != null);
+    try std.testing.expect(std.mem.indexOf(u8, digest, "tool calls") != null);
+}
+
+test "limpieza: quita cercas y rechaza vacío" {
+    try std.testing.expectEqualStrings("hola", cleanModelSummary("```markdown\nhola\n```"));
+    try std.testing.expectEqualStrings("hola", cleanModelSummary("  hola \n"));
+    try std.testing.expectEqualStrings("", cleanModelSummary("   \n "));
+}
+
+test "presupuesto de entrada: cae a sin-salidas y luego a la cola" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var items: std.ArrayList(std.json.Value) = .empty;
+    var index: usize = 0;
+    while (index < 20) : (index += 1) {
+        var tool: std.json.ObjectMap = .empty;
+        try tool.put(a, "role", .{ .string = "tool" });
+        const payload = try a.alloc(u8, 2000);
+        @memset(payload, 'z');
+        try tool.put(a, "content", .{ .string = payload });
+        try items.append(a, .{ .object = tool });
+    }
+    const bounded = try buildBoundedTranscript(a, items.items, .{ .max_input_tokens = 50 });
+    try std.testing.expect(budget.estimateTextTokens(bounded) <= 60);
+}

@@ -109,6 +109,55 @@ pub fn isAbortError(e: ApiError) bool {
     };
 }
 
+fn indexOfIgnoreCase(haystack: []const u8, needle: []const u8) ?usize {
+    if (needle.len == 0 or haystack.len < needle.len) return null;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        var matched = true;
+        for (needle, 0..) |ch, j| {
+            if (std.ascii.toLower(haystack[i + j]) != std.ascii.toLower(ch)) {
+                matched = false;
+                break;
+            }
+        }
+        if (matched) return i;
+    }
+    return null;
+}
+
+/// ¿El cuerpo del error habla del TAMAÑO DEL CONTEXTO? Casi ningún proveedor
+/// usa 413: OpenAI y los compatibles devuelven 400 con
+/// `context_length_exceeded`, Anthropic `prompt is too long`, GLM
+/// `maximum context length`. Reconocerlo permite compactar y reintentar en vez
+/// de abortar el turno con un error opaco.
+pub fn bodyMentionsContextOverflow(body: []const u8) bool {
+    const needles = [_][]const u8{
+        "context_length_exceeded",
+        "context length",
+        "context window",
+        "maximum context",
+        "too many tokens",
+        "prompt is too long",
+        "input is too long",
+        "exceeds the maximum",
+        "max_model_len",
+        "context_overflow",
+    };
+    for (needles) |needle| {
+        if (indexOfIgnoreCase(body, needle) != null) return true;
+    }
+    return false;
+}
+
+test "overflow: reconoce el cuerpo de un 400 por tamaño de contexto" {
+    try std.testing.expect(bodyMentionsContextOverflow("{\"error\":{\"code\":\"context_length_exceeded\"}}"));
+    try std.testing.expect(bodyMentionsContextOverflow("This model's maximum context length is 131072 tokens"));
+    try std.testing.expect(bodyMentionsContextOverflow("prompt is too long: 210000 tokens > 200000 maximum"));
+    try std.testing.expect(bodyMentionsContextOverflow("Maximum Context Length Exceeded"));
+    try std.testing.expect(!bodyMentionsContextOverflow("{\"error\":{\"message\":\"invalid api key\"}}"));
+    try std.testing.expect(!bodyMentionsContextOverflow(""));
+}
+
 pub fn apiErrorToZig(e: ApiError) anyerror {
     return switch (e) {
         .unsupported_params_error => error.UnsupportedParamsError,
@@ -462,7 +511,13 @@ pub const LitellmModel = struct {
         while (true) {
             if (self.runtime.transport.call(self.runtime.transport.ctx, alloc, req)) |resp| {
                 if (resp.status == 200) return resp;
-                const api_err = classifyHttpError(resp.status);
+                // 400 es ambiguo: casi todos los proveedores lo usan para el
+                // desbordamiento de contexto en vez del 413 estándar. Sin esta
+                // lectura, el turno muere en vez de compactar y reintentar.
+                const api_err = if (resp.status == 400 and bodyMentionsContextOverflow(resp.body))
+                    ApiError.context_window_exceeded_error
+                else
+                    classifyHttpError(resp.status);
                 if (resp.status == 429) {
                     @constCast(self).provider_error_text = "Rate limit exceeded";
                 } else {

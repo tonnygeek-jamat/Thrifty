@@ -72,6 +72,10 @@ const contracts = [_]Contract{
     .{ .name = "usage-cache", .path = "tests/unit/usage_cache_test.zig", .kind = .unit },
     .{ .name = "tui-ux-parity", .path = "tests/unit/tui_ux_parity_test.zig", .kind = .unit },
     .{ .name = "tui-geometry", .path = "tests/unit/tui_geometry_test.zig", .kind = .unit },
+    // compactación de contexto: /compact + auto-compact por presupuesto
+    .{ .name = "compaction", .path = "tests/unit/compaction_test.zig", .kind = .unit },
+    // búsqueda: picker @ (índice de archivos) y /records (evidencia M/T)
+    .{ .name = "search-records", .path = "tests/unit/search_records_test.zig", .kind = .unit },
     // tests in-file del arnés TUI portado (raíz src/miniswe/tui/, PLAN_TUI §4)
     .{ .name = "tui-harness", .path = "src/miniswe/tui/harness_tests.zig", .kind = .unit },
     // suite del TranscriptRuntime en módulo propio (límites de tiempo realistas)
@@ -85,6 +89,7 @@ const contracts = [_]Contract{
     .{ .name = "cli-config", .path = "tests/integration/cli_config_test.zig", .kind = .integration },
     .{ .name = "tui-boot", .path = "tests/integration/tui_boot_test.zig", .kind = .integration },
     .{ .name = "usage-cache", .path = "tests/integration/usage_cache_test.zig", .kind = .integration },
+    .{ .name = "compaction-app", .path = "tests/integration/compaction_app_test.zig", .kind = .integration },
     // ---- e2e ----
     .{ .name = "mini-cli", .path = "tests/e2e/mini_cli_test.zig", .kind = .e2e },
     .{ .name = "exit-statuses", .path = "tests/e2e/exit_statuses_test.zig", .kind = .e2e },
@@ -92,6 +97,7 @@ const contracts = [_]Contract{
     .{ .name = "binaries", .path = "tests/e2e/binaries_test.zig", .kind = .e2e },
     .{ .name = "tui-cli", .path = "tests/e2e/tui_cli_test.zig", .kind = .e2e },
     .{ .name = "usage-cache", .path = "tests/e2e/tui_usage_cache_test.zig", .kind = .e2e },
+    .{ .name = "compact", .path = "tests/e2e/tui_compact_test.zig", .kind = .e2e },
 
 };
 

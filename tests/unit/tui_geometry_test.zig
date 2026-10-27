@@ -398,8 +398,10 @@ test "cada query recibe su propio arena aislado del allocator del render" {
 
     try typeText(app, "go");
     try app.ingestByte('\r');
-    // Dos queries al modelo (tool call + final): dos arenas por-query.
-    try testing.expectEqual(@as(usize, 2), app.queryArenaCount());
+    // Dos queries al modelo (tool call + final) + la ejecución del comando en
+    // su propio hilo (fx: worker de ejecución): cada trabajo concurrente
+    // tiene su arena aislada del allocator del render.
+    try testing.expectEqual(@as(usize, 3), app.queryArenaCount());
 }
 
 // ---------- post-entrega 16+: hallazgos del agente aún abiertos ----------

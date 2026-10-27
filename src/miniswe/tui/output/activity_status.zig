@@ -121,9 +121,37 @@ pub fn buildTurnLabel(buf: []u8, stream: StreamState, now_ms: i64) ?[]const u8 {
     var out: std.Io.Writer = .fixed(buf);
     const marked_phase = markedTurnPhaseLabel(stream.phase);
     out.writeAll(marked_phase) catch return marked_phase;
+    // Qué hace el agente ahora mismo, antes del reloj: "• Running · bash: ls".
+    if (stream.activity_label) |activity| {
+        if (activity.len > 0) {
+            out.writeAll(" · ") catch return out.buffered();
+            out.writeAll(activity) catch return out.buffered();
+        }
+    }
     appendTurnElapsedSuffix(&out, stream, now_ms) catch return out.buffered();
     appendTurnTokenSuffix(&out, stream) catch return out.buffered();
     return out.buffered();
+}
+
+test "la etiqueta del turno dice qué herramienta corre" {
+    var buf: [128]u8 = undefined;
+    const label = buildTurnLabel(&buf, .{
+        .active = true,
+        .phase = .running,
+        .turn_started_ms = 1_000,
+        .activity_label = "bash: pytest -q",
+    }, 4_000).?;
+    try std.testing.expectEqualStrings("• Running · bash: pytest -q (3s)", label);
+}
+
+test "sin actividad la etiqueta no gana un separador vacío" {
+    var buf: [128]u8 = undefined;
+    const label = buildTurnLabel(&buf, .{
+        .active = true,
+        .phase = .running,
+        .turn_started_ms = 1_000,
+    }, 4_000).?;
+    try std.testing.expectEqualStrings("• Running (3s)", label);
 }
 
 pub const activity_blink_half_period_ms: i64 = 500;

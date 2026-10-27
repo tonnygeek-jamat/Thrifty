@@ -250,6 +250,10 @@ pub const StreamState = struct {
     /// not waiting. While set, the turn clock freezes at this instant;
     /// on resume the wait is excluded by shifting turn_started_ms forward.
     waiting_since_ms: i64 = 0,
+    /// Qué está corriendo AHORA (p. ej. `bash: pytest -q`). Null cuando no hay
+    /// una herramienta en vuelo. Es el segmento que convierte "Running (2m31s)"
+    /// en algo que dice qué hace el agente.
+    activity_label: ?[]const u8 = null,
 };
 
 pub const ToolActivityKind = enum {

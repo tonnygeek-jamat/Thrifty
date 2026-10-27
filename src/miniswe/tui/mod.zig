@@ -21,3 +21,7 @@ pub const terminal_diff = @import("render_engine/terminal_diff.zig");
 pub const theme = @import("theme.zig");
 pub const app = @import("app.zig");
 pub const render = @import("render.zig");
+/// Compactación de contexto (`/compact` y la automática por presupuesto).
+pub const compaction = @import("compaction/root.zig");
+/// Índice y búsqueda del picker `@`.
+pub const file_search = @import("workspace/file_search.zig");

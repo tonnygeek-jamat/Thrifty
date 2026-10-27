@@ -108,6 +108,7 @@ fn errFromName(name: []const u8) anyerror {
     if (std.mem.eql(u8, name, "UserNewTask")) return error.UserNewTask;
     if (std.mem.eql(u8, name, "UserRejection")) return error.UserRejection;
     if (std.mem.eql(u8, name, "RepeatedFormatError")) return error.RepeatedFormatError;
+    if (std.mem.eql(u8, name, "ContextWindowExceededError")) return error.ContextWindowExceededError;
     return error.UnknownModelError;
 }
 

@@ -43,7 +43,10 @@ const render_input = @import("footer/render_input.zig");
 const footer_paint_plan = @import("footer/paint_plan.zig");
 const footer_viewport = @import("footer/viewport.zig");
 const assistant_presentation = @import("agent/assistant_presentation.zig");
+const block_spacing = @import("assistant/block_spacing.zig");
+const compaction_activity = @import("output/compaction_activity.zig");
 const transcript_blocks = @import("render_engine/transcript_blocks.zig");
+const assistant_wrap = @import("render_engine/assistant_wrap.zig");
 const command_output_runtime = @import("transcript/command_output_runtime.zig");
 const display_width = @import("shared/display_width.zig");
 const tool_group_projection = @import("transcript/tool_group_projection.zig");
@@ -55,8 +58,10 @@ const model_menu_presentation = @import("footer/model_menu_presentation.zig");
 const model_cache_runtime = @import("app/model_cache_runtime.zig");
 const file_picker_path = @import("input/file_picker_path.zig");
 const file_index = @import("workspace/file_index.zig");
+const file_search = @import("workspace/file_search.zig");
 const session_store = @import("session/session_store.zig");
 const session_catalog = @import("session/session_catalog.zig");
+const compaction = @import("compaction/root.zig");
 const resume_menu_presentation = @import("footer/resume_menu_presentation.zig");
 const activity_status = @import("output/activity_status.zig");
 const input_presentation = @import("footer/input_presentation.zig");
@@ -238,31 +243,6 @@ fn phraseAfterConnector(line: []const u8) []const u8 {
     }
     if (index < line.len and line[index] == ' ') index += 1;
     return line[index..];
-}
-
-/// Indentación de la prosa del assistant, VERBATIM de fx
-/// (`assistant_wrap.gutterWidth`): 2 columnas, 1 en un terminal de 2, 0 en
-/// menos. Se aplica al inicio de cada línea y nunca a las líneas vacías, así
-/// que el relleno no deja espacios colgando al final del renglón.
-const AssistantGutter = struct {
-    indent: []const u8,
-    line_start: bool = true,
-
-    fn write(self: *AssistantGutter, out: *std.ArrayList(u8), alloc: std.mem.Allocator, bytes: []const u8) !void {
-        if (bytes.len == 0) return;
-        for (bytes) |byte| {
-            if (self.line_start and byte != '\n') {
-                try out.appendSlice(alloc, self.indent);
-                self.line_start = false;
-            }
-            try out.append(alloc, byte);
-            if (byte == '\n') self.line_start = true;
-        }
-    }
-};
-
-fn assistantGutterWidth(cols: u16) u16 {
-    return if (cols >= 3) 2 else if (cols == 2) 1 else 0;
 }
 
 /// Respuesta conversacional: el modelo contestó texto y NO emitió ninguna
@@ -515,6 +495,9 @@ pub const ThriftyApp = struct {
     model: ?root.Model,
     det_model: ?*@import("../models/test_models.zig").DeterministicModel = null,
     messages: std.ArrayList(std.json.Value) = .empty,
+    /// Compactación de contexto: resumen vigente y corte del historial. La
+    /// transcripción visible NUNCA se toca; sólo cambia lo que se envía.
+    compaction_state: compaction.State = .{},
     shell: transcript_runtime.TranscriptRuntime,
     composer: composer_runtime.Runtime = .{},
     /// LOG de emisión de la sesión (modelo inline): TODOS los bytes escritos
@@ -528,6 +511,15 @@ pub const ThriftyApp = struct {
     decoder: decoder_mod.Decoder = .{},
     metrics: types.Metrics = .{},
     steps_used: usize = 0,
+    /// El proveedor ya rechazó una vez este turno por tamaño: se compacta
+    /// agresivo y se reintenta UNA sola vez.
+    overflow_retried: bool = false,
+    /// Herramienta en vuelo AHORA (`bash: pytest -q`), dueña de la memoria.
+    /// Alimenta el segmento del footer para que el turno diga qué hace.
+    current_activity: ?[]u8 = null,
+    /// Estado de la compactación para el footer de fx: preparing → compacting
+    /// → terminal. El footer ya sabía pintarlo; nadie se lo alimentaba.
+    compaction_progress: compaction_activity.State = .{},
     total_cost: f64 = 0,
     usage_turns: usize = 0,
     last_user_entry: ?u32 = null,
@@ -559,8 +551,14 @@ pub const ThriftyApp = struct {
     /// Arenas por-query (fix race §8): cada hilo del modelo alloca en su
     /// propia arena, aislada del allocator del loop de render (que pinta
     /// cada 160 ms). Viven hasta deinit porque la conversación referencia
-    /// su memoria (messages/extra).
+    /// su memoria (messages/extra). Los comandos del entorno usan el mismo
+    /// aislamiento (hilo propio, arena propia).
     query_arenas: std.ArrayList(*std.heap.ArenaAllocator) = .empty,
+    /// Comando en vuelo (fx: worker de ejecución). El hilo del comando baja
+    /// la bandera al terminar; el bucle principal pinta mientras tanto.
+    command_pending: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    command_result: ?std.json.Value = null,
+    command_err: ?anyerror = null,
     /// Cache de filas del frame previo + reloj de frame (diff mínimo).
     frame_rows_cache: std.ArrayList(FrameRowCache) = .empty,
     frame_seq: u64 = 0,
@@ -612,7 +610,9 @@ pub const ThriftyApp = struct {
     /// Etiqueta del modelo de propiedad de la app (el opts apunta aquí).
     model_label_owned: ?[]u8 = null,
     /// Índice de archivos del workspace para `@` (relativo al cwd).
-    file_paths: std.ArrayList([]u8) = .empty,
+    /// Índice de archivos del picker `@`: minúsculas precalculadas y refresco
+    /// perezoso (el índice viejo era una foto del arranque).
+    file_index: file_search.Index = .{},
     file_picker: FilePicker = .{},
     /// /verbose: muestra el razonamiento intermedio (en dim).
     verbose: bool = false,
@@ -623,8 +623,9 @@ pub const ThriftyApp = struct {
     image_counter: usize = 1,
     /// Aviso de capacidad de visión: solo una vez por sesión.
     vision_warned: bool = false,
-    /// /tools: muestra las filas "● Ran …" (por defecto NO: UX limpia como fx).
-    show_tools: bool = false,
+    /// /tools: muestra las filas "● Ran …". Por defecto SÍ: fx pinta la
+    /// actividad de herramientas en el transcript (el /tools off la oculta).
+    show_tools: bool = true,
     /// Sesiones: directorio, id de esta sesión y catálogo de /resume.
     sessions_dir: []const u8 = "",
     session_id: []const u8 = "",
@@ -716,7 +717,7 @@ pub const ThriftyApp = struct {
         // Catálogo de modelos para /model (verificado; ver context_windows).
         try self.buildModelCatalog();
         // Índice del workspace para el picker @ (sin red; walk del cwd).
-        try self.buildFileIndex();
+        self.rebuildFileIndex() catch {};
         // Sesiones (/resume): directorio persistente e id de esta sesión.
         const home = if (std.c.getenv("HOME")) |home_z| std.mem.span(home_z) else ".";
         const sessions_dir = if (opts.sessions_dir.len > 0)
@@ -755,13 +756,14 @@ pub const ThriftyApp = struct {
         self.prepared_slash_menu.deinit(self.alloc);
         for (self.attached_images.items) |image| types.freeImageAttachment(self.alloc, image);
         self.attached_images.deinit(self.alloc);
+        self.compaction_state.deinit(self.alloc);
+        self.clearCurrentActivity();
         for (self.model_picker.effort_items.items) |item| self.alloc.free(item.id);
         self.model_picker.effort_items.deinit(self.alloc);
         for (self.model_items.items) |item| self.alloc.free(item.id);
         self.model_items.deinit(self.alloc);
         if (self.model_label_owned) |label| self.alloc.free(label);
-        for (self.file_paths.items) |path| self.alloc.free(path);
-        self.file_paths.deinit(self.alloc);
+        self.file_index.deinit(self.alloc);
         self.file_picker.results.deinit(self.alloc);
         if (self.sessions_dir.len > 0) self.alloc.free(self.sessions_dir);
         if (self.session_id.len > 0) self.alloc.free(self.session_id);
@@ -1173,6 +1175,22 @@ pub const ThriftyApp = struct {
         const is_theme = std.mem.startsWith(u8, text, "/theme");
         const is_command = is_exit or is_help or is_usage or is_clear or is_theme;
 
+        // /compact [instrucción]: resume los turnos viejos y libera la ventana.
+        // Entra por el MISMO camino que la compactación automática.
+        if (std.mem.eql(u8, text, "/compact") or std.mem.startsWith(u8, text, "/compact ")) {
+            const arg = std.mem.trim(u8, text["/compact".len..], " \t");
+            _ = try self.runCompaction(self.model, if (arg.len > 0) arg else null);
+            try self.paintFrame();
+            return;
+        }
+        // /records [consulta]: busca en la evidencia de la última compactación
+        // (handles M/T) sin releer la conversación.
+        if (std.mem.eql(u8, text, "/records") or std.mem.startsWith(u8, text, "/records ")) {
+            const arg = std.mem.trim(u8, text["/records".len..], " \t");
+            try self.showCompactionRecords(if (arg.len > 0) arg else null);
+            try self.paintFrame();
+            return;
+        }
         // /model (fx): abre el menú de modelos o cambia directo con /model <id>.
         if (std.mem.eql(u8, text, "/model") or std.mem.startsWith(u8, text, "/model ")) {
             const arg = std.mem.trim(u8, text["/model".len..], " ");
@@ -1345,9 +1363,15 @@ pub const ThriftyApp = struct {
                     "  {s}/exit{s} — end the session\n" ++
                     "  {s}/usage{s} — session cost and tokens\n" ++
                     "  {s}/clear{s} — clear conversation and transcript\n" ++
+                    "  {s}/compact [guía]{s} — summarize old turns into a fresh window\n" ++
+                    "  {s}/records [texto]{s} — search what the last compaction summarized\n" ++
                     "  {s}/theme light|dark{s} — switch color theme\n\n",
                 .{
                     ui_render.subtitle_style,
+                    ui_render.reset_style,
+                    ui_render.dim_style,
+                    ui_render.reset_style,
+                    ui_render.dim_style,
                     ui_render.reset_style,
                     ui_render.dim_style,
                     ui_render.reset_style,
@@ -1402,6 +1426,9 @@ pub const ThriftyApp = struct {
                 const keep: usize = if (first_is_system) 1 else 0;
                 self.messages.shrinkRetainingCapacity(keep);
             }
+            // El resumen de compactación describe una conversación que ya no
+            // existe: se reinicia junto con el historial.
+            self.compaction_state.reset(self.alloc);
             // Inline: /clear reconstruye desde cero — pantalla Y scrollback.
             self.inline_clear_scrollback = true;
             self.inline_pending_reconcile = true;
@@ -1435,12 +1462,18 @@ pub const ThriftyApp = struct {
         if (text.len == 0) return;
         // Semántica mini-swe-agent: step_limit 0 = SIN límite.
         if (self.opts.step_limit > 0 and self.steps_used >= self.opts.step_limit) return;
+        // Un turno nuevo vuelve a tener derecho a su recuperación por overflow.
+        self.overflow_retried = false;
         // Pinta el turno del usuario y el indicador "• Thinking" ANTES de
         // la consulta (la red puede tardar segundos): feedback inmediato en
         // pantalla, como fx.
         self.turn_started_s = fsutil.nowF64();
         // fx StreamState: reloj del label y blink de 500 ms del marcador.
+        // active es la senal de "hay un turno en vuelo": sin ella el footer
+        // cae al label de relleno y la fila de actividad desaparece en cuanto
+        // empieza a correr una herramienta.
         self.stream = .{
+            .active = true,
             .turn_started_ms = io_mod.milliTimestamp(),
             .phase = .thinking,
         };
@@ -1452,16 +1485,41 @@ pub const ThriftyApp = struct {
         self.thinking = true;
         try self.paintFrame();
         if (self.model) |m| {
-            defer self.thinking = false;
             // Thrifty UX (post-entrega 9): el turno NUNCA tumba el event
             // loop; cualquier fuga se pinta como notice y el prompt vive.
             self.runAgentTurn(m) catch |err| {
                 if (err == error.OutOfMemory) return err;
                 self.writeApiErrorNotice(err) catch {};
-                self.paintFrame() catch {};
             };
+            self.thinking = false;
+            self.endTurnStream();
             try self.paintFrame();
+        } else {
+            self.thinking = false;
+            self.endTurnStream();
         }
+    }
+
+    /// Cierra el turno en el StreamState: el label vivo desaparece y el
+    /// resumen del turno queda como la unica huella, igual que fx.
+    fn endTurnStream(self: *ThriftyApp) void {
+        self.clearCurrentActivity();
+        self.stream.active = false;
+        self.stream.waiting_since_ms = 0;
+        self.stream.last_activity_kind = null;
+    }
+
+    /// Tokens del turno en curso (acumulado de la sesion menos la base del
+    /// turno): es lo que el label publica como "(up 4.3k / down 1.2M)".
+    fn syncStreamProgress(self: *ThriftyApp) void {
+        if (!self.stream.active) return;
+        const cum = self.cumulativeTokens();
+        const turn_in: u64 = @intCast(@max(self.turn_tokens_in, 0));
+        const turn_out: u64 = @intCast(@max(self.turn_tokens_out, 0));
+        self.stream.token_progress = .{
+            .input_tokens = cum.prompt -| turn_in,
+            .output_tokens = cum.completion -| turn_out,
+        };
     }
 
     fn runAgentTurn(self: *ThriftyApp, m: root.Model) anyerror!void {
@@ -1547,19 +1605,25 @@ pub const ThriftyApp = struct {
             // Defensa contra mojibake del proveedor en el comando.
             const cmd = try repairMojibake(self.alloc, self.commandOf(action));
             self.stream.command_count += 1;
-            var command_obj: std.json.ObjectMap = .empty;
-            try command_obj.put(self.alloc, "command", .{ .string = cmd });
-            const out = self.opts.env.?.execute(
-                self.alloc,
-                .{ .object = command_obj },
-                self.opts.cwd,
-                null,
-                &self.ib,
-            ) catch |err| {
+            // El footer pasa de "Running (2m31s)" a "Running · bash: <cmd>".
+            self.setCurrentActivity(cmd);
+            // CRÍTICO: pintar ANTES de ejecutar. `execute` es bloqueante y en
+            // todo ese tiempo no hay otro frame, así que sin este paint el
+            // comando se quedaba invisible: se fijaba y se borraba sin que el
+            // terminal llegara a dibujarlo nunca.
+            try self.paintFrame();
+            // fx: el comando corre en el worker y la TUI sigue pintando. Aquí
+            // el equivalente es un hilo con su propia arena (el hilo del query
+            // del modelo ya usa el mismo patrón): el reloj del label, el blink
+            // y el teclado NO se congelan mientras el comando trabaja.
+            const executed = try self.executeCommandLive(cmd);
+            self.clearCurrentActivity();
+            if (executed.err) |err| {
                 try self.flushCommandStep(results.items);
                 try self.writeNotice(@errorName(err));
                 return true;
-            };
+            }
+            const out = executed.out.?;
             if (self.ib.take()) |interrupt| {
                 // El comando actual SÍ corrió (p. ej. el echo que dispara
                 // COMPLETE_TASK): su bloque se conserva antes de cerrar.
@@ -1618,6 +1682,10 @@ pub const ThriftyApp = struct {
             try results.append(self.alloc, .{ .cmd = cmd, .out = out });
         }
         try self.flushCommandStep(results.items);
+        // Vuelta a esperar al modelo: la fase deja de ser "Running" y la fila
+        // de actividad vuelve a decir Thinking con el comando ya limpio.
+        self.clearCurrentActivity();
+        self.stream.phase = .thinking;
         try self.paintFrame();
         const obs = m.formatObservationMessages(self.alloc, msg, outputs.items, null) catch |err| {
             try self.writeNotice(@errorName(err));
@@ -1625,6 +1693,59 @@ pub const ThriftyApp = struct {
         };
         for (obs) |o| try self.messages.append(self.alloc, o);
         return false;
+    }
+
+    /// Ejecución VIVA de un comando (fx: el worker ejecuta, el render sigue).
+    ///
+    /// El comando corre en un hilo con arena propia (mismo aislamiento que el
+    /// hilo del query del modelo) y el bucle principal pinta cada ~90 ms
+    /// mientras tanto: el reloj de la fila de actividad avanza, el marcador no
+    /// se congela y el teclado sigue vivo (se puede cancelar y el saneo llega
+    /// al terminar el comando, como en el arnés original).
+    const CommandOutcome = struct {
+        out: ?std.json.Value = null,
+        err: ?anyerror = null,
+    };
+
+    fn executeCommandLive(self: *ThriftyApp, cmd: []const u8) !CommandOutcome {
+        self.command_result = null;
+        self.command_err = null;
+        const calloc = (try self.takeQueryArena()).allocator();
+        self.command_pending.store(true, .release);
+        const thread = std.Thread.spawn(.{}, runCommandThread, .{ self, cmd, calloc }) catch |err| {
+            self.command_pending.store(false, .release);
+            return .{ .err = err };
+        };
+        while (self.command_pending.load(.acquire)) {
+            _ = self.pollCancelled();
+            sleepMs(90);
+            try self.paintFrame();
+        }
+        thread.join();
+        return .{ .out = self.command_result, .err = self.command_err };
+    }
+
+    fn runCommandThread(self: *ThriftyApp, cmd: []const u8, calloc: std.mem.Allocator) void {
+        defer self.command_pending.store(false, .release);
+        var command_obj: std.json.ObjectMap = .empty;
+        command_obj.put(calloc, "command", .{ .string = cmd }) catch {
+            self.command_err = error.OutOfMemory;
+            return;
+        };
+        const env = self.opts.env orelse {
+            self.command_err = error.NoEnvironment;
+            return;
+        };
+        self.command_result = env.execute(
+            calloc,
+            .{ .object = command_obj },
+            self.opts.cwd,
+            null,
+            &self.ib,
+        ) catch |err| {
+            self.command_err = err;
+            return;
+        };
     }
 
     /// Resultado de un query del turno.
@@ -1640,6 +1761,13 @@ pub const ThriftyApp = struct {
 
     /// Un query con parpadeo "• Thinking" (hilo + repaint).
     fn fetchReply(self: *ThriftyApp, m: root.Model) anyerror!FetchOutcome {
+        // Compactación automática: si el próximo request se acerca al
+        // presupuesto, se resume ANTES de enviarlo. El turno sigue aunque la
+        // compactación no pueda hacer nada (siempre hay fallback determinista).
+        if (self.shouldAutoCompact()) {
+            _ = self.runCompaction(m, null) catch {};
+            try self.paintFrame();
+        }
         // Guardas de terminación del original (default.py query()): el
         // costo se revisa ANTES de cada query; al cortar, exit visible.
         if (self.opts.cost_limit > 0 and self.total_cost >= self.opts.cost_limit) {
@@ -1675,6 +1803,15 @@ pub const ThriftyApp = struct {
         }
         const msg = self.query_result orelse {
             const err = self.query_err orelse error.QueryFailed;
+            // Fase 3: el proveedor rechazó el request por tamaño (413, o 400
+            // con cuerpo de contexto). Se compacta agresivo y se reintenta UNA
+            // vez; si vuelve a fallar, el error se muestra como siempre.
+            if (err == error.ContextWindowExceededError and !self.overflow_retried) {
+                self.overflow_retried = true;
+                _ = self.runCompactionMode(m, null, .overflow) catch {};
+                try self.paintFrame();
+                return try self.fetchReply(m);
+            }
             if (self.ib.take()) |interrupt| {
                 if (interrupt.messages.len > 0) {
                     const fe = interrupt.messages[0];
@@ -2038,13 +2175,9 @@ pub const ThriftyApp = struct {
         self.opts.model_name = owned;
         self.opts.context_window = root.models.context_windows.lookup(name) orelse self.opts.context_window;
         self.closeModelPicker();
-        const notice = try std.fmt.allocPrint(self.alloc, "{s}model · {s}{s}\n", .{
-            ui_render.dim_style,
-            name,
-            ui_render.reset_style,
-        });
-        defer self.alloc.free(notice);
-        try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, notice, true, .welcome);
+        // fx NO escribe el modelo en el transcript: vive en el footer. Antes
+        // esto imprimía "model · X" y, al reconstruir por /effort, salía dos
+        // veces seguidas.
         // El catálogo portado conserva modelos sin cuota: avisar al elegirlos
         // en vez de dejar que falle la primera petición.
         if (root.models.model_registry.find(name)) |entry| {
@@ -2087,13 +2220,7 @@ pub const ThriftyApp = struct {
         const name = try self.alloc.dupe(u8, self.current_model_name);
         defer self.alloc.free(name);
         if (name.len > 0 and self.opts.model_factory != null) try self.applyModel(name);
-        const msg = try std.fmt.allocPrint(self.alloc, "{s}effort · {s}{s}\n", .{
-            ui_render.dim_style,
-            self.effort.label(),
-            ui_render.reset_style,
-        });
-        defer self.alloc.free(msg);
-        try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, msg, true, .welcome);
+        // El effort también vive en el footer (fx); sin línea en el transcript.
         try self.paintFrame();
     }
 
@@ -2270,15 +2397,26 @@ pub const ThriftyApp = struct {
 
     const max_indexed_files: usize = 4000;
     const max_file_results: usize = 200;
+    /// Antigüedad máxima del índice del picker `@` antes de re-walkear.
+    const file_index_ttl_ms: i64 = 2000;
 
     /// Índice del workspace: walk del cwd (sin red) saltando directorios
-    /// ruidosos. Es la fuente del picker `@`.
-    fn buildFileIndex(self: *ThriftyApp) !void {
+    /// ruidosos. Es la fuente del picker `@` y se puede reconstruir: el índice
+    /// anterior era una foto del arranque y un archivo creado durante la
+    /// sesión no aparecía nunca.
+    fn rebuildFileIndex(self: *ThriftyApp) !void {
+        self.file_index.clear(self.alloc);
         const io = io_mod.getIo();
         const workspace_root = if (self.opts.cwd.len > 0) self.opts.cwd else ".";
-        var dir = std.Io.Dir.cwd().openDir(io, workspace_root, .{ .iterate = true }) catch return;
+        var dir = std.Io.Dir.cwd().openDir(io, workspace_root, .{ .iterate = true }) catch {
+            self.file_index.markBuilt(ThriftyApp.nowMillisForTesting(), true);
+            return;
+        };
         defer dir.close(io);
-        var walker = std.Io.Dir.walk(dir, self.alloc) catch return;
+        var walker = std.Io.Dir.walk(dir, self.alloc) catch {
+            self.file_index.markBuilt(ThriftyApp.nowMillisForTesting(), true);
+            return;
+        };
         defer walker.deinit();
         var count: usize = 0;
         while (count < max_indexed_files) {
@@ -2288,16 +2426,40 @@ pub const ThriftyApp = struct {
                     if (excludedPathComponent(entry.basename)) walker.leave(io);
                 },
                 .file => {
-                    const path = self.alloc.dupe(u8, entry.path) catch break;
-                    self.file_paths.append(self.alloc, path) catch {
-                        self.alloc.free(path);
-                        break;
-                    };
+                    self.file_index.append(self.alloc, entry.path) catch break;
                     count += 1;
                 },
                 else => {},
             }
         }
+        self.file_index.markBuilt(ThriftyApp.nowMillisForTesting(), count >= max_indexed_files);
+    }
+
+    /// Refresco perezoso: reconstruye el índice como mucho una vez por TTL, así
+    /// un archivo nuevo aparece sin pagar un walk por pulsación.
+    fn ensureFileIndexFresh(self: *ThriftyApp) void {
+        if (!self.file_index.ready()) {
+            self.rebuildFileIndex() catch {};
+            return;
+        }
+        const now = ThriftyApp.nowMillisForTesting();
+        if (now - self.file_index.built_ms < file_index_ttl_ms) return;
+        self.rebuildFileIndex() catch {};
+    }
+
+    /// Generación del índice y cuántos archivos tiene (contratos y `/records`
+    /// de diagnóstico).
+    pub fn fileIndexGeneration(self: *const ThriftyApp) u64 {
+        return self.file_index.generation;
+    }
+
+    pub fn fileIndexLen(self: *const ThriftyApp) usize {
+        return self.file_index.len();
+    }
+
+    /// Reconstrucción inmediata sin esperar el TTL (tests y uso explícito).
+    pub fn rebuildFileIndexNow(self: *ThriftyApp) void {
+        self.rebuildFileIndex() catch {};
     }
 
     fn filePickerQuery(self: *ThriftyApp) ?file_picker_path.Query {
@@ -2313,26 +2475,23 @@ pub const ThriftyApp = struct {
     fn refreshFileResults(self: *ThriftyApp) void {
         self.file_picker.results.clearRetainingCapacity();
         const query = self.filePickerQuery() orelse return;
+        self.ensureFileIndexFresh();
         var buf: [256]u8 = undefined;
         const key = query.decoded_query(&buf) catch query.query;
-        // Primero los que empiezan por la clave en el basename; luego el resto.
-        for (self.file_paths.items) |path| {
-            if (std.ascii.startsWithIgnoreCase(std.fs.path.basename(path), key)) self.pushFileResult(path);
-        }
-        for (self.file_paths.items) |path| {
-            if (std.ascii.startsWithIgnoreCase(std.fs.path.basename(path), key)) continue;
-            if (indexOfIgnoreCase(path, key) != null) self.pushFileResult(path);
+        // Una sola pasada con ranking por escalones (ver file_search.zig). La
+        // lista de hits vive en una arena de un solo uso: no deja basura por
+        // pulsación.
+        var scratch = std.heap.ArenaAllocator.init(self.alloc);
+        defer scratch.deinit();
+        const found = file_search.search(scratch.allocator(), &self.file_index, key, max_file_results) catch return;
+        for (found.items) |hit| {
+            self.file_picker.results.append(self.alloc, .{
+                .path = hit.path,
+                .kind = .file,
+                .matched_spans = &.{},
+            }) catch {};
         }
         if (self.file_picker.index >= self.file_picker.results.items.len) self.file_picker.index = 0;
-    }
-
-    fn pushFileResult(self: *ThriftyApp, path: []const u8) void {
-        if (self.file_picker.results.items.len >= max_file_results) return;
-        self.file_picker.results.append(self.alloc, .{
-            .path = path,
-            .kind = .file,
-            .matched_spans = &.{},
-        }) catch {};
     }
 
     fn moveFileSelection(self: *ThriftyApp, delta: i32) void {
@@ -2389,8 +2548,8 @@ pub const ThriftyApp = struct {
             printed += 1;
         }
         if (printed == 0) return;
-        // Por defecto la actividad de herramientas NO se pinta: el detalle
-        // queda en ctrl+o y el transcript se ve como fx (solo respuesta).
+        // fx pinta la actividad de herramientas en el transcript; el detalle
+        // completo sigue en ctrl+o y /tools off la oculta.
         if (!self.show_tools) return;
         try self.writeCommandLines(results);
     }
@@ -2952,9 +3111,378 @@ pub const ThriftyApp = struct {
         return 0;
     }
 
+    /// Tokens que se enviarían en la PRÓXIMA petición: lo que el proveedor
+    /// contó en la última respuesta más una estimación de la cola, corregida
+    /// por el ratio real medido/estimado (fx `Correction`).
+    pub fn estimatedContextTokens(self: *const ThriftyApp) u64 {
+        const items = self.messages.items;
+        // Lo medido antes de la última compactación describe un request que
+        // ya no viaja: la señal válida empieza en el corte.
+        const floor: usize = if (self.compaction_state.active())
+            @min(self.compaction_state.messages_at_compaction, items.len)
+        else
+            0;
+        var index = items.len;
+        while (index > floor) {
+            index -= 1;
+            const msg = items[index];
+            if (msg != .object) continue;
+            const extra = msg.object.get("extra") orelse continue;
+            if (extra != .object) continue;
+            const value = extra.object.get("prompt_tokens") orelse continue;
+            if (value != .integer or value.integer < 0) continue;
+            const measured: u64 = @intCast(value.integer);
+            const trailing = compaction.budget.estimateMessagesTokens(items[index + 1 ..]);
+            const correction = compaction.budget.Correction{
+                .estimated = compaction.budget.estimateMessagesTokens(items[floor .. index + 1]),
+                .measured = measured,
+            };
+            return measured + @as(u64, correction.apply(trailing));
+        }
+        // Sin medición posterior al corte: se estima la vista que se enviaría.
+        if (self.compaction_state.active()) {
+            const kept_from = @min(self.compaction_state.first_kept, items.len);
+            const kept = compaction.budget.estimateMessagesTokens(items[kept_from..]);
+            const summary_tokens = compaction.budget.estimateTextTokens(self.compaction_state.summary);
+            return @intCast(kept + summary_tokens);
+        }
+        return @as(u64, compaction.budget.estimateMessagesTokens(items));
+    }
+
+    /// Token en el que arranca la compactación automática (null = no aplica).
+    pub fn compactionThreshold(self: *const ThriftyApp) ?usize {
+        const window: usize = if (self.opts.context_window) |w| w else return null;
+        return compaction.budget.thresholdFor(window);
+    }
+
+    /// ¿Toca compactar ANTES de enviar el próximo request?
+    pub fn shouldAutoCompact(self: *const ThriftyApp) bool {
+        const threshold = self.compactionThreshold() orelse return false;
+        if (self.messages.items.len < 4) return false;
+        return self.estimatedContextTokens() >= threshold;
+    }
+
+    pub fn compactionGenerations(self: *const ThriftyApp) u32 {
+        return self.compaction_state.generations;
+    }
+
+    /// ¿Este turno ya gastó su recuperación por overflow?
+    pub fn overflowRetried(self: *const ThriftyApp) bool {
+        return self.overflow_retried;
+    }
+
+    /// Evidencia auditable de la última compactación (handles M/T).
+    pub fn compactionRecords(self: *const ThriftyApp) []const u8 {
+        return self.compaction_state.records;
+    }
+
+    /// Resumen vigente (lo que el modelo leerá en lugar del tramo compactado).
+    pub fn compactionSummary(self: *const ThriftyApp) []const u8 {
+        return self.compaction_state.summary;
+    }
+
+    /// `/records [consulta]`: busca en la evidencia de la última compactación
+    /// sin releer la conversación.
+    fn showCompactionRecords(self: *ThriftyApp, query: ?[]const u8) !void {
+        if (!self.compaction_state.active()) {
+            try self.writeCompactionNotice("records: no hay compactaciones en esta sesión (usa /compact)");
+            return;
+        }
+        if (self.compaction_state.records.len == 0) {
+            try self.writeCompactionNotice("records: la última compactación no dejó evidencia");
+            return;
+        }
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const tmp = arena.allocator();
+
+        const header = if (query) |text|
+            try std.fmt.allocPrint(tmp, "records · búsqueda «{s}»", .{text})
+        else
+            try std.fmt.allocPrint(tmp, "records · compactación ×{d}", .{self.compaction_state.generations});
+        try self.writeCompactionNotice(header);
+        try self.writeCompactionNotice(try compaction.records.summarize(tmp, self.compaction_state.records));
+
+        const match = try compaction.records.search(
+            tmp,
+            self.compaction_state.records,
+            query orelse "",
+            12,
+        );
+        if (match.lines.len == 0) {
+            try self.writeCompactionNotice("records: sin coincidencias");
+            return;
+        }
+        for (match.lines) |line| try self.writeCompactionNotice(line);
+        if (match.truncated) try self.writeCompactionNotice("records: hay más líneas; afina la búsqueda");
+    }
+
+    fn writeCompactionNotice(self: *ThriftyApp, text: []const u8) !void {
+        const row = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}\n", .{
+            ui_render.dim_style,
+            text,
+            ui_render.reset_style,
+        });
+        defer self.alloc.free(row);
+        try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, row, true, .welcome);
+    }
+
+    /// Pasada de compactación con el presupuesto normal (`/compact` y la
+    /// automática). Devuelve true si el historial ENVIADO cambió.
+    pub fn runCompaction(
+        self: *ThriftyApp,
+        model_in: ?root.Model,
+        instruction: ?[]const u8,
+    ) !bool {
+        return self.runCompactionMode(model_in, instruction, .normal);
+    }
+
+    /// Una pasada de compactación. `mode == .overflow` recorta al 10% de la
+    /// ventana y acepta cualquier reducción: ya no es cuestión de ahorrar,
+    /// es que el request no cabe.
+    pub fn runCompactionMode(
+        self: *ThriftyApp,
+        model_in: ?root.Model,
+        instruction: ?[]const u8,
+        mode: compaction.Mode,
+    ) !bool {
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const tmp = arena.allocator();
+
+        // Estado visible de la compactación (fx): sin esto el usuario sólo veía
+        // "Running" mientras el tramo se resumía.
+        const op_id = self.compaction_progress.begin(
+            .manual,
+            null,
+            ThriftyApp.nowMillisForTesting(),
+        );
+        self.compaction_progress.running(op_id, .preparation);
+        var outcome: compaction_activity.Outcome = .no_op;
+        defer self.compaction_progress.settle(
+            op_id,
+            .{ .outcome = outcome },
+            ThriftyApp.nowMillisForTesting(),
+        );
+
+        const window: usize = if (self.opts.context_window) |w| w else {
+            try self.writeCompactionNotice("compactar: ventana de contexto desconocida para este modelo");
+            return false;
+        };
+        const threshold = compaction.budget.thresholdFor(window) orelse {
+            try self.writeCompactionNotice("compactar: ventana demasiado chica para que compense");
+            return false;
+        };
+        const keep = switch (mode) {
+            .normal => compaction.budget.keepBudgetFor(window, threshold),
+            .overflow => @max(window / 10, compaction.budget.min_keep_tokens),
+        };
+        // Recompactar siempre avanza: nunca deshace un corte anterior.
+        const base: usize = if (self.compaction_state.active()) self.compaction_state.first_kept else 0;
+        if (base >= self.messages.items.len) {
+            try self.writeCompactionNotice("compactar: no queda historial por delante para resumir");
+            return false;
+        }
+        const plan = compaction.slice.plan(self.messages.items[base..], keep) orelse {
+            try self.writeCompactionNotice("compactar: lo enviado ya cabe en el presupuesto; nada que resumir");
+            return false;
+        };
+        if (mode == .normal and !compaction.slice.worthCompacting(plan)) {
+            try self.writeCompactionNotice("compactar: el recorte sería menor al 20%; no compensa romper el cache");
+            return false;
+        }
+        const first_kept = base + plan.first_kept;
+        const dropped = self.messages.items[base..first_kept];
+        const previous: []const u8 = if (self.compaction_state.active())
+            self.compaction_state.summary
+        else
+            "";
+
+        // Ya hay un tramo elegido y se está pidiendo el resumen.
+        self.compaction_progress.running(op_id, .summary);
+
+        var summary_text: []const u8 = "";
+        var ledger_for_records: compaction.Ledger = .{};
+        var confirmed_handles: usize = 0;
+        var used_model = false;
+        if (model_in) |model| {
+            if (self.summarizeWithModel(tmp, model, dropped, previous, instruction) catch null) |reply| {
+                const cleaned = compaction.summary.cleanModelSummary(reply.text);
+                if (cleaned.len > 0) {
+                    ledger_for_records = reply.ledger;
+                    // Fase 4: todo handle citado debe existir en el tramo.
+                    const verdict = compaction.lint.check(tmp, cleaned, reply.ledger) catch null;
+                    if (verdict) |v| {
+                        confirmed_handles = v.confirmed;
+                        summary_text = try compaction.lint.annotate(tmp, cleaned, v);
+                    } else {
+                        summary_text = cleaned;
+                    }
+                    used_model = true;
+                }
+            }
+        }
+        if (!used_model) {
+            ledger_for_records = try compaction.ledger.build(tmp, dropped, .{});
+            summary_text = try compaction.summary.deterministicDigest(tmp, dropped);
+        }
+
+        const kept_tokens = compaction.budget.estimateMessagesTokens(self.messages.items[first_kept..]);
+        const summary_tokens = compaction.budget.estimateTextTokens(summary_text);
+        const before: u64 = self.estimatedContextTokens();
+        const after: u64 = @intCast(kept_tokens + summary_tokens);
+        try self.compaction_state.set(
+            self.alloc,
+            summary_text,
+            first_kept,
+            before,
+            after,
+            self.messages.items.len,
+        );
+        // Evidencia auditable de la pasada (handles M/T), por si hay que
+        // revisar qué se resumió.
+        const records_text = try compaction.summary.renderLedger(tmp, ledger_for_records, .{}, false);
+        try self.compaction_state.setRecords(self.alloc, records_text);
+
+        var before_buf: [16]u8 = undefined;
+        var after_buf: [16]u8 = undefined;
+        const note = try std.fmt.allocPrint(
+            tmp,
+            "compactado ×{d} · {s} → {s} tokens · {d} mensajes resumidos ({s}{s})",
+            .{
+                self.compaction_state.generations,
+                activity_status.formatTokenCountCompact(&before_buf, before),
+                activity_status.formatTokenCountCompact(&after_buf, after),
+                plan.dropped_messages,
+                if (used_model) "modelo" else "determinista",
+                if (used_model and ledger_for_records.entries.len > 0) blk: {
+                    break :blk try std.fmt.allocPrint(tmp, ", {d} handles", .{confirmed_handles});
+                } else "",
+            },
+        );
+        try self.writeCompactionNotice(note);
+        outcome = .succeeded;
+        return true;
+    }
+
+    /// Pide el resumen al modelo. El arnés contesta `FormatError` cuando la
+    /// respuesta no trae tool calls (protocolo de un paso por turno), así que
+    /// el texto se recupera del buffer de interrupción, igual que una
+    /// respuesta conversacional normal.
+    fn summarizeWithModel(
+        self: *ThriftyApp,
+        alloc: std.mem.Allocator,
+        model_in: root.Model,
+        dropped: []const std.json.Value,
+        previous: []const u8,
+        instruction: ?[]const u8,
+    ) !struct { text: []const u8, ledger: compaction.Ledger } {
+        const handled = try compaction.summary.buildBoundedHandledTranscript(alloc, dropped, .{});
+        const transcript = handled.text;
+        var prompt: std.ArrayList(u8) = .empty;
+        try prompt.appendSlice(alloc, compaction.summary.prompt_prefix);
+        if (previous.len > 0) {
+            try prompt.appendSlice(alloc, "\n--- RESUMEN ANTERIOR ---\n");
+            try prompt.appendSlice(alloc, previous);
+            try prompt.appendSlice(alloc, "\n");
+            try prompt.appendSlice(alloc, compaction.summary.update_prefix);
+        }
+        if (instruction) |guide| {
+            if (guide.len > 0) {
+                try prompt.appendSlice(alloc, "\n--- INSTRUCCIÓN DEL USUARIO ---\n");
+                try prompt.appendSlice(alloc, guide);
+                try prompt.appendSlice(alloc, "\n");
+            }
+        }
+        try prompt.appendSlice(alloc, "\n--- TRANSCRIPCIÓN ---\n");
+        try prompt.appendSlice(alloc, transcript);
+
+        var user_obj: std.json.ObjectMap = .empty;
+        try user_obj.put(alloc, "role", .{ .string = "user" });
+        try user_obj.put(alloc, "content", .{ .string = prompt.items });
+        const request = try alloc.alloc(std.json.Value, 1);
+        request[0] = .{ .object = user_obj };
+
+        var model = model_in;
+        // El resumen es trabajo mecánico: se pide al nivel más bajo de
+        // razonamiento del catálogo cuando la fábrica está disponible.
+        if (self.opts.model_factory) |factory| {
+            if (self.current_model_name.len > 0) {
+                if (factory.make(factory.ctx, alloc, self.current_model_name, "low")) |low| {
+                    model = low;
+                } else |_| {}
+            }
+        }
+
+        const reply = model.query(alloc, request, &self.ib) catch |err| {
+            if (err == error.FormatError) {
+                if (self.ib.take()) |interrupt| {
+                    if (interrupt.messages.len > 0) {
+                        if (conversationalAnswerOf(interrupt.messages[0])) |answer| {
+                            return .{ .text = try alloc.dupe(u8, answer), .ledger = handled.ledger };
+                        }
+                    }
+                }
+            }
+            return .{ .text = "", .ledger = handled.ledger };
+        };
+        if (reply == .object) {
+            if (reply.object.get("content")) |content| {
+                if (content == .string and content.string.len > 0) {
+                    return .{ .text = try alloc.dupe(u8, content.string), .ledger = handled.ledger };
+                }
+            }
+        }
+        if (conversationalAnswerOf(reply)) |answer| {
+            return .{ .text = try alloc.dupe(u8, answer), .ledger = handled.ledger };
+        }
+        return .{ .text = "", .ledger = handled.ledger };
+    }
+
     /// Label de la fila de actividad con la gramática EXACTA de fx
     /// (activity_status.buildTurnLabel): "• Thinking (18m0s) (↑4.3k ↓1.2M)"
     /// — duración humana y tokens compactos. Devuelve el label SIN bullet.
+    /// Marca la herramienta en vuelo. El footer es UNA fila: se queda la
+    /// primera línea del comando y se recorta.
+    fn setCurrentActivity(self: *ThriftyApp, command: []const u8) void {
+        self.clearCurrentActivity();
+        var line = std.mem.trim(u8, command, " \t\r\n");
+        if (std.mem.indexOfScalar(u8, line, '\n')) |newline| line = line[0..newline];
+        if (line.len == 0) return;
+        const clipped = line[0..@min(line.len, 60)];
+        const owned = std.fmt.allocPrint(self.alloc, "bash: {s}", .{clipped}) catch return;
+        self.current_activity = owned;
+        self.stream.activity_label = owned;
+    }
+
+    fn clearCurrentActivity(self: *ThriftyApp) void {
+        if (self.current_activity) |text| self.alloc.free(text);
+        self.current_activity = null;
+        self.stream.activity_label = null;
+    }
+
+    /// Qué está corriendo ahora (contratos y depuración).
+    pub fn currentActivity(self: *const ThriftyApp) ?[]const u8 {
+        return self.current_activity;
+    }
+
+    /// Fija la actividad en curso desde un contrato (el camino real lo hace el
+    /// bucle de herramientas justo antes de ejecutar cada comando).
+    pub fn setActivityForTesting(self: *ThriftyApp, command: []const u8) void {
+        self.setCurrentActivity(command);
+    }
+
+    /// Nombre de la fase del turno (thinking/generating/running): lo que el
+    /// footer publica como "• Thinking", "• Generating", "• Running".
+    pub fn turnPhaseLabel(self: *const ThriftyApp) []const u8 {
+        return switch (self.stream.phase) {
+            .thinking => "thinking",
+            .generating => "generating",
+            .running => "running",
+            .waiting_for_subagent => "waiting_for_subagent",
+        };
+    }
+
     pub fn thinkingLabel(self: *const ThriftyApp, alloc: std.mem.Allocator) ![]u8 {
         var stream = self.stream;
         if (stream.turn_started_ms <= 0) stream.turn_started_ms = io_mod.milliTimestamp();
@@ -2976,6 +3504,9 @@ pub const ThriftyApp = struct {
     /// Visibilidad del marcador con el reloj de fx: half-period de 500 ms
     /// anclado al arranque del turno (activityBlinkVisible).
     pub fn thinkingMarkerVisible(self: *const ThriftyApp, now_ms: i64) bool {
+        // Con una herramienta en vuelo el marcador se queda fijo: el blink no
+        // debe ser la unica senal de vida (y el comando ya dice que hace).
+        if (self.stream.activity_label != null) return true;
         return activity_status.activityBlinkVisible(self.stream, now_ms) orelse true;
     }
 
@@ -3019,7 +3550,14 @@ pub const ThriftyApp = struct {
     /// TODAS las imágenes de la conversación. Solo el ÚLTIMO mensaje de
     /// usuario puede llevar imágenes: en cuanto llega un turno nuevo, las
     /// anteriores dejan de viajar (el modelo conserva la nota de que existían).
+    /// Historial que se envía: poda de imágenes + vista de compactación.
+    /// Sin compactación vigente devuelve exactamente lo mismo que antes.
     fn prunedMessagesForQuery(self: *ThriftyApp, alloc: std.mem.Allocator) ![]const std.json.Value {
+        const pruned = try self.imagePrunedMessages(alloc);
+        return compaction.view.buildQueryView(alloc, pruned, self.compaction_state);
+    }
+
+    fn imagePrunedMessages(self: *ThriftyApp, alloc: std.mem.Allocator) ![]const std.json.Value {
         const items = self.messages.items;
         var last_user: ?usize = null;
         var index = items.len;
@@ -3072,6 +3610,9 @@ pub const ThriftyApp = struct {
     }
 
     fn appendAssistant(self: *ThriftyApp, msg: std.json.Value) !void {
+        // fx: mientras la respuesta se pinta el turno está "Generating".
+        self.stream.phase = .generating;
+        defer self.stream.phase = .thinking;
         const content = self.assistantContentOf(msg);
         if (content.len > 0) {
             try self.renderAssistantMarkdown(content);
@@ -3080,51 +3621,60 @@ pub const ThriftyApp = struct {
     }
 
     /// Contenido del assistant por el presentador markdown VERBATIM de fx
-    /// (tui/agent/): negritas, bullets, código con tema, tablas. Se revela
-    /// en trozos pequeños con repaint (pacer de fx) para que la respuesta
-    /// se vea llegar en vez de saltar de golpe.
+    /// (tui/agent/): negritas, bullets, código con tema, tablas.
+    ///
+    /// El texto renderizado se ENVUELVE antes de escribirlo
+    /// (assistant_wrap: el mismo envoltorio de fx) porque el transcript se
+    /// emite en modo inline sobre el terminal: sin envolver, el que parte
+    /// las líneas es el terminal —a media palabra y sin sangría en las
+    /// continuaciones— y la respuesta se ve amontonada. El envoltorio pone
+    /// el gutter de 2 columnas, la sangría colgante de las listas y respeta
+    /// el ancho real del layout.
     fn renderAssistantMarkdown(self: *ThriftyApp, content: []const u8) !void {
         // Defensa contra mojibake del proveedor (doble codificación UTF-8).
         const body = try repairMojibake(self.alloc, content);
+        // Separación entre bloques: los modelos emiten títulos, listas y
+        // párrafos pegados, y sin esto la respuesta se ve amontonada.
+        const spaced = try block_spacing.normalize(self.alloc, body);
         var md: assistant_presentation.MarkdownProcessor = .{};
         defer md.deinit(self.alloc);
         var styled: std.ArrayList(u8) = .empty;
         defer styled.deinit(self.alloc);
-        // Prosa del assistant indentada como fx: gutter de 2 columnas.
-        var indent_buf = [_]u8{ ' ', ' ' };
-        var gutter: AssistantGutter = .{
-            .indent = indent_buf[0..assistantGutterWidth(self.shell.layout.cols)],
-        };
-        var indented: std.ArrayList(u8) = .empty;
-        defer indented.deinit(self.alloc);
+        try md.push(self.alloc, spaced, &styled);
+        try md.flush(self.alloc, &styled);
+        if (styled.items.len == 0) return;
+
+        const cols = self.shell.layout.cols;
+        const wrapped = try assistant_wrap.wrapTranscriptAssistantTextInterruptible(
+            self.alloc,
+            styled.items,
+            cols,
+            null,
+        );
+        defer self.alloc.free(wrapped);
+        if (wrapped.len == 0) return;
+
         // fx separa la respuesta del bloque anterior con una línea en blanco.
         try self.ensureBlankLineBefore();
-        var last_byte: u8 = 0;
-        var i: usize = 0;
-        while (i < body.len) {
-            const n = @min(64, body.len - i);
-            try md.push(self.alloc, body[i .. i + n], &styled);
-            i += n;
-            if (styled.items.len > 0) {
-                indented.clearRetainingCapacity();
-                try gutter.write(&indented, self.alloc, styled.items);
-                last_byte = indented.items[indented.items.len - 1];
-                try self.shell.writeTranscript(self.alloc, &self.metrics, indented.items, true);
-                styled.clearRetainingCapacity();
-                try self.paintFrame();
-                sleepMs(18);
+        // Pacer de fx: la respuesta se ve llegar, pero SIEMPRE por líneas
+        // completas ya envueltas (nunca se parte una secuencia SGR ni una
+        // fila visual a medias).
+        var start: usize = 0;
+        while (start < wrapped.len) {
+            var end = std.mem.findScalarPos(u8, wrapped, start, '\n') orelse (wrapped.len - 1);
+            if (end + 1 < wrapped.len) {
+                const second = std.mem.findScalarPos(u8, wrapped, end + 1, '\n');
+                if (second) |s| end = s;
             }
-        }
-        try md.flush(self.alloc, &styled);
-        if (styled.items.len > 0) {
-            indented.clearRetainingCapacity();
-            try gutter.write(&indented, self.alloc, styled.items);
-            last_byte = indented.items[indented.items.len - 1];
-            try self.shell.writeTranscript(self.alloc, &self.metrics, indented.items, true);
+            const stop = @min(end + 1, wrapped.len);
+            try self.shell.writeTranscript(self.alloc, &self.metrics, wrapped[start..stop], true);
+            start = stop;
+            try self.paintFrame();
+            sleepMs(6);
         }
         // La respuesta debe cerrar su línea: sin esto, el siguiente paint
         // concatena el divisor del footer al último renglón de la respuesta.
-        if (last_byte != '\n') {
+        if (wrapped.len > 0 and wrapped[wrapped.len - 1] != '\n') {
             try self.shell.writeTranscript(self.alloc, &self.metrics, "\n", true);
         }
     }
@@ -3157,7 +3707,9 @@ pub const ThriftyApp = struct {
             (std.fmt.bufPrint(&eb, "{d}s", .{elapsed_s}) catch "");
         const line = try std.fmt.allocPrint(
             self.alloc,
-            "\x1b[2m{s} (↑{s} ↓{s})\x1b[0m\n\n",
+            // fx (buildCompletedTurnLabel): el resumen vive en la columna del
+            // marcador — dos espacios, alineado con la prosa del assistant.
+            "\x1b[2m  {s} (↑{s} ↓{s})\x1b[0m\n\n",
             .{
                 elapsed_txt,
                 activity_status.formatTokenCountCompact(&tb1, @intCast(@max(p, 0))),
@@ -3243,8 +3795,8 @@ pub const ThriftyApp = struct {
             picker_kind = .slash;
         }
         return .{
-            .active_label = if (self.thinking) "• Thinking" else null,
-            .activity_projection = if (self.thinking)
+            .active_label = if (self.stream.active) "• Thinking" else null,
+            .activity_projection = if (self.stream.active)
                 .{ .turn_thinking = .{ .label = "• Thinking" } }
             else
                 .none,
@@ -3287,6 +3839,7 @@ pub const ThriftyApp = struct {
         return .{
             .slash_registry = self.slash_registry,
             .stream = self.stream,
+            .compaction = self.compaction_progress.snapshot,
             // Thrifty UX (post-entrega 4): mientras el query está en vuelo
             // la bandera nativa de fx proyecta "• Thinking" en el footer
             // (mismo camino que el test "pending prompt projects thinking
@@ -3326,6 +3879,7 @@ pub const ThriftyApp = struct {
                 .cached_tokens = cum.cached,
                 .uncached_tokens = cum.uncached(),
                 .output_tokens = cum.completion,
+                .compaction_count = self.compaction_state.generations,
             },
             .input = &self.composer,
         };
@@ -3380,6 +3934,9 @@ pub const ThriftyApp = struct {
     /// fx les asigna. Cada fila se posiciona con CUP — el terminal nunca
     /// scrollea por el frame — y el cursor del composer queda en su fila.
     fn paintFrame(self: *ThriftyApp) !void {
+        // El label del turno lee tokens del turno en cada frame: sin esto el
+        // reloj avanza pero "(up ... down ...)" se queda en cero.
+        self.syncStreamProgress();
         self.frame_delta.clearRetainingCapacity();
         self.frame_seq += 1;
         // Visor de detalle: entra/sale de la pantalla alterna (fx full
@@ -3416,7 +3973,9 @@ pub const ThriftyApp = struct {
             footer_max - top_local + 1
         else
             0;
-        const thinking_on = self.thinking and layout.rows > 1;
+        // La fila de actividad vive todo el turno, no solo mientras se
+        // espera al modelo: durante un comando dice "Running · bash: ...".
+        const thinking_on = (self.stream.active or self.thinking) and layout.rows > 1;
         var band_h: u16 = footer_h + @as(u16, if (thinking_on) 1 else 0);
 
         const overlay = self.detail.open;

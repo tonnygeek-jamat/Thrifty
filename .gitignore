@@ -12,6 +12,9 @@ __pycache__/
 .thrifty/
 .maka-workspace.json
 
+# Scratch de sesiones del arnés (DSH)
+.dsh-tmp/
+
 # macOS
 .DS_Store
 
