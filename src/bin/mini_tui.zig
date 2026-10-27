@@ -183,7 +183,9 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         switch (miniswe.grepy.verdict(facts)) {
             .ok => {},
             .codegraph_inactive, .codegraph_missing => {
-                std.debug.print("Grepy is not supported in this project. Disable Grepy (MSWEA_SEARCH_TOOL=bash) and try again.\n", .{});
+                // El motivo importa: "sin indice" y "sin gramatica" se
+                // confunden, y solo el segundo es definitivo.
+                std.debug.print("Grepy cannot search this project: codegraph found no symbols here ({d} files; unsupported language or not indexed). Disable Grepy (MSWEA_SEARCH_TOOL=bash) and try again.\n", .{facts.files});
                 return 1;
             },
             .zg_missing => {
