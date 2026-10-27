@@ -1,0 +1,20 @@
+# Artefactos de build de Zig
+.zig-cache/
+zig-cache/
+zig-out/
+
+# Entorno Python local (mkdocs / litellm de referencia)
+.venv/
+__pycache__/
+*.pyc
+
+# Estado local de la app
+.thrifty/
+.maka-workspace.json
+
+# macOS
+.DS_Store
+
+# Logs y volcados de depuración
+*.log
+core

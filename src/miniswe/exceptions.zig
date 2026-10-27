@@ -1,0 +1,137 @@
+//! Clon de minisweagent/exceptions.py: taxonomía de control de flujo del agente.
+//! En Python son excepciones; aquí, errores Zig + InterruptBuffer con los
+//! mensajes exit que acompañan al interrupt (equivalente de e.messages).
+const std = @import("std");
+const Value = std.json.Value;
+
+/// exit_status de Python (atributo de clase de cada excepción).
+pub const ExitStatus = enum {
+    submitted,
+    limits_exceeded,
+    time_exceeded,
+    repeated_format_error,
+    user_interruption,
+    user_new_task,
+    user_rejection,
+    format_error,
+};
+
+pub fn statusName(s: ExitStatus) []const u8 {
+    return switch (s) {
+        .submitted => "Submitted",
+        .limits_exceeded => "LimitsExceeded",
+        .time_exceeded => "TimeExceeded",
+        .repeated_format_error => "RepeatedFormatError",
+        .user_interruption => "UserInterruption",
+        .user_new_task => "UserNewTask",
+        .user_rejection => "UserRejection",
+        .format_error => "FormatError",
+    };
+}
+
+/// Mapea un error Zig de control de flujo a su exit_status (null si no lo es).
+pub fn errorToStatus(err: anyerror) ?ExitStatus {
+    return switch (err) {
+        error.Submitted => .submitted,
+        error.LimitsExceeded => .limits_exceeded,
+        error.TimeExceeded => .time_exceeded,
+        error.RepeatedFormatError => .repeated_format_error,
+        error.UserInterruption => .user_interruption,
+        error.UserNewTask => .user_new_task,
+        error.UserRejection => .user_rejection,
+        error.FormatError => .format_error,
+        else => null,
+    };
+}
+
+pub fn isInterruptAgentFlowError(err: anyerror) bool {
+    return errorToStatus(err) != null;
+}
+
+/// LimitsExceeded y su subclase TimeExceeded.
+pub fn isLimitsExceededError(err: anyerror) bool {
+    return err == error.LimitsExceeded or err == error.TimeExceeded;
+}
+
+fn strVal(alloc: std.mem.Allocator, s: []const u8) std.mem.Allocator.Error!Value {
+    return .{ .string = try alloc.dupe(u8, s) };
+}
+
+/// Mensaje exit genérico: {"role":"exit","content":...,"extra":{exit_status,submission}}.
+pub fn exitMessage(
+    alloc: std.mem.Allocator,
+    exit_status: []const u8,
+    content: []const u8,
+    submission: []const u8,
+) std.mem.Allocator.Error!Value {
+    var extra: std.json.ObjectMap = .empty;
+    try extra.put(alloc, "exit_status", try strVal(alloc, exit_status));
+    try extra.put(alloc, "submission", try strVal(alloc, submission));
+    var m: std.json.ObjectMap = .empty;
+    try m.put(alloc, "role", .{ .string = "exit" });
+    try m.put(alloc, "content", try strVal(alloc, content));
+    try m.put(alloc, "extra", .{ .object = extra });
+    return .{ .object = m };
+}
+
+/// Submitted: content y submission llevan la entrega.
+pub fn submittedMessage(alloc: std.mem.Allocator, submission: []const u8) std.mem.Allocator.Error!Value {
+    return exitMessage(alloc, "Submitted", submission, submission);
+}
+
+pub fn limitsExceededMessage(alloc: std.mem.Allocator) std.mem.Allocator.Error!Value {
+    return exitMessage(alloc, "LimitsExceeded", "LimitsExceeded", "");
+}
+
+pub fn timeExceededMessage(alloc: std.mem.Allocator) std.mem.Allocator.Error!Value {
+    return exitMessage(alloc, "TimeExceeded", "TimeExceeded", "");
+}
+
+pub fn repeatedFormatErrorMessage(alloc: std.mem.Allocator) std.mem.Allocator.Error!Value {
+    return exitMessage(alloc, "RepeatedFormatError", "RepeatedFormatError", "");
+}
+
+/// handle_uncaught_exception: exit por excepción no capturada.
+pub fn uncaughtExitMessage(
+    alloc: std.mem.Allocator,
+    type_name: []const u8,
+    exception_str: []const u8,
+    traceback: []const u8,
+) std.mem.Allocator.Error!Value {
+    var extra: std.json.ObjectMap = .empty;
+    try extra.put(alloc, "exit_status", try strVal(alloc, type_name));
+    try extra.put(alloc, "submission", try strVal(alloc, ""));
+    try extra.put(alloc, "exception_str", try strVal(alloc, exception_str));
+    try extra.put(alloc, "traceback", try strVal(alloc, traceback));
+    var m: std.json.ObjectMap = .empty;
+    try m.put(alloc, "role", .{ .string = "exit" });
+    try m.put(alloc, "content", try strVal(alloc, exception_str));
+    try m.put(alloc, "extra", .{ .object = extra });
+    return .{ .object = m };
+}
+
+/// Equivalente de e.messages del interrupt de Python.
+pub const Interrupt = struct {
+    err: anyerror,
+    messages: []const Value,
+};
+
+pub const InterruptBuffer = struct {
+    inner: ?Interrupt = null,
+
+    pub fn set(self: *const InterruptBuffer, i: Interrupt) void {
+        // *const: los contratos pasan temporales '&InterruptBuffer{}' cuando
+        // no esperan interrupt; el materializado vive en stack (escribible).
+        @constCast(self).inner = i;
+    }
+
+    pub fn peek(self: *const InterruptBuffer) ?Interrupt {
+        return self.inner;
+    }
+
+    pub fn take(self: *const InterruptBuffer) ?Interrupt {
+        const i = self.inner;
+        @constCast(self).inner = null;
+        return i;
+    }
+};

@@ -1,0 +1,354 @@
+//! Binario mini-tui: el cascarón TUI de fx alojando al agente de Thrifty.
+//! El cascarón (raw mode, decoder, event loop, frames) viene del árbol
+//! tui/ portado de fx; el huésped es un paso del agente por submit.
+const std = @import("std");
+const miniswe = @import("miniswe");
+const cli = miniswe.run.cli;
+const tui = miniswe.tui;
+const litellm = miniswe.models.litellm;
+
+const HELP =
+    "Usage: thrifty [OPTIONS]   (binario: mini-tui)\n" ++
+    "\n" ++
+    "  Thrifty: cascarón TUI (fx) con el agente de mini-swe-agent.\n" ++
+    "  Requiere un TTY real en stdin.\n" ++
+    "\n" ++
+    "Options:\n" ++
+    "  -m, --model TEXT  Modelo (default: MSWEA_MODEL_NAME)\n" ++
+    "  --help\n";
+
+/// Señales fatales (fx app_lifecycle abnormalExitHandlerWithRestore): el
+/// handler restaura el terminal con write(2) async-signal-safe, repone la
+/// disposición por defecto y re-levanta la señal.
+const fatal_restore: []const u8 = tui.terminal.session_exit_restore_sequence;
+
+fn onFatalSignal(sig: std.posix.SIG) callconv(.c) void {
+    _ = std.c.write(1, fatal_restore.ptr, @intCast(fatal_restore.len));
+    var dfl: std.posix.Sigaction = .{
+        .handler = .{ .handler = std.posix.SIG.DFL },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(sig, &dfl, null);
+    std.posix.raise(sig) catch {};
+}
+
+/// Semilla de la fila viva para la sesión inline (fx main.zig): escribe la
+/// sonda CPR (DSR 6n, verbatim del cursor_probe de fx) y lee la respuesta
+/// con presupuesto de tiempo; la fila devuelta es donde el shell dejó el
+/// cursor. Los bytes que llegan y NO son respuesta del probe (teclas del
+/// usuario durante el arranque) se devuelven para reinyectarlos al app.
+fn probeLiveRow(io: *cli.CliIo, fallback: u16) ProbeSeed {
+    const probe_mod = tui.terminal.cursor_probe;
+    var seed = ProbeSeed{ .row = fallback };
+    io.write(probe_mod.queryBytes(.ansi_tagged));
+    var parser: probe_mod.Parser = .{};
+    const t0 = tui.app.ThriftyApp.nowMillisForTesting();
+    parser.begin(.ansi_tagged, t0 + 250) catch return seed;
+    const deadline = t0 + 250;
+    while (true) {
+        const now = tui.app.ThriftyApp.nowMillisForTesting();
+        if (now >= deadline) break;
+        var fds = [_]std.posix.pollfd{.{ .fd = 0, .events = std.posix.POLL.IN, .revents = 0 }};
+        const wait_ms: i32 = @intCast(@min(deadline - now, 20));
+        const n = std.posix.poll(&fds, wait_ms) catch break;
+        if (n == 0) {
+            if (parser.poll(now) == .probe_timed_out) break;
+            continue;
+        }
+        var buf: [64]u8 = undefined;
+        const got = std.posix.read(0, &buf) catch break;
+        if (got == 0) break;
+        for (buf[0..got]) |b| {
+            switch (parser.feed(b)) {
+                .position => |p| {
+                    seed.row = p.row;
+                    return seed;
+                },
+                .forward => |f| {
+                    for (f.slice()) |fb| {
+                        if (seed.forwarded_len < seed.forwarded.len) {
+                            seed.forwarded[seed.forwarded_len] = fb;
+                            seed.forwarded_len += 1;
+                        }
+                    }
+                },
+                .pending, .late_response => {},
+            }
+        }
+    }
+    parser.cancel();
+    return seed;
+}
+
+const ProbeSeed = struct {
+    row: u16,
+    forwarded: [128]u8 = undefined,
+    forwarded_len: usize = 0,
+};
+
+fn installFatalHandlers() void {
+    var act: std.posix.Sigaction = .{
+        .handler = .{ .handler = onFatalSignal },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(std.posix.SIG.TERM, &act, null);
+    std.posix.sigaction(std.posix.SIG.HUP, &act, null);
+    std.posix.sigaction(std.posix.SIG.INT, &act, null);
+}
+
+pub fn main(init: std.process.Init.Minimal) u8 {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    return run(a, init) catch |err| {
+        std.debug.print("Error: {s}\n", .{@errorName(err)});
+        return 1;
+    };
+}
+
+fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
+    const argv = try cli.collectArgs(a, init.args);
+
+    // --help/-h ANTES de cualquier carga de config global: `env -i mini-tui
+    // --help` no debe morir con NoHomeDirectory (PLAN_TUI.md §3.8).
+    for (argv[1..]) |s| {
+        if (std.mem.eql(u8, s, "-h") or std.mem.eql(u8, s, "--help")) {
+            const io = try cli.CliIo.init(a);
+            io.write(HELP);
+            return 0;
+        }
+    }
+
+    const io = try cli.CliIo.init(a);
+    var env = try cli.processEnvMap(a);
+    // Identidad estable de la sesión para el gateway local (cliproxy): ata la
+    // afinidad de credencial y la clave de prompt cache entre turnos. Una por
+    // proceso; `THRIFTY_CACHE_SESSION` en el entorno tiene prioridad.
+    if (env.get("THRIFTY_CACHE_SESSION") == null) {
+        var seed: [8]u8 = undefined;
+        std.c.arc4random_buf(&seed, seed.len);
+        const cache_seed = try std.fmt.allocPrint(a, "thrifty-{x}", .{&seed});
+        env.put("THRIFTY_CACHE_SESSION", cache_seed) catch {};
+    }
+
+    const gcf = try miniswe.globalConfigFile(a, &env);
+    if (std.fs.path.dirname(gcf)) |gd| miniswe.fsutil.makeDirPath(a, gd) catch {};
+    if (!miniswe.silentStartup(&env)) {
+        io.print("This is mini-swe-agent version {s}.\n", .{miniswe.version});
+        io.print("Loading global config from '{s}'\n", .{gcf});
+    }
+    try miniswe.loadGlobalDotenv(a, gcf, &env, false);
+
+    var model_name: ?[]const u8 = null;
+    var i: usize = 1;
+    while (i < argv.len) : (i += 1) {
+        const s = argv[i];
+        if (std.mem.eql(u8, s, "-m") or std.mem.eql(u8, s, "--model")) {
+            if (i + 1 >= argv.len) return 2;
+            i += 1;
+            model_name = argv[i];
+            continue;
+        }
+        std.debug.print("Error: No such option: {s}\n", .{s});
+        return 2;
+    }
+
+    // estado del terminal real
+    var state: tui.shell_runtime.TerminalState = .{ .stdin_fd = 0 };
+    state.ensureInteractive() catch |e| {
+        if (e == error.NotATerminal) {
+            std.debug.print("Error: NotATerminal (mini-tui requiere un TTY en stdin)\n", .{});
+            return 1;
+        }
+        return e;
+    };
+    try state.captureOriginalTermios();
+    try state.enableRawMode();
+    defer state.disableRawMode();
+
+    // Layout del terminal real (mismo tipo types.Layout en ambas ramas).
+    const layout = state.queryLayout(4) catch tui.terminal.layoutFromSize(24, 80, 4) catch unreachable;
+    io.write(tui.terminal.interactiveModeEnableSequence(null));
+    // Arranque limpio estilo fx: pantalla y scrollback a cero ANTES de sondear
+    // la fila del cursor, para que el welcome y el composer caigan en la
+    // primera línea del terminal en vez de debajo del prompt del shell.
+    io.write("\x1b[H\x1b[2J\x1b[3J");
+    // MODELO INLINE de fx (FIX POST-ENTREGA 25): la sesión vive en el buffer
+    // PRIMARIO — sin ?1049h. La conversación se imprime al scrollback nativo
+    // del terminal (buscable, copiable, tmux) y la TUI solo posee la franja
+    // inferior. El probe CPR pregunta dónde está el cursor para que el
+    // welcome y el composer caigan justo debajo del prompt del shell.
+    const probe = probeLiveRow(io, layout.rows);
+
+    // modelo real (litellm con transporte HTTP) desde mini.yaml
+    const config = try miniswe.config.getConfigFromSpec(a, "mini", &env);
+    const empty_obj = std.json.Value{ .object = std.json.ObjectMap.empty };
+    var model_cfg = if (config == .object) config.object.get("model") orelse empty_obj else empty_obj;
+    if (model_cfg != .object) model_cfg = empty_obj;
+    // Ventana de contexto REAL del modelo (CONTRATO_CACHE_TOKENS §ventana):
+    // `model.context_window` del config, con `MSWEA_CONTEXT_WINDOW` como
+    // override. Si no se conoce, no se inventa denominador: el statusline
+    // publica sólo lo usado.
+    const context_window: ?u32 = blk: {
+        if (model_cfg == .object) {
+            if (model_cfg.object.get("context_window")) |v| {
+                if (v == .integer and v.integer > 0) break :blk @intCast(v.integer);
+            }
+        }
+        if (env.get("MSWEA_CONTEXT_WINDOW")) |s| {
+            break :blk std.fmt.parseInt(u32, s, 10) catch null;
+        }
+        // Tabla de ventanas VERIFICADAS (docs.z.ai / models.dev): el default
+        // `zai/glm-5.3-flash` son 1M, no 200k. Sin dato verificado no hay
+        // denominador.
+        const resolved = miniswe.models.getModelName(a, model_name, &model_cfg, &env) catch null;
+        if (resolved) |name| break :blk miniswe.models.context_windows.lookup(name);
+        break :blk null;
+    };
+    const model = try miniswe.models.getModel(a, model_name, &model_cfg, &env, .{});
+    switch (model) {
+        .litellm => |m| m.runtime = litellm.defaultRuntime(),
+        .litellm_textbased => |m| m.inner.runtime = litellm.defaultRuntime(),
+        else => {},
+    }
+
+    const cwd = try miniswe.fsutil.getCwd(a);
+
+    // Thrifty UX (post-entrega 6): loop del agente con estatus visible —
+    // entorno local (bash del arnés) + system prompt del config (mini.yaml)
+    // para que el modelo use tool calls de verdad.
+    const agent_cfg = if (config == .object) config.object.get("agent") orelse empty_obj else empty_obj;
+    const agent_conf = try miniswe.agents.default.AgentConfig.fromValue(a, agent_cfg);
+    var template_vars: std.json.ObjectMap = .empty;
+    try template_vars.put(a, "task", .{ .string = "" });
+    try template_vars.put(a, "n_model_calls", .{ .integer = 0 });
+    try template_vars.put(a, "model_cost", .{ .float = 0 });
+    try template_vars.put(a, "elapsed_seconds", .{ .integer = 0 });
+    try template_vars.put(a, "model_name", .{ .string = model_name orelse "zai/glm-5.3-flash" });
+    const system_prompt = try miniswe.template.render(
+        a,
+        agent_conf.system_template,
+        .{ .object = template_vars },
+    );
+    const local_env = try miniswe.environments.local.LocalEnvironment.init(a, .{
+        .cwd = cwd,
+        .timeout = 30,
+    });
+    const FrameWriter = struct {
+        io: *cli.CliIo,
+        fn write(ctx: *anyopaque, bytes: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            // El frame ya llega POSICIONADO por el app (CUP por fila
+            // absoluta + cursor del composer). Con contenido se envuelve en
+            // synchronized updates (fx terminal_diff: ?2026) para que un
+            // terminal lento nunca muestre el frame a medias.
+            if (bytes.len == 0) return;
+            self.io.write("\x1b[?2026h");
+            self.io.write(bytes);
+            self.io.write("\x1b[?2026l");
+        }
+    };
+
+    installFatalHandlers();
+
+    // Resize (post-entrega 13): sondeo de TIOCGWINSZ por commit de frame.
+    const SizeProbe = struct {
+        state: *tui.shell_runtime.TerminalState,
+        fn read(ctx: *anyopaque) ?tui.app.Layout {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.state.queryLayout(4) catch null;
+        }
+    };
+    var size_probe = SizeProbe{ .state = &state };
+    var frame_writer = FrameWriter{ .io = io };
+    // Etiqueta real del modelo para el hint del footer (post-entrega 15):
+    // sin flag -m, la del modelo resuelto del config.
+    const model_label: []const u8 = if (model_name) |n| n else switch (model) {
+        .litellm => |m| m.opts.model_name,
+        .litellm_textbased => |m| m.inner.opts.model_name,
+        .litellm_response => |m| m.opts.model_name,
+        else => "thrifty",
+    };
+    // Fábrica de modelos para /model y /effort: reconstruye el Model del
+    // arnés con el nombre y el reasoning effort elegidos (model_kwargs).
+    const ModelFactoryCtx = struct {
+        alloc: std.mem.Allocator,
+        model_cfg: *const std.json.Value,
+        env: *const @TypeOf(env),
+    };
+    var factory_ctx = ModelFactoryCtx{ .alloc = a, .model_cfg = &model_cfg, .env = &env };
+    const ModelFactory = struct {
+        fn make(ctx_ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8, effort: []const u8) anyerror!miniswe.models.Model {
+            const ctx: *ModelFactoryCtx = @ptrCast(@alignCast(ctx_ptr));
+            var cfg = ctx.model_cfg.*;
+            if (cfg == .object) {
+                var obj = cfg.object;
+                if (std.mem.eql(u8, effort, "auto")) {
+                    _ = obj.fetchOrderedRemove("reasoning_effort");
+                } else {
+                    try obj.put(alloc, "reasoning_effort", .{ .string = try alloc.dupe(u8, effort) });
+                }
+                cfg = .{ .object = obj };
+            }
+            const rebuilt = try miniswe.models.getModel(alloc, name, &cfg, ctx.env, .{});
+            switch (rebuilt) {
+                .litellm => |m| m.runtime = litellm.defaultRuntime(),
+                .litellm_textbased => |m| m.inner.runtime = litellm.defaultRuntime(),
+                else => {},
+            }
+            return rebuilt;
+        }
+    };
+
+    var app = try tui.app.ThriftyApp.init(a, .{
+        .replies = &.{},
+        .cwd = cwd,
+        .model = model,
+        .env = .{ .local = local_env },
+        .system_prompt = system_prompt,
+        // Semántica del original: 0 = SIN límite (default.py step_limit=0).
+        .step_limit = if (agent_conf.step_limit > 0) @intCast(agent_conf.step_limit) else 0,
+        .cost_limit = agent_conf.cost_limit,
+        .rows = layout.rows,
+        .cols = layout.cols,
+        .start_row = probe.row,
+        .model_label = model_label,
+        .model_name = model_label,
+        .model_factory = .{ .ctx = &factory_ctx, .make = ModelFactory.make },
+        .context_window = context_window,
+        .size_probe = .{ .ctx = &size_probe, .read = SizeProbe.read },
+        .frame_sink = .{ .ctx = &frame_writer, .write = FrameWriter.write },
+    });
+
+    // Pintado inicial: el welcome header ("𝒕hrifty vX · Run /help...") y el
+    // composer aparecen apenas arranca la sesión, justo bajo el prompt del
+    // shell (fila sembrada por el probe), sin esperar teclas.
+    {
+        var should_exit0 = false;
+        const cb0 = app.callbacks(&should_exit0);
+        try cb0.commit_frame(cb0.ctx);
+    }
+
+    // Teclas que llegaron durante el probe CPR del arranque: nada se
+    // descarta, se reinyectan al composer como si hubieran llegado después.
+    for (probe.forwarded[0..probe.forwarded_len]) |b| {
+        app.ingestByte(b) catch {};
+    }
+
+    var should_exit = false;
+    _ = tui.event_loop.run(&state, &should_exit, 100, app.callbacks(&should_exit)) catch |err| {
+        std.debug.print("Error: event loop: {s}\n", .{@errorName(err)});
+    };
+
+    // Salida INLINE (fx app_lifecycle normalExitRestoreSequence): la franja
+    // propia se borra y el cursor baja bajo el contenido; el restore NO
+    // lleva ?1049l — la sesión nunca entró a la pantalla alterna y la
+    // conversación queda en el scrollback nativo del terminal.
+    app.prepareInlineExit();
+    // Teclas que llegaron durante el probe de arranque: nada se descarta.
+    io.write(tui.terminal.inline_exit_restore_sequence);
+    io.write("\n");
+    return 0;
+}

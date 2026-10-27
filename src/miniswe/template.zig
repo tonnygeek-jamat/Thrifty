@@ -1,0 +1,1060 @@
+//! Motor de plantillas Jinja2 (StrictUndefined) con el subconjunto exacto que
+//! usan default.yaml, mini.yaml y los templates internos del código.
+const std = @import("std");
+const Value = std.json.Value;
+
+pub const TemplateError = error{ UndefinedVariable, TemplateSyntaxError, OutOfMemory };
+
+// ---------- AST de expresiones ----------
+
+const BinOp = enum { add, sub, mul, div, eq, ne, lt, le, gt, ge, land, lor, in };
+
+const Expr = union(enum) {
+    lit: Value,
+    path: []const []const u8,
+    bin: struct { op: BinOp, l: *Expr, r: *Expr },
+    not: *Expr,
+    neg: *Expr,
+    slice: struct { e: *Expr, lo: ?*Expr, hi: ?*Expr },
+    index: struct { e: *Expr, i: *Expr },
+    filter: struct { e: *Expr, name: []const u8 },
+    list: []const *Expr,
+    isdef: *Expr,
+    notdef: *Expr,
+};
+
+// ---------- Tokens ----------
+
+const TokKind = enum {
+    ident,
+    num_int,
+    num_float,
+    str,
+    kw_and,
+    kw_or,
+    kw_not,
+    kw_in,
+    kw_is,
+    kw_defined,
+    kw_true,
+    kw_false,
+    kw_none,
+    lparen,
+    rparen,
+    lsq,
+    rsq,
+    comma,
+    colon,
+    dot,
+    pipe,
+    plus,
+    minus,
+    star,
+    slash,
+    eq,
+    ne,
+    lt,
+    le,
+    gt,
+    ge,
+    end,
+};
+
+const Tok = struct {
+    kind: TokKind,
+    text: []const u8 = "",
+    ival: i64 = 0,
+    fval: f64 = 0,
+};
+
+fn tokenize(alloc: std.mem.Allocator, src: []const u8) TemplateError![]Tok {
+    var toks: std.ArrayList(Tok) = .empty;
+    var i: usize = 0;
+    while (i < src.len) {
+        const c = src[i];
+        if (c == ' ' or c == '\t' or c == '\n' or c == '\r') {
+            i += 1;
+            continue;
+        }
+        if (std.ascii.isAlphabetic(c) or c == '_') {
+            const start = i;
+            while (i < src.len and (std.ascii.isAlphanumeric(src[i]) or src[i] == '_')) i += 1;
+            const w = src[start..i];
+            const kind: TokKind = if (std.mem.eql(u8, w, "and")) .kw_and else if (std.mem.eql(u8, w, "or"))
+                .kw_or
+            else if (std.mem.eql(u8, w, "not"))
+                .kw_not
+            else if (std.mem.eql(u8, w, "in"))
+                .kw_in
+            else if (std.mem.eql(u8, w, "is"))
+                .kw_is
+            else if (std.mem.eql(u8, w, "defined"))
+                .kw_defined
+            else if (std.mem.eql(u8, w, "true"))
+                .kw_true
+            else if (std.mem.eql(u8, w, "false"))
+                .kw_false
+            else if (std.mem.eql(u8, w, "none"))
+                .kw_none
+            else
+                .ident;
+            try toks.append(alloc, .{ .kind = kind, .text = w });
+            continue;
+        }
+        if (std.ascii.isDigit(c)) {
+            const start = i;
+            while (i < src.len and std.ascii.isDigit(src[i])) i += 1;
+            var is_float = false;
+            if (i + 1 < src.len and src[i] == '.' and std.ascii.isDigit(src[i + 1])) {
+                is_float = true;
+                i += 1;
+                while (i < src.len and std.ascii.isDigit(src[i])) i += 1;
+            }
+            const w = src[start..i];
+            if (is_float) {
+                try toks.append(alloc, .{
+                    .kind = .num_float,
+                    .text = w,
+                    .fval = std.fmt.parseFloat(f64, w) catch return error.TemplateSyntaxError,
+                });
+            } else {
+                try toks.append(alloc, .{
+                    .kind = .num_int,
+                    .text = w,
+                    .ival = std.fmt.parseInt(i64, w, 10) catch return error.TemplateSyntaxError,
+                });
+            }
+            continue;
+        }
+        if (c == '"' or c == '\'') {
+            const quote = c;
+            i += 1;
+            var buf: std.ArrayList(u8) = .empty;
+            while (i < src.len and src[i] != quote) {
+                if (src[i] == '\\' and i + 1 < src.len) {
+                    i += 1;
+                    const esc: u8 = switch (src[i]) {
+                        'n' => '\n',
+                        't' => '\t',
+                        'r' => '\r',
+                        else => src[i],
+                    };
+                    try buf.append(alloc, esc);
+                } else {
+                    try buf.append(alloc, src[i]);
+                }
+                i += 1;
+            }
+            if (i >= src.len) return error.TemplateSyntaxError;
+            i += 1;
+            try toks.append(alloc, .{ .kind = .str, .text = buf.items });
+            continue;
+        }
+        if (i + 1 < src.len) {
+            const two = src[i .. i + 2];
+            const kind2: ?TokKind = if (std.mem.eql(u8, two, "==")) .eq else if (std.mem.eql(u8, two, "!=")) .ne else if (std.mem.eql(u8, two, "<=")) .le else if (std.mem.eql(u8, two, ">=")) .ge else null;
+            if (kind2) |k| {
+                try toks.append(alloc, .{ .kind = k });
+                i += 2;
+                continue;
+            }
+        }
+        const kind1: TokKind = switch (c) {
+            '(' => .lparen,
+            ')' => .rparen,
+            '[' => .lsq,
+            ']' => .rsq,
+            ',' => .comma,
+            ':' => .colon,
+            '.' => .dot,
+            '|' => .pipe,
+            '+' => .plus,
+            '-' => .minus,
+            '*' => .star,
+            '/' => .slash,
+            '<' => .lt,
+            '>' => .gt,
+            else => return error.TemplateSyntaxError,
+        };
+        try toks.append(alloc, .{ .kind = kind1 });
+        i += 1;
+    }
+    try toks.append(alloc, .{ .kind = .end });
+    return toks.items;
+}
+
+// ---------- Parser de expresiones ----------
+
+const ExprParser = struct {
+    alloc: std.mem.Allocator,
+    toks: []const Tok,
+    pos: usize = 0,
+
+    fn peek(self: *ExprParser) Tok {
+        return self.toks[self.pos];
+    }
+
+    fn advance(self: *ExprParser) Tok {
+        const t = self.toks[self.pos];
+        if (t.kind != .end) self.pos += 1;
+        return t;
+    }
+
+    fn expect(self: *ExprParser, k: TokKind) TemplateError!void {
+        if (self.peek().kind != k) return error.TemplateSyntaxError;
+        _ = self.advance();
+    }
+
+    fn mk(self: *ExprParser, e: Expr) TemplateError!*Expr {
+        const p = try self.alloc.create(Expr);
+        p.* = e;
+        return p;
+    }
+
+    fn parseExpr(self: *ExprParser) TemplateError!*Expr {
+        return self.parseOr();
+    }
+
+    fn parseOr(self: *ExprParser) TemplateError!*Expr {
+        var l = try self.parseAnd();
+        while (self.peek().kind == .kw_or) {
+            _ = self.advance();
+            const r = try self.parseAnd();
+            l = try self.mk(.{ .bin = .{ .op = .lor, .l = l, .r = r } });
+        }
+        return l;
+    }
+
+    fn parseAnd(self: *ExprParser) TemplateError!*Expr {
+        var l = try self.parseNot();
+        while (self.peek().kind == .kw_and) {
+            _ = self.advance();
+            const r = try self.parseNot();
+            l = try self.mk(.{ .bin = .{ .op = .land, .l = l, .r = r } });
+        }
+        return l;
+    }
+
+    fn parseNot(self: *ExprParser) TemplateError!*Expr {
+        if (self.peek().kind == .kw_not) {
+            _ = self.advance();
+            const e = try self.parseNot();
+            return self.mk(.{ .not = e });
+        }
+        return self.parseComparison();
+    }
+
+    fn parseComparison(self: *ExprParser) TemplateError!*Expr {
+        const l = try self.parseArith();
+        const t = self.peek();
+        switch (t.kind) {
+            .eq, .ne, .lt, .le, .gt, .ge => {
+                _ = self.advance();
+                const r = try self.parseArith();
+                const op: BinOp = switch (t.kind) {
+                    .eq => .eq,
+                    .ne => .ne,
+                    .lt => .lt,
+                    .le => .le,
+                    .gt => .gt,
+                    .ge => .ge,
+                    else => unreachable,
+                };
+                return self.mk(.{ .bin = .{ .op = op, .l = l, .r = r } });
+            },
+            .kw_in => {
+                _ = self.advance();
+                const r = try self.parseArith();
+                return self.mk(.{ .bin = .{ .op = .in, .l = l, .r = r } });
+            },
+            .kw_is => {
+                _ = self.advance();
+                var negate = false;
+                if (self.peek().kind == .kw_not) {
+                    _ = self.advance();
+                    negate = true;
+                }
+                if (self.peek().kind != .kw_defined) return error.TemplateSyntaxError;
+                _ = self.advance();
+                return if (negate) self.mk(.{ .notdef = l }) else self.mk(.{ .isdef = l });
+            },
+            else => return l,
+        }
+    }
+
+    fn parseArith(self: *ExprParser) TemplateError!*Expr {
+        var l = try self.parseTerm();
+        while (true) {
+            const t = self.peek();
+            if (t.kind == .plus or t.kind == .minus) {
+                _ = self.advance();
+                const r = try self.parseTerm();
+                const op: BinOp = if (t.kind == .plus) .add else .sub;
+                l = try self.mk(.{ .bin = .{ .op = op, .l = l, .r = r } });
+            } else break;
+        }
+        return l;
+    }
+
+    fn parseTerm(self: *ExprParser) TemplateError!*Expr {
+        var l = try self.parseUnary();
+        while (true) {
+            const t = self.peek();
+            if (t.kind == .star or t.kind == .slash) {
+                _ = self.advance();
+                const r = try self.parseUnary();
+                const op: BinOp = if (t.kind == .star) .mul else .div;
+                l = try self.mk(.{ .bin = .{ .op = op, .l = l, .r = r } });
+            } else break;
+        }
+        return l;
+    }
+
+    fn parseUnary(self: *ExprParser) TemplateError!*Expr {
+        if (self.peek().kind == .minus) {
+            _ = self.advance();
+            const e = try self.parseUnary();
+            return self.mk(.{ .neg = e });
+        }
+        return self.parsePostfix();
+    }
+
+    fn parsePostfix(self: *ExprParser) TemplateError!*Expr {
+        var e = try self.parsePrimary();
+        while (true) {
+            const t = self.peek();
+            switch (t.kind) {
+                .dot => {
+                    _ = self.advance();
+                    const id = self.advance();
+                    if (id.kind != .ident) return error.TemplateSyntaxError;
+                    switch (e.*) {
+                        .path => |segs| {
+                            var list = try self.alloc.alloc([]const u8, segs.len + 1);
+                            @memcpy(list[0..segs.len], segs);
+                            list[segs.len] = id.text;
+                            e = try self.mk(.{ .path = list });
+                        },
+                        else => return error.TemplateSyntaxError,
+                    }
+                },
+                .lsq => {
+                    _ = self.advance();
+                    var lo: ?*Expr = null;
+                    var hi: ?*Expr = null;
+                    var is_slice = false;
+                    if (self.peek().kind != .colon) {
+                        lo = try self.parseExpr();
+                    } else {
+                        is_slice = true;
+                    }
+                    if (self.peek().kind == .colon) {
+                        is_slice = true;
+                        _ = self.advance();
+                        if (self.peek().kind != .rsq) hi = try self.parseExpr();
+                    }
+                    try self.expect(.rsq);
+                    if (is_slice) {
+                        e = try self.mk(.{ .slice = .{ .e = e, .lo = lo, .hi = hi } });
+                    } else {
+                        e = try self.mk(.{ .index = .{ .e = e, .i = lo.? } });
+                    }
+                },
+                .pipe => {
+                    _ = self.advance();
+                    const name = self.advance();
+                    if (name.kind != .ident) return error.TemplateSyntaxError;
+                    e = try self.mk(.{ .filter = .{ .e = e, .name = name.text } });
+                },
+                else => return e,
+            }
+        }
+    }
+
+    fn parsePrimary(self: *ExprParser) TemplateError!*Expr {
+        const t = self.advance();
+        switch (t.kind) {
+            .num_int => return self.mk(.{ .lit = .{ .integer = t.ival } }),
+            .num_float => return self.mk(.{ .lit = .{ .float = t.fval } }),
+            .str => return self.mk(.{ .lit = .{ .string = t.text } }),
+            .kw_true => return self.mk(.{ .lit = .{ .bool = true } }),
+            .kw_false => return self.mk(.{ .lit = .{ .bool = false } }),
+            .kw_none => return self.mk(.{ .lit = .{ .null = {} } }),
+            .lparen => {
+                const e = try self.parseExpr();
+                try self.expect(.rparen);
+                return e;
+            },
+            .lsq => {
+                var items: std.ArrayList(*Expr) = .empty;
+                if (self.peek().kind != .rsq) {
+                    while (true) {
+                        try items.append(self.alloc, try self.parseExpr());
+                        if (self.peek().kind == .comma) {
+                            _ = self.advance();
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                try self.expect(.rsq);
+                return self.mk(.{ .list = items.items });
+            },
+            .ident => {
+                const segs = try self.alloc.alloc([]const u8, 1);
+                segs[0] = t.text;
+                return self.mk(.{ .path = segs });
+            },
+            else => return error.TemplateSyntaxError,
+        }
+    }
+};
+
+// ---------- Evaluación ----------
+
+const Scope = struct {
+    alloc: std.mem.Allocator,
+    globals: Value,
+    locals: *std.json.ObjectMap,
+
+    fn lookup(self: *Scope, name: []const u8) ?Value {
+        if (self.locals.get(name)) |v| return v;
+        if (self.globals == .object) return self.globals.object.get(name);
+        return null;
+    }
+};
+
+pub fn truthy(v: Value) bool {
+    return switch (v) {
+        .null => false,
+        .bool => |b| b,
+        .integer => |i| i != 0,
+        .float => |f| f != 0.0,
+        .string => |s| s.len != 0,
+        .array => |a| a.items.len != 0,
+        .object => |o| o.count() != 0,
+        .number_string => true,
+    };
+}
+
+pub fn deepEq(a: Value, b: Value) bool {
+    switch (a) {
+        .null => return b == .null,
+        .bool => |x| return b == .bool and b.bool == x,
+        .integer => |x| return switch (b) {
+            .integer => |y| x == y,
+            .float => |y| @as(f64, @floatFromInt(x)) == y,
+            else => false,
+        },
+        .float => |x| return switch (b) {
+            .float => |y| x == y,
+            .integer => |y| x == @as(f64, @floatFromInt(y)),
+            else => false,
+        },
+        .number_string => |s| return b == .number_string and std.mem.eql(u8, s, b.number_string),
+        .string => |x| return b == .string and std.mem.eql(u8, x, b.string),
+        .array => |x| {
+            if (b != .array) return false;
+            if (x.items.len != b.array.items.len) return false;
+            for (x.items, b.array.items) |ai, bi| {
+                if (!deepEq(ai, bi)) return false;
+            }
+            return true;
+        },
+        .object => |x| {
+            if (b != .object) return false;
+            if (x.count() != b.object.count()) return false;
+            var it = x.iterator();
+            while (it.next()) |e| {
+                const bv = b.object.get(e.key_ptr.*) orelse return false;
+                if (!deepEq(e.value_ptr.*, bv)) return false;
+            }
+            return true;
+        },
+    }
+}
+
+fn toF64(v: Value) ?f64 {
+    return switch (v) {
+        .integer => |i| @floatFromInt(i),
+        .float => |f| f,
+        else => null,
+    };
+}
+
+fn evalIn(scope: *Scope, e: *Expr) TemplateError!Value {
+    switch (e.*) {
+        .lit => |v| return v,
+        .path => |segs| {
+            var v: Value = scope.lookup(segs[0]) orelse return error.UndefinedVariable;
+            for (segs[1..]) |seg| {
+                if (v != .object) return error.TemplateSyntaxError;
+                v = v.object.get(seg) orelse return error.UndefinedVariable;
+            }
+            return v;
+        },
+        .bin => |b| {
+            if (b.op == .land) {
+                const l = try evalIn(scope, b.l);
+                if (!truthy(l)) return l;
+                return evalIn(scope, b.r);
+            }
+            if (b.op == .lor) {
+                const l = try evalIn(scope, b.l);
+                if (truthy(l)) return l;
+                return evalIn(scope, b.r);
+            }
+            const l = try evalIn(scope, b.l);
+            const r = try evalIn(scope, b.r);
+            switch (b.op) {
+                .eq => return .{ .bool = deepEq(l, r) },
+                .ne => return .{ .bool = !deepEq(l, r) },
+                .lt, .le, .gt, .ge => {
+                    if (toF64(l)) |lf| {
+                        if (toF64(r)) |rf| {
+                            return .{ .bool = switch (b.op) {
+                                .lt => lf < rf,
+                                .le => lf <= rf,
+                                .gt => lf > rf,
+                                .ge => lf >= rf,
+                                else => unreachable,
+                            } };
+                        }
+                    } else if (l == .string and r == .string) {
+                        const ord = std.mem.order(u8, l.string, r.string);
+                        return .{ .bool = switch (b.op) {
+                            .lt => ord == .lt,
+                            .le => ord != .gt,
+                            .gt => ord == .gt,
+                            .ge => ord != .lt,
+                            else => unreachable,
+                        } };
+                    }
+                    return error.TemplateSyntaxError;
+                },
+                .in => {
+                    if (r == .array) {
+                        for (r.array.items) |item| {
+                            if (deepEq(item, l)) return .{ .bool = true };
+                        }
+                        return .{ .bool = false };
+                    }
+                    if (r == .string and l == .string) {
+                        return .{ .bool = std.mem.indexOf(u8, r.string, l.string) != null };
+                    }
+                    return error.TemplateSyntaxError;
+                },
+                .add => {
+                    if (l == .integer and r == .integer) return .{ .integer = l.integer + r.integer };
+                    if (l == .string and r == .string) {
+                        const joined = try std.mem.concat(scope.alloc, u8, &[_][]const u8{ l.string, r.string });
+                        return .{ .string = joined };
+                    }
+                    if (toF64(l)) |lf| {
+                        if (toF64(r)) |rf| return .{ .float = lf + rf };
+                    }
+                    return error.TemplateSyntaxError;
+                },
+                .sub => {
+                    if (l == .integer and r == .integer) return .{ .integer = l.integer - r.integer };
+                    if (toF64(l)) |lf| {
+                        if (toF64(r)) |rf| return .{ .float = lf - rf };
+                    }
+                    return error.TemplateSyntaxError;
+                },
+                .mul => {
+                    if (l == .integer and r == .integer) return .{ .integer = l.integer * r.integer };
+                    if (toF64(l)) |lf| {
+                        if (toF64(r)) |rf| return .{ .float = lf * rf };
+                    }
+                    return error.TemplateSyntaxError;
+                },
+                .div => {
+                    if (toF64(l)) |lf| {
+                        if (toF64(r)) |rf| {
+                            if (rf == 0) return error.TemplateSyntaxError;
+                            return .{ .float = lf / rf };
+                        }
+                    }
+                    return error.TemplateSyntaxError;
+                },
+                .land, .lor => unreachable,
+            }
+        },
+        .not => |x| return .{ .bool = !truthy(try evalIn(scope, x)) },
+        .neg => |x| {
+            const v = try evalIn(scope, x);
+            if (v == .integer) return .{ .integer = -v.integer };
+            if (toF64(v)) |f| return .{ .float = -f };
+            return error.TemplateSyntaxError;
+        },
+        .slice => |s| {
+            const v = try evalIn(scope, s.e);
+            const len: i64 = switch (v) {
+                .string => |x| @intCast(x.len),
+                .array => |x| @intCast(x.items.len),
+                else => return error.TemplateSyntaxError,
+            };
+            var lo: i64 = 0;
+            var hi: i64 = len;
+            if (s.lo) |lex| {
+                const lv = try evalIn(scope, lex);
+                var x = toF64(lv) orelse return error.TemplateSyntaxError;
+                x = @trunc(x);
+                lo = @intFromFloat(x);
+                if (lo < 0) lo = len + lo;
+            }
+            if (s.hi) |hex| {
+                const hv = try evalIn(scope, hex);
+                var x = toF64(hv) orelse return error.TemplateSyntaxError;
+                x = @trunc(x);
+                hi = @intFromFloat(x);
+                if (hi < 0) hi = len + hi;
+            }
+            if (lo < 0) lo = 0;
+            if (hi > len) hi = len;
+            if (lo > hi) lo = hi;
+            if (lo < 0) lo = 0;
+            const ulo: usize = @intCast(lo);
+            const uhi: usize = @intCast(hi);
+            return switch (v) {
+                .string => |x| .{ .string = x[ulo..uhi] },
+                .array => |arr| blk: {
+                    var out = std.json.Array.init(scope.alloc);
+                    try out.appendSlice(arr.items[ulo..uhi]);
+                    break :blk .{ .array = out };
+                },
+                else => error.TemplateSyntaxError,
+            };
+        },
+        .index => |ix| {
+            const v = try evalIn(scope, ix.e);
+            const iv = try evalIn(scope, ix.i);
+            const idx_f = toF64(iv) orelse return error.TemplateSyntaxError;
+            var idx: i64 = @intFromFloat(@trunc(idx_f));
+            const len: i64 = switch (v) {
+                .string => |x| @intCast(x.len),
+                .array => |x| @intCast(x.items.len),
+                else => return error.TemplateSyntaxError,
+            };
+            if (idx < 0) idx = len + idx;
+            if (idx < 0 or idx >= len) return error.TemplateSyntaxError;
+            const ui: usize = @intCast(idx);
+            return switch (v) {
+                .string => |x| .{ .string = x[ui .. ui + 1] },
+                .array => |arr| arr.items[ui],
+                else => error.TemplateSyntaxError,
+            };
+        },
+        .filter => |f| {
+            const v = try evalIn(scope, f.e);
+            if (std.mem.eql(u8, f.name, "length")) {
+                return switch (v) {
+                    .string => |s| .{ .integer = @intCast(s.len) },
+                    .array => |arr| .{ .integer = @intCast(arr.items.len) },
+                    .object => |o| .{ .integer = @intCast(o.count()) },
+                    else => error.TemplateSyntaxError,
+                };
+            }
+            if (std.mem.eql(u8, f.name, "tojson")) {
+                return .{ .string = try tojson(scope.alloc, v) };
+            }
+            return error.TemplateSyntaxError;
+        },
+        .list => |items| {
+            var arr = std.json.Array.init(scope.alloc);
+            for (items) |item| try arr.append(try evalIn(scope, item));
+            return .{ .array = arr };
+        },
+        .isdef => |x| {
+            _ = evalIn(scope, x) catch |err| {
+                if (err == error.UndefinedVariable) return .{ .bool = false };
+                return err;
+            };
+            return .{ .bool = true };
+        },
+        .notdef => |x| {
+            _ = evalIn(scope, x) catch |err| {
+                if (err == error.UndefinedVariable) return .{ .bool = true };
+                return err;
+            };
+            return .{ .bool = false };
+        },
+    }
+}
+
+// ---------- Formato de salida ----------
+
+pub fn floatRepr(alloc: std.mem.Allocator, f: f64) TemplateError![]const u8 {
+    const s = std.fmt.allocPrint(alloc, "{d}", .{f}) catch return error.OutOfMemory;
+    if (std.mem.indexOfAny(u8, s, ".eE") == null) {
+        return std.fmt.allocPrint(alloc, "{s}.0", .{s}) catch return error.OutOfMemory;
+    }
+    return s;
+}
+
+pub fn fmtValue(alloc: std.mem.Allocator, v: Value) TemplateError![]const u8 {
+    return switch (v) {
+        .string => |s| s,
+        .integer => |i| std.fmt.allocPrint(alloc, "{d}", .{i}) catch error.OutOfMemory,
+        .float => |f| floatRepr(alloc, f),
+        .bool => |b| if (b) "True" else "False",
+        .null => "None",
+        .number_string => |s| s,
+        .array => |arr| blk: {
+            var buf: std.ArrayList(u8) = .empty;
+            try buf.append(alloc, '[');
+            for (arr.items, 0..) |item, n| {
+                if (n > 0) try buf.appendSlice(alloc, ", ");
+                try buf.appendSlice(alloc, try fmtValue(alloc, item));
+            }
+            try buf.append(alloc, ']');
+            break :blk buf.items;
+        },
+        .object => |o| blk: {
+            var buf: std.ArrayList(u8) = .empty;
+            try buf.append(alloc, '{');
+            var it = o.iterator();
+            var n: usize = 0;
+            while (it.next()) |e| {
+                if (n > 0) try buf.appendSlice(alloc, ", ");
+                try buf.appendSlice(alloc, "'");
+                try buf.appendSlice(alloc, e.key_ptr.*);
+                try buf.appendSlice(alloc, "': ");
+                try buf.appendSlice(alloc, try fmtValue(alloc, e.value_ptr.*));
+                n += 1;
+            }
+            try buf.append(alloc, '}');
+            break :blk buf.items;
+        },
+    };
+}
+
+/// json.dumps con separadores por defecto de Python (", " y ": ").
+pub fn tojson(alloc: std.mem.Allocator, v: Value) TemplateError![]const u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    try tojsonInto(alloc, &buf, v);
+    return buf.items;
+}
+
+fn appendUnicodeEscape(alloc: std.mem.Allocator, buf: *std.ArrayList(u8), cp: u21) TemplateError!void {
+    if (cp >= 0x10000) {
+        const adjusted = cp - 0x10000;
+        const hi: u16 = 0xD800 + @as(u16, @intCast(adjusted >> 10));
+        const lo: u16 = 0xDC00 + @as(u16, @intCast(adjusted & 0x3FF));
+        const hs = std.fmt.allocPrint(alloc, "\\u{x:0>4}", .{hi}) catch return error.OutOfMemory;
+        const ls = std.fmt.allocPrint(alloc, "\\u{x:0>4}", .{lo}) catch return error.OutOfMemory;
+        try buf.appendSlice(alloc, hs);
+        try buf.appendSlice(alloc, ls);
+    } else {
+        const hs = std.fmt.allocPrint(alloc, "\\u{x:0>4}", .{cp}) catch return error.OutOfMemory;
+        try buf.appendSlice(alloc, hs);
+    }
+}
+
+fn tojsonString(alloc: std.mem.Allocator, buf: *std.ArrayList(u8), s: []const u8) TemplateError!void {
+    try buf.append(alloc, '"');
+    var i: usize = 0;
+    while (i < s.len) {
+        const c = s[i];
+        if (c < 0x80) {
+            switch (c) {
+                '"' => try buf.appendSlice(alloc, "\\\""),
+                '\\' => try buf.appendSlice(alloc, "\\\\"),
+                '\n' => try buf.appendSlice(alloc, "\\n"),
+                '\r' => try buf.appendSlice(alloc, "\\r"),
+                '\t' => try buf.appendSlice(alloc, "\\t"),
+                0x08 => try buf.appendSlice(alloc, "\\b"),
+                0x0C => try buf.appendSlice(alloc, "\\f"),
+                else => {
+                    if (c < 0x20) {
+                        try appendUnicodeEscape(alloc, buf, c);
+                    } else {
+                        try buf.append(alloc, c);
+                    }
+                },
+            }
+            i += 1;
+        } else {
+            const len = std.unicode.utf8ByteSequenceLength(c) catch {
+                try buf.append(alloc, c);
+                i += 1;
+                continue;
+            };
+            const end = @min(i + len, s.len);
+            _ = std.unicode.utf8Decode(s[i..end]) catch {
+                // byte no-UTF8: escaparlo como latin-1 para mantener JSON valido
+                try appendUnicodeEscape(alloc, buf, c);
+                i += 1;
+                continue;
+            };
+            // UTF-8 crudo (no \uXXXX): el stack de zai/bigmodel alimenta los
+            // escapes literales al modelo y este genera mojibake al copiarlos.
+            try buf.appendSlice(alloc, s[i..end]);
+            i = end;
+        }
+    }
+    try buf.append(alloc, '"');
+}
+
+fn tojsonInto(alloc: std.mem.Allocator, buf: *std.ArrayList(u8), v: Value) TemplateError!void {
+    switch (v) {
+        .null => try buf.appendSlice(alloc, "null"),
+        .bool => |b| try buf.appendSlice(alloc, if (b) "true" else "false"),
+        .integer => |i| {
+            const s = std.fmt.allocPrint(alloc, "{d}", .{i}) catch return error.OutOfMemory;
+            try buf.appendSlice(alloc, s);
+        },
+        .float => |f| try buf.appendSlice(alloc, try floatRepr(alloc, f)),
+        .number_string => |s| try buf.appendSlice(alloc, s),
+        .string => |s| try tojsonString(alloc, buf, s),
+        .array => |arr| {
+            try buf.append(alloc, '[');
+            for (arr.items, 0..) |item, n| {
+                if (n > 0) try buf.appendSlice(alloc, ", ");
+                try tojsonInto(alloc, buf, item);
+            }
+            try buf.append(alloc, ']');
+        },
+        .object => |o| {
+            try buf.append(alloc, '{');
+            var it = o.iterator();
+            var n: usize = 0;
+            while (it.next()) |e| {
+                if (n > 0) try buf.appendSlice(alloc, ", ");
+                try tojsonString(alloc, buf, e.key_ptr.*);
+                try buf.appendSlice(alloc, ": ");
+                try tojsonInto(alloc, buf, e.value_ptr.*);
+                n += 1;
+            }
+            try buf.append(alloc, '}');
+        },
+    }
+}
+
+// ---------- AST de template ----------
+
+const Node = union(enum) {
+    text: []const u8,
+    output: *Expr,
+    set: struct { name: []const u8, expr: *Expr },
+    if_stmt: struct { arms: []const Arm },
+};
+
+const Arm = struct { cond: ?*Expr, body: []const Node };
+
+const Frame = struct {
+    arms: std.ArrayList(Arm) = .empty,
+    body: std.ArrayList(Node) = .empty,
+    cond: ?*Expr,
+    saw_else: bool = false,
+};
+
+const TagKind = enum { output, stmt };
+
+const TagFind = struct {
+    at: usize,
+    header_len: usize,
+    left_strip: bool,
+    tag_kind: TagKind,
+    found: bool,
+};
+
+const TplParser = struct {
+    alloc: std.mem.Allocator,
+    src: []const u8,
+    pos: usize = 0,
+    top: std.ArrayList(Node) = .empty,
+    stack: std.ArrayList(Frame) = .empty,
+
+    fn curBody(self: *TplParser) *std.ArrayList(Node) {
+        if (self.stack.items.len > 0) return &self.stack.items[self.stack.items.len - 1].body;
+        return &self.top;
+    }
+
+    fn parseAll(self: *TplParser) TemplateError![]const Node {
+        while (true) {
+            const find = self.findTag();
+            var text = self.src[self.pos..find.at];
+            if (find.left_strip) text = std.mem.trimEnd(u8, text, " \t\r\n");
+            if (text.len > 0) {
+                try self.curBody().append(self.alloc, .{ .text = try self.alloc.dupe(u8, text) });
+            }
+            if (!find.found) break;
+            self.pos = find.at + find.header_len;
+            const closed = try self.findCloser(find.tag_kind);
+            const content = std.mem.trim(u8, closed.content, " \t\r\n");
+            if (find.tag_kind == .output) {
+                const node = try self.outputNode(content);
+                try self.curBody().append(self.alloc, node);
+            } else {
+                try self.statement(content);
+            }
+            if (closed.right_strip) {
+                while (self.pos < self.src.len) {
+                    const c = self.src[self.pos];
+                    if (c == ' ' or c == '\t' or c == '\r' or c == '\n') {
+                        self.pos += 1;
+                    } else break;
+                }
+            }
+        }
+        if (self.stack.items.len > 0) return error.TemplateSyntaxError;
+        return self.top.items;
+    }
+
+    fn findTag(self: *TplParser) TagFind {
+        const out = std.mem.indexOfPos(u8, self.src, self.pos, "{{");
+        const stmt = std.mem.indexOfPos(u8, self.src, self.pos, "{%");
+        if (out == null and stmt == null) {
+            return .{ .at = self.src.len, .header_len = 0, .left_strip = false, .tag_kind = .output, .found = false };
+        }
+        var use_out = true;
+        if (out == null) {
+            use_out = false;
+        } else if (stmt != null and stmt.? < out.?) {
+            use_out = false;
+        }
+        const at = if (use_out) out.? else stmt.?;
+        var header_len: usize = 2;
+        var left_strip = false;
+        if (at + 2 < self.src.len and self.src[at + 2] == '-') {
+            left_strip = true;
+            header_len = 3;
+        }
+        return .{
+            .at = at,
+            .header_len = header_len,
+            .left_strip = left_strip,
+            .tag_kind = if (use_out) .output else .stmt,
+            .found = true,
+        };
+    }
+
+    const CloseRes = struct { content: []const u8, right_strip: bool };
+
+    fn findCloser(self: *TplParser, kind: TagKind) TemplateError!CloseRes {
+        const dash: []const u8 = if (kind == .output) "-}}" else "-%}";
+        const plain: []const u8 = if (kind == .output) "}}" else "%}";
+        const dash_at = std.mem.indexOfPos(u8, self.src, self.pos, dash);
+        const plain_at = std.mem.indexOfPos(u8, self.src, self.pos, plain);
+        if (dash_at) |d| {
+            if (plain_at == null or d <= plain_at.?) {
+                const content = self.src[self.pos..d];
+                self.pos = d + dash.len;
+                return .{ .content = content, .right_strip = true };
+            }
+        }
+        if (plain_at) |p| {
+            const content = self.src[self.pos..p];
+            self.pos = p + plain.len;
+            return .{ .content = content, .right_strip = false };
+        }
+        return error.TemplateSyntaxError;
+    }
+
+    fn outputNode(self: *TplParser, content: []const u8) TemplateError!Node {
+        if (content.len == 0) return error.TemplateSyntaxError;
+        var p = ExprParser{ .alloc = self.alloc, .toks = try tokenize(self.alloc, content) };
+        const e = try p.parseExpr();
+        if (p.peek().kind != .end) return error.TemplateSyntaxError;
+        return .{ .output = e };
+    }
+
+    fn parseCond(self: *TplParser, src: []const u8) TemplateError!*Expr {
+        var p = ExprParser{ .alloc = self.alloc, .toks = try tokenize(self.alloc, src) };
+        const e = try p.parseExpr();
+        if (p.peek().kind != .end) return error.TemplateSyntaxError;
+        return e;
+    }
+
+    fn statement(self: *TplParser, content: []const u8) TemplateError!void {
+        var it = std.mem.tokenizeAny(u8, content, " \t");
+        const word = it.next() orelse return error.TemplateSyntaxError;
+        const rest = std.mem.trim(u8, content[word.len..], " \t");
+        if (std.mem.eql(u8, word, "if")) {
+            if (rest.len == 0) return error.TemplateSyntaxError;
+            const cond = try self.parseCond(rest);
+            try self.stack.append(self.alloc, .{ .cond = cond });
+        } else if (std.mem.eql(u8, word, "elif")) {
+            if (self.stack.items.len == 0) return error.TemplateSyntaxError;
+            if (rest.len == 0) return error.TemplateSyntaxError;
+            if (self.stack.items[self.stack.items.len - 1].saw_else) return error.TemplateSyntaxError;
+            const cond = try self.parseCond(rest);
+            var frame = &self.stack.items[self.stack.items.len - 1];
+            try frame.arms.append(self.alloc, .{ .cond = frame.cond, .body = frame.body.items });
+            frame.body = .empty;
+            frame.cond = cond;
+        } else if (std.mem.eql(u8, word, "else")) {
+            if (self.stack.items.len == 0) return error.TemplateSyntaxError;
+            if (rest.len != 0) return error.TemplateSyntaxError;
+            var frame = &self.stack.items[self.stack.items.len - 1];
+            if (frame.saw_else) return error.TemplateSyntaxError;
+            frame.saw_else = true;
+            try frame.arms.append(self.alloc, .{ .cond = frame.cond, .body = frame.body.items });
+            frame.body = .empty;
+            frame.cond = null;
+        } else if (std.mem.eql(u8, word, "endif")) {
+            if (self.stack.items.len == 0) return error.TemplateSyntaxError;
+            if (rest.len != 0) return error.TemplateSyntaxError;
+            var frame = self.stack.pop() orelse return error.TemplateSyntaxError;
+            try frame.arms.append(self.alloc, .{ .cond = frame.cond, .body = frame.body.items });
+            try self.curBody().append(self.alloc, .{ .if_stmt = .{ .arms = frame.arms.items } });
+        } else if (std.mem.eql(u8, word, "set")) {
+            const eq_at = std.mem.indexOfScalar(u8, rest, '=') orelse return error.TemplateSyntaxError;
+            const name = std.mem.trim(u8, rest[0..eq_at], " \t");
+            const expr_src = std.mem.trim(u8, rest[eq_at + 1 ..], " \t");
+            if (name.len == 0 or expr_src.len == 0) return error.TemplateSyntaxError;
+            const e = try self.parseCond(expr_src);
+            try self.curBody().append(self.alloc, .{ .set = .{
+                .name = try self.alloc.dupe(u8, name),
+                .expr = e,
+            } });
+        } else {
+            return error.TemplateSyntaxError;
+        }
+    }
+};
+
+// ---------- render ----------
+
+pub fn render(alloc: std.mem.Allocator, src: []const u8, vars: Value) TemplateError![]const u8 {
+    var parser = TplParser{ .alloc = alloc, .src = src };
+    const nodes = try parser.parseAll();
+    var locals: std.json.ObjectMap = .empty;
+    var scope = Scope{ .alloc = alloc, .globals = vars, .locals = &locals };
+    var out: std.ArrayList(u8) = .empty;
+    try execNodes(alloc, nodes, &scope, &out);
+    return out.items;
+}
+
+fn execNodes(alloc: std.mem.Allocator, nodes: []const Node, scope: *Scope, out: *std.ArrayList(u8)) TemplateError!void {
+    for (nodes) |node| {
+        switch (node) {
+            .text => |t| try out.appendSlice(alloc, t),
+            .output => |e| {
+                const v = try evalIn(scope, e);
+                try out.appendSlice(alloc, try fmtValue(alloc, v));
+            },
+            .set => |s| {
+                const v = try evalIn(scope, s.expr);
+                try scope.locals.put(alloc, s.name, v);
+            },
+            .if_stmt => |ifn| {
+                for (ifn.arms) |arm| {
+                    const take = blk: {
+                        if (arm.cond) |c| {
+                            const v = try evalIn(scope, c);
+                            break :blk truthy(v);
+                        }
+                        break :blk true;
+                    };
+                    if (take) {
+                        try execNodes(alloc, arm.body, scope, out);
+                        break;
+                    }
+                }
+            },
+        }
+    }
+}

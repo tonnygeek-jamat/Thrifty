@@ -1,0 +1,65 @@
+//! Clon de minisweagent/utils/serialize.py: recursive_merge + UNSET.
+const std = @import("std");
+const Value = std.json.Value;
+
+/// Marcador interno del centinela UNSET (nunca se expone fuera de un merge).
+const unset_marker: []const u8 = "\x00__miniswe_unset__";
+
+/// Equivalente de serialize.UNSET.
+pub fn unset() Value {
+    return .{ .number_string = unset_marker };
+}
+
+pub fn isUnset(v: Value) bool {
+    return v == .number_string and std.mem.eql(u8, v.number_string, unset_marker);
+}
+
+/// recursive_merge de Python: fusiona dicts de izquierda a derecha; los dicts
+/// se fusionan recursivamente, cualquier otra cosa pisa; None se salta y los
+/// valores UNSET se descartan (la clave no se añade ni se borra).
+pub fn recursiveMerge(alloc: std.mem.Allocator, dicts: []const ?Value) std.mem.Allocator.Error!Value {
+    var out: std.json.ObjectMap = .empty;
+    for (dicts) |maybe| {
+        const d = maybe orelse continue;
+        if (d != .object) continue;
+        var it = d.object.iterator();
+        while (it.next()) |e| {
+            const v = e.value_ptr.*;
+            if (isUnset(v)) continue;
+            const key = e.key_ptr.*;
+            if (v == .object) {
+                // Los dicts se copian filtrando UNSET en todos los niveles (caso task=None de mini.py).
+                const filtered = try recursiveMerge(alloc, &[_]?Value{v});
+                if (out.get(key)) |p| {
+                    if (p == .object) {
+                        try out.put(alloc, key, try recursiveMerge(alloc, &[_]?Value{ p, filtered }));
+                        continue;
+                    }
+                }
+                try out.put(alloc, key, filtered);
+            } else {
+                try out.put(alloc, key, try deepCopy(alloc, v));
+            }
+        }
+    }
+    return .{ .object = out };
+}
+
+/// Copia profunda de un Value (los inputs de recursiveMerge nunca se mutan).
+pub fn deepCopy(alloc: std.mem.Allocator, v: Value) std.mem.Allocator.Error!Value {
+    return switch (v) {
+        .array => |arr| blk: {
+            var out = std.json.Array.init(alloc);
+            try out.ensureTotalCapacity(arr.items.len);
+            for (arr.items) |item| try out.append(try deepCopy(alloc, item));
+            break :blk .{ .array = out };
+        },
+        .object => |obj| blk: {
+            var out: std.json.ObjectMap = .empty;
+            var it = obj.iterator();
+            while (it.next()) |e| try out.put(alloc, e.key_ptr.*, try deepCopy(alloc, e.value_ptr.*));
+            break :blk .{ .object = out };
+        },
+        else => v,
+    };
+}

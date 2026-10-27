@@ -1,0 +1,1045 @@
+//! Contratos UX-paridad fx→Thrifty (PLAN_CARCASA post-entrega 6):
+//! el BUCLE DEL AGENTE con estatus visible. fx muestra qué hace el agente
+//! ("• Thinking", filas "● Ran <cmd>", bloque de salida compacto de fx con
+//! gutter "│", hint ctrl+o y "│ exit code N") mientras
+//! trabaja hasta la respuesta final. Thrifty ejecuta el mismo bucle con el
+//! arnés propio (model.query → actions bash → environment.execute →
+//! observación → repetir hasta respuesta final sin tool calls).
+//!
+//! Gramática visual (evidencia fx): fila de herramienta "● {tool}" (fx
+//! runtime.zig:11320 "● {s}"), fila de comando con prefijo "$ " (fx
+//! approval_ui.zig:362 "  $ "), salida como command_output atenuada,
+//! respuesta final markdown + línea resumen "Ns (↑a ↓b)".
+
+const std = @import("std");
+const tui = @import("miniswe").tui;
+const app_mod = tui.app;
+const root = @import("miniswe");
+const testing = std.testing;
+const helpers = @import("test_helpers");
+
+/// Texto visible sin SGR (las filas de fx llevan estilo dentro de la frase:
+/// "● Ran " + comando en 245, por eso los pins comparan en plano).
+fn stripSgr(alloc: std.mem.Allocator, text: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < text.len) {
+        if (text[i] == 0x1b and i + 1 < text.len and text[i + 1] == '[') {
+            i += 2;
+            while (i < text.len and !(text[i] >= 0x40 and text[i] <= 0x7e)) i += 1;
+            if (i < text.len) i += 1;
+            continue;
+        }
+        try out.append(alloc, text[i]);
+        i += 1;
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+fn toolcallReply(alloc: std.mem.Allocator, cmd: []const u8) !std.json.Value {
+    var function: std.json.ObjectMap = .empty;
+    try function.put(alloc, "name", .{ .string = "bash" });
+    try function.put(alloc, "arguments", .{ .string = try std.fmt.allocPrint(alloc, "{{\"command\":\"{s}\"}}", .{cmd}) });
+    var call: std.json.ObjectMap = .empty;
+    try call.put(alloc, "id", .{ .string = "call_1" });
+    try call.put(alloc, "type", .{ .string = "function" });
+    try call.put(alloc, "function", .{ .object = function });
+    var calls = std.json.Array.init(alloc);
+    try calls.append(.{ .object = call });
+    var act: std.json.ObjectMap = .empty;
+    try act.put(alloc, "command", .{ .string = cmd });
+    try act.put(alloc, "tool_call_id", .{ .string = "call_1" });
+    var actions = std.json.Array.init(alloc);
+    try actions.append(.{ .object = act });
+    var extra: std.json.ObjectMap = .empty;
+    try extra.put(alloc, "actions", .{ .array = actions });
+    try extra.put(alloc, "cost", .{ .float = 0.01 });
+    try extra.put(alloc, "prompt_tokens", .{ .integer = 100 });
+    try extra.put(alloc, "completion_tokens", .{ .integer = 20 });
+    var m: std.json.ObjectMap = .empty;
+    try m.put(alloc, "role", .{ .string = "assistant" });
+    try m.put(alloc, "content", .{ .string = "" });
+    try m.put(alloc, "tool_calls", .{ .array = calls });
+    try m.put(alloc, "extra", .{ .object = extra });
+    return .{ .object = m };
+}
+
+/// Respuesta con N acciones bash en el MISMO paso (fx las agrupa en un
+/// bloque con cabecera y árbol ├/└).
+fn toolcallReplyMulti(alloc: std.mem.Allocator, cmds: []const []const u8) !std.json.Value {
+    var calls = std.json.Array.init(alloc);
+    var actions = std.json.Array.init(alloc);
+    for (cmds, 0..) |cmd, index| {
+        var function: std.json.ObjectMap = .empty;
+        try function.put(alloc, "name", .{ .string = "bash" });
+        try function.put(alloc, "arguments", .{ .string = try std.fmt.allocPrint(alloc, "{{\"command\":\"{s}\"}}", .{cmd}) });
+        var call: std.json.ObjectMap = .empty;
+        try call.put(alloc, "id", .{ .string = try std.fmt.allocPrint(alloc, "call_{d}", .{index}) });
+        try call.put(alloc, "type", .{ .string = "function" });
+        try call.put(alloc, "function", .{ .object = function });
+        try calls.append(.{ .object = call });
+        var act: std.json.ObjectMap = .empty;
+        try act.put(alloc, "command", .{ .string = cmd });
+        try act.put(alloc, "tool_call_id", .{ .string = try std.fmt.allocPrint(alloc, "call_{d}", .{index}) });
+        try actions.append(.{ .object = act });
+    }
+    var extra: std.json.ObjectMap = .empty;
+    try extra.put(alloc, "actions", .{ .array = actions });
+    try extra.put(alloc, "cost", .{ .float = 0.01 });
+    var m: std.json.ObjectMap = .empty;
+    try m.put(alloc, "role", .{ .string = "assistant" });
+    try m.put(alloc, "content", .{ .string = "" });
+    try m.put(alloc, "tool_calls", .{ .array = calls });
+    try m.put(alloc, "extra", .{ .object = extra });
+    return .{ .object = m };
+}
+
+fn finalReply(alloc: std.mem.Allocator, text: []const u8) !std.json.Value {
+    var m: std.json.ObjectMap = .empty;
+    try m.put(alloc, "role", .{ .string = "assistant" });
+    try m.put(alloc, "content", .{ .string = text });
+    var extra: std.json.ObjectMap = .empty;
+    try extra.put(alloc, "cost", .{ .float = 0.01 });
+    try extra.put(alloc, "prompt_tokens", .{ .integer = 50 });
+    try extra.put(alloc, "completion_tokens", .{ .integer = 10 });
+    try m.put(alloc, "extra", .{ .object = extra });
+    return .{ .object = m };
+}
+
+/// Respuesta con tool call y contenido intermedio (preámbulo) para /verbose.
+fn toolcallReplyWithContent(alloc: std.mem.Allocator, cmd: []const u8, content: []const u8) !std.json.Value {
+    var value = try toolcallReply(alloc, cmd);
+    try value.object.put(alloc, "content", .{ .string = content });
+    return value;
+}
+
+test "un turno simple muestra solo la respuesta (sin actividad de herramientas)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var app = try app_mod.ThriftyApp.init(alloc, .{
+        .reply_values = &.{
+            try toolcallReply(alloc, "echo hola-desde-bash"),
+            try finalReply(alloc, "ya revisé el bus"),
+        },
+        .env = .{ .local = try root.environments.local.LocalEnvironment.init(alloc, .{}) },
+    });
+    defer app.deinit();
+
+    for ("revisa") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+
+    const t = try app.transcriptTextForTesting(alloc);
+    const plain_t = try stripSgr(alloc, t);
+    // Modo limpio (como fx): la actividad de herramientas NO se pinta.
+    try testing.expect(std.mem.indexOf(u8, plain_t, "● Ran") == null);
+    // La salida tampoco invade el transcript (vive en el visor ctrl+o).
+    try testing.expect(std.mem.indexOf(u8, t, "│ ") == null);
+    // Respuesta final markdown + resumen del turno.
+    try testing.expect(std.mem.indexOf(u8, t, "ya revisé el bus") != null);
+    try testing.expect(std.mem.indexOf(u8, t, " (↑") != null);
+    // Dos llamadas al modelo (tool call + final) consumen 2 pasos.
+    try testing.expectEqual(@as(usize, 2), app.stepsUsed());
+    // La conversación creció con la observación del arnés.
+    try testing.expect(app.messages.items.len >= 4);
+}
+
+test "step_limit corta el bucle del agente" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var app = try app_mod.ThriftyApp.init(alloc, .{
+        .reply_values = &.{
+            try toolcallReply(alloc, "echo uno"),
+            try toolcallReply(alloc, "echo dos"),
+            try toolcallReply(alloc, "echo tres"),
+        },
+        .step_limit = 2,
+        .env = .{ .local = try root.environments.local.LocalEnvironment.init(alloc, .{}) },
+    });
+    defer app.deinit();
+
+    for ("task") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+    try testing.expectEqual(@as(usize, 2), app.stepsUsed());
+}
+
+test "la fila Thinking muestra elapsed y tokens acumulados del turno" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var app = try app_mod.ThriftyApp.init(alloc, .{
+        .reply_values = &.{ try toolcallReply(alloc, "echo uno"), try finalReply(alloc, "listo") },
+        .env = .{ .local = try root.environments.local.LocalEnvironment.init(alloc, .{}) },
+    });
+    defer app.deinit();
+
+    for ("tarea") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+    // El frame final ya no thinking, pero el label con datos debe haberse
+    // generado en algún frame del turno (marcamos frameBytes por turno).
+    // Contrato: thinkingLabel() produce la gramática exacta de fx.
+    const label = try app.thinkingLabelForTesting(alloc);
+    defer alloc.free(label);
+    // Gramática fx (activity_status): la fase del turno proyecta el label
+    // ("• Thinking"/"• Running" según la última actividad) con elapsed
+    // humano y tokens compactos.
+    try testing.expect(std.mem.startsWith(u8, label, "• "));
+    try testing.expect(std.mem.indexOf(u8, label, " (") != null);
+    try testing.expect(std.mem.indexOf(u8, label, "s)") != null);
+    try testing.expect(std.mem.indexOf(u8, label, "(↑") != null);
+    try testing.expect(std.mem.indexOf(u8, label, " ↓") != null);
+}
+
+test "un comando exitoso no pinta el exit code" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var app = try app_mod.ThriftyApp.init(alloc, .{
+        .reply_values = &.{ try toolcallReply(alloc, "echo hola-exit-cero"), try finalReply(alloc, "fin") },
+        .env = .{ .local = try root.environments.local.LocalEnvironment.init(alloc, .{}) },
+    });
+    defer app.deinit();
+    for ("/tools on") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+
+    for ("tarea") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+    const t = try app.transcriptTextForTesting(alloc);
+    const plain_t = try stripSgr(alloc, t);
+    // Un comando exitoso queda en una fila limpia, sin exit code.
+    try testing.expect(std.mem.indexOf(u8, plain_t, "● Ran echo hola-exit-cero") != null);
+    try testing.expect(std.mem.indexOf(u8, plain_t, "exit code") == null);
+}
+
+test "la entrega por COMPLETE_TASK se renderiza como respuesta final" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var app = try app_mod.ThriftyApp.init(alloc, .{
+        .reply_values = &.{
+            try toolcallReply(alloc, "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT Encontre 3 bugs en el repo"),
+            try finalReply(alloc, "esto NO debe aparecer"),
+        },
+        .env = .{ .local = try root.environments.local.LocalEnvironment.init(alloc, .{}) },
+    });
+    defer app.deinit();
+
+    for ("encuentra bugs") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+
+    const t = try app.transcriptTextForTesting(alloc);
+    // El echo de submit es plumbing del arnés: NO se pinta.
+    try testing.expect(std.mem.indexOf(u8, t, "COMPLETE_TASK") == null);
+    // La entrega del arnés es la respuesta final renderizada.
+    try testing.expect(std.mem.indexOf(u8, t, "Encontre 3 bugs en el repo") != null);
+    // El segundo reply del modelo determinista NO debe consumirse: el turno
+    // terminó con la entrega (steps_used == 1).
+    try testing.expectEqual(@as(usize, 1), app.stepsUsed());
+    // El resumen del turno se pinta aunque la submission sea vacía (fx).
+    try testing.expect(std.mem.indexOf(u8, t, " (↑") != null);
+}
+
+test "Ctrl+C en vuelo cancela el turno con notice de fx" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const Hook = struct {
+        fired: bool = false,
+        fn poll(ctx: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.fired) return false;
+            self.fired = true;
+            return true;
+        }
+    };
+    var hook = Hook{};
+    var app = try app_mod.ThriftyApp.init(alloc, .{
+        .reply_values = &.{
+            try toolcallReply(alloc, "echo lento"),
+            try finalReply(alloc, "no debe llegar"),
+        },
+        .env = .{ .local = try root.environments.local.LocalEnvironment.init(alloc, .{}) },
+        .cancel_hook = Hook.poll,
+        .cancel_ctx = &hook,
+    });
+    defer app.deinit();
+
+    for ("tarea larga") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+
+    const t = try app.transcriptTextForTesting(alloc);
+    // Gramática exacta de fx (lifecycleTerminalLine .cancelled): marker ■ +
+    // "Cancelled" + follow-up, en la clase turn_cancellation.
+    try testing.expect(std.mem.indexOf(u8, t, "■ Cancelled · What can tx do differently?") != null);
+    // El turno se cerró en el primer punto de cancelación (en vuelo o antes
+    // del comando): el segundo reply NUNCA se consume y steps queda <= 1.
+    try testing.expect(app.stepsUsed() <= 1);
+    try testing.expect(std.mem.indexOf(u8, t, "no debe llegar") == null);
+}
+
+test "un error de query no mata la TUI: notice y turno cerrado" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    // Una sola respuesta: el segundo turno agota el modelo (NoMoreOutputs).
+    var app = try app_mod.ThriftyApp.init(alloc, .{
+        .reply_values = &.{try finalReply(alloc, "primera respuesta")},
+    });
+    defer app.deinit();
+
+    for ("hola") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+    // Segundo turno: el query falla (NoMoreOutputs) — NO debe propagarse.
+    for ("otra") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+
+    const t = try app.transcriptTextForTesting(alloc);
+    try testing.expect(std.mem.indexOf(u8, t, "primera respuesta") != null);
+    // Notice visible del error, TUI viva (sin exit) y transcript sane.
+    try testing.expect(std.mem.indexOf(u8, t, "API:") != null);
+    try testing.expect(!app.exitRequested());
+}
+
+test "lo tecleado durante un turno entra al composer y el enter se difiere" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var app = try app_mod.ThriftyApp.init(alloc, .{
+        .reply_values = &.{try finalReply(alloc, "respuesta diferida")},
+    });
+    defer app.deinit();
+
+    // Turno en vuelo: llegan teclas del usuario (y un enter).
+    // fx steering: el enter mueve el mensaje a la cola de steering (con
+    // preview en el footer) y libera el composer.
+    app.thinking = true;
+    app.handleTurnInput("hola en vuelo");
+    app.handleTurnInput("\r");
+    app.thinking = false;
+    try testing.expectEqualStrings("", app.composer.edit_state.input.items);
+    try testing.expectEqual(@as(usize, 1), app.steeringCountForTesting());
+
+    // El commit siguiente (event loop) envía la cola en el boundary.
+    var should_exit = false;
+    const cb = app.callbacks(&should_exit);
+    try cb.commit_frame(cb.ctx);
+    const t = try app.transcriptTextForTesting(alloc);
+    try testing.expect(std.mem.indexOf(u8, t, "hola en vuelo") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "respuesta diferida") != null);
+    try testing.expectEqual(@as(usize, 0), app.steeringCountForTesting());
+}
+
+test "step_limit 0 significa SIN LÍMITE (semántica mini-swe-agent)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    // 3 replies con tool calls y step_limit = 0: TODOS deben ejecutarse
+    // (antes el 0 se malinterpretaba como límite inmediato/por defecto).
+    var app = try app_mod.ThriftyApp.init(alloc, .{
+        .reply_values = &.{
+            try toolcallReply(alloc, "echo uno"),
+            try toolcallReply(alloc, "echo dos"),
+            try toolcallReply(alloc, "echo tres"),
+        },
+        .step_limit = 0,
+        .env = .{ .local = try root.environments.local.LocalEnvironment.init(alloc, .{}) },
+    });
+    defer app.deinit();
+    for ("/tools on") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+
+    for ("task") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+    const t = try app.transcriptTextForTesting(alloc);
+    const plain_t = try stripSgr(alloc, t);
+    try testing.expectEqual(@as(usize, 3), app.stepsUsed());
+    try testing.expect(std.mem.indexOf(u8, plain_t, "● Ran echo uno") != null);
+    try testing.expect(std.mem.indexOf(u8, plain_t, "● Ran echo dos") != null);
+    try testing.expect(std.mem.indexOf(u8, plain_t, "● Ran echo tres") != null);
+}
+
+test "al cortar por step_limit se pinta el exit (no silencio)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var app = try app_mod.ThriftyApp.init(alloc, .{
+        .reply_values = &.{
+            try toolcallReply(alloc, "echo uno"),
+            try toolcallReply(alloc, "echo dos"),
+            try toolcallReply(alloc, "echo tres"),
+        },
+        .step_limit = 2,
+        .env = .{ .local = try root.environments.local.LocalEnvironment.init(alloc, .{}) },
+    });
+    defer app.deinit();
+
+    for ("task") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+    const t = try app.transcriptTextForTesting(alloc);
+    try testing.expect(std.mem.indexOf(u8, t, "LimitsExceeded") != null);
+    try testing.expectEqual(@as(usize, 2), app.stepsUsed());
+}
+
+test "cost_limit del config corta el turno como default.py" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    // Cada reply declara cost 0.01; límite 0.015: tras el primer reply el
+    // costo (0.01) NO excede; original: para cuando cost >= limit.
+    var app = try app_mod.ThriftyApp.init(alloc, .{
+        .reply_values = &.{
+            try toolcallReply(alloc, "echo uno"),
+            try finalReply(alloc, "nunca"),
+        },
+        .cost_limit = 0.01,
+        .env = .{ .local = try root.environments.local.LocalEnvironment.init(alloc, .{}) },
+    });
+    defer app.deinit();
+
+    for ("task") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+    const t = try app.transcriptTextForTesting(alloc);
+    // El primer reply corre (cost 0.01 llega al límite) y el segundo query
+    // se corta con el exit del arnés.
+    try testing.expect(std.mem.indexOf(u8, t, "LimitsExceeded") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "nunca") == null);
+    try testing.expectEqual(@as(usize, 1), app.stepsUsed());
+}
+
+test "salida larga: una fila por comando y detalle completo en ctrl+o" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var app = try app_mod.ThriftyApp.init(alloc, .{
+        .reply_values = &.{
+            try toolcallReply(alloc, "seq 1 40"),
+            try finalReply(alloc, "fin"),
+        },
+        .env = .{ .local = try root.environments.local.LocalEnvironment.init(alloc, .{}) },
+    });
+    defer app.deinit();
+    for ("/tools on") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+
+    for ("tarea") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+
+    const t = try app.transcriptTextForTesting(alloc);
+    const plain_t = try stripSgr(alloc, t);
+    // Fila compacta: el comando, sin cabecera/salida/exit.
+    try testing.expect(std.mem.indexOf(u8, plain_t, "● Ran seq 1 40") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "│ ") == null);
+    try testing.expect(std.mem.indexOf(u8, plain_t, "tool call") == null);
+
+    // ctrl+o: detalle completo en pantalla alterna (fx full transcript).
+    try app.ingestByte(0x0f);
+    const open_delta = try alloc.dupe(u8, app.lastDeltaBytesForTesting());
+    try testing.expect(std.mem.indexOf(u8, open_delta, "\x1b[?1049h") != null);
+    try testing.expect(std.mem.indexOf(u8, app.frameBytes(), "full detail · ctrl+o close") != null);
+    // La salida completa (oculta en el transcript) sí vive en el visor.
+    try testing.expect(std.mem.indexOf(u8, app.frameBytes(), "│ 6") != null);
+
+    // ctrl+o otra vez: cierra y restaura el scrollback nativo.
+    try app.ingestByte(0x0f);
+    const close_delta = try alloc.dupe(u8, app.lastDeltaBytesForTesting());
+    try testing.expect(std.mem.indexOf(u8, close_delta, "\x1b[?1049l") != null);
+}
+
+test "un paso con dos comandos pinta una fila por comando" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var app = try app_mod.ThriftyApp.init(alloc, .{
+        .reply_values = &.{
+            try toolcallReplyMulti(alloc, &.{ "echo uno", "echo dos" }),
+            try finalReply(alloc, "fin"),
+        },
+        .env = .{ .local = try root.environments.local.LocalEnvironment.init(alloc, .{}) },
+    });
+    defer app.deinit();
+    for ("/tools on") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+
+    for ("tarea") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+
+    const t = try app.transcriptTextForTesting(alloc);
+    const plain_t = try stripSgr(alloc, t);
+    // Una fila por comando, sin cabecera ni salidas.
+    try testing.expect(std.mem.indexOf(u8, plain_t, "● Ran echo uno") != null);
+    try testing.expect(std.mem.indexOf(u8, plain_t, "● Ran echo dos") != null);
+    try testing.expect(std.mem.indexOf(u8, plain_t, "tool call") == null);
+    try testing.expect(std.mem.indexOf(u8, t, "│ ") == null);
+}
+
+test "un comando con exit != 0 muestra el exit en su fila" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var app = try app_mod.ThriftyApp.init(alloc, .{
+        .reply_values = &.{
+            try toolcallReply(alloc, "exit 3"),
+            try finalReply(alloc, "fin"),
+        },
+        .env = .{ .local = try root.environments.local.LocalEnvironment.init(alloc, .{}) },
+    });
+    defer app.deinit();
+    for ("/tools on") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+
+    for ("tarea") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+
+    const t = try app.transcriptTextForTesting(alloc);
+    const plain_t = try stripSgr(alloc, t);
+    // El fallo sí es relevante: se anota el exit en la misma fila.
+    try testing.expect(std.mem.indexOf(u8, plain_t, "● Ran exit 3") != null);
+    try testing.expect(std.mem.indexOf(u8, plain_t, " · exit 3") != null);
+}
+
+test "/verbose muestra el razonamiento intermedio en dim" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var app = try app_mod.ThriftyApp.init(alloc, .{
+        .reply_values = &.{
+            try toolcallReplyWithContent(alloc, "echo uno", "voy a revisar el bus"),
+            try finalReply(alloc, "listo"),
+        },
+        .env = .{ .local = try root.environments.local.LocalEnvironment.init(alloc, .{}) },
+    });
+    defer app.deinit();
+
+    // Sin /verbose el preámbulo no se pinta.
+    for ("tarea") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+    const off_t = try app.transcriptTextForTesting(alloc);
+    try testing.expect(std.mem.indexOf(u8, off_t, "voy a revisar el bus") == null);
+
+    // Con /verbose on sí (en dim).
+    var app2 = try app_mod.ThriftyApp.init(alloc, .{
+        .reply_values = &.{
+            try toolcallReplyWithContent(alloc, "echo uno", "voy a revisar el bus"),
+            try finalReply(alloc, "listo"),
+        },
+        .env = .{ .local = try root.environments.local.LocalEnvironment.init(alloc, .{}) },
+    });
+    defer app2.deinit();
+    for ("/verbose on") |b| try app2.ingestByte(b);
+    try app2.ingestByte('\r');
+    for ("tarea") |b| try app2.ingestByte(b);
+    try app2.ingestByte('\r');
+    const on_t = try app2.transcriptTextForTesting(alloc);
+    try testing.expect(std.mem.indexOf(u8, on_t, "voy a revisar el bus") != null);
+    try testing.expect(std.mem.indexOf(u8, on_t, "\x1b[2m") != null);
+}
+
+test "/resume lista y carga una sesión guardada" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/thrifty-resume-{d}", .{app_mod.ThriftyApp.nowMillisForTesting()});
+
+    // Sesión 1: un turno que se guarda al cerrar.
+    var app = try app_mod.ThriftyApp.init(alloc, .{
+        .replies = &.{"hola-resume"},
+        .sessions_dir = dir,
+    });
+    defer app.deinit();
+    for ("primera") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+
+    // Sesión 2: /resume pinta el menú y enter carga la sesión.
+    var app2 = try app_mod.ThriftyApp.init(alloc, .{
+        .replies = &.{"x"},
+        .rows = 24,
+        .cols = 96,
+        .sessions_dir = dir,
+    });
+    defer app2.deinit();
+    for ("/resume") |b| try app2.ingestByte(b);
+    try app2.ingestByte('\r');
+
+    var frame = try app2.renderFooter();
+    defer frame.deinit(alloc);
+    var saw_sessions = false;
+    for (frame.rows.items) |row| {
+        if (std.mem.indexOf(u8, row.text.items, "Sessions 1") != null) saw_sessions = true;
+    }
+    try testing.expect(saw_sessions);
+
+    try app2.ingestByte('\r');
+    const t = try app2.transcriptTextForTesting(alloc);
+    try testing.expect(std.mem.indexOf(u8, t, "sesión") != null);
+    try testing.expect(app2.messages.items.len >= 2);
+}
+
+test "el menú slash aparece al escribir / y Tab completa el comando" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var app = try app_mod.ThriftyApp.init(alloc, .{
+        .replies = &.{"r"},
+        .rows = 24,
+        .cols = 80,
+    });
+    defer app.deinit();
+
+    for ("/he") |b| try app.ingestByte(b);
+    // El footer reserva la banda del picker y pinta el comando filtrado.
+    var frame = try app.renderFooter();
+    defer frame.deinit(alloc);
+    var saw_help = false;
+    for (frame.rows.items) |row| {
+        if (std.mem.indexOf(u8, row.text.items, "/help") != null) saw_help = true;
+    }
+    try testing.expect(saw_help);
+
+    // Tab completa el comando seleccionado (fx slash completion).
+    try app.ingestByte('\t');
+    try testing.expectEqualStrings("/help", app.composerTextForTesting());
+
+    // Enter USA el comando (fx "enter use"): se pinta la tarjeta de /help.
+    try app.ingestByte('\r');
+    const t = try app.transcriptTextForTesting(alloc);
+    try testing.expect(std.mem.indexOf(u8, t, "/exit") != null);
+}
+
+test "esc cierra el menú slash (timeout del ESC desnudo)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var app = try app_mod.ThriftyApp.init(alloc, .{
+        .replies = &.{"r"},
+        .rows = 24,
+        .cols = 80,
+    });
+    defer app.deinit();
+
+    for ("/he") |b| try app.ingestByte(b);
+    try app.ingestByte(0x1b);
+    // El decodificador aguarda el timeout para distinguir un ESC desnudo de
+    // una secuencia CSI/SS3; el tick del frame lo resuelve.
+    const start = app_mod.ThriftyApp.nowMillisForTesting();
+    while (app_mod.ThriftyApp.nowMillisForTesting() - start < 40) {}
+    var should_exit = false;
+    const cb = app.callbacks(&should_exit);
+    try cb.commit_frame(cb.ctx);
+
+    var frame = try app.renderFooter();
+    defer frame.deinit(alloc);
+    var saw_help = false;
+    for (frame.rows.items) |row| {
+        if (std.mem.indexOf(u8, row.text.items, "/help") != null) saw_help = true;
+    }
+    try testing.expect(!saw_help);
+}
+
+test "un comando slash no cableado no se envía al modelo" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var app = try app_mod.ThriftyApp.init(alloc, .{
+        .replies = &.{"r"},
+        .rows = 24,
+        .cols = 80,
+    });
+    defer app.deinit();
+
+    for ("/shell") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+
+    const t = try app.transcriptTextForTesting(alloc);
+    try testing.expect(std.mem.indexOf(u8, t, "todavía no está cableado") != null);
+    // No consume un paso del modelo: el slash no es una pregunta.
+    try testing.expectEqual(@as(usize, 0), app.stepsUsed());
+}
+
+const FakeModelFactory = struct {
+    calls: usize = 0,
+    last_effort: []const u8 = "",
+
+    fn make(ctx: *anyopaque, alloc: std.mem.Allocator, name: []const u8, effort: []const u8) anyerror!root.Model {
+        _ = name;
+        const self: *FakeModelFactory = @ptrCast(@alignCast(ctx));
+        self.calls += 1;
+        self.last_effort = effort;
+        const det = try root.models.test_models.DeterministicModel.init(alloc, .{ .outputs = &.{} });
+        return det.interface();
+    }
+};
+
+test "/model cambia el modelo real de la sesión" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var factory = FakeModelFactory{};
+    var app = try app_mod.ThriftyApp.init(alloc, .{
+        .replies = &.{"r"},
+        .model_name = "zai/glm-5.3-flash",
+        .model_label = "zai/glm-5.3-flash",
+        .model_factory = .{ .ctx = &factory, .make = FakeModelFactory.make },
+    });
+    defer app.deinit();
+
+    for ("/model zai/glm-5.3") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+
+    try testing.expectEqual(@as(usize, 1), factory.calls);
+    try testing.expectEqualStrings("zai/glm-5.3", app.renderContext().model);
+}
+
+test "/effort fija el reasoning effort y reconstruye el modelo" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var factory = FakeModelFactory{};
+    var app = try app_mod.ThriftyApp.init(alloc, .{
+        .replies = &.{"r"},
+        .model_name = "zai/glm-5.3",
+        .model_label = "zai/glm-5.3",
+        .model_factory = .{ .ctx = &factory, .make = FakeModelFactory.make },
+    });
+    defer app.deinit();
+
+    for ("/effort high") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+
+    try testing.expectEqual(@as(usize, 1), factory.calls);
+    try testing.expectEqualStrings("high", factory.last_effort);
+    try testing.expectEqualStrings("high", app.renderContext().effort.label());
+}
+
+test "el menú /model se pinta con el catálogo del arnés" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var factory = FakeModelFactory{};
+    var app = try app_mod.ThriftyApp.init(alloc, .{
+        .replies = &.{"r"},
+        .rows = 24,
+        .cols = 96,
+        .model_name = "zai/glm-5.3-flash",
+        .model_label = "zai/glm-5.3-flash",
+        .model_factory = .{ .ctx = &factory, .make = FakeModelFactory.make },
+    });
+    defer app.deinit();
+
+    for ("/model") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+
+    var frame = try app.renderFooter();
+    defer frame.deinit(alloc);
+    var saw_model = false;
+    for (frame.rows.items) |row| {
+        if (std.mem.indexOf(u8, row.text.items, "glm-5.3") != null) saw_model = true;
+    }
+    try testing.expect(saw_model);
+}
+
+test "el picker @ filtra archivos del workspace y Tab inserta la ruta" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var app = try app_mod.ThriftyApp.init(alloc, .{
+        .replies = &.{"r"},
+        .rows = 24,
+        .cols = 96,
+    });
+    defer app.deinit();
+
+    // El índice se construye con un walk del cwd (raíz del repo en tests).
+    for ("abre @build") |b| try app.ingestByte(b);
+    var frame = try app.renderFooter();
+    defer frame.deinit(alloc);
+    var saw_build = false;
+    for (frame.rows.items) |row| {
+        if (std.mem.indexOf(u8, row.text.items, "build.zig") != null) saw_build = true;
+    }
+    try testing.expect(saw_build);
+
+    // Tab inserta el token @ con la ruta elegida.
+    try app.ingestByte('\t');
+    try testing.expect(std.mem.indexOf(u8, app.composerTextForTesting(), "@build.zig") != null);
+}
+
+test "/tools oculta la actividad por defecto y la muestra con on" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var app = try app_mod.ThriftyApp.init(alloc, .{
+        .reply_values = &.{
+            try toolcallReply(alloc, "echo uno"),
+            try finalReply(alloc, "fin"),
+            try toolcallReply(alloc, "echo dos"),
+            try finalReply(alloc, "fin2"),
+        },
+        .env = .{ .local = try root.environments.local.LocalEnvironment.init(alloc, .{}) },
+    });
+    defer app.deinit();
+
+    // Turno 1: por defecto la actividad de herramientas NO se pinta.
+    for ("tarea") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+    const t0 = try app.transcriptTextForTesting(alloc);
+    try testing.expect(std.mem.indexOf(u8, t0, "● Ran") == null);
+
+    // /tools on + turno 2: la fila del comando aparece.
+    for ("/tools on") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+    for ("otra") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+    const t1 = try app.transcriptTextForTesting(alloc);
+    const plain_t1 = try stripSgr(alloc, t1);
+    try testing.expect(std.mem.indexOf(u8, plain_t1, "● Ran echo dos") != null);
+    try testing.expect(std.mem.indexOf(u8, plain_t1, "tools on") != null);
+}
+
+test "el mojibake doblemente codificado se repara al mostrar" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var app = try app_mod.ThriftyApp.init(alloc, .{
+        .replies = &.{"Â¡Hola! Ya verifiquÃ© el entorno."},
+    });
+    defer app.deinit();
+
+    for ("hola") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+    const t = try app.transcriptTextForTesting(alloc);
+    try testing.expect(std.mem.indexOf(u8, t, "¡Hola! Ya verifiqué el entorno.") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "Â¡") == null);
+}
+
+/// Simula al proveedor zai/bigmodel: cada byte del UTF-8 original se lee como
+/// Latin-1 y se vuelve a codificar, produciendo el mojibake que ve el usuario.
+fn doubleEncodeForTesting(alloc: std.mem.Allocator, text: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (text) |byte| {
+        var buffer: [4]u8 = undefined;
+        const len = try std.unicode.utf8Encode(@intCast(byte), &buffer);
+        try out.appendSlice(alloc, buffer[0..len]);
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+test "el mojibake se repara aunque el mensaje traiga caracteres fuera de Latin-1" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    // Caso real de la TUI: el hangul (아이유) convive con acentos doblemente
+    // codificados; un solo carácter fuera de Latin-1 abortaba la reparación
+    // completa y el mensaje entero quedaba en mojibake.
+    const esperado = "IU (아이유) — “Good Day” – más 🎶 ¿Quién? artístico, ñandú.";
+    const roto = try doubleEncodeForTesting(alloc, esperado);
+    var app = try app_mod.ThriftyApp.init(alloc, .{ .replies = &.{roto} });
+    defer app.deinit();
+
+    for ("hola") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+    const t = try app.transcriptTextForTesting(alloc);
+    try testing.expect(std.mem.indexOf(u8, t, esperado) != null);
+    try testing.expect(std.mem.indexOf(u8, t, "Ã") == null);
+    try testing.expect(std.mem.indexOf(u8, t, "â€") == null);
+}
+
+test "una imagen adjunta viaja al modelo como content-part base64" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    // PNG mínimo (magic + cuerpo): basta para detectar el media type.
+    const image_path = "/tmp/thrifty-ux-image-test.png";
+    try helpers.writeFile(alloc, image_path, "\x89PNG\r\n\x1a\n" ++ "cuerpo-de-prueba");
+
+    var app = try app_mod.ThriftyApp.init(alloc, .{ .replies = &.{"veo un PNG"} });
+    defer app.deinit();
+
+    // `/image <ruta>` adjunta y deja el placeholder en el composer.
+    const cmd = try std.fmt.allocPrint(alloc, "/image {s}", .{image_path});
+    for (cmd) |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+    try testing.expect(std.mem.indexOf(u8, app.composerTextForTesting(), "[Image #1]") != null);
+
+    // Siguiente turno: el placeholder viaja en el texto y la imagen se manda
+    // como content-part (data URL base64), no como texto plano.
+    for ("¿qué ves?") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+
+    const content = try app.lastUserContentJsonForTesting(alloc);
+    try testing.expect(std.mem.indexOf(u8, content, "\"image_url\"") != null);
+    try testing.expect(std.mem.indexOf(u8, content, "data:image/png;base64,") != null);
+    try testing.expect(std.mem.indexOf(u8, content, "\"type\": \"text\"") != null);
+}
+
+test "sin imágenes el mensaje de usuario sigue siendo texto plano" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var app = try app_mod.ThriftyApp.init(alloc, .{ .replies = &.{"hola"} });
+    defer app.deinit();
+
+    for ("hola") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+
+    const content = try app.lastUserContentJsonForTesting(alloc);
+    try testing.expect(std.mem.indexOf(u8, content, "image_url") == null);
+    try testing.expect(std.mem.indexOf(u8, content, "\"hola\"") != null);
+}
+
+test "las imágenes de turnos viejos no se reenvían al modelo" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const image_path = "/tmp/thrifty-ux-image-prune.png";
+    try helpers.writeFile(alloc, image_path, "\x89PNG\r\n\x1a\n" ++ "cuerpo");
+
+    var app = try app_mod.ThriftyApp.init(alloc, .{ .replies = &.{ "uno", "dos" } });
+    defer app.deinit();
+
+    const cmd = try std.fmt.allocPrint(alloc, "/image {s}", .{image_path});
+    for (cmd) |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+    for ("primera") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+
+    // Turno 1: la imagen es la del mensaje vigente, así que viaja entera.
+    const first = try app.queryMessagesJsonForTesting(alloc);
+    try testing.expect(std.mem.indexOf(u8, first, "data:image/png;base64,") != null);
+
+    // Turno 2: el base64 del turno anterior deja de arrastrarse.
+    for ("segunda") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+    const second = try app.queryMessagesJsonForTesting(alloc);
+    try testing.expect(std.mem.indexOf(u8, second, "data:image/png;base64,") == null);
+    try testing.expect(std.mem.indexOf(u8, second, "[imagen omitida del contexto]") != null);
+}
+
+test "una respuesta sin tool calls se cierra como respuesta, sin reintento" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const actions_toolcall = root.models.actions_toolcall;
+
+    // Productor real del arnés: sin tool calls => FormatError. El flag dice
+    // que NO hubo ninguna tool call (frente a una tool call malformada).
+    const parsed = try actions_toolcall.parseToolcallActions(alloc, &.{}, "template", null);
+    const fe = switch (parsed) {
+        .format_error => |value| value,
+        .actions => return error.TestExpectedFormatError,
+    };
+    const fe_extra_src = fe.object.get("extra").?.object;
+    try testing.expectEqual(false, fe_extra_src.get("has_tool_calls").?.bool);
+
+    // litellm añade raw_content con el texto que el modelo SÍ produjo: eso es
+    // la respuesta final, y el turno debe cerrar sin otra llamada.
+    var good_extra: std.json.ObjectMap = .empty;
+    var good_it = fe_extra_src.iterator();
+    while (good_it.next()) |entry| try good_extra.put(alloc, entry.key_ptr.*, entry.value_ptr.*);
+    try good_extra.put(alloc, "raw_content", .{ .string = "¡Hola! ¿En qué te ayudo?" });
+    var good_msg: std.json.ObjectMap = .empty;
+    try good_msg.put(alloc, "role", .{ .string = "user" });
+    try good_msg.put(alloc, "content", fe.object.get("content").?);
+    try good_msg.put(alloc, "extra", .{ .object = good_extra });
+    const answer = app_mod.ThriftyApp.conversationalAnswerForTesting(.{ .object = good_msg });
+    try testing.expect(answer != null);
+    try testing.expectEqualStrings("¡Hola! ¿En qué te ayudo?", answer.?);
+
+    // Tool call malformada (bash sin "command"): has_tool_calls = true, así que
+    // NO se acepta como respuesta y sigue el camino de reintento del arnés.
+    const malformed_calls = try helpers.parseJson(
+        alloc,
+        "[{\"id\":\"1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{}\"}}]",
+    );
+    const parsed_bad = try actions_toolcall.parseToolcallActions(
+        alloc,
+        malformed_calls.array.items,
+        "template",
+        null,
+    );
+    const bad = switch (parsed_bad) {
+        .format_error => |value| value,
+        .actions => return error.TestExpectedFormatError,
+    };
+    const bad_extra_src = bad.object.get("extra").?.object;
+    try testing.expectEqual(true, bad_extra_src.get("has_tool_calls").?.bool);
+    var bad_extra: std.json.ObjectMap = .empty;
+    var bad_it = bad_extra_src.iterator();
+    while (bad_it.next()) |entry| try bad_extra.put(alloc, entry.key_ptr.*, entry.value_ptr.*);
+    try bad_extra.put(alloc, "raw_content", .{ .string = "intenté ejecutar algo" });
+    var bad_msg: std.json.ObjectMap = .empty;
+    try bad_msg.put(alloc, "role", .{ .string = "user" });
+    try bad_msg.put(alloc, "content", bad.object.get("content").?);
+    try bad_msg.put(alloc, "extra", .{ .object = bad_extra });
+    try testing.expect(app_mod.ThriftyApp.conversationalAnswerForTesting(.{ .object = bad_msg }) == null);
+}
+
+/// Pulsa ↓ (secuencia de flecha) en la app. La secuencia queda pendiente en el
+/// decoder hasta que se compromete un frame, que es quien la resuelve.
+fn pressDownForTesting(app: *app_mod.ThriftyApp) !void {
+    for ("\x1b[B") |byte| try app.ingestByte(byte);
+    var should_exit = false;
+    const callbacks = app.callbacks(&should_exit);
+    try callbacks.commit_frame(callbacks.ctx);
+}
+
+test "/model encadena al menú de effort del modelo elegido" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var factory = FakeModelFactory{};
+    var app = try app_mod.ThriftyApp.init(alloc, .{
+        .replies = &.{"r"},
+        .model_name = "claude-fable-5",
+        .model_label = "claude-fable-5",
+        .model_factory = .{ .ctx = &factory, .make = FakeModelFactory.make },
+    });
+    defer app.deinit();
+
+    // Abre el catálogo.
+    for ("/model") |byte| try app.ingestByte(byte);
+    try app.ingestByte('\r');
+    try testing.expect(app.modelPickerForTesting().open);
+    try testing.expect(!app.modelPickerForTesting().effort_stage);
+
+    // Enter elige el modelo y encadena el menú de niveles: auto + los 5 del
+    // catálogo portado (low, medium, high, xhigh, max).
+    try app.ingestByte('\r');
+    const picker = app.modelPickerForTesting();
+    try testing.expect(picker.open);
+    try testing.expect(picker.effort_stage);
+    try testing.expectEqual(@as(usize, 6), picker.item_count);
+    try testing.expectEqualStrings("auto", app.modelPickerSelectionForTesting());
+
+    // Baja hasta "max" y aplica.
+    for (0..5) |_| try pressDownForTesting(app);
+    try testing.expectEqualStrings("max", app.modelPickerSelectionForTesting());
+    try app.ingestByte('\r');
+
+    try testing.expect(!app.modelPickerForTesting().open);
+    try testing.expectEqualStrings("max", app.renderContext().effort.label());
+    try testing.expectEqualStrings("max", factory.last_effort);
+}
+
+test "/effort sin argumento abre el menú de niveles del modelo" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var factory = FakeModelFactory{};
+    var app = try app_mod.ThriftyApp.init(alloc, .{
+        .replies = &.{"r"},
+        .model_name = "claude-sonnet-5-5-high",
+        .model_label = "claude-sonnet-5-5-high",
+        .model_factory = .{ .ctx = &factory, .make = FakeModelFactory.make },
+    });
+    defer app.deinit();
+
+    for ("/effort") |byte| try app.ingestByte(byte);
+    try app.ingestByte('\r');
+
+    const picker = app.modelPickerForTesting();
+    try testing.expect(picker.open);
+    try testing.expect(picker.effort_stage);
+    // Antigravity Sonnet 5.5 declara cinco niveles: auto + 5.
+    try testing.expectEqual(@as(usize, 6), picker.item_count);
+}

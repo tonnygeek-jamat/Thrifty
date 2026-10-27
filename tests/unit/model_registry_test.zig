@@ -1,0 +1,259 @@
+//! CONTRATO unit:model-registry — clon exacto de minisweagent/models/__init__.py
+//! (GlobalModelStats con límites globales, get_model_name, mapeo de clases de
+//! modelo, autodetección anthropic -> set_cache_control default_end, get_model).
+const std = @import("std");
+const helpers = @import("test_helpers");
+const models = miniswe.models;
+const miniswe = @import("miniswe");
+const exceptions = miniswe.exceptions;
+
+// ---------- GlobalModelStats ----------
+
+test "ModelStats: acumula costo y llamadas" {
+    var stats = models.ModelStats.init(null);
+    try stats.add(std.testing.allocator, 1.5);
+    try stats.add(std.testing.allocator, 0.5);
+    try std.testing.expectEqual(@as(f64, 2.0), stats.cost());
+    try std.testing.expectEqual(@as(u64, 2), stats.nCalls());
+}
+
+test "ModelStats: límite de costo global (MSWEA_GLOBAL_COST_LIMIT)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = try helpers.makeEnv(a, &[_][2][]const u8{.{ "MSWEA_GLOBAL_COST_LIMIT", "2.0" }});
+    var stats = models.ModelStats.init(&env);
+    try stats.add(a, 1.5); // ok: total 1.5 <= 2.0
+    try std.testing.expectError(error.GlobalLimitExceeded, stats.add(a, 1.0)); // 2.5 > 2.0
+    // el mensaje sigue el formato Python: $<costo total>.4f / <n_calls>
+    try std.testing.expect(std.mem.indexOf(u8, stats.lastErrorText(), "Global cost/call limit exceeded: $2.5000 / 2") != null);
+}
+
+test "ModelStats: límite de llamadas global (MSWEA_GLOBAL_CALL_LIMIT, semántica +1 de Python)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Python evalúa `0 < call_limit < n_calls + 1` DESPUÉS de incrementar:
+    // con límite 1 el primer add ya lanza (n_calls=1, 1 < 2).
+    var env1 = try helpers.makeEnv(a, &[_][2][]const u8{.{ "MSWEA_GLOBAL_CALL_LIMIT", "1" }});
+    var stats1 = models.ModelStats.init(&env1);
+    try std.testing.expectError(error.GlobalLimitExceeded, stats1.add(a, 1.0));
+    try std.testing.expect(std.mem.indexOf(u8, stats1.lastErrorText(), "Global cost/call limit exceeded: $1.0000 / 1") != null);
+    // límite 2: el primer add pasa (n_calls=1, 2 < 2 es falso), el segundo lanza
+    var env2 = try helpers.makeEnv(a, &[_][2][]const u8{.{ "MSWEA_GLOBAL_CALL_LIMIT", "2" }});
+    var stats2 = models.ModelStats.init(&env2);
+    try stats2.add(a, 1.0);
+    try std.testing.expectError(error.GlobalLimitExceeded, stats2.add(a, 1.0));
+}
+
+test "ModelStats: mensaje de arranque con límites (pinneado por tests/models/test_init.py)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cost = try helpers.makeEnv(a, &[_][2][]const u8{.{ "MSWEA_GLOBAL_COST_LIMIT", "5.5" }});
+    try std.testing.expectEqualStrings(
+        "Global cost/call limit: $5.5000 / 0",
+        models.startupMessage(a, &cost).?,
+    );
+    var calls = try helpers.makeEnv(a, &[_][2][]const u8{.{ "MSWEA_GLOBAL_CALL_LIMIT", "10" }});
+    try std.testing.expectEqualStrings(
+        "Global cost/call limit: $0.0000 / 10",
+        models.startupMessage(a, &calls).?,
+    );
+    var both = try helpers.makeEnv(a, &[_][2][]const u8{ .{ "MSWEA_GLOBAL_COST_LIMIT", "2.5" }, .{ "MSWEA_GLOBAL_CALL_LIMIT", "5" } });
+    try std.testing.expectEqualStrings(
+        "Global cost/call limit: $2.5000 / 5",
+        models.startupMessage(a, &both).?,
+    );
+    // sin límites, límites en 0 o MSWEA_SILENT_STARTUP: no hay mensaje
+    var none = try helpers.makeEnv(a, &[_][2][]const u8{});
+    try std.testing.expect(models.startupMessage(a, &none) == null);
+    var zeros = try helpers.makeEnv(a, &[_][2][]const u8{ .{ "MSWEA_GLOBAL_COST_LIMIT", "0" }, .{ "MSWEA_GLOBAL_CALL_LIMIT", "0" } });
+    try std.testing.expect(models.startupMessage(a, &zeros) == null);
+    var silent = try helpers.makeEnv(a, &[_][2][]const u8{ .{ "MSWEA_GLOBAL_COST_LIMIT", "5" }, .{ "MSWEA_GLOBAL_CALL_LIMIT", "10" }, .{ "MSWEA_SILENT_STARTUP", "1" } });
+    try std.testing.expect(models.startupMessage(a, &silent) == null);
+}
+
+test "getModel litellm conserva model_kwargs del config (api_key)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var empty_env = try helpers.makeEnv(a, &[_][2][]const u8{});
+    const cfg = try helpers.parseJson(a,
+        \\{"model_class":"litellm","model_kwargs":{"api_key":"config-key"}}
+    );
+    const model = try models.getModel(a, "test-model", &cfg, &empty_env, .{});
+    const s = try model.serialize(a);
+    const mcfg = s.object.get("info").?.object.get("config").?.object.get("model").?;
+    try std.testing.expectEqualStrings(
+        "config-key",
+        helpers.str(mcfg.object.get("model_kwargs").?.object.get("api_key").?),
+    );
+
+    const cfg2 = try helpers.parseJson(a, "{\"model_class\":\"litellm\"}");
+    const model2 = try models.getModel(a, "test-model", &cfg2, &empty_env, .{});
+    const s2 = try model2.serialize(a);
+    const mk = s2.object.get("info").?.object.get("config").?.object.get("model").?.object.get("model_kwargs").?;
+    try std.testing.expect(mk == .object);
+    try std.testing.expect(mk.object.get("api_key") == null);
+}
+
+test "ModelStats: sin límites por defecto (0/0 = ilimitado)" {
+    var stats = models.ModelStats.init(null);
+    for (0..50) |_| try stats.add(std.testing.allocator, 10.0);
+    try std.testing.expectEqual(@as(f64, 500.0), stats.cost());
+}
+
+test "stats globales accesibles y reseteables para tests" {
+    models.resetGlobalStatsForTests();
+    const g = models.globalStats();
+    try std.testing.expectEqual(@as(f64, 0), g.cost());
+    try g.add(std.testing.allocator, 1.0);
+    try std.testing.expectEqual(@as(u64, 1), models.globalStats().nCalls());
+    models.resetGlobalStatsForTests();
+    try std.testing.expectEqual(@as(u64, 0), models.globalStats().nCalls());
+}
+
+// ---------- get_model_name ----------
+
+test "getModelName: input > config > env MSWEA_MODEL_NAME" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = try helpers.makeEnv(a, &[_][2][]const u8{.{ "MSWEA_MODEL_NAME", "del_env" }});
+    const cfg = try helpers.parseJson(a, "{\"model_name\":\"del_config\"}");
+
+    try std.testing.expectEqualStrings("input", try models.getModelName(a, "input", &cfg, &env));
+    try std.testing.expectEqualStrings("del_config", try models.getModelName(a, null, &cfg, &env));
+    try std.testing.expectEqualStrings("del_env", try models.getModelName(a, null, null, &env));
+
+    var empty_env = try helpers.makeEnv(a, &[_][2][]const u8{});
+    const r = models.getModelName(a, null, null, &empty_env);
+    try std.testing.expectError(error.NoDefaultModel, r);
+    try std.testing.expectEqualStrings(models.NO_DEFAULT_MODEL_MSG, "No default model set. Please run `mini-extra config setup` to set one.");
+}
+
+// ---------- mapeo de clases ----------
+
+test "MODEL_CLASS_SHORTCUTS: la lista exacta de _MODEL_CLASS_MAPPING" {
+    const expected = [_][]const u8{
+        "litellm",         "litellm_textbased",    "litellm_response",
+        "openrouter",      "openrouter_textbased", "openrouter_response",
+        "portkey",         "portkey_response",     "requesty",
+        "deterministic",
+    };
+    const got = models.MODEL_CLASS_SHORTCUTS;
+    try std.testing.expectEqual(expected.len, got.len);
+    for (expected, got) |e, g| try std.testing.expectEqualStrings(e, g);
+}
+
+test "resolveModelClass: '' -> litellm (default); desconocido lanza" {
+    try std.testing.expectEqual(models.ModelClassKind.litellm, try models.resolveModelClass(""));
+    try std.testing.expectEqual(models.ModelClassKind.deterministic, try models.resolveModelClass("deterministic"));
+    try std.testing.expectEqual(models.ModelClassKind.litellm_textbased, try models.resolveModelClass("litellm_textbased"));
+    try std.testing.expectEqual(models.ModelClassKind.portkey, try models.resolveModelClass("portkey"));
+    try std.testing.expectError(error.UnknownModelClass, models.resolveModelClass("bogus"));
+}
+
+test "isAnthropicModelName: anthropic/sonnet/opus/claude (case-insensitive)" {
+    try std.testing.expect(models.isAnthropicModelName("anthropic/claude-sonnet-4-5"));
+    try std.testing.expect(models.isAnthropicModelName("openrouter/anthropic/claude-3.7"));
+    try std.testing.expect(models.isAnthropicModelName("Claude-3-Haiku"));
+    try std.testing.expect(models.isAnthropicModelName("sonnet-pro"));
+    try std.testing.expect(models.isAnthropicModelName("opus"));
+    try std.testing.expect(!models.isAnthropicModelName("openai/gpt-5.4"));
+    try std.testing.expect(!models.isAnthropicModelName("gemini/gemini-3-pro"));
+    try std.testing.expect(!models.isAnthropicModelName("deterministic"));
+}
+
+// ---------- get_model ----------
+
+test "getModel: clase deterministic con outputs del config" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    models.resetGlobalStatsForTests();
+    const cfg = try helpers.parseJson(a,
+        \\{"model_class":"deterministic","model_name":"mi-modelo",
+        \\ "outputs":[{"role":"assistant","content":"hola","extra":{"actions":[],"cost":1.0}}]}
+    );
+    const model = try models.getModel(a, null, &cfg, null, .{});
+    const msg = try model.query(a, &[_]std.json.Value{}, &exceptions.InterruptBuffer{});
+    try std.testing.expectEqualStrings("hola", helpers.str(msg.object.get("content").?));
+    const s = try model.serialize(a);
+    const mc = s.object.get("info").?.object.get("config").?;
+    try std.testing.expectEqualStrings(
+        "minisweagent.models.test_models.DeterministicModel",
+        helpers.str(mc.object.get("model_type").?),
+    );
+    try std.testing.expectEqualStrings("mi-modelo", helpers.str(mc.object.get("model").?.object.get("model_name").?));
+}
+
+test "getModel: anthropic inyecta set_cache_control=default_end SOLO donde el campo existe" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // litellm: LitellmModelConfig TIENE el campo (litellm_model.py:34) ->
+    // la inyección de models/__init__.py:55-60 queda en el dump serializado
+    const cfg_litellm = try helpers.parseJson(a, "{\"model_class\":\"litellm\",\"model_name\":\"anthropic/claude-sonnet-4-5\",\"model_kwargs\":{}}");
+    const m_litellm = try models.getModel(a, null, &cfg_litellm, null, .{});
+    const s_litellm = try m_litellm.serialize(a);
+    const c_litellm = s_litellm.object.get("info").?.object.get("config").?.object.get("model").?;
+    try std.testing.expectEqualStrings("default_end", helpers.str(c_litellm.object.get("set_cache_control").?));
+
+    const cfg = try helpers.parseJson(a, "{\"model_class\":\"deterministic\",\"model_name\":\"anthropic/claude-sonnet-4-5\",\"outputs\":[]}");
+    const model = try models.getModel(a, null, &cfg, null, .{});
+    const s = try model.serialize(a);
+    const mcfg = s.object.get("info").?.object.get("config").?.object.get("model").?;
+    // deterministic: DeterministicModelConfig NO tiene el campo (pydantic
+    // ignora extras) -> el dump NO contiene set_cache_control aunque
+    // get_model lo inyecte en los kwargs (models/test_models.py:90-101,135-143)
+    try std.testing.expect(mcfg.object.get("set_cache_control") == null);
+}
+
+test "getModel: set_cache_control explícito en config NO se pisa" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cfg = try helpers.parseJson(a, "{\"model_class\":\"deterministic\",\"model_name\":\"anthropic/claude\",\"set_cache_control\":null,\"outputs\":[]}");
+    const model = try models.getModel(a, null, &cfg, null, .{});
+    const s = try model.serialize(a);
+    const mcfg = s.object.get("info").?.object.get("config").?.object.get("model").?;
+    // estaba explícitamente ausente en el config: se queda como estaba (sin default)
+    const scc = mcfg.object.get("set_cache_control");
+    try std.testing.expect(scc == null or !std.mem.eql(u8, helpers.str(scc.?), "default_end"));
+}
+
+test "getModel: input_model_name pisa el model_name del config" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cfg = try helpers.parseJson(a, "{\"model_class\":\"deterministic\",\"model_name\":\"del_config\",\"outputs\":[]}");
+    const model = try models.getModel(a, "por_input", &cfg, null, .{});
+    const s = try model.serialize(a);
+    try std.testing.expectEqualStrings(
+        "por_input",
+        helpers.str(s.object.get("info").?.object.get("config").?.object.get("model").?.object.get("model_name").?),
+    );
+}
+
+test "getModel: model_class desconocido lanza UnknownModelClass" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cfg = try helpers.parseJson(a, "{\"model_class\":\"bogus\"}");
+    try std.testing.expectError(error.UnknownModelClass, models.getModel(a, "m", &cfg, null, .{}));
+}
+
+test "re-exports de modelos" {
+    _ = models.litellm;
+    _ = models.test_models;
+    _ = models.actions_text;
+    _ = models.actions_toolcall;
+    _ = models.content_string;
+    _ = models.openai_multimodal;
+    _ = models.cache_control;
+    _ = models.anthropic_utils;
+    _ = models.retry;
+    _ = miniswe.Model;
+}

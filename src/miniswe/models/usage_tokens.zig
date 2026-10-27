@@ -1,0 +1,92 @@
+//! Normalización del `usage` del proveedor al split que publica el footer:
+//! entrada total (incluye cache), lecturas de cache, escrituras de cache y
+//! salida. Contrato: CONTRATO_CACHE_TOKENS.md (unit:usage-tokens).
+//!
+//! Origen del mecanismo: Maka (`session-inspector-overview-model.ts`,
+//! `usageTokenSplit`), portado al fork tx de fx. Dialectos de campos: fork tx
+//! de fx (`chat_completions_protocol.zig` `cachedPromptTokens` y
+//! `responses_protocol.zig` `parseUsage`).
+//!
+//! Reglas de Maka que este módulo respeta:
+//!   - `cacheRead` se publica TAL CUAL: no se clampea al prompt. Un proveedor
+//!     que itemiza el cache sin total de prompt dejaría el cache mayor que
+//!     `input`, y clampearlo borraría justo las sesiones que el split existe
+//!     para describir.
+//!   - La entrada fresca es `max(input - cacheRead, cacheMiss, 0)`: el miss
+//!     del proveedor queda como PISO cuando el registro no trae total.
+//!
+//! Motivo (hallazgo): el arnés sólo leía `prompt_tokens`/`completion_tokens`,
+//! así que el badge del footer siempre publicaba `cached 0 0%`: fx sí lee el
+//! campo de cache, Thrifty no.
+const std = @import("std");
+
+const Value = std.json.Value;
+const ObjectMap = std.json.ObjectMap;
+
+pub const Tokens = struct {
+    /// Entrada total facturada. Siempre incluye lo servido por el cache.
+    prompt: u64 = 0,
+    /// Entrada servida por el cache (lecturas). Se publica tal cual.
+    cached: u64 = 0,
+    /// Entrada que el proveedor declaró como miss de cache (piso del residual).
+    cache_miss: u64 = 0,
+    /// Entrada escrita al cache (Responses/Anthropic); no se cobra como hit.
+    cache_write: u64 = 0,
+    completion: u64 = 0,
+
+    /// Entrada fresca. Residual `prompt - cached` con el miss declarado como
+    /// piso, igual que Maka: `Math.max(input - cacheRead, cacheMiss, 0)`.
+    pub fn uncached(self: Tokens) u64 {
+        return @max(self.prompt -| self.cached, self.cache_miss);
+    }
+};
+
+fn count(v: ?Value) ?u64 {
+    const x = v orelse return null;
+    return switch (x) {
+        .integer => |i| if (i <= 0) 0 else @intCast(i),
+        .float => |f| if (f <= 0) 0 else @intFromFloat(f),
+        .number_string => |s| std.fmt.parseInt(u64, s, 10) catch null,
+        else => null,
+    };
+}
+
+fn nested(obj: ObjectMap, parent: []const u8, child: []const u8) ?u64 {
+    const p = obj.get(parent) orelse return null;
+    if (p != .object) return null;
+    return count(p.object.get(child));
+}
+
+/// Traduce el `usage` del proveedor al split del contrato. Un `usage`
+/// ausente o no-objeto devuelve ceros (I4: el badge deja toda la entrada en
+/// la banda uncached, como fx).
+pub fn normalize(usage: ?Value) Tokens {
+    var out: Tokens = .{};
+    const u = usage orelse return out;
+    if (u != .object) return out;
+    const o = u.object;
+
+    if (count(o.get("prompt_tokens"))) |prompt| {
+        // Chat completions: `prompt_tokens` es el total e incluye el cache.
+        out.prompt = prompt;
+        out.cached = nested(o, "prompt_tokens_details", "cached_tokens") orelse
+            count(o.get("prompt_cache_hit_tokens")) orelse
+            0;
+        out.cache_miss = count(o.get("prompt_cache_miss_tokens")) orelse 0;
+        out.completion = count(o.get("completion_tokens")) orelse 0;
+    } else if (count(o.get("input_tokens"))) |input| {
+        // Responses API: `input_tokens` es el total, el cache va en details.
+        out.prompt = input;
+        out.cached = nested(o, "input_tokens_details", "cached_tokens") orelse 0;
+        out.cache_write = nested(o, "input_tokens_details", "cache_write_tokens") orelse 0;
+        out.completion = count(o.get("output_tokens")) orelse 0;
+    } else {
+        // Sin total de prompt: el proveedor puede aun así declarar el miss
+        // (Maka: "records that reported the miss but no prompt total").
+        out.cache_miss = count(o.get("prompt_cache_miss_tokens")) orelse 0;
+        out.cached = count(o.get("prompt_cache_hit_tokens")) orelse 0;
+        out.completion = count(o.get("completion_tokens")) orelse count(o.get("output_tokens")) orelse 0;
+    }
+
+    return out;
+}

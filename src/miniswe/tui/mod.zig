@@ -1,0 +1,23 @@
+//! Superficie pública plana del cascarón TUI de fx portado a Thrifty
+//! (PLAN_CARCASA). Cada nombre apunta al módulo del árbol espejo; el
+//! agregador evita que los consumidores escarben en el layout de
+//! directorios. `app` (ThriftyApp, C6) es el módulo nuevo de Thrifty que
+//! une el arnés propio con la carcasa; el resto es el cascarón portado
+//! verbatim/tallado de fx.
+pub const event_loop = @import("event_loop.zig");
+pub const shell_runtime = @import("shell_runtime.zig");
+pub const terminal = @import("terminal/terminal.zig");
+pub const vt = @import("terminal/engine.zig");
+pub const input_action = @import("input/input_action.zig");
+pub const escape_parser = @import("input/escape_parser.zig");
+pub const shortcuts = @import("input/shortcuts.zig");
+pub const terminal_action_decoder = @import("input/terminal_action_decoder.zig");
+pub const paste_framing = @import("input/paste_framing.zig");
+pub const composer = @import("input/runtime.zig");
+pub const picker = @import("input/picker_state.zig");
+pub const registered_entities = @import("input/registered_entities.zig");
+pub const row_text = @import("footer/row_text.zig");
+pub const terminal_diff = @import("render_engine/terminal_diff.zig");
+pub const theme = @import("theme.zig");
+pub const app = @import("app.zig");
+pub const render = @import("render.zig");

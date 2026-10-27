@@ -1,0 +1,213 @@
+const std = @import("std");
+
+/// Cada contrato es un archivo de tests que importa módulos de `src/` que
+/// TODAVÍA NO EXISTEN. Por eso `zig build` falla completo al inicio y se va
+/// desbloqueando contrato por contrato a medida que se implementan los módulos.
+const Kind = enum { unit, integration, e2e };
+
+const Contract = struct {
+    name: []const u8,
+    path: []const u8,
+    kind: Kind,
+};
+
+const contracts = [_]Contract{
+    // ---- unit ----
+    .{ .name = "serialize", .path = "tests/unit/serialize_test.zig", .kind = .unit },
+    .{ .name = "yaml", .path = "tests/unit/yaml_test.zig", .kind = .unit },
+    .{ .name = "template", .path = "tests/unit/template_test.zig", .kind = .unit },
+    .{ .name = "exceptions", .path = "tests/unit/exceptions_test.zig", .kind = .unit },
+    .{ .name = "message", .path = "tests/unit/message_test.zig", .kind = .unit },
+    .{ .name = "config", .path = "tests/unit/config_test.zig", .kind = .unit },
+    .{ .name = "root", .path = "tests/unit/root_test.zig", .kind = .unit },
+    .{ .name = "log", .path = "tests/unit/log_test.zig", .kind = .unit },
+    .{ .name = "local-env", .path = "tests/unit/local_env_test.zig", .kind = .unit },
+    .{ .name = "docker-env", .path = "tests/unit/docker_env_test.zig", .kind = .unit },
+    .{ .name = "singularity-env", .path = "tests/unit/singularity_env_test.zig", .kind = .unit },
+    .{ .name = "env-registry", .path = "tests/unit/env_registry_test.zig", .kind = .unit },
+    .{ .name = "actions-text", .path = "tests/unit/actions_text_test.zig", .kind = .unit },
+    .{ .name = "actions-toolcall", .path = "tests/unit/actions_toolcall_test.zig", .kind = .unit },
+    .{ .name = "actions-toolcall-response", .path = "tests/unit/actions_toolcall_response_test.zig", .kind = .unit },
+    .{ .name = "content-string", .path = "tests/unit/content_string_test.zig", .kind = .unit },
+    .{ .name = "multimodal", .path = "tests/unit/multimodal_test.zig", .kind = .unit },
+    .{ .name = "cache-control", .path = "tests/unit/cache_control_test.zig", .kind = .unit },
+    .{ .name = "anthropic-utils", .path = "tests/unit/anthropic_utils_test.zig", .kind = .unit },
+    .{ .name = "retry", .path = "tests/unit/retry_test.zig", .kind = .unit },
+    .{ .name = "model-registry", .path = "tests/unit/model_registry_test.zig", .kind = .unit },
+    .{ .name = "deterministic-model", .path = "tests/unit/deterministic_model_test.zig", .kind = .unit },
+    .{ .name = "litellm-model", .path = "tests/unit/litellm_model_test.zig", .kind = .unit },
+    .{ .name = "litellm-response-model", .path = "tests/unit/litellm_response_model_test.zig", .kind = .unit },
+    .{ .name = "textbased-models", .path = "tests/unit/textbased_models_test.zig", .kind = .unit },
+    .{ .name = "providers", .path = "tests/unit/providers_test.zig", .kind = .unit },
+    .{ .name = "roulette-model", .path = "tests/unit/roulette_model_test.zig", .kind = .unit },
+    .{ .name = "agent-default", .path = "tests/unit/agent_default_test.zig", .kind = .unit },
+    .{ .name = "agent-interactive", .path = "tests/unit/agent_interactive_test.zig", .kind = .unit },
+    .{ .name = "agent-registry", .path = "tests/unit/agent_registry_test.zig", .kind = .unit },
+    .{ .name = "batch-progress", .path = "tests/unit/batch_progress_test.zig", .kind = .unit },
+    .{ .name = "swebench", .path = "tests/unit/swebench_test.zig", .kind = .unit },
+    .{ .name = "swebench-single", .path = "tests/unit/swebench_single_test.zig", .kind = .unit },
+    .{ .name = "programbench", .path = "tests/unit/programbench_test.zig", .kind = .unit },
+    .{ .name = "inspector", .path = "tests/unit/inspector_test.zig", .kind = .unit },
+    .{ .name = "mini-extra-config", .path = "tests/unit/mini_extra_config_test.zig", .kind = .unit },
+    // ---- tui (cascaron fx alojando Thrifty) ----
+    .{ .name = "httpclient", .path = "tests/unit/httpclient_test.zig", .kind = .unit },
+    .{ .name = "dataset", .path = "tests/unit/dataset_test.zig", .kind = .unit },
+    .{ .name = "litellm-transport", .path = "tests/unit/litellm_transport_test.zig", .kind = .unit },
+    .{ .name = "swebench-batch", .path = "tests/unit/swebench_batch_test.zig", .kind = .unit },
+    .{ .name = "swebench-single-flow", .path = "tests/unit/swebench_single_flow_test.zig", .kind = .unit },
+    .{ .name = "programbench-flow", .path = "tests/unit/programbench_flow_test.zig", .kind = .unit },
+    .{ .name = "inspector-cli", .path = "tests/unit/inspector_cli_test.zig", .kind = .unit },
+    .{ .name = "bubblewrap-env", .path = "tests/unit/bubblewrap_env_test.zig", .kind = .unit },
+    .{ .name = "tui-shell", .path = "tests/unit/tui_shell_test.zig", .kind = .unit },
+    .{ .name = "tui-input", .path = "tests/unit/tui_input_test.zig", .kind = .unit },
+    .{ .name = "tui-render", .path = "tests/unit/tui_render_test.zig", .kind = .unit },
+    .{ .name = "tui-hosting", .path = "tests/unit/tui_hosting_test.zig", .kind = .unit },
+    // carcasa fx (PLAN_CARCASA C1+)
+    .{ .name = "tui-vt", .path = "tests/unit/tui_vt_test.zig", .kind = .unit },
+    .{ .name = "tui-styles", .path = "tests/unit/tui_styles_test.zig", .kind = .unit },
+    .{ .name = "tui-composer", .path = "tests/unit/tui_composer_test.zig", .kind = .unit },
+    .{ .name = "tui-app-bridge", .path = "tests/unit/tui_app_bridge_test.zig", .kind = .unit },
+    // CONTRATO_CACHE_TOKENS: token split cached/uncached/out del footer
+    .{ .name = "usage-tokens", .path = "tests/unit/usage_tokens_test.zig", .kind = .unit },
+    .{ .name = "usage-cache", .path = "tests/unit/usage_cache_test.zig", .kind = .unit },
+    .{ .name = "tui-ux-parity", .path = "tests/unit/tui_ux_parity_test.zig", .kind = .unit },
+    .{ .name = "tui-geometry", .path = "tests/unit/tui_geometry_test.zig", .kind = .unit },
+    // tests in-file del arnés TUI portado (raíz src/miniswe/tui/, PLAN_TUI §4)
+    .{ .name = "tui-harness", .path = "src/miniswe/tui/harness_tests.zig", .kind = .unit },
+    // suite del TranscriptRuntime en módulo propio (límites de tiempo realistas)
+    .{ .name = "tui-runtime-tests", .path = "src/miniswe/tui/runtime_tests_root.zig", .kind = .unit },
+    // ---- integration ----
+    .{ .name = "agent-local-run", .path = "tests/integration/agent_local_run_test.zig", .kind = .integration },
+    .{ .name = "agent-toolcall-run", .path = "tests/integration/agent_toolcall_run_test.zig", .kind = .integration },
+    .{ .name = "agent-response-api-run", .path = "tests/integration/agent_response_api_run_test.zig", .kind = .integration },
+    .{ .name = "hello-world", .path = "tests/integration/hello_world_test.zig", .kind = .integration },
+    .{ .name = "config-resolution", .path = "tests/integration/config_resolution_test.zig", .kind = .integration },
+    .{ .name = "cli-config", .path = "tests/integration/cli_config_test.zig", .kind = .integration },
+    .{ .name = "tui-boot", .path = "tests/integration/tui_boot_test.zig", .kind = .integration },
+    .{ .name = "usage-cache", .path = "tests/integration/usage_cache_test.zig", .kind = .integration },
+    // ---- e2e ----
+    .{ .name = "mini-cli", .path = "tests/e2e/mini_cli_test.zig", .kind = .e2e },
+    .{ .name = "exit-statuses", .path = "tests/e2e/exit_statuses_test.zig", .kind = .e2e },
+    .{ .name = "mini-extra-cli", .path = "tests/e2e/mini_extra_cli_test.zig", .kind = .e2e },
+    .{ .name = "binaries", .path = "tests/e2e/binaries_test.zig", .kind = .e2e },
+    .{ .name = "tui-cli", .path = "tests/e2e/tui_cli_test.zig", .kind = .e2e },
+    .{ .name = "usage-cache", .path = "tests/e2e/tui_usage_cache_test.zig", .kind = .e2e },
+
+};
+
+const ExeSpec = struct {
+    name: []const u8,
+    src: []const u8,
+};
+
+const exes = [_]ExeSpec{
+    .{ .name = "mini", .src = "src/bin/mini.zig" },
+    // alias de pyproject.toml [project.scripts]: mini-swe-agent = mini
+    .{ .name = "mini-swe-agent", .src = "src/bin/mini.zig" },
+    .{ .name = "mini-extra", .src = "src/bin/mini_extra.zig" },
+    // alias de pyproject.toml: mini-e = mini-extra
+    .{ .name = "mini-e", .src = "src/bin/mini_extra.zig" },
+    .{ .name = "mini-hello-world", .src = "src/bin/hello_world.zig" },
+    // cascaron TUI fx (contrato e2e:tui-cli)
+    .{ .name = "mini-tui", .src = "src/bin/mini_tui.zig" },
+};
+
+pub fn build(b: *std.Build) void {
+    // Modo de optimización de los BINARIOS (los contratos siguen en Debug,
+    // salvo tui-runtime-tests que fuerza ReleaseSafe). `-Doptimize=ReleaseFast`
+    // produce el binario de producción; sin flag, Debug como antes.
+    const optimize = b.standardOptimizeOption(.{});
+    const test_step = b.step("test", "Ejecuta TODOS los contratos (unit + integration + e2e)");
+    const unit_step = b.step("test:unit", "Contratos unitarios");
+    const integration_step = b.step("test:integration", "Contratos de integración");
+    const e2e_step = b.step("test:e2e", "Contratos end-to-end (requieren binarios compilados)");
+    const contracts_step = b.step("contracts", "Compilar+correr todos los contratos (paso default)");
+    b.default_step = contracts_step;
+    contracts_step.dependOn(test_step);
+
+    // Módulo raíz del clon (no existe todavía: por eso falla la compilación).
+    const miniswe_mod = b.createModule(.{
+        .root_source_file = b.path("src/miniswe.zig"),
+        .optimize = optimize,
+    });
+    // El arnés TUI usa std.heap.c_allocator (debug_trace verbatim) y los
+    // extern "c" de PTY/termios: libc va linkiada en todos los módulos.
+    miniswe_mod.link_libc = true;
+
+    // Helpers compartidos de los tests (módulo aparte para poder importarlo
+    // desde todos los contratos sin salirnos del path del módulo).
+    const helpers_mod = b.createModule(.{
+        .root_source_file = b.path("tests/helpers.zig"),
+    });
+    helpers_mod.link_libc = true;
+
+    // Binarios del clon. No existen todavía -> `zig build` truena hasta que
+    // la implementación los provea.
+    var artifacts: [exes.len]*std.Build.Step.Compile = undefined;
+    var install_steps: [exes.len]*std.Build.Step = undefined;
+
+    for (exes, 0..) |spec, i| {
+        const exe_mod = b.createModule(.{
+            .root_source_file = b.path(spec.src),
+            .target = b.graph.host,
+            .optimize = optimize,
+        });
+        exe_mod.addImport("miniswe", miniswe_mod);
+        exe_mod.link_libc = true;
+        const exe = b.addExecutable(.{
+            .name = spec.name,
+            .root_module = exe_mod,
+        });
+        const install = b.addInstallArtifact(exe, .{});
+        const exe_step = b.step(b.fmt("install:{s}", .{spec.name}), b.fmt("Instala el binario {s}", .{spec.name}));
+        exe_step.dependOn(&install.step);
+        artifacts[i] = exe;
+        install_steps[i] = &install.step;
+    }
+
+    for (contracts) |c| {
+        const t_mod = b.createModule(.{
+            .root_source_file = b.path(c.path),
+            .target = b.graph.host,
+        });
+        t_mod.addImport("miniswe", miniswe_mod);
+        t_mod.addImport("test_helpers", helpers_mod);
+        t_mod.link_libc = true;
+
+        // La suite del TranscriptRuntime (fx) trae un test de poda de 50k
+        // detalles con límite de tiempo (<1s) pensado para código optimizado;
+        // en debug, bajo carga sostenida del host, cruza el segundo y el
+        // contrato flaquetea sin que nada cambie. ReleaseSafe conserva todos
+        // los checks de seguridad: mismas aserciones, mismo contrato.
+        if (std.mem.eql(u8, c.name, "tui-runtime-tests")) {
+            t_mod.optimize = .ReleaseSafe;
+        }
+        const t = b.addTest(.{
+            .root_module = t_mod,
+        });
+
+        const run = b.addRunArtifact(t);
+
+        // Paso individual: `zig build unit:serialize`, etc.
+        const own = b.step(
+            b.fmt("{s}:{s}", .{ @tagName(c.kind), c.name }),
+            b.fmt("Contrato {s}:{s} ({s})", .{ @tagName(c.kind), c.name, c.path }),
+        );
+        own.dependOn(&run.step);
+
+        switch (c.kind) {
+            .unit => unit_step.dependOn(&run.step),
+            .integration => integration_step.dependOn(&run.step),
+            .e2e => {
+                // Los contratos e2e ejecutan los binarios instalados por ruta
+                // fija relativa ("zig-out/bin/mini", "zig-out/bin/mini-extra",
+                // "zig-out/bin/mini-swe-agent", "zig-out/bin/mini-e",
+                // "zig-out/bin/mini-hello-world"); el cwd del test es la raíz
+                // del build, igual que el del hijo.
+                for (install_steps) |step| run.step.dependOn(step);
+                e2e_step.dependOn(&run.step);
+            },
+        }
+        test_step.dependOn(&run.step);
+    }
+}

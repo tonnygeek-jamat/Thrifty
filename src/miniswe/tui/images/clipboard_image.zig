@@ -1,0 +1,290 @@
+//! Captura de imágenes para el composer: portapapeles (macOS) y archivos del
+//! disco. Es la ruta de INGESTIÓN que faltaba: el andamiaje de adjuntos de fx
+//! (placeholders `[Image #N]`, badges, snapshots) ya existía dormido en
+//! `image_attachments.zig` porque nadie producía `ImageAttachment`s.
+//!
+//! macOS: `osascript` lee el portapapeles como PNG; si trae TIFF (Preview,
+//! algunas apps) se convierte con `sips`; si trae la URL de un archivo
+//! (Finder) se lee ese archivo; si trae texto que es una ruta de imagen
+//! también se acepta. Ninguna dependencia externa: `osascript` y `sips` son
+//! parte del sistema.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const procrun = @import("../../procrun.zig");
+const fsutil = @import("../../fsutil.zig");
+const image_data = @import("image_data.zig");
+
+/// Tope por imagen (fx `max_image_bytes`).
+pub const max_bytes: usize = 20 * 1024 * 1024;
+
+/// Lado máximo (px) antes de enviar la imagen al modelo. Los proveedores
+/// facturan la imagen por ÁREA/tiles, no por bytes: bajar de resolución es la
+/// palanca real de ahorro. 1568 px es el punto dulce de los modelos con visión
+/// (por encima, la imagen se re-escala en el servidor y solo se paga).
+pub const default_max_edge_px: u32 = 1568;
+
+pub const CaptureError = error{
+    ClipboardUnavailable,
+    NoImageInClipboard,
+    ImageTooLarge,
+    ImageUnreadable,
+    UnsupportedImage,
+    OutOfMemory,
+};
+
+pub const Captured = struct {
+    bytes: []u8,
+    media_type: []const u8,
+    /// Ruta de origen (archivo del portapapeles o `/image <ruta>`); vacía si
+    /// la imagen solo existía en el portapapeles.
+    path: []u8,
+
+    pub fn deinit(self: *Captured, alloc: std.mem.Allocator) void {
+        if (self.bytes.len > 0) alloc.free(self.bytes);
+        if (self.path.len > 0) alloc.free(self.path);
+        self.* = undefined;
+    }
+};
+
+/// Lee un archivo del disco validando que sea una imagen soportada.
+pub fn loadImageFile(alloc: std.mem.Allocator, path: []const u8) CaptureError!Captured {
+    const bytes = fsutil.readFileAlloc(alloc, path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.FileTooBig => return error.ImageTooLarge,
+        else => return error.ImageUnreadable,
+    };
+    if (bytes.len > max_bytes) {
+        alloc.free(bytes);
+        return error.ImageTooLarge;
+    }
+    const media_type = image_data.detectMediaTypeFromBytes(bytes) orelse {
+        alloc.free(bytes);
+        return error.UnsupportedImage;
+    };
+    var captured: Captured = .{
+        .bytes = bytes,
+        .media_type = media_type,
+        .path = alloc.dupe(u8, path) catch {
+            alloc.free(bytes);
+            return error.OutOfMemory;
+        },
+    };
+    downscaleForModel(alloc, &captured, default_max_edge_px);
+    return captured;
+}
+
+pub const Dimensions = struct { width: u32, height: u32 };
+
+/// Parsea la salida de `sips -g pixelWidth -g pixelHeight`:
+///
+///     /ruta/img.png
+///       pixelWidth: 2560
+///       pixelHeight: 1440
+pub fn parseSipsDimensions(text: []const u8) ?Dimensions {
+    const width = parseSipsValue(text, "pixelWidth:");
+    const height = parseSipsValue(text, "pixelHeight:");
+    if (width == null or height == null) return null;
+    if (width.? == 0 or height.? == 0) return null;
+    return .{ .width = width.?, .height = height.? };
+}
+
+fn parseSipsValue(text: []const u8, key: []const u8) ?u32 {
+    const at = std.mem.indexOf(u8, text, key) orelse return null;
+    var index = at + key.len;
+    while (index < text.len and (text[index] == ' ' or text[index] == '\t')) index += 1;
+    const start = index;
+    while (index < text.len and text[index] >= '0' and text[index] <= '9') index += 1;
+    if (index == start) return null;
+    return std.fmt.parseInt(u32, text[start..index], 10) catch null;
+}
+
+fn extensionFor(media_type: []const u8) []const u8 {
+    if (std.mem.eql(u8, media_type, "image/jpeg")) return "jpg";
+    if (std.mem.eql(u8, media_type, "image/gif")) return "gif";
+    if (std.mem.eql(u8, media_type, "image/webp")) return "webp";
+    return "png";
+}
+
+/// Reduce la imagen a `max_edge` px de lado mayor usando `sips` (nativo de
+/// macOS) cuando excede ese tamaño. Nunca toca el archivo original del
+/// usuario: trabaja sobre una copia temporal. Si algo falla, deja la imagen
+/// como estaba.
+fn downscaleForModel(alloc: std.mem.Allocator, captured: *Captured, max_edge: u32) void {
+    if (builtin.os.tag != .macos) return;
+    if (captured.bytes.len == 0 or max_edge == 0) return;
+
+    var rand_bytes: [8]u8 = undefined;
+    std.c.arc4random_buf(&rand_bytes, rand_bytes.len);
+    const ext = extensionFor(captured.media_type);
+    const source_path = std.fmt.allocPrint(alloc, "/tmp/thrifty-img-{x}.{s}", .{ &rand_bytes, ext }) catch return;
+    defer alloc.free(source_path);
+    defer fsutil.deleteFile(alloc, source_path) catch {};
+    fsutil.writeFile(alloc, source_path, captured.bytes) catch return;
+
+    const probe = procrun.runSession(
+        alloc,
+        &[_][]const u8{ "/usr/bin/sips", "-g", "pixelWidth", "-g", "pixelHeight", source_path },
+        "",
+        &[_]?[*:0]const u8{},
+        15,
+        false,
+    ) catch return;
+    const dimensions = parseSipsDimensions(probe.output) orelse return;
+    if (@max(dimensions.width, dimensions.height) <= max_edge) return;
+
+    const scaled_path = std.fmt.allocPrint(alloc, "/tmp/thrifty-img-small-{x}.{s}", .{ &rand_bytes, ext }) catch return;
+    defer alloc.free(scaled_path);
+    defer fsutil.deleteFile(alloc, scaled_path) catch {};
+    const edge_arg = std.fmt.allocPrint(alloc, "{d}", .{max_edge}) catch return;
+    defer alloc.free(edge_arg);
+    _ = procrun.runSession(
+        alloc,
+        &[_][]const u8{ "/usr/bin/sips", "-Z", edge_arg, source_path, "--out", scaled_path },
+        "",
+        &[_]?[*:0]const u8{},
+        30,
+        false,
+    ) catch return;
+
+    const scaled = fsutil.readFileAlloc(alloc, scaled_path) catch return;
+    if (scaled.len == 0 or scaled.len > max_bytes) {
+        alloc.free(scaled);
+        return;
+    }
+    const scaled_type = image_data.detectMediaTypeFromBytes(scaled) orelse {
+        alloc.free(scaled);
+        return;
+    };
+    alloc.free(captured.bytes);
+    captured.bytes = scaled;
+    captured.media_type = scaled_type;
+}
+
+/// Captura la imagen del portapapeles (macOS). Devuelve `NoImageInClipboard`
+/// cuando el portapapeles tiene texto, archivos no-imagen o nada.
+pub fn captureFromClipboard(alloc: std.mem.Allocator) CaptureError!Captured {
+    if (builtin.os.tag != .macos) return error.ClipboardUnavailable;
+
+    var rand_bytes: [8]u8 = undefined;
+    // Mismo generador que usa procrun para sus temporales.
+    std.c.arc4random_buf(&rand_bytes, rand_bytes.len);
+    const png_path = std.fmt.allocPrint(alloc, "/tmp/thrifty-paste-{x}.png", .{&rand_bytes}) catch
+        return error.OutOfMemory;
+    defer alloc.free(png_path);
+    const tiff_path = std.fmt.allocPrint(alloc, "/tmp/thrifty-paste-{x}.tiff", .{&rand_bytes}) catch
+        return error.OutOfMemory;
+    defer alloc.free(tiff_path);
+    const script_path = std.fmt.allocPrint(alloc, "/tmp/thrifty-paste-{x}.applescript", .{&rand_bytes}) catch
+        return error.OutOfMemory;
+    defer alloc.free(script_path);
+    // Los temporales se borran siempre, salga bien o mal.
+    defer fsutil.deleteFile(alloc, png_path) catch {};
+    defer fsutil.deleteFile(alloc, tiff_path) catch {};
+    defer fsutil.deleteFile(alloc, script_path) catch {};
+
+    const script = std.fmt.allocPrint(alloc,
+        \\try
+        \\  set d to the clipboard as «class PNGf»
+        \\  set f to open for access (POSIX file "{s}") with write permission
+        \\  set eof f to 0
+        \\  write d to f
+        \\  close access f
+        \\  return "png"
+        \\end try
+        \\try
+        \\  set d to the clipboard as «class TIFF»
+        \\  set f to open for access (POSIX file "{s}") with write permission
+        \\  set eof f to 0
+        \\  write d to f
+        \\  close access f
+        \\  return "tiff"
+        \\end try
+        \\try
+        \\  set d to the clipboard as «class furl»
+        \\  return "furl:" & (POSIX path of d)
+        \\end try
+        \\try
+        \\  return "text:" & (the clipboard as text)
+        \\end try
+        \\return "none"
+        \\
+    , .{ png_path, tiff_path }) catch return error.OutOfMemory;
+    defer alloc.free(script);
+    fsutil.writeFile(alloc, script_path, script) catch return error.ClipboardUnavailable;
+
+    const result = procrun.runSession(
+        alloc,
+        &[_][]const u8{ "/usr/bin/osascript", script_path },
+        "",
+        &[_]?[*:0]const u8{},
+        10,
+        false,
+    ) catch return error.ClipboardUnavailable;
+    const answer = std.mem.trim(u8, result.output, " \t\r\n");
+
+    if (std.mem.eql(u8, answer, "png")) return loadImageFile(alloc, png_path);
+    if (std.mem.eql(u8, answer, "tiff")) {
+        const converted = procrun.runSession(
+            alloc,
+            &[_][]const u8{ "/usr/bin/sips", "-s", "format", "png", tiff_path, "--out", png_path },
+            "",
+            &[_]?[*:0]const u8{},
+            15,
+            false,
+        ) catch return error.ClipboardUnavailable;
+        _ = converted;
+        return loadImageFile(alloc, png_path);
+    }
+    if (std.mem.startsWith(u8, answer, "furl:")) {
+        return loadImageFile(alloc, answer["furl:".len..]);
+    }
+    if (std.mem.startsWith(u8, answer, "text:")) {
+        // Texto copiado: sirve si es la ruta de una imagen del disco.
+        const text = std.mem.trim(u8, answer["text:".len..], " \t\r\n'\"");
+        if (text.len == 0 or std.mem.indexOfScalar(u8, text, '\n') != null) return error.NoImageInClipboard;
+        return loadImageFile(alloc, text) catch return error.NoImageInClipboard;
+    }
+    return error.NoImageInClipboard;
+}
+
+test "loadImageFile rechaza archivos que no son imágenes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const path = "/tmp/thrifty-not-an-image.txt";
+    try fsutil.writeFile(alloc, path, "esto no es una imagen");
+    defer fsutil.deleteFile(alloc, path) catch {};
+
+    try std.testing.expectError(error.UnsupportedImage, loadImageFile(alloc, path));
+    try std.testing.expectError(error.ImageUnreadable, loadImageFile(alloc, "/tmp/thrifty-missing.png"));
+}
+
+test "loadImageFile lee un PNG y detecta su media type" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const path = "/tmp/thrifty-test-image.png";
+    const png_magic = "\x89PNG\r\n\x1a\n";
+    try fsutil.writeFile(alloc, path, png_magic ++ "resto");
+    defer fsutil.deleteFile(alloc, path) catch {};
+
+    var captured = try loadImageFile(alloc, path);
+    defer captured.deinit(alloc);
+    try std.testing.expectEqualStrings("image/png", captured.media_type);
+    try std.testing.expectEqualStrings(path, captured.path);
+    try std.testing.expect(captured.bytes.len > png_magic.len);
+}
+
+test "parseSipsDimensions lee la salida real de sips" {
+    const text =
+        \\/private/tmp/thrifty-img-1a2b.png
+        \\  pixelWidth: 2560
+        \\  pixelHeight: 1440
+        \\
+    ;
+    const dims = parseSipsDimensions(text) orelse return error.TestExpectedDimensions;
+    try std.testing.expectEqual(@as(u32, 2560), dims.width);
+    try std.testing.expectEqual(@as(u32, 1440), dims.height);
+    try std.testing.expect(parseSipsDimensions("no es una salida de sips") == null);
+}

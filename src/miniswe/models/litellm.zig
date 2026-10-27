@@ -1,0 +1,817 @@
+//! Motor tipo litellm: protocolo OpenAI chat-completions con Transport
+//! inyectable, tabla de costos, reintentos y parseo de acciones.
+const std = @import("std");
+const Value = std.json.Value;
+const EnvMap = std.process.Environ.Map;
+const template = @import("../template.zig");
+const fsutil = @import("../fsutil.zig");
+const serialize_mod = @import("../serialize.zig");
+const exceptions = @import("../exceptions.zig");
+const actions_toolcall = @import("actions_toolcall.zig");
+const actions_text = @import("actions_text.zig");
+const anthropic_utils = @import("anthropic_utils.zig");
+const cache_control = @import("cache_control.zig");
+const model_registry = @import("model_registry.zig");
+const usage_tokens = @import("usage_tokens.zig");
+const retry_mod = @import("retry.zig");
+const models_mod = @import("../models.zig");
+
+pub const DEFAULT_FORMAT_ERROR_TEMPLATE = "{{ error }}";
+pub const DEFAULT_OBSERVATION_TEMPLATE = "{% if output.exception_info %}<exception>{{output.exception_info}}</exception>\n{% endif %}<returncode>{{output.returncode}}</returncode>\n<output>\n{{output.output}}</output>";
+
+// ---------- transporte ----------
+
+pub const Header = struct { name: []const u8, value: []const u8 };
+
+pub const Request = struct {
+    url: []const u8,
+    headers: []const Header = &.{},
+    body: []const u8,
+};
+
+pub const Response = struct {
+    status: u16,
+    body: []const u8,
+};
+
+pub const Transport = struct {
+    ctx: *anyopaque,
+    call: *const fn (ctx: *anyopaque, alloc: std.mem.Allocator, req: Request) anyerror!Response,
+};
+
+var default_ctx: u8 = 0;
+
+/// Transporte real: HTTP(S) via std.http.Client (TLS con CAs del sistema).
+fn realCall(_: *anyopaque, alloc: std.mem.Allocator, req: Request) anyerror!Response {
+    const httpclient = @import("../httpclient.zig");
+    const extra = try alloc.alloc(httpclient.Header, req.headers.len);
+    for (req.headers, 0..) |h, i| extra[i] = .{ .name = h.name, .value = h.value };
+    const res = try httpclient.post(alloc, req.url, req.body, .{ .headers = extra });
+    return .{ .status = res.status, .body = res.body };
+}
+
+pub fn defaultTransport() Transport {
+    return .{ .ctx = &default_ctx, .call = realCall };
+}
+
+pub const SleepFn = *const fn (ctx: ?*anyopaque, seconds: f64) void;
+
+fn realSleep(ctx: ?*anyopaque, seconds: f64) void {
+    _ = ctx;
+    const alloc = std.heap.page_allocator;
+    var threaded = std.Io.Threaded.init(alloc, .{});
+    const io = threaded.io();
+    const ns: u64 = @intFromFloat(seconds * @as(f64, std.time.ns_per_s));
+    std.Io.sleep(io, std.Io.Duration.fromNanoseconds(@intCast(ns)), .awake) catch {};
+}
+
+pub const Runtime = struct {
+    transport: Transport,
+    sleep_fn: SleepFn = realSleep,
+    sleep_ctx: ?*anyopaque = null,
+};
+
+pub fn defaultRuntime() Runtime {
+    return .{ .transport = defaultTransport() };
+}
+
+// ---------- errores ----------
+
+pub const ApiError = enum {
+    unsupported_params_error,
+    authentication_error,
+    permission_denied_error,
+    not_found_error,
+    timeout_error,
+    context_window_exceeded_error,
+    rate_limit_error,
+    internal_server_error,
+    api_connection_error,
+};
+
+pub fn classifyHttpError(status: u16) ApiError {
+    return switch (status) {
+        400 => .unsupported_params_error,
+        401 => .authentication_error,
+        403 => .permission_denied_error,
+        404 => .not_found_error,
+        408 => .timeout_error,
+        413 => .context_window_exceeded_error,
+        429 => .rate_limit_error,
+        else => .internal_server_error,
+    };
+}
+
+pub fn isAbortError(e: ApiError) bool {
+    return switch (e) {
+        .unsupported_params_error, .not_found_error, .permission_denied_error, .context_window_exceeded_error, .authentication_error => true,
+        else => false,
+    };
+}
+
+pub fn apiErrorToZig(e: ApiError) anyerror {
+    return switch (e) {
+        .unsupported_params_error => error.UnsupportedParamsError,
+        .authentication_error => error.AuthenticationError,
+        .permission_denied_error => error.PermissionDeniedError,
+        .not_found_error => error.NotFoundError,
+        .timeout_error => error.TimeoutError,
+        .context_window_exceeded_error => error.ContextWindowExceededError,
+        .rate_limit_error => error.RateLimitError,
+        .internal_server_error => error.InternalServerError,
+        .api_connection_error => error.ApiConnectionError,
+    };
+}
+
+// ---------- urls / headers ----------
+
+/// Nombre de modelo sin el prefijo de provider CONOCIDO ("zai/glm-5.3" ->
+/// "glm-5.3"); los nombres con slash que no son un provider reconocido se
+/// devuelven tal cual (p.ej. "del/env/model").
+/// Params que litellm consume a nivel de cliente (upstream no los reenvia a la API).
+fn isLitellmInternalParam(name: []const u8) bool {
+    const internal = [_][]const u8{ "drop_params", "api_base", "api_key", "base_url", "custom_llm_provider", "num_retries", "max_retries", "timeout" };
+    for (internal) |p| {
+        if (std.mem.eql(u8, name, p)) return true;
+    }
+    return false;
+}
+
+pub fn apiModelName(model_name: []const u8) []const u8 {
+    const known = [_][]const u8{ "zai/", "anthropic/", "openrouter/", "openai/", "openai-", "azure/", "gemini/", "google/", "mistral/", "groq/", "deepseek/", "moonshotai/", "xai/", "portkey/", "requesty/" };
+    for (known) |prefix| {
+        if (std.mem.startsWith(u8, model_name, prefix)) {
+            return model_name[prefix.len..];
+        }
+    }
+    return model_name;
+}
+
+/// Persiste el split de tokens del turno en `msg.extra` (CONTRATO_CACHE_TOKENS):
+/// `prompt_tokens` es la entrada TOTAL (incluye lo servido por cache),
+/// `cached_tokens` lo que sirvió el cache y `cache_miss_tokens` el miss que el
+/// proveedor declaró (piso del residual, regla de Maka). Sin estos campos el
+/// badge del footer no puede separar las bandas y publica `cached 0 0%`.
+fn putUsageTokens(alloc: std.mem.Allocator, extra: *std.json.ObjectMap, usage: ?Value) !void {
+    const t = usage_tokens.normalize(usage);
+    try extra.put(alloc, "prompt_tokens", .{ .integer = @intCast(t.prompt) });
+    try extra.put(alloc, "completion_tokens", .{ .integer = @intCast(t.completion) });
+    try extra.put(alloc, "cached_tokens", .{ .integer = @intCast(t.cached) });
+    try extra.put(alloc, "cache_miss_tokens", .{ .integer = @intCast(t.cache_miss) });
+    try extra.put(alloc, "cache_write_tokens", .{ .integer = @intCast(t.cache_write) });
+}
+
+pub fn providerBaseUrl(model_name: []const u8, env: *EnvMap) []const u8 {
+    // Catálogo portado de Maka: la ruta manda sobre la heurística de prefijos.
+    if (model_registry.find(model_name)) |entry| {
+        switch (entry.route) {
+            .cliproxy => return env.get("CLIPROXY_API_BASE") orelse model_registry.cliproxy_default_base,
+            .zai => return env.get("ZAI_API_BASE") orelse model_registry.zai_default_base,
+            .kimi => return env.get("KIMI_API_BASE") orelse model_registry.kimi_default_base,
+        }
+    }
+    if (std.mem.startsWith(u8, model_name, "zai/")) {
+        if (env.get("ZAI_API_BASE")) |base| return base;
+        return "https://open.bigmodel.cn/api/coding/paas/v4";
+    }
+    if (std.mem.startsWith(u8, model_name, "anthropic")) {
+        return "https://api.anthropic.com/v1";
+    }
+    if (std.mem.startsWith(u8, model_name, "openrouter")) {
+        return "https://openrouter.ai/api/v1";
+    }
+    if (env.get("OPENAI_API_BASE")) |base| {
+        return base;
+    }
+    return "https://api.openai.com/v1";
+}
+
+pub fn chatCompletionsUrl(alloc: std.mem.Allocator, base: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(alloc, "{s}/chat/completions", .{base});
+}
+
+pub fn authHeaders(alloc: std.mem.Allocator, model_name: []const u8, env: *EnvMap) ![]const Header {
+    var out: std.ArrayList(Header) = .empty;
+    // Rutas portadas de Maka: cliproxy es local y no pide api-key; zai y kimi
+    // usan su clave propia.
+    if (model_registry.find(model_name)) |entry| {
+        switch (entry.route) {
+            .cliproxy => return out.items,
+            .zai => {
+                if (env.get("GLM_API_KEY")) |key| {
+                    const val = try std.fmt.allocPrint(alloc, "Bearer {s}", .{key});
+                    try out.append(alloc, .{ .name = "authorization", .value = val });
+                }
+                return out.items;
+            },
+            .kimi => {
+                const key = env.get("KIMI_API_KEY") orelse env.get("OPENAI_API_KEY");
+                if (key) |k| {
+                    const val = try std.fmt.allocPrint(alloc, "Bearer {s}", .{k});
+                    try out.append(alloc, .{ .name = "authorization", .value = val });
+                }
+                return out.items;
+            },
+        }
+    }
+    if (std.mem.startsWith(u8, model_name, "zai/")) {
+        if (env.get("GLM_API_KEY")) |key| {
+            const val = try std.fmt.allocPrint(alloc, "Bearer {s}", .{key});
+            try out.append(alloc, .{ .name = "authorization", .value = val });
+        }
+        return out.items;
+    }
+    if (std.mem.startsWith(u8, model_name, "anthropic")) {
+        if (env.get("ANTHROPIC_API_KEY")) |key| {
+            try out.append(alloc, .{ .name = "x-api-key", .value = key });
+        }
+        try out.append(alloc, .{ .name = "anthropic-version", .value = "2023-06-01" });
+    } else {
+        if (env.get("OPENAI_API_KEY")) |key| {
+            const val = try std.fmt.allocPrint(alloc, "Bearer {s}", .{key});
+            try out.append(alloc, .{ .name = "authorization", .value = val });
+        }
+    }
+    return out.items;
+}
+
+// ---------- tabla de costos ----------
+
+pub const CostEntry = struct {
+    input_cost_per_token: f64,
+    output_cost_per_token: f64,
+};
+
+const CostRow = struct { name: []const u8, entry: CostEntry };
+
+var cost_table: std.ArrayList(CostRow) = .empty;
+
+pub fn registerCosts(alloc: std.mem.Allocator, src: []const u8) !void {
+    const gpa = std.heap.page_allocator;
+    const parsed = try std.json.parseFromSliceLeaky(Value, alloc, src, .{});
+    if (parsed != .array) return error.InvalidRegistry;
+    for (parsed.array.items) |item| {
+        if (item != .object) continue;
+        const name = item.object.get("model_name") orelse continue;
+        if (name != .string) continue;
+        const in_tok = item.object.get("input_cost_per_token") orelse continue;
+        const out_tok = item.object.get("output_cost_per_token") orelse continue;
+        try cost_table.append(gpa, .{
+            .name = try gpa.dupe(u8, name.string),
+            .entry = .{
+                .input_cost_per_token = num(in_tok),
+                .output_cost_per_token = num(out_tok),
+            },
+        });
+    }
+}
+
+fn num(v: Value) f64 {
+    return switch (v) {
+        .float => |f| f,
+        .integer => |i| @floatFromInt(i),
+        else => 0,
+    };
+}
+
+pub fn registeredCostFor(name: []const u8) ?CostEntry {
+    for (cost_table.items) |row| {
+        if (std.mem.eql(u8, row.name, name)) return row.entry;
+    }
+    return null;
+}
+
+pub fn clearRegisteredCostsForTests() void {
+    const gpa = std.heap.page_allocator;
+    for (cost_table.items) |row| gpa.free(row.name);
+    cost_table.clearRetainingCapacity();
+}
+
+pub fn loadRegistryFile(alloc: std.mem.Allocator, path: []const u8) !void {
+    const src = try fsutil.readFileAlloc(alloc, path);
+    try registerCosts(alloc, src);
+}
+
+// ---------- helpers ----------
+
+pub fn strOf(v: ?Value) []const u8 {
+    if (v) |x| {
+        if (x == .string) return x.string;
+    }
+    return "";
+}
+
+pub fn floatOf(v: ?Value) ?f64 {
+    if (v) |x| {
+        return switch (x) {
+            .float => |f| f,
+            .integer => |i| @floatFromInt(i),
+            else => null,
+        };
+    }
+    return null;
+}
+
+pub fn intOf(v: ?Value) ?i64 {
+    if (v) |x| {
+        return switch (x) {
+            .integer => |i| i,
+            .float => |f| @intFromFloat(f),
+            else => null,
+        };
+    }
+    return null;
+}
+
+fn errNameToError(name: []const u8) anyerror {
+    if (std.mem.eql(u8, name, "FormatError")) return error.FormatError;
+    if (std.mem.eql(u8, name, "Submitted")) return error.Submitted;
+    if (std.mem.eql(u8, name, "LimitsExceeded")) return error.LimitsExceeded;
+    if (std.mem.eql(u8, name, "TimeExceeded")) return error.TimeExceeded;
+    if (std.mem.eql(u8, name, "UserInterruption")) return error.UserInterruption;
+    if (std.mem.eql(u8, name, "UserNewTask")) return error.UserNewTask;
+    if (std.mem.eql(u8, name, "UserRejection")) return error.UserRejection;
+    if (std.mem.eql(u8, name, "RepeatedFormatError")) return error.RepeatedFormatError;
+    return error.UnknownModelError;
+}
+
+// ---------- LitellmModel ----------
+
+pub const Options = struct {
+    model_name: []const u8 = "",
+    model_kwargs: Value = .{ .object = std.json.ObjectMap.empty },
+    cost_tracking: []const u8 = "",
+    litellm_model_registry: ?[]const u8 = null,
+    set_cache_control: ?[]const u8 = null,
+    /// Identidad estable de la sesión para el gateway local: cliproxy ata la
+    /// afinidad de credencial por `prompt_cache_key`, y esa misma clave hace
+    /// que el prompt cache del proveedor pegue entre turnos.
+    prompt_cache_key: []const u8 = "",
+    format_error_template: []const u8 = DEFAULT_FORMAT_ERROR_TEMPLATE,
+    observation_template: []const u8 = DEFAULT_OBSERVATION_TEMPLATE,
+    multimodal_regex: []const u8 = "",
+};
+
+const AUTH_HINT = " You can permanently set your API key with \x60mini-extra config set KEY VALUE\x60.";
+
+pub const LitellmModel = struct {
+    opts: Options,
+    env: EnvMap,
+    runtime: Runtime,
+    cost_error_text: []const u8 = "",
+    auth_error_text: []const u8 = "",
+    provider_error_text: []const u8 = "",
+
+    pub fn init(alloc: std.mem.Allocator, opts: Options, env: ?*const EnvMap, runtime: Runtime) !*LitellmModel {
+        const self = try alloc.create(LitellmModel);
+        const env_copy = if (env) |e| e.* else EnvMap.init(alloc);
+        self.* = .{
+            .opts = .{
+                .model_name = try alloc.dupe(u8, opts.model_name),
+                .model_kwargs = try serialize_mod.deepCopy(alloc, opts.model_kwargs),
+                .cost_tracking = if (opts.cost_tracking.len > 0)
+                    try alloc.dupe(u8, opts.cost_tracking)
+                else if (env_copy.get("MSWEA_COST_TRACKING")) |ct|
+                    try alloc.dupe(u8, ct)
+                else
+                    "strict",
+                .litellm_model_registry = if (opts.litellm_model_registry) |r| try alloc.dupe(u8, r) else null,
+                .set_cache_control = if (opts.set_cache_control) |s| try alloc.dupe(u8, s) else null,
+                .prompt_cache_key = if (opts.prompt_cache_key.len > 0)
+                    try alloc.dupe(u8, opts.prompt_cache_key)
+                else if (env_copy.get("THRIFTY_CACHE_SESSION")) |key|
+                    try alloc.dupe(u8, key)
+                else
+                    "",
+                .format_error_template = try alloc.dupe(u8, opts.format_error_template),
+                .observation_template = try alloc.dupe(u8, opts.observation_template),
+                .multimodal_regex = try alloc.dupe(u8, opts.multimodal_regex),
+            },
+            .env = env_copy,
+            .runtime = runtime,
+        };
+        // litellm_model.py:61-62: registro de costos en el init
+        if (self.opts.litellm_model_registry) |reg| {
+            loadRegistryFile(alloc, reg) catch {};
+        } else if (env_copy.get("LITELLM_MODEL_REGISTRY_PATH")) |reg| {
+            loadRegistryFile(alloc, reg) catch {};
+        }
+        return self;
+    }
+
+    fn costTrackingStrict(self: *const LitellmModel) bool {
+        return !std.mem.eql(u8, self.opts.cost_tracking, "ignore_errors");
+    }
+
+    pub fn lastCostError(self: *const LitellmModel) []const u8 {
+        return self.cost_error_text;
+    }
+
+    pub fn lastAuthErrorText(self: *const LitellmModel) []const u8 {
+        return self.auth_error_text;
+    }
+
+    pub fn lastProviderErrorText(self: *const LitellmModel) []const u8 {
+        return self.provider_error_text;
+    }
+
+    /// mensajes sin extra + thinking reordenado + cache control
+    pub fn prepareMessagesForApi(self: *const LitellmModel, alloc: std.mem.Allocator, messages: []const Value) ![]Value {
+        var cleaned: std.ArrayList(Value) = .empty;
+        for (messages) |m| {
+            if (m != .object) continue;
+            var copy: std.json.ObjectMap = .empty;
+            var it = m.object.iterator();
+            while (it.next()) |e| {
+                if (std.mem.eql(u8, e.key_ptr.*, "extra")) continue;
+                try copy.put(alloc, e.key_ptr.*, e.value_ptr.*);
+            }
+            try cleaned.append(alloc, .{ .object = copy });
+        }
+        var out: []Value = cleaned.items;
+        out = try anthropic_utils.reorderAnthropicThinkingBlocks(alloc, out);
+        if (self.opts.set_cache_control) |mode| {
+            const m = cache_control.parseMode(mode) catch null;
+            if (m != null) {
+                out = try cache_control.setCacheControl(alloc, out, m, 0);
+            }
+        }
+        return out;
+    }
+
+    /// costo por tokens desde la tabla de registro
+    pub fn calculateCost(self: *const LitellmModel, alloc: std.mem.Allocator, response: Value) !f64 {
+        const usage = if (response == .object) response.object.get("usage") else null;
+        const prompt: f64 = @floatFromInt(intOf(if (usage) |u| (if (u == .object) u.object.get("prompt_tokens") else null) else null) orelse 0);
+        const completion: f64 = @floatFromInt(intOf(if (usage) |u| (if (u == .object) u.object.get("completion_tokens") else null) else null) orelse 0);
+        const entry = registeredCostFor(self.opts.model_name) orelse {
+            const txt = try std.fmt.allocPrint(
+                alloc,
+                "Error calculating cost for model {s}: model not in cost registry, perhaps it's not registered?",
+                .{self.opts.model_name},
+            );
+            @constCast(self).cost_error_text = txt;
+            if (self.costTrackingStrict()) return error.CostCalculationError;
+            return 0;
+        };
+        return prompt * entry.input_cost_per_token + completion * entry.output_cost_per_token;
+    }
+
+    pub fn runTransport(self: *LitellmModel, alloc: std.mem.Allocator, req: Request) anyerror!Response {
+        var state = retry_mod.RetryState{ .policy = retry_mod.policyFromEnv(&self.env) };
+        while (true) {
+            if (self.runtime.transport.call(self.runtime.transport.ctx, alloc, req)) |resp| {
+                if (resp.status == 200) return resp;
+                const api_err = classifyHttpError(resp.status);
+                if (resp.status == 429) {
+                    @constCast(self).provider_error_text = "Rate limit exceeded";
+                } else {
+                    @constCast(self).provider_error_text = try std.fmt.allocPrint(alloc, "HTTP {d}: {s}", .{ resp.status, resp.body });
+                }
+                if (isAbortError(api_err)) {
+                    if (api_err == .authentication_error) {
+                        @constCast(self).auth_error_text = try std.fmt.allocPrint(alloc, "Authentication failed: {s}.{s}", .{ resp.body, AUTH_HINT });
+                    }
+                    return apiErrorToZig(api_err);
+                }
+                const d = state.recordError(apiErrorToZig(api_err), struct {
+                    fn f(_: anyerror) bool {
+                        return false;
+                    }
+                }.f);
+                switch (d) {
+                    .abort => |e| return e,
+                    .give_up => |e| return e,
+                    .retry_wait_s => |w| self.runtime.sleep_fn(self.runtime.sleep_ctx, w),
+                }
+            } else |err| {
+                @constCast(self).provider_error_text = try std.fmt.allocPrint(alloc, "Request failed: {any}", .{err});
+                const d = state.recordError(error.ApiConnectionError, struct {
+                    fn f(_: anyerror) bool {
+                        return false;
+                    }
+                }.f);
+                switch (d) {
+                    .abort => |e| return e,
+                    .give_up => |e| return e,
+                    .retry_wait_s => |w| self.runtime.sleep_fn(self.runtime.sleep_ctx, w),
+                }
+            }
+        }
+    }
+
+    pub fn query(self: *LitellmModel, alloc: std.mem.Allocator, messages: []const Value, ib: *const exceptions.InterruptBuffer) anyerror!Value {
+        const prepared = try self.prepareMessagesForApi(alloc, messages);
+        var body: std.json.ObjectMap = .empty;
+        try body.put(alloc, "model", .{ .string = apiModelName(self.opts.model_name) });
+        var msgs_arr = std.json.Array.init(alloc);
+        for (prepared) |m| try msgs_arr.append(m);
+        try body.put(alloc, "messages", .{ .array = msgs_arr });
+        // Gateway local (cliproxy): afinidad de sesión + clave de prompt cache.
+        // Sin esto cada turno puede caer en una credencial distinta y el cache
+        // del proveedor nunca pega (la config de cliproxy ata por
+        // `prompt_cache_key` cuando no hay cabecera de sesión explícita).
+        if (self.opts.prompt_cache_key.len > 0) {
+            if (model_registry.find(self.opts.model_name)) |entry| {
+                if (entry.route == .cliproxy) {
+                    try body.put(alloc, "prompt_cache_key", .{ .string = self.opts.prompt_cache_key });
+                    var meta: std.json.ObjectMap = .empty;
+                    try meta.put(alloc, "session_id", .{ .string = self.opts.prompt_cache_key });
+                    try body.put(alloc, "metadata", .{ .object = meta });
+                }
+            }
+        }
+        var tools = std.json.Array.init(alloc);
+        try tools.append(try actions_toolcall.bashTool(alloc));
+        try body.put(alloc, "tools", .{ .array = tools });
+        if (self.opts.model_kwargs == .object) {
+            var it = self.opts.model_kwargs.object.iterator();
+            while (it.next()) |e| {
+                if (isLitellmInternalParam(e.key_ptr.*)) continue;
+                try body.put(alloc, e.key_ptr.*, e.value_ptr.*);
+            }
+        }
+        const body_str = try template.tojson(alloc, .{ .object = body });
+        const base = providerBaseUrl(self.opts.model_name, &self.env);
+        const url = try chatCompletionsUrl(alloc, base);
+        const auth = try authHeaders(alloc, self.opts.model_name, &self.env);
+        const req = Request{ .url = url, .headers = auth, .body = body_str };
+
+        const response = try self.runTransport(alloc, req);
+
+        // debug: volcar el response crudo si la env lo pide
+        if (self.env.get("MSWEA_DEBUG_RESPONSE_FILE")) |dbg_path| {
+            const fsutil_dbg = @import("../fsutil.zig");
+            fsutil_dbg.writeFile(alloc, dbg_path, response.body) catch {};
+        }
+
+        const parsed = try std.json.parseFromSliceLeaky(Value, alloc, response.body, .{});
+        const cost = try self.calculateCost(alloc, parsed);
+        try models_mod.globalStats().add(alloc, cost);
+
+        const choices = parsed.object.get("choices") orelse Value{ .array = std.json.Array.init(alloc) };
+        const first = if (choices == .array and choices.array.items.len > 0) choices.array.items[0] else Value{ .object = std.json.ObjectMap.empty };
+        const message = if (first == .object) first.object.get("message") orelse Value{ .object = std.json.ObjectMap.empty } else Value{ .object = std.json.ObjectMap.empty };
+        const finish_reason = strOf(if (first == .object) first.object.get("finish_reason") else null);
+        var kwargs: std.json.ObjectMap = .empty;
+        if (finish_reason.len > 0) {
+            try kwargs.put(alloc, "finish_reason", .{ .string = finish_reason });
+        }
+        var calls: []const Value = &.{};
+        if (message == .object) {
+            if (message.object.get("tool_calls")) |tc| {
+                if (tc == .array) calls = tc.array.items;
+            }
+        }
+        const parsed_actions = try actions_toolcall.parseToolcallActions(alloc, calls, self.opts.format_error_template, if (kwargs.count() > 0) Value{ .object = kwargs } else null);
+        switch (parsed_actions) {
+            .format_error => |fe| {
+                var fe_obj = fe.object;
+                var extra = if (fe_obj.get("extra")) |x| x.object else std.json.ObjectMap.empty;
+                try extra.put(alloc, "cost", .{ .float = cost });
+                try extra.put(alloc, "response", parsed);
+                // Thrifty UX (PLAN_CARCASA post-entrega 4): conservar el
+                // contenido textual crudo cuando el modelo responde sin
+                // tool calls, y los tokens del turno, para que la carcasa
+                // muestre la respuesta real en vez del template de error.
+                // Aditivo: el contrato del formato no cambia.
+                if (message == .object) {
+                    if (message.object.get("content")) |c| {
+                        if (c == .string) try extra.put(alloc, "raw_content", c);
+                    }
+                }
+                const usage_fe = if (parsed == .object) parsed.object.get("usage") else null;
+                try putUsageTokens(alloc, &extra, usage_fe);
+                try fe_obj.put(alloc, "extra", .{ .object = extra });
+                const msgs = try alloc.alloc(Value, 1);
+                msgs[0] = .{ .object = fe_obj };
+                ib.set(.{ .err = error.FormatError, .messages = msgs });
+                return error.FormatError;
+            },
+            .actions => |acts| {
+                var extra: std.json.ObjectMap = .empty;
+                var arr = std.json.Array.init(alloc);
+                for (acts) |ac| try arr.append(ac);
+                try extra.put(alloc, "actions", .{ .array = arr });
+                try extra.put(alloc, "cost", .{ .float = cost });
+                try extra.put(alloc, "response", parsed);
+                try extra.put(alloc, "timestamp", .{ .float = fsutil.nowF64() });
+                // Thrifty UX (post-entrega 4): tokens del turno para la
+                // línea resumen "Ns (↑a ↓b)" del transcript.
+                const usage_ok = if (parsed == .object) parsed.object.get("usage") else null;
+                try putUsageTokens(alloc, &extra, usage_ok);
+                var out: std.json.ObjectMap = .empty;
+                try out.put(alloc, "role", .{ .string = "assistant" });
+                if (message == .object) {
+                    if (message.object.get("content")) |c| try out.put(alloc, "content", c);
+                    if (message.object.get("tool_calls")) |tc| try out.put(alloc, "tool_calls", tc);
+                }
+                try out.put(alloc, "extra", .{ .object = extra });
+                return .{ .object = out };
+            },
+        }
+    }
+
+    pub fn formatObservationMessages(self: *const LitellmModel, alloc: std.mem.Allocator, message: Value, outputs: []const Value, template_vars: ?Value) ![]Value {
+        return actions_toolcall.formatToolcallObservationMessages(alloc, actionsOf(message), outputs, templateOverride(template_vars) orelse self.opts.observation_template, template_vars, self.opts.multimodal_regex);
+    }
+
+    pub fn getTemplateVars(self: *const LitellmModel, alloc: std.mem.Allocator) !Value {
+        var vars: std.json.ObjectMap = .empty;
+        try vars.put(alloc, "model_name", .{ .string = self.opts.model_name });
+        try vars.put(alloc, "model_kwargs", self.opts.model_kwargs);
+        try vars.put(alloc, "cost_tracking", .{ .string = self.opts.cost_tracking });
+        try vars.put(alloc, "format_error_template", .{ .string = self.opts.format_error_template });
+        try vars.put(alloc, "observation_template", .{ .string = self.opts.observation_template });
+        try vars.put(alloc, "multimodal_regex", .{ .string = self.opts.multimodal_regex });
+        return .{ .object = vars };
+    }
+
+    pub fn serialize(self: *const LitellmModel, alloc: std.mem.Allocator) !Value {
+        var model: std.json.ObjectMap = .empty;
+        try model.put(alloc, "model_name", .{ .string = self.opts.model_name });
+        try model.put(alloc, "model_kwargs", self.opts.model_kwargs);
+        try model.put(alloc, "cost_tracking", .{ .string = self.opts.cost_tracking });
+        if (self.opts.set_cache_control) |s| {
+            try model.put(alloc, "set_cache_control", .{ .string = s });
+        }
+        if (self.opts.litellm_model_registry) |r| {
+            try model.put(alloc, "litellm_model_registry", .{ .string = r });
+        }
+        return modelType(alloc, "minisweagent.models.litellm_model.LitellmModel", model);
+    }
+
+    pub fn interface(self: *LitellmModel) models_mod.Model {
+        return .{ .litellm = self };
+    }
+};
+
+pub fn actionsOf(message: Value) []const Value {
+    if (message == .object) {
+        if (message.object.get("extra")) |extra| {
+            if (extra == .object) {
+                if (extra.object.get("actions")) |acts| {
+                    if (acts == .array) return acts.array.items;
+                }
+            }
+        }
+    }
+    return &.{};
+}
+
+pub fn modelType(alloc: std.mem.Allocator, type_name: []const u8, model: std.json.ObjectMap) !Value {
+    var config: std.json.ObjectMap = .empty;
+    try config.put(alloc, "model_type", .{ .string = type_name });
+    try config.put(alloc, "model", .{ .object = model });
+    var info: std.json.ObjectMap = .empty;
+    try info.put(alloc, "config", .{ .object = config });
+    var root: std.json.ObjectMap = .empty;
+    try root.put(alloc, "info", .{ .object = info });
+    return .{ .object = root };
+}
+
+// ---------- LitellmTextbasedModel ----------
+
+pub const TEXTBASED_DEFAULT_ACTION_REGEX = "```mswea_bash_command\\s*\\n(.*?)\\n```";
+
+pub const TextbasedOptions = struct {
+    model_name: []const u8 = "",
+    model_kwargs: Value = .{ .object = std.json.ObjectMap.empty },
+    cost_tracking: []const u8 = "",
+    litellm_model_registry: ?[]const u8 = null,
+    action_regex: []const u8 = TEXTBASED_DEFAULT_ACTION_REGEX,
+    format_error_template: []const u8 = actions_text.DEFAULT_FORMAT_ERROR_TEMPLATE,
+    observation_template: []const u8 = DEFAULT_OBSERVATION_TEMPLATE,
+    multimodal_regex: []const u8 = "",
+};
+
+pub const LitellmTextbasedModel = struct {
+    inner: *LitellmModel,
+    action_regex: []const u8,
+
+    pub const Options = TextbasedOptions;
+
+    pub fn init(alloc: std.mem.Allocator, opts: TextbasedOptions, env: ?*const EnvMap, runtime: Runtime) !*LitellmTextbasedModel {
+        const self = try alloc.create(LitellmTextbasedModel);
+        const inner = try LitellmModel.init(alloc, .{
+            .model_name = opts.model_name,
+            .model_kwargs = opts.model_kwargs,
+            .cost_tracking = opts.cost_tracking,
+            .litellm_model_registry = opts.litellm_model_registry,
+            .format_error_template = opts.format_error_template,
+            .observation_template = opts.observation_template,
+            .multimodal_regex = opts.multimodal_regex,
+        }, env, runtime);
+        self.* = .{ .inner = inner, .action_regex = try alloc.dupe(u8, opts.action_regex) };
+        return self;
+    }
+
+    pub fn query(self: *LitellmTextbasedModel, alloc: std.mem.Allocator, messages: []const Value, ib: *const exceptions.InterruptBuffer) anyerror!Value {
+        const prepared = try self.inner.prepareMessagesForApi(alloc, messages);
+        var body: std.json.ObjectMap = .empty;
+        try body.put(alloc, "model", .{ .string = apiModelName(self.inner.opts.model_name) });
+        var msgs_arr = std.json.Array.init(alloc);
+        for (prepared) |m| try msgs_arr.append(m);
+        try body.put(alloc, "messages", .{ .array = msgs_arr });
+        // DELTA textbased: SIN tools
+        if (self.inner.opts.model_kwargs == .object) {
+            var it = self.inner.opts.model_kwargs.object.iterator();
+            while (it.next()) |e| try body.put(alloc, e.key_ptr.*, e.value_ptr.*);
+        }
+        const body_str = try template.tojson(alloc, .{ .object = body });
+        const base = providerBaseUrl(self.inner.opts.model_name, &self.inner.env);
+        const url = try chatCompletionsUrl(alloc, base);
+        const auth = try authHeaders(alloc, self.inner.opts.model_name, &self.inner.env);
+        const req = Request{ .url = url, .headers = auth, .body = body_str };
+
+        const response = try self.inner.runTransport(alloc, req);
+
+        const parsed = try std.json.parseFromSliceLeaky(Value, alloc, response.body, .{});
+        const cost = try self.inner.calculateCost(alloc, parsed);
+        try models_mod.globalStats().add(alloc, cost);
+
+        const choices = parsed.object.get("choices") orelse Value{ .array = std.json.Array.init(alloc) };
+        const first = if (choices == .array and choices.array.items.len > 0) choices.array.items[0] else Value{ .object = std.json.ObjectMap.empty };
+        const message = if (first == .object) first.object.get("message") orelse Value{ .object = std.json.ObjectMap.empty } else Value{ .object = std.json.ObjectMap.empty };
+        const content = strOf(if (message == .object) message.object.get("content") else null);
+        const finish_reason = strOf(if (first == .object) first.object.get("finish_reason") else null);
+        var kwargs: std.json.ObjectMap = .empty;
+        if (finish_reason.len > 0) {
+            try kwargs.put(alloc, "finish_reason", .{ .string = finish_reason });
+        }
+        const parsed_actions = try actions_text.parseRegexActions(
+            alloc,
+            content,
+            self.action_regex,
+            self.inner.opts.format_error_template,
+            if (kwargs.count() > 0) Value{ .object = kwargs } else null,
+        );
+        switch (parsed_actions) {
+            .format_error => |fe| {
+                var fe_obj = fe.object;
+                var extra = if (fe_obj.get("extra")) |x| x.object else std.json.ObjectMap.empty;
+                try extra.put(alloc, "cost", .{ .float = cost });
+                try extra.put(alloc, "response", parsed);
+                try fe_obj.put(alloc, "extra", .{ .object = extra });
+                const msgs = try alloc.alloc(Value, 1);
+                msgs[0] = .{ .object = fe_obj };
+                ib.set(.{ .err = error.FormatError, .messages = msgs });
+                return error.FormatError;
+            },
+            .actions => |acts| {
+                var extra: std.json.ObjectMap = .empty;
+                var arr = std.json.Array.init(alloc);
+                for (acts) |ac| try arr.append(ac);
+                try extra.put(alloc, "actions", .{ .array = arr });
+                try extra.put(alloc, "cost", .{ .float = cost });
+                try extra.put(alloc, "response", parsed);
+                try extra.put(alloc, "timestamp", .{ .float = fsutil.nowF64() });
+                var out: std.json.ObjectMap = .empty;
+                try out.put(alloc, "role", .{ .string = "assistant" });
+                try out.put(alloc, "content", .{ .string = try alloc.dupe(u8, content) });
+                try out.put(alloc, "extra", .{ .object = extra });
+                return .{ .object = out };
+            },
+        }
+    }
+
+    pub fn formatObservationMessages(self: *const LitellmTextbasedModel, alloc: std.mem.Allocator, message: Value, outputs: []const Value, template_vars: ?Value) ![]Value {
+        _ = message;
+        return actions_text.formatObservationMessages(alloc, outputs, templateOverride(template_vars) orelse self.inner.opts.observation_template, template_vars, self.inner.opts.multimodal_regex);
+    }
+
+    pub fn getTemplateVars(self: *const LitellmTextbasedModel, alloc: std.mem.Allocator) !Value {
+        var vars: std.json.ObjectMap = .empty;
+        try vars.put(alloc, "model_name", .{ .string = self.inner.opts.model_name });
+        try vars.put(alloc, "model_kwargs", self.inner.opts.model_kwargs);
+        try vars.put(alloc, "action_regex", .{ .string = self.action_regex });
+        try vars.put(alloc, "format_error_template", .{ .string = self.inner.opts.format_error_template });
+        return .{ .object = vars };
+    }
+
+    pub fn serialize(self: *const LitellmTextbasedModel, alloc: std.mem.Allocator) !Value {
+        var model: std.json.ObjectMap = .empty;
+        try model.put(alloc, "model_name", .{ .string = self.inner.opts.model_name });
+        try model.put(alloc, "model_kwargs", self.inner.opts.model_kwargs);
+        try model.put(alloc, "action_regex", .{ .string = self.action_regex });
+        try model.put(alloc, "format_error_template", .{ .string = self.inner.opts.format_error_template });
+        return modelType(alloc, "minisweagent.models.litellm_textbased_model.LitellmTextbasedModel", model);
+    }
+
+    pub fn interface(self: *LitellmTextbasedModel) models_mod.Model {
+        return .{ .litellm_textbased = self };
+    }
+};
+
+/// Si template_vars trae observation_template (el agente lo inyecta desde el
+/// config fuente), ese template pisa al del propio modelo.
+pub fn templateOverride(template_vars: ?std.json.Value) ?[]const u8 {
+    if (template_vars) |v| {
+        if (v == .object) {
+            if (v.object.get("observation_template")) |t| {
+                if (t == .string) return t.string;
+            }
+        }
+    }
+    return null;
+}

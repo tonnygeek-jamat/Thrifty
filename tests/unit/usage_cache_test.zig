@@ -1,0 +1,378 @@
+//! CONTRATO unit:usage-cache — proyección del cache al statusline del
+//! cascarón y al badge de uso del footer (CONTRATO_CACHE_TOKENS.md).
+//!
+//! Referencia: fork tx de fx. `app_render_runtime.zig:899-905` arma las
+//! bandas así:
+//!
+//!     const cached = @min(app.session_cached_input_tokens, app.session_input_tokens);
+//!     items.cached_tokens = cached;
+//!     items.uncached_tokens = app.session_input_tokens - cached;
+//!
+//! con el comentario explícito de que un proveedor que no reporta cache deja
+//! TODA la entrada en la banda uncached ("which is what it charged for"). Por
+//! eso un turno frío se lee `cached 0 0%` en fx (commit b59ef8ea) y este
+//! contrato lo pinea igual: el 0 es correcto, el bug de Thrifty era no leer
+//! nunca el campo de cache.
+const std = @import("std");
+const miniswe = @import("miniswe");
+const tui = @import("miniswe").tui;
+const app_mod = tui.app;
+const ui_render = tui.render;
+const testing = std.testing;
+
+/// Mensaje con el `extra` que persiste el modelo (litellm.zig).
+/// `cached == null` reproduce un mensaje de versión vieja (sin el campo).
+fn billedMessage(
+    alloc: std.mem.Allocator,
+    role: []const u8,
+    prompt: i64,
+    completion: i64,
+    cached: ?i64,
+) !std.json.Value {
+    return billedMessageWithMiss(alloc, role, prompt, completion, cached, null);
+}
+
+fn billedMessageWithMiss(
+    alloc: std.mem.Allocator,
+    role: []const u8,
+    prompt: i64,
+    completion: i64,
+    cached: ?i64,
+    cache_miss: ?i64,
+) !std.json.Value {
+    var extra: std.json.ObjectMap = .empty;
+    try extra.put(alloc, "prompt_tokens", .{ .integer = prompt });
+    try extra.put(alloc, "completion_tokens", .{ .integer = completion });
+    if (cached) |c| try extra.put(alloc, "cached_tokens", .{ .integer = c });
+    if (cache_miss) |m| try extra.put(alloc, "cache_miss_tokens", .{ .integer = m });
+
+    var m: std.json.ObjectMap = .empty;
+    try m.put(alloc, "role", .{ .string = role });
+    try m.put(alloc, "content", .{ .string = "" });
+    try m.put(alloc, "extra", .{ .object = extra });
+    return .{ .object = m };
+}
+
+/// Mensaje sin `extra`: system prompt, prompt del usuario, observación de bash.
+fn plainMessage(alloc: std.mem.Allocator, role: []const u8) !std.json.Value {
+    var m: std.json.ObjectMap = .empty;
+    try m.put(alloc, "role", .{ .string = role });
+    try m.put(alloc, "content", .{ .string = "texto sin facturación" });
+    return .{ .object = m };
+}
+
+fn appWith(alloc: std.mem.Allocator, messages: []const std.json.Value) !*app_mod.ThriftyApp {
+    var app = try app_mod.ThriftyApp.init(alloc, .{});
+    for (messages) |m| try app.messages.append(alloc, m);
+    return app;
+}
+
+// ---------------------------------------------------------------------------
+// Agregación
+// ---------------------------------------------------------------------------
+
+test "cumulativeTokens agrega prompt, completion y cached de cada llamada" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const msgs = [_]std.json.Value{
+        try billedMessage(alloc, "assistant", 1000, 250, 750),
+        try billedMessage(alloc, "assistant", 500, 50, 400),
+    };
+    var app = try appWith(alloc, &msgs);
+    defer app.deinit();
+
+    const totals = app.cumulativeTokens();
+    try testing.expectEqual(@as(u64, 1500), totals.prompt);
+    try testing.expectEqual(@as(u64, 300), totals.completion);
+    try testing.expectEqual(@as(u64, 1150), totals.cached);
+    try testing.expectEqual(@as(u64, 350), totals.uncached()); // 1500 - 1150
+}
+
+test "retro-compat: un extra sin cached_tokens suma cached=0" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const msgs = [_]std.json.Value{
+        try billedMessage(alloc, "assistant", 37100, 1700, null),
+    };
+    var app = try appWith(alloc, &msgs);
+    defer app.deinit();
+
+    const totals = app.cumulativeTokens();
+    try testing.expectEqual(@as(u64, 37100), totals.prompt);
+    try testing.expectEqual(@as(u64, 0), totals.cached);
+}
+
+test "el uso se agrega por llamada facturada, sin importar el rol del mensaje" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // El arnés adjunta el uso al mensaje que devolvió la llamada. En el
+    // camino FormatError ese mensaje lleva rol `user` (el template que se
+    // realimenta) y `registerMsgCost` ya lo cobra sin mirar el rol: la
+    // agregación de tokens sigue la misma regla.
+    const msgs = [_]std.json.Value{
+        try plainMessage(alloc, "system"),
+        try plainMessage(alloc, "user"),
+        try billedMessage(alloc, "assistant", 1000, 250, 750),
+        try billedMessage(alloc, "user", 500, 50, 400),
+        try plainMessage(alloc, "tool"),
+    };
+    var app = try appWith(alloc, &msgs);
+    defer app.deinit();
+
+    const totals = app.cumulativeTokens();
+    try testing.expectEqual(@as(u64, 1500), totals.prompt);
+    try testing.expectEqual(@as(u64, 300), totals.completion);
+    try testing.expectEqual(@as(u64, 1150), totals.cached);
+}
+
+test "un mensaje sin prompt_tokens no aporta al badge" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const msgs = [_]std.json.Value{
+        try plainMessage(alloc, "system"),
+        try plainMessage(alloc, "user"),
+        try billedMessage(alloc, "assistant", 1000, 250, null),
+    };
+    var app = try appWith(alloc, &msgs);
+    defer app.deinit();
+
+    const totals = app.cumulativeTokens();
+    try testing.expectEqual(@as(u64, 1000), totals.prompt);
+    try testing.expectEqual(@as(u64, 0), totals.cached);
+}
+
+// ---------------------------------------------------------------------------
+// Proyección al statusline (renderContext), espejo de fx
+// ---------------------------------------------------------------------------
+
+test "renderContext proyecta cached/uncached/out y el total del contexto" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const msgs = [_]std.json.Value{
+        try billedMessage(alloc, "assistant", 1000, 250, 750),
+    };
+    var app = try appWith(alloc, &msgs);
+    defer app.deinit();
+
+    const sl = app.renderContext().statusline;
+    try testing.expectEqual(@as(u64, 750), sl.cached_tokens);
+    try testing.expectEqual(@as(u64, 250), sl.uncached_tokens); // I2/I3
+    try testing.expectEqual(@as(u64, 250), sl.output_tokens);
+    // La ventana mide OCUPACIÓN (prompt de la última llamada), no la suma con
+    // la salida ni el acumulado de la sesión.
+    try testing.expectEqual(@as(u64, 1000), sl.context_used);
+    try testing.expectEqual(@as(?u32, null), sl.context_total);
+    // fx: `statusline_context` default false; la ventana la publica el badge
+    // (gramática compacta) y el statusline no la repite.
+    try testing.expect(!sl.context_in_statusline);
+}
+
+test "renderContext sin cache reportado deja toda la entrada en uncached" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const msgs = [_]std.json.Value{
+        try billedMessage(alloc, "assistant", 37100, 1700, null),
+    };
+    var app = try appWith(alloc, &msgs);
+    defer app.deinit();
+
+    const sl = app.renderContext().statusline;
+    try testing.expectEqual(@as(u64, 0), sl.cached_tokens);
+    try testing.expectEqual(@as(u64, 37100), sl.uncached_tokens);
+}
+
+test "renderContext publica el cached sin clampear al prompt (Maka)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // Un proveedor que itemiza el cache sin total de prompt deja el cache por
+    // encima del input; Maka lo publica tal cual en vez de borrarlo.
+    const msgs = [_]std.json.Value{
+        try billedMessage(alloc, "assistant", 100, 1, 250),
+    };
+    var app = try appWith(alloc, &msgs);
+    defer app.deinit();
+
+    const sl = app.renderContext().statusline;
+    try testing.expectEqual(@as(u64, 250), sl.cached_tokens);
+    try testing.expectEqual(@as(u64, 0), sl.uncached_tokens);
+}
+
+test "renderContext usa el miss declarado como piso de la banda uncached (Maka)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // Registro con miss pero sin total de prompt: la banda sigue diciendo lo
+    // que se pagó como entrada fresca.
+    const msgs = [_]std.json.Value{
+        try billedMessageWithMiss(alloc, "assistant", 0, 100, null, 500),
+    };
+    var app = try appWith(alloc, &msgs);
+    defer app.deinit();
+
+    const totals = app.cumulativeTokens();
+    try testing.expectEqual(@as(u64, 500), totals.cache_miss);
+    const sl = app.renderContext().statusline;
+    try testing.expectEqual(@as(u64, 0), sl.cached_tokens);
+    try testing.expectEqual(@as(u64, 500), sl.uncached_tokens);
+    try testing.expectEqual(@as(u64, 100), sl.output_tokens);
+}
+
+// ---------------------------------------------------------------------------
+// Badge del footer (verbatim del fork: `cached 0 0%` es un turno frío real)
+// ---------------------------------------------------------------------------
+
+test "badge con cache publica la banda y su porcentaje real" {
+    var buf: [160]u8 = undefined;
+    const badge = ui_render.buildUsageBadge(.{
+        .cached_tokens = 12288,
+        .uncached_tokens = 4096,
+        .output_tokens = 800,
+        .context_used = 17184,
+        .context_total = 200_000,
+    }, 120, &buf);
+    try testing.expectEqualStrings(
+        "cached 12.3k 75% · uncached 4.1k · out 800 · ctx 17.2k/200k 8%",
+        badge,
+    );
+}
+
+test "badge en turno frío: caché 0 es el dato, no un fallo (fx b59ef8ea)" {
+    var buf: [160]u8 = undefined;
+    const badge = ui_render.buildUsageBadge(.{
+        .cached_tokens = 0,
+        .uncached_tokens = 37100,
+        .output_tokens = 1700,
+        .context_used = 38800,
+        .context_total = 200_000,
+    }, 120, &buf);
+    try testing.expectEqualStrings(
+        "cached 0 0% · uncached 37.1k · out 1.7k · ctx 38.8k/200k 19%",
+        badge,
+    );
+}
+
+test "badge sin ninguna entrada sólo publica la salida" {
+    var buf: [160]u8 = undefined;
+    try testing.expectEqualStrings(
+        "out 1.2M",
+        ui_render.buildUsageBadge(.{ .output_tokens = 1_234_567 }, 80, &buf),
+    );
+}
+
+test "badge con cached por encima del input: 100% y el dato tal cual (Maka)" {
+    var buf: [160]u8 = undefined;
+    const badge = ui_render.buildUsageBadge(.{
+        .cached_tokens = 250,
+        .uncached_tokens = 0,
+        .output_tokens = 1,
+    }, 120, &buf);
+    try testing.expectEqualStrings("cached 250 100% · uncached 0 · out 1", badge);
+}
+
+// ---------------------------------------------------------------------------
+// Ventana de contexto: ocupación ACTUAL y denominador real (o ninguno)
+// ---------------------------------------------------------------------------
+
+test "contextTokens es el prompt de la última llamada, no la suma de la sesión" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const msgs = [_]std.json.Value{
+        try billedMessage(alloc, "assistant", 40_000, 500, 30_000),
+        try billedMessage(alloc, "assistant", 41_200, 300, 30_500),
+    };
+    var app = try appWith(alloc, &msgs);
+    defer app.deinit();
+
+    // La suma de la sesión vive en las bandas; la ventana se mide contra la
+    // llamada más reciente (fx: total_input_tokens = último input).
+    try testing.expectEqual(@as(u64, 81_200), app.cumulativeTokens().prompt);
+    try testing.expectEqual(@as(u64, 41_200), app.contextTokens());
+}
+
+test "sin ventana conocida no se publica denominador (no se inventa 200k)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const msgs = [_]std.json.Value{
+        try billedMessage(alloc, "assistant", 17_184, 800, 12_288),
+    };
+    var app = try appWith(alloc, &msgs);
+    defer app.deinit();
+
+    const sl = app.renderContext().statusline;
+    try testing.expectEqual(@as(u64, 17_184), sl.context_used);
+    try testing.expectEqual(@as(?u32, null), sl.context_total);
+}
+
+test "con ventana configurada el total es el real del modelo" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var app = try app_mod.ThriftyApp.init(alloc, .{ .context_window = 1_048_576 });
+    defer app.deinit();
+    try app.messages.append(alloc, try billedMessage(alloc, "assistant", 17_184, 800, 12_288));
+
+    const sl = app.renderContext().statusline;
+    try testing.expectEqual(@as(u64, 17_184), sl.context_used);
+    try testing.expectEqual(@as(?u32, 1_048_576), sl.context_total);
+}
+
+test "contextTokens ignora mensajes sin facturación" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const msgs = [_]std.json.Value{
+        try billedMessage(alloc, "assistant", 9_000, 100, null),
+        try plainMessage(alloc, "tool"),
+        try plainMessage(alloc, "user"),
+    };
+    var app = try appWith(alloc, &msgs);
+    defer app.deinit();
+
+    try testing.expectEqual(@as(u64, 9_000), app.contextTokens());
+}
+
+// ---------------------------------------------------------------------------
+// Ventanas VERIFICADAS (docs.z.ai + models.dev), no estimadas
+// ---------------------------------------------------------------------------
+
+test "glm-5.3-flash tiene 1M de contexto, con o sin prefijo de proveedor" {
+    const cw = miniswe.models.context_windows;
+    // docs.z.ai (GLM-5.3: "1M-token context window") + models.dev
+    // (`zai/glm-5.3-flash` → limit.context 1.000.000).
+    try testing.expectEqual(@as(?u32, 1_000_000), cw.lookup("zai/glm-5.3-flash"));
+    try testing.expectEqual(@as(?u32, 1_000_000), cw.lookup("GLM-5.3-Flash"));
+    try testing.expectEqual(@as(?u32, 1_000_000), cw.lookup("zai-org/GLM-5.3"));
+    try testing.expectEqual(@as(?u32, 1_000_000), cw.lookup("glm-5.3-flashx"));
+}
+
+test "sin cifra verificada no se inventa denominador" {
+    const cw = miniswe.models.context_windows;
+    try testing.expectEqual(@as(?u32, null), cw.lookup("openai/gpt-4o"));
+    // El catálogo portado de Maka SÍ trae la familia GLM completa: donde antes
+    // no había cifra verificada ahora hay fuente (models.dev vía Maka).
+    try testing.expectEqual(@as(?u32, 200_000), cw.lookup("zai/glm-5.1"));
+    // Lo que sigue sin fuente no se inventa.
+    try testing.expectEqual(@as(?u32, null), cw.lookup("zai/modelo-inexistente-xyz"));
+    try testing.expectEqual(@as(?u32, null), cw.lookup(""));
+}

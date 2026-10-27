@@ -1,0 +1,244 @@
+//! Helpers compartidos por todos los contratos (tests).
+//! Capa de compatibilidad contra std de Zig 0.17: fs vía `std.Io`,
+//! entorno vía `std.process.Environ.Map`, subprocess vía `std.process.spawn`
+//! (stdout/stderr redirigidos a archivos) y json con ObjectMap unmanaged /
+//! Array managed. Los contratos SOLO usan estas funciones, nunca std directo.
+const std = @import("std");
+
+pub const EnvMap = std.process.Environ.Map;
+
+// ---------- json ----------
+
+pub fn parseJson(alloc: std.mem.Allocator, src: []const u8) !std.json.Value {
+    return std.json.parseFromSliceLeaky(std.json.Value, alloc, src, .{});
+}
+
+pub fn arrayOf(alloc: std.mem.Allocator, items: []const std.json.Value) !std.json.Value {
+    var arr = std.json.Array.init(alloc);
+    try arr.appendSlice(items);
+    return .{ .array = arr };
+}
+
+pub fn str(v: std.json.Value) []const u8 {
+    return switch (v) {
+        .string => |s| s,
+        else => "",
+    };
+}
+
+pub fn strOrEmpty(v: ?std.json.Value) []const u8 {
+    return if (v) |x| str(x) else "";
+}
+
+pub fn i64v(v: std.json.Value) i64 {
+    return switch (v) {
+        .integer => |i| i,
+        .float => |f| @intFromFloat(f),
+        .number_string => |s| std.fmt.parseInt(i64, s, 10) catch 0,
+        else => 0,
+    };
+}
+
+pub fn f64v(v: std.json.Value) f64 {
+    return switch (v) {
+        .integer => |i| @floatFromInt(i),
+        .float => |f| f,
+        .number_string => |s| std.fmt.parseFloat(f64, s) catch 0,
+        else => 0,
+    };
+}
+
+pub fn boolv(v: std.json.Value) bool {
+    return switch (v) {
+        .bool => |b| b,
+        else => false,
+    };
+}
+
+pub fn isFloat(v: std.json.Value) bool {
+    return v == .float;
+}
+
+/// Igualdad profunda estilo Python: los enteros y flotantes comparan por valor
+/// (3 == 3.0), los objetos ignoran el orden de llaves, bool solo iguala a bool.
+pub fn jsonEq(a: std.json.Value, b: std.json.Value) bool {
+    switch (a) {
+        .null => return b == .null,
+        .bool => |x| return b == .bool and b.bool == x,
+        .integer => |x| return switch (b) {
+            .integer => |y| x == y,
+            .float => |y| @as(f64, @floatFromInt(x)) == y,
+            .number_string => |s| x == (std.fmt.parseInt(i64, s, 10) catch std.math.minInt(i64)),
+            else => false,
+        },
+        .float => |x| return switch (b) {
+            .float => |y| x == y,
+            .integer => |y| x == @as(f64, @floatFromInt(y)),
+            .number_string => |s| x == (std.fmt.parseFloat(f64, s) catch std.math.nan(f64)),
+            else => false,
+        },
+        .number_string => |s| return switch (b) {
+            .number_string => |t| std.mem.eql(u8, s, t),
+            else => jsonEq(parseNumberString(s), b),
+        },
+        .string => |x| return b == .string and std.mem.eql(u8, x, b.string),
+        .array => |x| {
+            if (b != .array) return false;
+            if (x.items.len != b.array.items.len) return false;
+            for (x.items, b.array.items) |ai, bi| {
+                if (!jsonEq(ai, bi)) return false;
+            }
+            return true;
+        },
+        .object => |x| {
+            if (b != .object) return false;
+            if (x.count() != b.object.count()) return false;
+            var it = x.iterator();
+            while (it.next()) |e| {
+                const bv = b.object.get(e.key_ptr.*) orelse return false;
+                if (!jsonEq(e.value_ptr.*, bv)) return false;
+            }
+            return true;
+        },
+    }
+}
+
+fn parseNumberString(s: []const u8) std.json.Value {
+    if (std.fmt.parseInt(i64, s, 10)) |i| {
+        return .{ .integer = i };
+    } else |_| {}
+    if (std.fmt.parseFloat(f64, s)) |f| {
+        return .{ .float = f };
+    } else |_| {}
+    return .{ .string = s };
+}
+
+pub fn expectJsonEq(expected: std.json.Value, actual: std.json.Value) !void {
+    if (!jsonEq(expected, actual)) {
+        std.debug.print("\nesperado != obtenido\nesperado: {any}\nobtenido:  {any}\n", .{ expected, actual });
+        return error.TestExpectedJsonEqual;
+    }
+}
+
+/// content como string ("" si es null/lista), igual que get_text de los tests Python.
+pub fn msgText(m: std.json.Value) []const u8 {
+    const c = m.object.get("content") orelse return "";
+    return switch (c) {
+        .string => |s| s,
+        .array => |items| if (items.items.len > 0) str(items.items[0]) else "",
+        else => "",
+    };
+}
+
+// ---------- entorno ----------
+
+/// Mapa de entorno nuevo (vacío). Para hijos de proceso completos usa
+/// processEnv y añade las variables que necesites.
+pub fn makeEnv(alloc: std.mem.Allocator, pairs: []const [2][]const u8) !EnvMap {
+    var m = EnvMap.init(alloc);
+    for (pairs) |p| try m.put(p[0], p[1]);
+    return m;
+}
+
+/// Entorno base SINTÉTICO para hijos de proceso en e2e (determinista):
+/// PATH estándar de macOS. Los tests añaden sus MSWEA_* encima.
+pub fn processEnv(alloc: std.mem.Allocator) !EnvMap {
+    return makeEnv(alloc, &[_][2][]const u8{
+        .{ "PATH", "/usr/bin:/bin:/usr/sbin:/sbin" },
+        .{ "TMPDIR", "/tmp" },
+    });
+}
+
+// ---------- filesystem (vía std.Io, Zig 0.17) ----------
+
+pub fn writeFile(alloc: std.mem.Allocator, path: []const u8, data: []const u8) !void {
+    var threaded = std.Io.Threaded.init(alloc, .{});
+    const io = threaded.io();
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data });
+}
+
+/// Crea un directorio (y los padres que falten), tipo `mkdir -p`.
+pub fn makeDir(alloc: std.mem.Allocator, path: []const u8) !void {
+    var threaded = std.Io.Threaded.init(alloc, .{});
+    const io = threaded.io();
+    try std.Io.Dir.cwd().createDirPath(io, path);
+}
+
+pub fn readFileAlloc(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
+    var threaded = std.Io.Threaded.init(alloc, .{});
+    const io = threaded.io();
+    return std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(1 << 26));
+}
+
+pub fn fileExists(alloc: std.mem.Allocator, path: []const u8) bool {
+    var threaded = std.Io.Threaded.init(alloc, .{});
+    const io = threaded.io();
+    std.Io.Dir.cwd().access(io, path, .{}) catch return false;
+    return true;
+}
+
+// ---------- subprocess (spawn + redirección a archivos, Zig 0.17) ----------
+
+pub const ChildResult = struct { code: u8, stdout: []const u8, stderr: []const u8 };
+
+/// Ejecuta un hijo capturando stdout/stderr (redirigidos a archivos temporales)
+/// con el entorno dado (null = hereda el del proceso padre).
+pub fn runChild(alloc: std.mem.Allocator, argv: []const []const u8, env: ?*EnvMap) !ChildResult {
+    return runChildImpl(alloc, argv, env, null);
+}
+
+/// Como runChild pero alimentando `stdin_data` por stdin (análogo a `echo data | cmd`).
+/// El hijo lee hasta EOF — es la vía determinista para probar prompts interactivos.
+pub fn runChildWithStdin(
+    alloc: std.mem.Allocator,
+    argv: []const []const u8,
+    env: ?*EnvMap,
+    stdin_data: []const u8,
+) !ChildResult {
+    return runChildImpl(alloc, argv, env, stdin_data);
+}
+
+fn runChildImpl(alloc: std.mem.Allocator, argv: []const []const u8, env: ?*EnvMap, stdin_data: ?[]const u8) !ChildResult {
+    var threaded = std.Io.Threaded.init(alloc, .{});
+    const io = threaded.io();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const out_f = try tmp.dir.createFile(io, "out.txt", .{});
+    const err_f = try tmp.dir.createFile(io, "err.txt", .{});
+
+    const term = if (stdin_data) |data| term: {
+        try tmp.dir.writeFile(io, .{ .sub_path = "in.txt", .data = data });
+        const in_f = try tmp.dir.openFile(io, "in.txt", .{});
+        var child = try std.process.spawn(io, .{
+            .argv = argv,
+            .environ_map = env,
+            .stdin = .{ .file = in_f },
+            .stdout = .{ .file = out_f },
+            .stderr = .{ .file = err_f },
+        });
+        break :term try child.wait(io);
+    } else term: {
+        var child = try std.process.spawn(io, .{
+            .argv = argv,
+            .environ_map = env,
+            .stdin = .ignore,
+            .stdout = .{ .file = out_f },
+            .stderr = .{ .file = err_f },
+        });
+        break :term try child.wait(io);
+    };
+
+    const out_data = try tmp.dir.readFileAlloc(io, "out.txt", alloc, .limited(1 << 26));
+    const err_data = try tmp.dir.readFileAlloc(io, "err.txt", alloc, .limited(1 << 26));
+    const code: u8 = switch (term) {
+        .exited => |c| c,
+        else => 99,
+    };
+    return .{ .code = code, .stdout = out_data, .stderr = err_data };
+}
+
+test {
+    _ = std.testing.refAllDecls(@This());
+}

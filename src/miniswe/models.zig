@@ -1,0 +1,334 @@
+//! Registro de modelos + stats globales (minisweagent/models/__init__.py).
+const std = @import("std");
+const Value = std.json.Value;
+const EnvMap = std.process.Environ.Map;
+
+pub const actions_text = @import("models/actions_text.zig");
+pub const actions_toolcall = @import("models/actions_toolcall.zig");
+pub const actions_toolcall_response = @import("models/actions_toolcall_response.zig");
+pub const content_string = @import("models/content_string.zig");
+pub const openai_multimodal = @import("models/openai_multimodal.zig");
+pub const cache_control = @import("models/cache_control.zig");
+pub const usage_tokens = @import("models/usage_tokens.zig");
+pub const context_windows = @import("models/context_windows.zig");
+pub const model_registry = @import("models/model_registry.zig");
+pub const anthropic_utils = @import("models/anthropic_utils.zig");
+pub const retry = @import("models/retry.zig");
+pub const test_models = @import("models/test_models.zig");
+pub const litellm = @import("models/litellm.zig");
+pub const litellm_response = @import("models/litellm_response.zig");
+pub const providers = @import("models/providers.zig");
+pub const roulette = @import("models/roulette.zig");
+
+// ---------- stats globales ----------
+
+pub const ModelStats = struct {
+    cost_limit: f64 = 0,
+    call_limit: u64 = 0,
+    total_cost: f64 = 0,
+    total_calls: u64 = 0,
+    last_error_text: []const u8 = "",
+
+    pub fn init(env: ?*EnvMap) ModelStats {
+        var s = ModelStats{};
+        if (env) |e| {
+            if (e.get("MSWEA_GLOBAL_COST_LIMIT")) |v| {
+                s.cost_limit = std.fmt.parseFloat(f64, v) catch 0;
+            }
+            if (e.get("MSWEA_GLOBAL_CALL_LIMIT")) |v| {
+                s.call_limit = std.fmt.parseInt(u64, v, 10) catch 0;
+            }
+        }
+        return s;
+    }
+
+    pub fn add(self: *ModelStats, alloc: std.mem.Allocator, amount: f64) !void {
+        self.total_cost += amount;
+        self.total_calls += 1;
+        const over_cost = self.cost_limit > 0 and self.total_cost > self.cost_limit;
+        const over_calls = self.call_limit > 0 and self.call_limit < self.total_calls + 1;
+        if (over_cost or over_calls) {
+            self.last_error_text = try std.fmt.allocPrint(
+                alloc,
+                "Global cost/call limit exceeded: ${d:.4} / {d}",
+                .{ self.total_cost, self.total_calls },
+            );
+            return error.GlobalLimitExceeded;
+        }
+    }
+
+    pub fn cost(self: *const ModelStats) f64 {
+        return self.total_cost;
+    }
+
+    pub fn nCalls(self: *const ModelStats) u64 {
+        return self.total_calls;
+    }
+
+    pub fn lastErrorText(self: *const ModelStats) []const u8 {
+        return self.last_error_text;
+    }
+};
+
+var global_stats: ModelStats = .{};
+
+pub fn globalStats() *ModelStats {
+    return &global_stats;
+}
+
+pub fn resetGlobalStatsForTests() void {
+    global_stats = .{};
+}
+
+pub fn startupMessage(alloc: std.mem.Allocator, env: *EnvMap) ?[]const u8 {
+    if (env.get("MSWEA_SILENT_STARTUP")) |sv| {
+        if (sv.len > 0) return null;
+    }
+    const cost_limit = blk: {
+        if (env.get("MSWEA_GLOBAL_COST_LIMIT")) |v| break :blk std.fmt.parseFloat(f64, v) catch 0;
+        break :blk 0;
+    };
+    const call_limit = blk: {
+        if (env.get("MSWEA_GLOBAL_CALL_LIMIT")) |v| break :blk std.fmt.parseInt(u64, v, 10) catch 0;
+        break :blk 0;
+    };
+    if (cost_limit <= 0 and call_limit <= 0) return null;
+    return std.fmt.allocPrint(alloc, "Global cost/call limit: ${d:.4} / {d}", .{ cost_limit, call_limit }) catch null;
+}
+
+// ---------- nombres ----------
+
+pub const NO_DEFAULT_MODEL_MSG = "No default model set. Please run `mini-extra config setup` to set one.";
+
+pub fn getModelName(alloc: std.mem.Allocator, input: ?[]const u8, config: ?*const Value, env: ?*const EnvMap) ![]const u8 {
+    if (input) |i| return try alloc.dupe(u8, i);
+    if (config) |c| {
+        if (c.* == .object) {
+            if (c.object.get("model_name")) |n| {
+                if (n == .string) return try alloc.dupe(u8, n.string);
+            }
+        }
+    }
+    if (env) |e| {
+        if (e.get("MSWEA_MODEL_NAME")) |n| return try alloc.dupe(u8, n);
+    }
+    return error.NoDefaultModel;
+}
+
+// ---------- clases ----------
+
+pub const MODEL_CLASS_SHORTCUTS = [_][]const u8{
+    "litellm",       "litellm_textbased",    "litellm_response",
+    "openrouter",    "openrouter_textbased", "openrouter_response",
+    "portkey",       "portkey_response",     "requesty",
+    "deterministic",
+};
+
+pub const ModelClassKind = enum {
+    litellm,
+    litellm_textbased,
+    litellm_response,
+    openrouter,
+    openrouter_textbased,
+    openrouter_response,
+    portkey,
+    portkey_response,
+    requesty,
+    deterministic,
+};
+
+fn isDeterministicKind(kind: ModelClassKind) bool {
+    return kind == .deterministic;
+}
+
+pub fn resolveModelClass(name: []const u8) error{UnknownModelClass}!ModelClassKind {
+    if (name.len == 0) return .litellm;
+    const kinds = [_]ModelClassKind{ .litellm, .litellm_textbased, .litellm_response, .openrouter, .openrouter_textbased, .openrouter_response, .portkey, .portkey_response, .requesty, .deterministic };
+    for (MODEL_CLASS_SHORTCUTS, 0..) |shortcut, i| {
+        if (std.mem.eql(u8, shortcut, name)) return kinds[i];
+    }
+    return error.UnknownModelClass;
+}
+
+pub fn isAnthropicModelName(name: []const u8) bool {
+    var buf: [128]u8 = undefined;
+    if (name.len > buf.len) return false;
+    const lower = std.ascii.lowerString(&buf, name);
+    const needles = [_][]const u8{ "anthropic", "sonnet", "opus", "claude" };
+    for (needles) |n| {
+        if (std.mem.indexOf(u8, lower, n) != null) return true;
+    }
+    return false;
+}
+
+// ---------- union Model ----------
+
+pub const Model = union(enum) {
+    deterministic: *test_models.DeterministicModel,
+    deterministic_toolcall: *test_models.DeterministicToolcallModel,
+    deterministic_response: *test_models.DeterministicResponseAPIToolcallModel,
+    litellm: *litellm.LitellmModel,
+    litellm_textbased: *litellm.LitellmTextbasedModel,
+    litellm_response: *litellm_response.LitellmResponseModel,
+    provider: *providers.ProviderModel,
+    roulette: roulette.RouletteModel,
+    interleaving: roulette.InterleavingModel,
+
+    pub fn query(self: Model, alloc: std.mem.Allocator, messages: []const Value, ib: anytype) anyerror!Value {
+        return switch (self) {
+            .deterministic => |m| m.query(alloc, messages, ib),
+            .deterministic_toolcall => |m| m.query(alloc, messages, ib),
+            .deterministic_response => |m| m.query(alloc, messages, ib),
+            .litellm => |m| m.query(alloc, messages, ib),
+            .litellm_textbased => |m| m.query(alloc, messages, ib),
+            .litellm_response => |m| m.query(alloc, messages, ib),
+            .provider => |m| m.query(alloc, messages, ib),
+            .roulette => |m| m.query(alloc, messages, ib),
+            .interleaving => |m| m.query(alloc, messages, ib),
+        };
+    }
+
+    pub fn formatObservationMessages(self: Model, alloc: std.mem.Allocator, message: Value, outputs: []const Value, template_vars: ?Value) anyerror![]Value {
+        return switch (self) {
+            .deterministic => |m| m.formatObservationMessages(alloc, message, outputs, template_vars),
+            .deterministic_toolcall => |m| m.formatObservationMessages(alloc, message, outputs, template_vars),
+            .deterministic_response => |m| m.formatObservationMessages(alloc, message, outputs, template_vars),
+            .litellm => |m| m.formatObservationMessages(alloc, message, outputs, template_vars),
+            .litellm_textbased => |m| m.formatObservationMessages(alloc, message, outputs, template_vars),
+            .litellm_response => |m| m.formatObservationMessages(alloc, message, outputs, template_vars),
+            .provider => |m| m.formatObservationMessages(alloc, message, outputs, template_vars),
+            .roulette => |m| m.formatObservationMessages(alloc, message, outputs, template_vars),
+            .interleaving => |m| m.formatObservationMessages(alloc, message, outputs, template_vars),
+        };
+    }
+
+    pub fn getTemplateVars(self: Model, alloc: std.mem.Allocator) anyerror!Value {
+        return switch (self) {
+            .deterministic => |m| m.getTemplateVars(alloc),
+            .deterministic_toolcall => |m| m.getTemplateVars(alloc),
+            .deterministic_response => |m| m.getTemplateVars(alloc),
+            .litellm => |m| m.getTemplateVars(alloc),
+            .litellm_textbased => |m| m.getTemplateVars(alloc),
+            .litellm_response => |m| m.getTemplateVars(alloc),
+            .provider => |m| m.getTemplateVars(alloc),
+            .roulette => |m| m.getTemplateVars(alloc),
+            .interleaving => |m| m.getTemplateVars(alloc),
+        };
+    }
+
+    pub fn serialize(self: Model, alloc: std.mem.Allocator) anyerror!Value {
+        return switch (self) {
+            .deterministic => |m| m.serialize(alloc),
+            .deterministic_toolcall => |m| m.serialize(alloc),
+            .deterministic_response => |m| m.serialize(alloc),
+            .litellm => |m| m.serialize(alloc),
+            .litellm_textbased => |m| m.serialize(alloc),
+            .litellm_response => |m| m.serialize(alloc),
+            .provider => |m| m.serialize(alloc),
+            .roulette => |m| m.serialize(alloc),
+            .interleaving => |m| m.serialize(alloc),
+        };
+    }
+};
+
+// ---------- get_model ----------
+
+pub const GetModelOptions = struct {};
+
+pub fn getModel(
+    alloc: std.mem.Allocator,
+    input_model_name: ?[]const u8,
+    config: *const Value,
+    env: ?*const EnvMap,
+    opts: GetModelOptions,
+) anyerror!Model {
+    _ = opts;
+    var class_str: []const u8 = "";
+    if (config.* == .object) {
+        if (config.object.get("model_class")) |c| {
+            if (c == .string) class_str = c.string;
+        }
+    }
+    const kind = try resolveModelClass(class_str);
+    const model_name = getModelName(alloc, input_model_name, config, env) catch |e| blk: {
+        // los modelos de prueba deterministas no exigen nombre explicito
+        if (e == error.NoDefaultModel and isDeterministicKind(kind)) break :blk try alloc.dupe(u8, "deterministic");
+        return e;
+    };
+
+    // kwargs: config sin model_class / model_name
+    var kwargs: std.json.ObjectMap = .empty;
+    if (config.* == .object) {
+        var it = config.object.iterator();
+        while (it.next()) |e| {
+            if (std.mem.eql(u8, e.key_ptr.*, "model_class")) continue;
+            if (std.mem.eql(u8, e.key_ptr.*, "model_name")) continue;
+            try kwargs.put(alloc, e.key_ptr.*, e.value_ptr.*);
+        }
+    }
+    // inyección anthropic set_cache_control=default_end si no está en el config
+    if (isAnthropicModelName(model_name) and kwargs.get("set_cache_control") == null) {
+        try kwargs.put(alloc, "set_cache_control", .{ .string = "default_end" });
+    }
+    const kv = Value{ .object = kwargs };
+    const runtime = litellm.defaultRuntime();
+
+    switch (kind) {
+        .litellm => {
+            const m = try litellm.LitellmModel.init(alloc, .{
+                .model_name = model_name,
+                .model_kwargs = kv.object.get("model_kwargs") orelse Value{ .object = std.json.ObjectMap.empty },
+                .cost_tracking = litellm.strOf(kv.object.get("cost_tracking")),
+                .litellm_model_registry = if (kv.object.get("litellm_model_registry")) |r| (if (r == .string) r.string else null) else null,
+                .set_cache_control = if (kv.object.get("set_cache_control")) |s| (if (s == .string) s.string else null) else null,
+                .format_error_template = if (litellm.strOf(kv.object.get("format_error_template")).len > 0) litellm.strOf(kv.object.get("format_error_template")) else litellm.DEFAULT_FORMAT_ERROR_TEMPLATE,
+                .observation_template = if (litellm.strOf(kv.object.get("observation_template")).len > 0) litellm.strOf(kv.object.get("observation_template")) else litellm.DEFAULT_OBSERVATION_TEMPLATE,
+                .multimodal_regex = litellm.strOf(kv.object.get("multimodal_regex")),
+            }, env, runtime);
+            return .{ .litellm = m };
+        },
+        .litellm_textbased => {
+            const m = try litellm.LitellmTextbasedModel.init(alloc, .{
+                .model_name = model_name,
+                .model_kwargs = kv.object.get("model_kwargs") orelse Value{ .object = std.json.ObjectMap.empty },
+                .cost_tracking = litellm.strOf(kv.object.get("cost_tracking")),
+                .litellm_model_registry = if (kv.object.get("litellm_model_registry")) |r| (if (r == .string) r.string else null) else null,
+                .action_regex = if (litellm.strOf(kv.object.get("action_regex")).len > 0) litellm.strOf(kv.object.get("action_regex")) else litellm.TEXTBASED_DEFAULT_ACTION_REGEX,
+                .format_error_template = if (litellm.strOf(kv.object.get("format_error_template")).len > 0) litellm.strOf(kv.object.get("format_error_template")) else actions_text.DEFAULT_FORMAT_ERROR_TEMPLATE,
+            }, env, runtime);
+            return .{ .litellm_textbased = m };
+        },
+        .litellm_response => {
+            const m = try litellm_response.LitellmResponseModel.init(alloc, .{
+                .model_name = model_name,
+                .model_kwargs = kv.object.get("model_kwargs") orelse Value{ .object = std.json.ObjectMap.empty },
+                .cost_tracking = litellm.strOf(kv.object.get("cost_tracking")),
+            }, env, runtime);
+            return .{ .litellm_response = m };
+        },
+        .openrouter, .openrouter_textbased, .openrouter_response, .portkey, .portkey_response, .requesty => {
+            const spec_name = switch (kind) {
+                .openrouter => "openrouter",
+                .openrouter_textbased => "openrouter_textbased",
+                .openrouter_response => "openrouter_response",
+                .portkey => "portkey",
+                .portkey_response => "portkey_response",
+                .requesty => "requesty",
+                else => unreachable,
+            };
+            const m = try providers.ProviderModel.init(alloc, .{
+                .spec_name = spec_name,
+                .model_name = model_name,
+                .model_kwargs = kv.object.get("model_kwargs") orelse Value{ .object = std.json.ObjectMap.empty },
+                .provider = if (kv.object.get("provider")) |p| (if (p == .string) p.string else null) else null,
+                .litellm_model_name_override = if (kv.object.get("litellm_model_name_override")) |o| (if (o == .string) o.string else null) else null,
+            }, env, runtime);
+            return .{ .provider = m };
+        },
+        .deterministic => {
+            var cfg = try test_models.DeterministicConfig.fromValue(alloc, kv);
+            cfg.model_name = model_name;
+            return .{ .deterministic = try test_models.DeterministicModel.init(alloc, cfg) };
+        },
+    }
+}

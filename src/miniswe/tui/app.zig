@@ -1,0 +1,3828 @@
+//! ThriftyApp (PLAN_CARCASA §C6): el puente entre el arnés de Thrifty
+//! (modelos/agentes del clon de mini-swe-agent) y la carcasa TUI REAL de fx.
+//! Módulo NUEVO de Thrifty — no existe en fx; su cobertura es el contrato
+//! unit:tui-app-bridge (más integration:tui-boot-v3 y e2e:tui-cli).
+//!
+//! Posee las piezas reales del cascarón:
+//!   - composer.Runtime (core/input verbatim de fx, C2): la línea de entrada
+//!     se edita con el motor completo (inserción/historial/kill ring/undo).
+//!   - TranscriptRuntime (ui/transcript/runtime.zig verbatim, C5): los
+//!     turnos se escriben con el pipeline real (writeUserPromptCard /
+//!     writeTranscript); el texto queda en el transcript renderizado del
+//!     runtime, no en un buffer improvisado.
+//! La entrada sigue la semántica del Host v2 (decoder verbatim + paste
+//! framing por byte + \r/\n submit + 0x03 exit + 0x7f codepoint) pero cada
+//! byte aterriza en el composer real. El costo de cada turno alimenta la
+//! vista de uso (decisión aprobada: msg.extra.cost).
+//!
+//! Hermético: cero env vars, cero config global. Ownership: TODAS las
+//! asignaciones de init pertenecen al allocator recibido (callers usan
+//! arena); deinit libera los buffers propios y el struct.
+
+const std = @import("std");
+
+/// Sleep bloqueante (mismo patrón que litellm.realSleep: Io.Threaded por
+/// llamada; Zig 0.17 no tiene std.Thread.sleep/std.time.sleep).
+fn sleepMs(ms: u64) void {
+    const alloc = std.heap.page_allocator;
+    var threaded = std.Io.Threaded.init(alloc, .{});
+    const io = threaded.io();
+    std.Io.sleep(io, std.Io.Duration.fromNanoseconds(ms * std.time.ns_per_ms), .awake) catch {};
+}
+const event_loop = @import("event_loop.zig");
+const terminal_mod = @import("terminal/terminal.zig");
+const types = @import("shared/types.zig");
+const io_mod = @import("shared/io.zig");
+const decoder_mod = @import("input/terminal_action_decoder.zig");
+const input_action = @import("input/input_action.zig");
+const paste_framing = @import("input/paste_framing.zig");
+const composer_runtime = @import("input/runtime.zig");
+const transcript_runtime = @import("transcript/runtime.zig");
+const visual_layout = @import("input/visual_layout.zig");
+const render_input = @import("footer/render_input.zig");
+const footer_paint_plan = @import("footer/paint_plan.zig");
+const footer_viewport = @import("footer/viewport.zig");
+const assistant_presentation = @import("agent/assistant_presentation.zig");
+const transcript_blocks = @import("render_engine/transcript_blocks.zig");
+const command_output_runtime = @import("transcript/command_output_runtime.zig");
+const display_width = @import("shared/display_width.zig");
+const tool_group_projection = @import("transcript/tool_group_projection.zig");
+const user_message_card = @import("assistant/user_message_card.zig");
+const builtins = @import("builtins/commands.zig");
+const command_specs = @import("slash_commands/command_specs.zig");
+const picker_presentation = @import("footer/picker_presentation.zig");
+const model_menu_presentation = @import("footer/model_menu_presentation.zig");
+const model_cache_runtime = @import("app/model_cache_runtime.zig");
+const file_picker_path = @import("input/file_picker_path.zig");
+const file_index = @import("workspace/file_index.zig");
+const session_store = @import("session/session_store.zig");
+const session_catalog = @import("session/session_catalog.zig");
+const resume_menu_presentation = @import("footer/resume_menu_presentation.zig");
+const activity_status = @import("output/activity_status.zig");
+const input_presentation = @import("footer/input_presentation.zig");
+const fsutil = @import("../fsutil.zig");
+const ui_render = @import("render.zig");
+const image_attachments = @import("images/image_attachments.zig");
+const clipboard_image = @import("images/clipboard_image.zig");
+const model_capabilities = @import("config/model_capabilities.zig");
+const build_options = @import("build_options.zig");
+const root = @import("../../miniswe.zig");
+
+pub const Options = struct {
+    replies: []const []const u8 = &.{},
+    /// Respuestas ya parseadas (Value assistant) para contratos UX con
+    /// tool calls; si está presente sustituye a replies.
+    reply_values: []const std.json.Value = &.{},
+    /// Entorno de ejecución del arnés (bash). Sin entorno no hay loop de
+    /// herramientas: cada turno es un solo query.
+    env: ?root.environments.Environment = null,
+    /// System prompt del arnés (mini.yaml) para que el modelo use bash.
+    system_prompt: []const u8 = "",
+    /// Límite de FormatError consecutivos por turno (mini-swe-agent).
+    format_error_limit: usize = 3,
+    /// Límite de costo del turno (default.py cost_limit; 0 = sin límite).
+    /// El original corta cuando cost >= limit, con exit LimitsExceeded.
+    cost_limit: f64 = 0,
+    /// Sondeo de cancelación (Ctrl+C) durante el turno. En el binario real
+    /// se inyecta un hook que lee fd 0; los contratos inyectan el suyo.
+    cancel_hook: ?*const fn (ctx: *anyopaque) bool = null,
+    cancel_ctx: ?*anyopaque = null,
+    cwd: []const u8 = "",
+    task: []const u8 = "",
+    step_limit: usize = 10,
+    rows: u16 = 24,
+    cols: u16 = 80,
+    model: ?root.Model = null,
+    frame_sink: ?FrameSink = null,
+    /// Etiqueta del modelo para la fila de estado del footer fx.
+    model_label: []const u8 = "thrifty",
+    /// Fábrica de modelos para el cambio en caliente (/model, /effort): el
+    /// binario la inyecta con su config/env reales; los contratos, con una
+    /// determinista.
+    model_factory: ?ModelFactory = null,
+    /// Nombre canónico del modelo inicial (para reconstruirlo al cambiar effort).
+    model_name: []const u8 = "",
+    /// Directorio de sesiones (/resume). Vacío = `$HOME/.thrifty/sessions`.
+    sessions_dir: []const u8 = "",
+    /// Sondeo del tamaño real del terminal en cada commit de frame: si
+    /// cambió (SIGWINCH/TIOCGWINSZ), la geometría se re-resuelve (fx:
+    /// resize_runtime). El binario real inyecta el probe; los contratos
+    /// corren con layout fijo.
+    size_probe: ?SizeProbe = null,
+    /// Fila viva donde arranca la sesión inline: el binario la siembra con
+    /// el probe CPR (dónde está el prompt del shell, como fx main.zig); 0 =
+    /// sembrar al fondo. Los contratos la fijan explícita.
+    start_row: u16 = 0,
+    /// Ventana de contexto REAL del modelo (tokens de entrada). `null` cuando
+    /// no se conoce: el statusline y el badge publican sólo lo usado, sin un
+    /// denominador inventado (CONTRATO_CACHE_TOKENS §ventana).
+    context_window: ?u32 = null,
+};
+
+pub const FrameSink = struct {
+    ctx: *anyopaque,
+    write: *const fn (ctx: *anyopaque, bytes: []const u8) void,
+};
+
+/// Fábrica de modelos del arnés: recibe el nombre y el effort ("auto"/"low"/
+/// "medium"/"high") y devuelve el Model listo para consultar.
+pub const ModelFactory = struct {
+    ctx: *anyopaque,
+    make: *const fn (
+        ctx: *anyopaque,
+        alloc: std.mem.Allocator,
+        model_name: []const u8,
+        effort: []const u8,
+    ) anyerror!root.Model,
+};
+
+/// Probe de TIOCGWINSZ para re-solver la geometría en cada frame (fx: resize).
+pub const SizeProbe = struct {
+    ctx: *anyopaque,
+    read: *const fn (ctx: *anyopaque) ?types.Layout,
+};
+
+/// Re-export para que el binario pueda tipar el probe sin reachear shared/.
+pub const Layout = types.Layout;
+
+/// Cache de una fila del frame previo (emisión por filas cambiadas — la
+/// función del shadow grid de fx: el parpadeo de 160 ms no repinta todo).
+const FrameRowCache = struct {
+    row: u16,
+    text: []u8,
+    last_seq: u64,
+};
+
+fn transcriptLineAt(bytes: []const u8, starts: []const usize, idx: usize, total_lines: usize) []const u8 {
+    const start = starts[idx];
+    const end: usize = if (idx + 1 < total_lines) starts[idx + 1] - 1 else bytes.len;
+    return bytes[start..end];
+}
+
+/// La última línea del buffer puede arrastrar su \n separador: se suelta
+/// antes de medir (un \n no abre una fila visual nueva).
+fn trimOneNl(line: []const u8) []const u8 {
+    return if (line.len > 0 and line[line.len - 1] == '\n') line[0 .. line.len - 1] else line;
+}
+
+/// Índice tras el último '\n' del documento: hasta ahí hay líneas COMPLETAS
+/// liberables al scrollback nativo; el resto es la cola parcial del
+/// streaming (fila propia que se repinta hasta cerrar su línea).
+fn docReleaseBoundary(doc: []const u8) usize {
+    var i: usize = doc.len;
+    while (i > 0) {
+        i -= 1;
+        if (doc[i] == '\n') return i + 1;
+    }
+    return 0;
+}
+
+/// Filas visuales de un tramo del documento (wrap/CJK-aware, fx
+/// transcript_measure): cada línea cerrada cuenta sus filas envueltas; una
+/// cola sin '\n' final cuenta la fila donde el cursor queda escribiendo.
+fn docVisualRows(bytes: []const u8, cols: u16) u32 {
+    if (bytes.len == 0) return 0;
+    var total: u32 = 0;
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i < bytes.len) : (i += 1) {
+        if (bytes[i] != '\n') continue;
+        total += transcript_blocks.visualRowsForLine(bytes[start..i], cols);
+        start = i + 1;
+    }
+    if (start < bytes.len) total += transcript_blocks.visualRowsForLine(bytes[start..], cols);
+    return total;
+}
+
+/// Fila inferior que ocuparía la franja propia (parcial + banda) partiendo
+/// del borde vivo actual.
+fn inlineBandWant(owned_top: u16, partial_rows: u32, band_h: u16) u32 {
+    return @as(u32, owned_top) + partial_rows + @as(u32, band_h) - 1;
+}
+
+fn excludedPathComponent(name: []const u8) bool {
+    const excluded = [_][]const u8{
+        ".git",   ".zig-cache", "zig-out", "node_modules", "target",
+        "dist",   "build",      ".venv",   ".cache",       ".next",
+        ".Trash", ".npm",       ".cargo",  "Library",
+    };
+    for (excluded) |entry| {
+        if (std.mem.eql(u8, name, entry)) return true;
+    }
+    return false;
+}
+
+fn indexOfIgnoreCase(haystack: []const u8, needle: []const u8) ?usize {
+    if (needle.len == 0) return 0;
+    if (needle.len > haystack.len) return null;
+    var index: usize = 0;
+    while (index + needle.len <= haystack.len) : (index += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[index .. index + needle.len], needle)) return index;
+    }
+    return null;
+}
+
+/// Recorta el prefijo SGR y el conector "├/└ " de una fila hija del grupo
+/// de fx, dejando la frase ("Ran <cmd>") para reemitirla con el bullet.
+fn phraseAfterConnector(line: []const u8) []const u8 {
+    var index: usize = 0;
+    while (index + 2 <= line.len and line[index] == 0x1b and line[index + 1] == '[') {
+        var end = index + 2;
+        while (end < line.len and line[end] != 'm') end += 1;
+        index = if (end < line.len) end + 1 else line.len;
+    }
+    if (std.mem.startsWith(u8, line[index..], "├")) {
+        index += "├".len;
+    } else if (std.mem.startsWith(u8, line[index..], "└")) {
+        index += "└".len;
+    }
+    if (index < line.len and line[index] == ' ') index += 1;
+    return line[index..];
+}
+
+/// Indentación de la prosa del assistant, VERBATIM de fx
+/// (`assistant_wrap.gutterWidth`): 2 columnas, 1 en un terminal de 2, 0 en
+/// menos. Se aplica al inicio de cada línea y nunca a las líneas vacías, así
+/// que el relleno no deja espacios colgando al final del renglón.
+const AssistantGutter = struct {
+    indent: []const u8,
+    line_start: bool = true,
+
+    fn write(self: *AssistantGutter, out: *std.ArrayList(u8), alloc: std.mem.Allocator, bytes: []const u8) !void {
+        if (bytes.len == 0) return;
+        for (bytes) |byte| {
+            if (self.line_start and byte != '\n') {
+                try out.appendSlice(alloc, self.indent);
+                self.line_start = false;
+            }
+            try out.append(alloc, byte);
+            if (byte == '\n') self.line_start = true;
+        }
+    }
+};
+
+fn assistantGutterWidth(cols: u16) u16 {
+    return if (cols >= 3) 2 else if (cols == 2) 1 else 0;
+}
+
+/// Respuesta conversacional: el modelo contestó texto y NO emitió ninguna
+/// tool call. El arnés lo reporta como FormatError (su protocolo exige una
+/// tool call por respuesta), pero para la TUI es la respuesta final: no se
+/// realimenta el template ni se gasta otra llamada. Una tool call malformada
+/// llega con `has_tool_calls = true` y sigue el camino de reintento.
+fn conversationalAnswerOf(msg: std.json.Value) ?[]const u8 {
+    if (msg != .object) return null;
+    const extra = msg.object.get("extra") orelse return null;
+    if (extra != .object) return null;
+    const flag = extra.object.get("has_tool_calls") orelse return null;
+    if (flag != .bool or flag.bool) return null;
+    const raw = extra.object.get("raw_content") orelse return null;
+    if (raw != .string or raw.string.len == 0) return null;
+    return raw.string;
+}
+
+/// ¿El contenido (array de parts) incluye alguna imagen?
+fn contentHasImagePart(content: std.json.Value) bool {
+    if (content != .array) return false;
+    for (content.array.items) |part| {
+        if (part != .object) continue;
+        const kind = part.object.get("type") orelse continue;
+        if (kind == .string and std.mem.eql(u8, kind.string, "image_url")) return true;
+    }
+    return false;
+}
+
+/// Copia el mensaje sustituyendo sus content-parts de imagen por una nota de
+/// texto: deja de arrastrarse el base64 en cada request sin perder el rastro
+/// de que hubo una imagen.
+fn stripImageParts(alloc: std.mem.Allocator, obj: std.json.ObjectMap) !std.json.ObjectMap {
+    var copy: std.json.ObjectMap = .empty;
+    var it = obj.iterator();
+    while (it.next()) |entry| {
+        if (std.mem.eql(u8, entry.key_ptr.*, "content")) continue;
+        try copy.put(alloc, entry.key_ptr.*, entry.value_ptr.*);
+    }
+    const content = obj.get("content") orelse return copy;
+    var parts = std.json.Array.init(alloc);
+    for (content.array.items) |part| {
+        var is_image = false;
+        if (part == .object) {
+            if (part.object.get("type")) |kind| {
+                if (kind == .string and std.mem.eql(u8, kind.string, "image_url")) is_image = true;
+            }
+        }
+        if (!is_image) {
+            try parts.append(part);
+            continue;
+        }
+        var note: std.json.ObjectMap = .empty;
+        try note.put(alloc, "type", .{ .string = "text" });
+        try note.put(alloc, "text", .{ .string = "[imagen omitida del contexto]" });
+        try parts.append(.{ .object = note });
+    }
+    try copy.put(alloc, "content", .{ .array = parts });
+    return copy;
+}
+
+/// Marcadores típicos de doble codificación. Son solo un filtro barato: la
+/// decisión real la toma la validación UTF-8 tramo a tramo.
+fn hasMojibakeMarkers(text: []const u8) bool {
+    const markers = [_][]const u8{
+        "Ã",
+        "Â",
+        "â€",
+        "Ã¡",
+        "Ã©",
+        "Ã³",
+        "Ãº",
+        "Ã±",
+        "Â¿",
+        "Â¡",
+    };
+    for (markers) |marker| {
+        if (std.mem.indexOf(u8, text, marker) != null) return true;
+    }
+    return false;
+}
+
+/// Repara texto doblemente codificado (UTF-8 leído como Latin-1) TRAMO A TRAMO.
+///
+/// El proveedor (zai/bigmodel) devuelve el UTF-8 original leído como Latin-1 y
+/// re-codificado: `á` (C3 A1) llega como `Ã¡` (C3 83 C2 A1). Todos los
+/// codepoints de una secuencia corrompida caben en un byte, de modo que un
+/// codepoint > U+00FF SIEMPRE es texto legítimo del modelo (hangul `아이유`,
+/// `—`, emoji) y corta el tramo. Antes se abortaba la reparación completa ante
+/// el primer carácter legítimo fuera de Latin-1: un solo nombre en coreano
+/// dejaba todo el mensaje en mojibake.
+///
+/// Cada tramo se reinterpreta como Latin-1 y solo se sustituye si el resultado
+/// (a) difiere del original y (b) es UTF-8 válido. Así el texto limpio con
+/// "…", "→" o emoji nunca se toca.
+fn repairMojibake(alloc: std.mem.Allocator, text: []const u8) ![]const u8 {
+    if (text.len == 0) return text;
+    if (!hasMojibakeMarkers(text)) return text;
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var scratch: std.ArrayList(u8) = .empty;
+    defer scratch.deinit(alloc);
+
+    var changed = false;
+    var run_start: usize = 0;
+    var index: usize = 0;
+    while (index < text.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(text[index]) catch return text;
+        const end = @min(index + seq_len, text.len);
+        const cp = std.unicode.utf8Decode(text[index..end]) catch return text;
+        if (cp > 0xFF) {
+            try repairLatin1Run(alloc, &out, &scratch, text[run_start..index], &changed);
+            try out.appendSlice(alloc, text[index..end]);
+            run_start = end;
+        }
+        index = end;
+    }
+    try repairLatin1Run(alloc, &out, &scratch, text[run_start..], &changed);
+
+    if (!changed) {
+        out.deinit(alloc);
+        return text;
+    }
+    return try out.toOwnedSlice(alloc);
+}
+
+/// Repara un tramo formado solo por codepoints <= U+00FF reinterpretándolo como
+/// Latin-1, de forma VORAZ: cada byte que encabeza una secuencia UTF-8 válida se
+/// emite tal cual (eso deshace la doble codificación) y el byte que no puede
+/// iniciarla se re-emite como su codepoint original. Así un tramo con basura a
+/// medias no pierde la reparación de sus vecinos.
+fn repairLatin1Run(
+    alloc: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    scratch: *std.ArrayList(u8),
+    run: []const u8,
+    changed: *bool,
+) !void {
+    if (run.len == 0) return;
+    var ascii_only = true;
+    for (run) |byte| {
+        if (byte >= 0x80) {
+            ascii_only = false;
+            break;
+        }
+    }
+    if (ascii_only) {
+        try out.appendSlice(alloc, run);
+        return;
+    }
+
+    scratch.clearRetainingCapacity();
+    var index: usize = 0;
+    while (index < run.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(run[index]) catch 0;
+        const end = @min(index + seq_len, run.len);
+        const cp = std.unicode.utf8Decode(run[index..end]) catch 0;
+        if (cp == 0 or cp > 0xFF) return out.appendSlice(alloc, run);
+        try scratch.append(alloc, @intCast(cp));
+        index = end;
+    }
+
+    const mark = out.items.len;
+    index = 0;
+    while (index < scratch.items.len) {
+        if (scratch.items[index] < 0x80) {
+            try out.append(alloc, scratch.items[index]);
+            index += 1;
+            continue;
+        }
+        const seq_len = std.unicode.utf8ByteSequenceLength(scratch.items[index]) catch 0;
+        const end = @min(index + seq_len, scratch.items.len);
+        const sequence = scratch.items[index..end];
+        // El resultado de deshacer la doble codificación es UTF-8 normal: sus
+        // codepoints pueden pasar de U+00FF sin problema (hangul, emoji).
+        const decodes = seq_len > 0 and std.unicode.utf8ValidateSlice(sequence);
+        if (decodes) {
+            try out.appendSlice(alloc, sequence);
+            index = end;
+            continue;
+        }
+        // Byte suelto: se conserva el codepoint original tal cual llegó.
+        var buffer: [4]u8 = undefined;
+        const len = std.unicode.utf8Encode(@intCast(scratch.items[index]), &buffer) catch 1;
+        try out.appendSlice(alloc, buffer[0..len]);
+        index += 1;
+    }
+    if (std.mem.eql(u8, out.items[mark..], run)) return;
+    changed.* = true;
+}
+
+/// Un comando ejecutado en el turno. El transcript lleva SOLO la proyección
+/// compacta de fx (5 filas + hint + exit code); el detalle completo vive aquí
+/// y se abre con ctrl+o, como el full transcript de fx.
+const CommandBlock = struct {
+    cmd: []u8,
+    output: []u8,
+    rc: i64,
+};
+
+/// Un comando ejecutado dentro del paso, antes de comprometer su bloque:
+/// el grupo se emite al cerrar el paso para que la cabecera lleve los
+/// outcomes reales (fx re-proyecta; aquí el scrollback es append-only).
+const StepCommandResult = struct {
+    cmd: []const u8,
+    out: std.json.Value,
+};
+
+/// Estado del visor ctrl+o (detalle completo del bloque enfocado).
+const DetailView = struct {
+    open: bool = false,
+    block: usize = 0,
+    scroll: usize = 0,
+    just_opened: bool = false,
+};
+
+/// Picker de modelos (/model) — fx model menu.
+const ModelPicker = struct {
+    /// Etapa del menú: primero el catálogo de modelos; al elegir uno con
+    /// esfuerzos de razonamiento, el mismo picker pasa a listar sus niveles.
+    const Stage = enum { models, effort };
+
+    open: bool = false,
+    stage: Stage = .models,
+    index: usize = 0,
+    window_start: usize = 0,
+    /// Filas de la etapa de effort (se arman al elegir el modelo).
+    effort_items: std.ArrayList(model_cache_runtime.ModelMenuItem) = .empty,
+};
+
+/// Picker de archivos (`@`) — fx file picker.
+const FilePicker = struct {
+    results: std.ArrayList(file_index.SearchResult) = .empty,
+    index: usize = 0,
+    window_start: usize = 0,
+    dismissed: bool = false,
+};
+
+/// Picker de sesiones (/resume) — fx resume menu.
+const SessionPicker = struct {
+    open: bool = false,
+    index: usize = 0,
+    window_start: usize = 0,
+};
+
+pub const ThriftyApp = struct {
+    alloc: std.mem.Allocator,
+    opts: Options,
+    model: ?root.Model,
+    det_model: ?*@import("../models/test_models.zig").DeterministicModel = null,
+    messages: std.ArrayList(std.json.Value) = .empty,
+    shell: transcript_runtime.TranscriptRuntime,
+    composer: composer_runtime.Runtime = .{},
+    /// LOG de emisión de la sesión (modelo inline): TODOS los bytes escritos
+    /// al terminal en orden — el documento que vive en el scrollback nativo
+    /// más cada repintado de la franja propia. Los contratos lo leen como el
+    /// estado completo de lo que el terminal recibió.
+    frame: std.ArrayList(u8) = .empty,
+    /// Wire incremental del tick actual (lo que recibe el sink/terminal).
+    frame_delta: std.ArrayList(u8) = .empty,
+    paste: paste_framing.State = .{},
+    decoder: decoder_mod.Decoder = .{},
+    metrics: types.Metrics = .{},
+    steps_used: usize = 0,
+    total_cost: f64 = 0,
+    usage_turns: usize = 0,
+    last_user_entry: ?u32 = null,
+    exit_flag: bool = false,
+    /// Thrifty UX (post-entrega 4): true mientras el query del modelo está
+    /// en vuelo; el footer proyecta "• Thinking" como fx.
+    thinking: bool = false,
+    /// Instante en que arrancó el turno (para la línea resumen "Ns (↑a ↓b)").
+    turn_started_s: f64 = 0,
+    /// Fase del parpadeo del bullet "• Thinking" (fx alterna el marcador
+    /// visible/invisible con periodo fijo; ver markerBlinkVisible).
+    /// Tokens acumulados de la conversación al arrancar el turno, para el
+    /// label "• Thinking (Ns) (↑in ↓out)" con contadores del turno.
+    turn_tokens_in: i64 = 0,
+    turn_tokens_out: i64 = 0,
+    /// Reintentos FormatError del turno actual (límite del arnés:
+    /// max_consecutive_format_errors; al llegar, cierra el turno).
+    format_errors_in_turn: usize = 0,
+    format_error_limit: usize = 3,
+    /// Input del usuario durante el turno: teclas al composer (visibles),
+    /// Ctrl+C cancela, enter queda diferido (fx: steering/queue).
+    cancel_requested: bool = false,
+    /// Comunicación con el hilo del query: resultado pendiente.
+    query_pending: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    query_result: ?std.json.Value = null,
+    query_err: ?anyerror = null,
+    should_exit: ?*bool = null,
+    ib: root.exceptions.InterruptBuffer = .{},
+    /// Arenas por-query (fix race §8): cada hilo del modelo alloca en su
+    /// propia arena, aislada del allocator del loop de render (que pinta
+    /// cada 160 ms). Viven hasta deinit porque la conversación referencia
+    /// su memoria (messages/extra).
+    query_arenas: std.ArrayList(*std.heap.ArenaAllocator) = .empty,
+    /// Cache de filas del frame previo + reloj de frame (diff mínimo).
+    frame_rows_cache: std.ArrayList(FrameRowCache) = .empty,
+    frame_seq: u64 = 0,
+    /// ---------- modelo inline de fx (FIX POST-ENTREGA 25) ----------
+    /// El documento (transcript) se imprime al buffer PRIMARIO del terminal:
+    /// cada línea que no cabe scrollea al scrollback nativo (buscable,
+    /// copiable, tmux). La TUI solo POSEE la franja [inline_owned_top..rows]
+    /// (cola parcial + thinking + footer): la banda sigue el borde vivo como
+    /// el prompt de un shell y al desbordar se ancla al fondo con newlines de
+    /// asiento (fx: adopción/release de filas propias).
+    inline_owned_top: u16 = 0,
+    inline_doc_emitted: usize = 0,
+    inline_partial_len: usize = 0,
+    inline_prev_band_bottom: u32 = 0,
+    inline_seated: bool = false,
+    inline_ever_painted: bool = false,
+    inline_pending_reconcile: bool = false,
+    inline_clear_scrollback: bool = false,
+    last_cursor_row: u16 = 0,
+    last_cursor_col: u16 = 0,
+    last_cursor_visible: bool = true,
+    /// Estado del stream del turno (fx StreamState): reloj/fase del label
+    /// "• Thinking (18m0s) (↑4.3k ↓1.2M)" y blink de 500 ms.
+    stream: types.StreamState = .{},
+    /// Mensajes encolados durante el turno (fx steering_messages): el
+    /// footer los pre-visualiza y al boundary se envían en orden.
+    steering_queue: std.ArrayList([]u8) = .empty,
+    /// Armado de cancelación (fx "press ctrl+c again to exit").
+    cancel_armed: bool = false,
+    /// Statusline: workspace del cwd y branch de git (leídos al init).
+    workspace_label: []const u8 = "",
+    git_branch: ?[]const u8 = null,
+    /// Bloques de comando de la sesión (fx command_output_blocks): detalle
+    /// completo para el visor ctrl+o.
+    command_blocks: std.ArrayList(CommandBlock) = .empty,
+    detail: DetailView = .{},
+    detail_just_closed: bool = false,
+    /// Registro slash de fx (builtins/commands): alimenta el menú de `/`.
+    slash_registry: command_specs.SlashRegistry = builtins.slash_registry,
+    /// Menú slash preparado para el footer (fx PreparedSlashMenu): vive
+    /// mientras el frame lo referencia; se rehace en cada render.
+    prepared_slash_menu: picker_presentation.PreparedSlashMenu = .{},
+    /// Picker de modelos (/model) y catálogo estático del arnés.
+    model_picker: ModelPicker = .{},
+    model_items: std.ArrayList(model_cache_runtime.ModelMenuItem) = .empty,
+    effort: types.ReasoningEffort = .auto,
+    /// Nombre del modelo vigente (para reconstruirlo al cambiar el effort).
+    current_model_name: []const u8 = "",
+    /// Etiqueta del modelo de propiedad de la app (el opts apunta aquí).
+    model_label_owned: ?[]u8 = null,
+    /// Índice de archivos del workspace para `@` (relativo al cwd).
+    file_paths: std.ArrayList([]u8) = .empty,
+    file_picker: FilePicker = .{},
+    /// /verbose: muestra el razonamiento intermedio (en dim).
+    verbose: bool = false,
+    /// Imágenes adjuntas al turno (/paste, /image, rutas pegadas): se envían
+    /// como content-parts cuando el modelo acepta visión.
+    attached_images: std.ArrayList(types.ImageAttachment) = .empty,
+    /// Contador de ids de adjunto (fx imageIdCounter) para `[Image #N]`.
+    image_counter: usize = 1,
+    /// Aviso de capacidad de visión: solo una vez por sesión.
+    vision_warned: bool = false,
+    /// /tools: muestra las filas "● Ran …" (por defecto NO: UX limpia como fx).
+    show_tools: bool = false,
+    /// Sesiones: directorio, id de esta sesión y catálogo de /resume.
+    sessions_dir: []const u8 = "",
+    session_id: []const u8 = "",
+    session_title: ?[]u8 = null,
+    session_summaries: std.ArrayList(session_store.SessionSummary) = .empty,
+    session_picker: SessionPicker = .{},
+
+    pub fn init(alloc: std.mem.Allocator, opts: Options) !*ThriftyApp {
+        const self = try alloc.create(ThriftyApp);
+        var model: ?root.Model = opts.model;
+        var det: ?*@import("../models/test_models.zig").DeterministicModel = null;
+        if (model == null and opts.reply_values.len > 0) {
+            var outputs: std.ArrayList(std.json.Value) = .empty;
+            for (opts.reply_values) |rv| try outputs.append(alloc, rv);
+            det = try root.models.test_models.DeterministicModel.init(alloc, .{ .outputs = outputs.items });
+            model = det.?.interface();
+        }
+        if (model == null and opts.replies.len > 0) {
+            var outputs: std.ArrayList(std.json.Value) = .empty;
+            for (opts.replies) |reply| {
+                const out = try root.models.test_models.makeOutput(
+                    alloc,
+                    reply,
+                    .{ .array = std.json.Array.init(alloc) },
+                    0.0,
+                );
+                try outputs.append(alloc, out);
+            }
+            det = try root.models.test_models.DeterministicModel.init(alloc, .{ .outputs = outputs.items });
+            model = det.?.interface();
+        }
+        const layout = try terminal_mod.layoutFromSize(opts.rows, opts.cols, 4);
+        self.* = .{
+            .alloc = alloc,
+            .opts = opts,
+            .model = model,
+            .det_model = det,
+            // El límite de FormatError es una opción documentada del arnés
+            // (max_consecutive_format_errors); sin esta conexión el campo
+            // quedaba siempre en su default y la opción se ignoraba.
+            .format_error_limit = opts.format_error_limit,
+            .shell = .{ .layout = layout },
+        };
+        // Thrifty UX (post-entrega 6): system prompt del arnés como primer
+        // mensaje de la conversación (protocolo mini-swe-agent: el modelo
+        // responde con bash tool calls).
+        if (opts.system_prompt.len > 0) {
+            var sys_msg: std.json.ObjectMap = .empty;
+            try sys_msg.put(alloc, "role", .{ .string = "system" });
+            try sys_msg.put(alloc, "content", .{ .string = try alloc.dupe(u8, opts.system_prompt) });
+            try self.messages.append(alloc, .{ .object = sys_msg });
+        }
+        // Thrifty UX (post-entrega 5): welcome header al estilo fx
+        // (welcomeMessage): "𝒕hrifty vX · Run /help for commands" como
+        // entrada class .welcome del transcript real.
+        {
+            const welcome = try std.fmt.allocPrint(
+                alloc,
+                "{s}𝒕hrifty{s}{s} v{s} · Run /help for commands{s}\n\n",
+                .{
+                    ui_render.subtitle_style,
+                    ui_render.reset_style,
+                    ui_render.dim_style,
+                    build_options.app_version,
+                    ui_render.reset_style,
+                },
+            );
+            try self.shell.writeTranscriptClassified(alloc, &self.metrics, welcome, true, .welcome);
+        }
+        // Statusline (post-entrega 17): workspace del cwd + branch de git.
+        if (opts.cwd.len > 0) {
+            self.workspace_label = try alloc.dupe(u8, std.fs.path.basename(opts.cwd));
+            if (std.fs.path.dirname(opts.cwd)) |dir| {
+                var head_path_buf: [512]u8 = undefined;
+                const head_path = std.fmt.bufPrint(&head_path_buf, "{s}/.git/HEAD", .{dir}) catch "";
+                if (head_path.len > 0) {
+                    if (fsutil.readFileAlloc(alloc, head_path) catch null) |head| {
+                        const ref = std.mem.trim(u8, head, " \n\r\t");
+                        const prefix = "ref: refs/heads/";
+                        if (std.mem.startsWith(u8, ref, prefix)) {
+                            self.git_branch = try alloc.dupe(u8, ref[prefix.len..]);
+                        } else if (ref.len > 0) {
+                            self.git_branch = try alloc.dupe(u8, ref[0..@min(ref.len, 7)]);
+                        }
+                    }
+                }
+            }
+        }
+        // Catálogo de modelos para /model (verificado; ver context_windows).
+        try self.buildModelCatalog();
+        // Índice del workspace para el picker @ (sin red; walk del cwd).
+        try self.buildFileIndex();
+        // Sesiones (/resume): directorio persistente e id de esta sesión.
+        const home = if (std.c.getenv("HOME")) |home_z| std.mem.span(home_z) else ".";
+        const sessions_dir = if (opts.sessions_dir.len > 0)
+            try alloc.dupe(u8, opts.sessions_dir)
+        else
+            try std.fmt.allocPrint(alloc, "{s}/.thrifty/sessions", .{home});
+        self.sessions_dir = sessions_dir;
+        fsutil.makeDirPath(alloc, sessions_dir) catch {};
+        self.session_id = try std.fmt.allocPrint(alloc, "{d}", .{io_mod.milliTimestamp()});
+        return self;
+    }
+
+    pub fn deinit(self: *ThriftyApp) void {
+        self.messages.deinit(self.alloc);
+        self.shell.deinit(self.alloc);
+        self.composer.deinit(self.alloc);
+        self.frame.deinit(self.alloc);
+        self.frame_delta.deinit(self.alloc);
+        self.paste.deinit(self.alloc);
+        for (self.steering_queue.items) |msg| self.alloc.free(msg);
+        self.steering_queue.deinit(self.alloc);
+        if (self.workspace_label.len > 0) self.alloc.free(self.workspace_label);
+        if (self.git_branch) |g| self.alloc.free(g);
+        for (self.query_arenas.items) |qa| {
+            qa.deinit();
+            self.alloc.destroy(qa);
+        }
+        self.query_arenas.deinit(self.alloc);
+        for (self.frame_rows_cache.items) |*c| self.alloc.free(c.text);
+        self.frame_rows_cache.deinit(self.alloc);
+        for (self.command_blocks.items) |*block| {
+            self.alloc.free(block.cmd);
+            self.alloc.free(block.output);
+        }
+        self.command_blocks.deinit(self.alloc);
+        self.prepared_slash_menu.deinit(self.alloc);
+        for (self.attached_images.items) |image| types.freeImageAttachment(self.alloc, image);
+        self.attached_images.deinit(self.alloc);
+        for (self.model_picker.effort_items.items) |item| self.alloc.free(item.id);
+        self.model_picker.effort_items.deinit(self.alloc);
+        for (self.model_items.items) |item| self.alloc.free(item.id);
+        self.model_items.deinit(self.alloc);
+        if (self.model_label_owned) |label| self.alloc.free(label);
+        for (self.file_paths.items) |path| self.alloc.free(path);
+        self.file_paths.deinit(self.alloc);
+        self.file_picker.results.deinit(self.alloc);
+        if (self.sessions_dir.len > 0) self.alloc.free(self.sessions_dir);
+        if (self.session_id.len > 0) self.alloc.free(self.session_id);
+        if (self.session_title) |title| self.alloc.free(title);
+        for (self.session_summaries.items) |summary| self.alloc.free(summary.id);
+        self.session_summaries.deinit(self.alloc);
+        self.alloc.destroy(self);
+    }
+
+    pub fn exitRequested(self: *const ThriftyApp) bool {
+        return self.exit_flag;
+    }
+
+    pub fn stepsUsed(self: *const ThriftyApp) usize {
+        return self.steps_used;
+    }
+
+    pub fn totalCost(self: *const ThriftyApp) f64 {
+        return self.total_cost;
+    }
+
+    pub fn usageTurns(self: *const ThriftyApp) usize {
+        return self.usage_turns;
+    }
+
+    /// Costo explícito de un turno (msg.extra.cost en el arnés real).
+    pub fn registerTurnCost(self: *ThriftyApp, cost: f64) void {
+        self.total_cost += cost;
+        self.usage_turns += 1;
+    }
+
+    pub fn frameBytes(self: *const ThriftyApp) []const u8 {
+        return self.frame.items;
+    }
+
+    pub fn lastUserEntryId(self: *const ThriftyApp) ?u32 {
+        return self.last_user_entry;
+    }
+
+    /// Texto del transcript del runtime real (para contratos/tests).
+    pub fn transcriptTextForTesting(self: *const ThriftyApp, alloc: std.mem.Allocator) ![]const u8 {
+        return try alloc.dupe(u8, self.shell.transcript.items);
+    }
+
+    /// Texto vivo del composer (contratos del menú slash).
+    pub fn composerTextForTesting(self: *const ThriftyApp) []const u8 {
+        return self.composer.edit_state.input.items;
+    }
+
+    /// Contenido del último mensaje de usuario serializado: distingue texto
+    /// plano de content-parts con imágenes (contratos del flujo multimodal).
+    pub fn lastUserContentJsonForTesting(self: *const ThriftyApp, alloc: std.mem.Allocator) ![]const u8 {
+        var index = self.messages.items.len;
+        while (index > 0) {
+            index -= 1;
+            const msg = self.messages.items[index];
+            if (msg != .object) continue;
+            const role = msg.object.get("role") orelse continue;
+            if (role != .string or !std.mem.eql(u8, role.string, "user")) continue;
+            const content = msg.object.get("content") orelse
+                return try alloc.dupe(u8, "");
+            return try root.template.tojson(alloc, content);
+        }
+        return try alloc.dupe(u8, "");
+    }
+
+    /// Historial EXACTAMENTE como se manda al modelo (con las imágenes de
+    /// turnos viejos ya podadas), serializado para contratos.
+    pub fn queryMessagesJsonForTesting(self: *ThriftyApp, alloc: std.mem.Allocator) ![]const u8 {
+        const pruned = try self.prunedMessagesForQuery(alloc);
+        var array = std.json.Array.init(alloc);
+        for (pruned) |msg| try array.append(msg);
+        return try root.template.tojson(alloc, .{ .array = array });
+    }
+
+    /// Contrato del cierre conversacional: qué mensaje `FormatError` se acepta
+    /// como respuesta final (sin tool calls) y cuál debe reintentarse.
+    pub fn conversationalAnswerForTesting(msg: std.json.Value) ?[]const u8 {
+        return conversationalAnswerOf(msg);
+    }
+
+    /// Estado del menú de modelos/effort para contratos.
+    pub fn modelPickerForTesting(self: *ThriftyApp) struct {
+        open: bool,
+        effort_stage: bool,
+        index: usize,
+        item_count: usize,
+    } {
+        const projection = self.modelMenuProjection();
+        return .{
+            .open = self.model_picker.open,
+            .effort_stage = self.model_picker.stage == .effort,
+            .index = self.model_picker.index,
+            .item_count = projection.filteredItemCount(),
+        };
+    }
+
+    /// Id resaltado en el menú (modelo en la 1ª etapa, nivel en la 2ª).
+    pub fn modelPickerSelectionForTesting(self: *ThriftyApp) []const u8 {
+        const projection = self.modelMenuProjection();
+        const item = projection.itemAt(self.model_picker.index) orelse return "";
+        return item.id;
+    }
+
+    pub fn callbacks(self: *ThriftyApp, should_exit: *bool) event_loop.EventLoopCallbacks {
+        self.should_exit = should_exit;
+        return .{
+            .ctx = self,
+            .collect_facts = collectFacts,
+            .next_collected_byte = nextCollectedByte,
+            .handle_byte = handleByte,
+            .settle_delivery_epoch = settleEpoch,
+            .commit_frame = commitFrame,
+        };
+    }
+
+    fn handleByte(ctx: *anyopaque, byte: u8) anyerror!void {
+        const self: *ThriftyApp = @ptrCast(@alignCast(ctx));
+        try self.ingestByte(byte);
+    }
+
+    fn requestExit(self: *ThriftyApp) void {
+        self.exit_flag = true;
+        if (self.should_exit) |p| p.* = true;
+    }
+
+    // ---------- entrada: decoder verbatim → composer real ----------
+
+    pub fn ingestByte(self: *ThriftyApp, byte: u8) anyerror!void {
+        const ingress = self.decoder.feed(byte, .{
+            .now_ms = io_mod.milliTimestamp(),
+            .paste_active = self.paste.active(),
+            .cancel_pending = false,
+        });
+        if (ingress.event) |event| try self.routeEvent(event);
+        if (ingress.replay_byte_after_routing) |replay| try self.ingestByte(replay);
+    }
+
+    fn routeEvent(self: *ThriftyApp, event: input_action.TerminalInputEvent) anyerror!void {
+        switch (event) {
+            .paste_byte => |byte| try self.ingestPasteByte(byte),
+            .raw => |raw| {
+                // Bytes de control con shortcut del composer adjunto (fx
+                // shortcuts.fromControlByte): Ctrl+A/E/B/F/W/U/D/Y/_...
+                // LF (0x0a) sigue siendo submit como en el cascaron original.
+                if (raw.composer_shortcut) |sc| {
+                    if (raw.byte != 0x0a) return self.applyShortcut(sc);
+                }
+                try self.applyRawByte(raw.byte);
+            },
+            .action => |decoded| try self.applyAction(decoded.action),
+        }
+    }
+
+    fn applyRawByte(self: *ThriftyApp, byte: u8) anyerror!void {
+        switch (byte) {
+            '\r', '\n' => try self.submitLine(),
+            0x03 => self.requestExit(),
+            // Tab: completa el archivo del picker @ o el comando del slash (fx).
+            '\t' => {
+                if (self.filePickerActive()) {
+                    try self.insertFileSelection();
+                } else {
+                    try self.completeSlashSelection();
+                }
+            },
+            0x7f => {
+                _ = self.composer.deletionState(null).delete(self.alloc, .character_left, .clear);
+                self.composer.picker.reconcileInlinePickerAfterEdit(&self.composer.edit_state);
+                self.file_picker.dismissed = false;
+                self.refreshFileResults();
+            },
+            else => if (byte >= 0x20) {
+                var buf: [1]u8 = .{byte};
+                try self.composer.insertionState().insertSlice(self.alloc, &buf, .clear);
+                self.composer.picker.reconcileInlinePickerAfterEdit(&self.composer.edit_state);
+                self.file_picker.dismissed = false;
+                self.refreshFileResults();
+            },
+        }
+    }
+
+    /// Resultados del menú slash para el composer actual (comandos + skills;
+    /// aquí no hay skills registradas, así que son solo comandos).
+    fn slashCompletionCount(self: *ThriftyApp) usize {
+        const prefix = input_presentation.slashInputPrefix(
+            self.slash_registry,
+            self.composer.edit_state.input.items,
+        );
+        if (prefix.len == 0) return 0;
+        return picker_presentation.mixedSlashCompletionCount(self.slash_registry, prefix, &.{});
+    }
+
+    fn slashMenuActive(self: *ThriftyApp) bool {
+        if (self.composer.picker.isInlinePickerSuppressed(.slash)) return false;
+        const trigger = self.composer.picker.inlinePickerTriggerKind(&self.composer.edit_state);
+        if (trigger == null or trigger.? != .slash) return false;
+        return self.slashCompletionCount() > 0;
+    }
+
+    fn moveSlashSelection(self: *ThriftyApp, delta: i32) void {
+        const count = self.slashCompletionCount();
+        if (count == 0) return;
+        const count_i: i32 = @intCast(count);
+        var index: i32 = @intCast(self.composer.picker.slash_completion_index % count);
+        index += delta;
+        if (index < 0) index = count_i - 1;
+        if (index >= count_i) index = 0;
+        self.composer.picker.slash_completion_index = @intCast(index);
+        self.composer.picker.slash_completion_window_start =
+            picker_presentation.updateEdgeScrollPickerWindowStart(
+                self.composer.picker.slash_completion_window_start,
+                count,
+                @intCast(index),
+                @max(@as(u16, 1), self.shell.layout.rows -| 8),
+            );
+    }
+
+    /// Tab: sustituye el prefijo por el comando seleccionado del menú.
+    fn completeSlashSelection(self: *ThriftyApp) !void {
+        if (!self.slashMenuActive()) return;
+        const prefix = input_presentation.slashInputPrefix(
+            self.slash_registry,
+            self.composer.edit_state.input.items,
+        );
+        const count = self.slashCompletionCount();
+        const selected = self.composer.picker.slash_completion_index % count;
+        const completion = command_specs.nthSlashCompletion(self.slash_registry, prefix, selected) orelse return;
+        try self.composer.edit_state.setText(self.alloc, completion);
+        self.composer.picker.slash_completion_index = 0;
+        self.composer.picker.slash_completion_window_start = 0;
+        self.composer.picker.reconcileInlinePickerAfterEdit(&self.composer.edit_state);
+    }
+
+    /// Acciones del decoder → edición real del composer (fx): flechas,
+    /// historial ↑/↓, borrado por palabra/línea, insert, yank/undo.
+    fn applyAction(self: *ThriftyApp, action: input_action.Action) anyerror!void {
+        switch (action) {
+            // fx: esc cierra el menú slash antes de armar cancelación.
+            .escape => {
+                if (self.session_picker.open) {
+                    self.session_picker = .{};
+                } else if (self.filePickerActive()) {
+                    self.file_picker.dismissed = true;
+                    self.file_picker.results.clearRetainingCapacity();
+                } else if (self.model_picker.open) {
+                    self.closeModelPicker();
+                } else if (self.slashMenuActive()) {
+                    self.composer.picker.dismissInlinePicker(.slash);
+                }
+            },
+            // fx: ctrl+o (control byte 15 → toggle_full_transcript) abre el
+            // detalle completo del último comando.
+            .toggle_full_transcript => try self.toggleCommandDetail(),
+            .paste_start => self.paste.begin(
+                .composer,
+                paste_framing.default_input_limits.forOwner(.composer),
+            ),
+            .remapped_byte => |byte| if (byte == 3) self.requestExit(),
+            // Con el menú slash abierto, ↑/↓ mueven la selección (fx); si no,
+            // recorren el historial del composer.
+            .history_up, .cursor_up => {
+                if (self.session_picker.open) {
+                    self.moveSessionSelection(-1);
+                } else if (self.filePickerActive()) {
+                    self.moveFileSelection(-1);
+                } else if (self.model_picker.open) {
+                    self.moveModelSelection(-1);
+                } else if (self.slashMenuActive()) self.moveSlashSelection(-1) else self.navigateComposerHistory(-1) catch {};
+            },
+            .history_down, .cursor_down => {
+                if (self.session_picker.open) {
+                    self.moveSessionSelection(1);
+                } else if (self.filePickerActive()) {
+                    self.moveFileSelection(1);
+                } else if (self.model_picker.open) {
+                    self.moveModelSelection(1);
+                } else if (self.slashMenuActive()) self.moveSlashSelection(1) else self.navigateComposerHistory(1) catch {};
+            },
+            .cursor_left => _ = self.composer.moveInputCursor(.{ .kind = .character_left }),
+            .cursor_right => _ = self.composer.moveInputCursor(.{ .kind = .character_right }),
+            .word_left => _ = self.composer.moveInputCursor(.{ .kind = .word_left }),
+            .word_right => _ = self.composer.moveInputCursor(.{ .kind = .word_right }),
+            .home => _ = self.composer.moveInputCursor(.{ .kind = .line_start }),
+            .end => _ = self.composer.moveInputCursor(.{ .kind = .line_end }),
+            .page_up => {
+                if (self.detail.open) try self.scrollDetail(-1) else _ = self.composer.moveInputCursor(.{ .kind = .page_up });
+            },
+            .page_down => {
+                if (self.detail.open) try self.scrollDetail(1) else _ = self.composer.moveInputCursor(.{ .kind = .page_down });
+            },
+            .delete_next => _ = self.composer.deletionState(null).delete(self.alloc, .character_right, .clear),
+            .delete_word_left => _ = self.composer.deletionState(null).delete(self.alloc, .word_left, .clear),
+            .delete_word_right => _ = self.composer.deletionState(null).delete(self.alloc, .word_right, .clear),
+            .delete_to_line_start => {
+                _ = try self.composer.killRingState(null).delete(self.alloc, .line_start);
+            },
+            .delete_to_line_end => {
+                _ = try self.composer.killRingState(null).delete(self.alloc, .line_end);
+            },
+            .clear_line => {
+                _ = try self.composer.killRingState(null).delete(self.alloc, .line_start);
+                _ = try self.composer.killRingState(null).delete(self.alloc, .line_end);
+            },
+            .insert_newline => try self.composer.insertionState().insertSlice(self.alloc, "\n", .clear),
+            .composer_shortcut => |sc| try self.applyShortcut(sc),
+            else => {},
+        }
+    }
+
+    fn applyShortcut(self: *ThriftyApp, sc: input_action.ShortcutAction) anyerror!void {
+        switch (sc) {
+            .move => |intent| _ = self.composer.moveInputCursor(intent),
+            .delete_backward => _ = self.composer.deletionState(null).delete(self.alloc, .character_left, .clear),
+            .delete_forward => _ = self.composer.deletionState(null).delete(self.alloc, .character_right, .clear),
+            .delete_word_left => _ = self.composer.deletionState(null).delete(self.alloc, .word_left, .clear),
+            .delete_word_right => _ = self.composer.deletionState(null).delete(self.alloc, .word_right, .clear),
+            .delete_whitespace_word_left => {
+                _ = try self.composer.killRingState(null).delete(self.alloc, .whitespace_word_left);
+            },
+            .delete_to_line_start => {
+                _ = try self.composer.killRingState(null).delete(self.alloc, .line_start);
+            },
+            .delete_to_line_end => {
+                _ = try self.composer.killRingState(null).delete(self.alloc, .line_end);
+            },
+            .yank => {
+                _ = try self.composer.killRingState(null).yank(self.alloc, 1, std.math.maxInt(usize));
+            },
+            .undo => _ = try self.composer.undoState().undo(self.alloc),
+            .redo => _ = try self.composer.undoState().redo(self.alloc),
+            .history_next => self.navigateComposerHistory(1) catch {},
+            .insert_newline => try self.composer.insertionState().insertSlice(self.alloc, "\n", .clear),
+            else => {},
+        }
+    }
+
+    /// Recall del historial del composer (fx composer_history.navigate).
+    fn navigateComposerHistory(self: *ThriftyApp, delta: i32) anyerror!void {
+        _ = try self.composer.composer_history.navigate(
+            self.alloc,
+            delta,
+            .{
+                .edit = &self.composer.edit_state,
+                .entities = &self.composer.entities,
+                .picker = &self.composer.picker,
+                .vertical_navigation = &self.composer.vertical_navigation,
+                .input_limit_rejection = &self.composer.input_limit_rejection,
+                .images = null,
+            },
+            1,
+            std.math.maxInt(usize),
+        );
+    }
+
+    fn ingestPasteByte(self: *ThriftyApp, byte: u8) anyerror!void {
+        try self.paste.consumeByte(self.alloc, byte);
+        switch (self.paste.settleDeliveryEpoch()) {
+            .none => {},
+            .finish => {
+                self.paste.beginHandling();
+                try self.composer.insertionState().insertSlice(self.alloc, self.paste.buffer.items, .clear);
+                self.paste.finishHandled();
+            },
+            .reject => self.paste.resetWithTrace(.unsafe_suffix),
+        }
+    }
+
+    // ---------- submit: un paso del agente por línea ----------
+
+    fn submitLine(self: *ThriftyApp) anyerror!void {
+        // Menú de sesiones abierto: enter carga la sesión elegida (fx).
+        if (self.session_picker.open) {
+            try self.loadSessionAt(self.session_picker.index);
+            return;
+        }
+        // Picker @ abierto: enter inserta la ruta (fx), no envía el prompt.
+        if (self.filePickerActive()) {
+            try self.insertFileSelection();
+            return;
+        }
+        // Picker de modelos abierto: enter elige el modelo (fx model menu).
+        if (self.model_picker.open) {
+            try self.selectModel();
+            return;
+        }
+        // fx: con el menú slash abierto, enter USA el comando seleccionado
+        // (hint "enter use") en vez de enviar el prefijo crudo.
+        if (self.slashMenuActive()) try self.completeSlashSelection();
+        // El visor de detalle no secuestra el composer: enviar lo cierra y
+        // el siguiente frame restaura la vista inline.
+        if (self.detail.open) {
+            self.detail.open = false;
+            self.detail.scroll = 0;
+            self.detail_just_closed = true;
+        }
+        const text = try self.alloc.dupe(u8, self.composer.edit_state.input.items);
+        defer self.alloc.free(text);
+        try self.composer.edit_state.setText(self.alloc, "");
+        try self.submitText(text);
+    }
+
+    /// Un submit con texto: desde el composer o desde la cola de steering.
+    fn submitText(self: *ThriftyApp, text: []const u8) anyerror!void {
+        const is_exit = std.mem.eql(u8, text, "/exit");
+        const is_help = std.mem.eql(u8, text, "/help");
+        const is_usage = std.mem.eql(u8, text, "/usage");
+        const is_clear = std.mem.eql(u8, text, "/clear");
+        const is_theme = std.mem.startsWith(u8, text, "/theme");
+        const is_command = is_exit or is_help or is_usage or is_clear or is_theme;
+
+        // /model (fx): abre el menú de modelos o cambia directo con /model <id>.
+        if (std.mem.eql(u8, text, "/model") or std.mem.startsWith(u8, text, "/model ")) {
+            const arg = std.mem.trim(u8, text["/model".len..], " ");
+            if (arg.len == 0) try self.openModelPicker() else try self.applyModel(arg);
+            return;
+        }
+        // /effort: fija el reasoning effort y reconstruye el modelo.
+        if (std.mem.eql(u8, text, "/effort") or std.mem.startsWith(u8, text, "/effort ")) {
+            const arg = std.mem.trim(u8, text["/effort".len..], " ");
+            if (arg.len == 0) try self.writeEffortNotice() else try self.applyEffortLabel(arg);
+            return;
+        }
+        // /verbose: muestra el razonamiento intermedio del assistant (dim).
+        if (std.mem.eql(u8, text, "/verbose") or std.mem.startsWith(u8, text, "/verbose ")) {
+            const arg = std.mem.trim(u8, text["/verbose".len..], " ");
+            if (arg.len == 0) {
+                self.verbose = !self.verbose;
+            } else if (std.mem.eql(u8, arg, "on")) {
+                self.verbose = true;
+            } else if (std.mem.eql(u8, arg, "off")) {
+                self.verbose = false;
+            } else {
+                try self.writeNotice("usa /verbose [on|off]");
+                return;
+            }
+            const msg = try std.fmt.allocPrint(self.alloc, "{s}verbose {s}{s}\n", .{
+                ui_render.dim_style,
+                if (self.verbose) "on" else "off",
+                ui_render.reset_style,
+            });
+            defer self.alloc.free(msg);
+            try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, msg, true, .welcome);
+            try self.paintFrame();
+            return;
+        }
+        // /resume: abre el menú de sesiones (fx) o carga /resume <n>.
+        if (std.mem.eql(u8, text, "/resume") or std.mem.startsWith(u8, text, "/resume ")) {
+            const arg = std.mem.trim(u8, text["/resume".len..], " ");
+            if (arg.len == 0) {
+                try self.openSessionPicker();
+            } else {
+                const index = std.fmt.parseInt(usize, arg, 10) catch 0;
+                if (index == 0) {
+                    try self.writeNotice("usa /resume [n]");
+                } else {
+                    try self.loadSessionSummaries();
+                    try self.loadSessionAt(index - 1);
+                }
+            }
+            return;
+        }
+        // /tools: muestra u oculta la actividad de herramientas.
+        if (std.mem.eql(u8, text, "/tools") or std.mem.startsWith(u8, text, "/tools ")) {
+            const arg = std.mem.trim(u8, text["/tools".len..], " ");
+            if (arg.len == 0) {
+                self.show_tools = !self.show_tools;
+            } else if (std.mem.eql(u8, arg, "on")) {
+                self.show_tools = true;
+            } else if (std.mem.eql(u8, arg, "off")) {
+                self.show_tools = false;
+            } else {
+                try self.writeNotice("usa /tools [on|off]");
+                return;
+            }
+            const msg = try std.fmt.allocPrint(self.alloc, "{s}tools {s}{s}\n", .{
+                ui_render.dim_style,
+                if (self.show_tools) "on" else "off",
+                ui_render.reset_style,
+            });
+            defer self.alloc.free(msg);
+            try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, msg, true, .welcome);
+            try self.paintFrame();
+            return;
+        }
+
+        // /paste: adjunta la imagen del portapapeles (fx /paste). macOS vía
+        // osascript/sips; en otras plataformas sugiere /image <ruta>.
+        if (std.mem.eql(u8, text, "/paste")) {
+            try self.pasteImageFromClipboard();
+            return;
+        }
+        // /image <ruta>: adjunta una imagen del disco al turno.
+        if (std.mem.eql(u8, text, "/image") or std.mem.startsWith(u8, text, "/image ")) {
+            const arg = std.mem.trim(u8, text["/image".len..], " \t");
+            if (arg.len == 0) {
+                try self.writeNotice("usa /image <ruta> (o /paste para el portapapeles)");
+                try self.paintFrame();
+                return;
+            }
+            try self.attachImagePath(arg);
+            return;
+        }
+
+        // El menú slash muestra el registro de fx completo; los comandos que
+        // esta app aún no cablea NO se envían al modelo: aviso explícito.
+        if (text.len > 0 and text[0] == '/' and !is_command) {
+            const notice = try std.fmt.allocPrint(self.alloc, "{s}{s} todavía no está cableado en esta TUI{s}\n", .{
+                ui_render.warning_style,
+                text,
+                ui_render.reset_style,
+            });
+            defer self.alloc.free(notice);
+            try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, notice, true, .welcome);
+            try self.paintFrame();
+            return;
+        }
+
+        if (!is_command and text.len > 0) {
+            // El turno del usuario entra al transcript REAL (prompt card) y a
+            // la conversación ANTES de limpiar la línea y del query.
+            if (self.session_title == null) {
+                const trimmed = std.mem.trim(u8, text, " \t\r\n");
+                if (trimmed.len > 0) {
+                    const line_end = std.mem.indexOfScalar(u8, trimmed, '\n') orelse trimmed.len;
+                    self.session_title = try self.alloc.dupe(u8, trimmed[0..@min(line_end, 80)]);
+                }
+            }
+            // Imágenes del turno: los adjuntos cuyos placeholders `[Image #N]`
+            // aparecen en el texto. El modelo debe aceptar visión; si el
+            // catálogo dice explícitamente que no, se envía solo el texto.
+            const images = try self.imagesReferencedByText(text);
+            defer self.alloc.free(images);
+            var send_images: []const types.ImageAttachment = images;
+            if (images.len > 0 and !self.modelAcceptsImages()) {
+                send_images = &.{};
+                if (!self.vision_warned) {
+                    self.vision_warned = true;
+                    try self.writeNotice(image_attachments.model_image_capability_unavailable_notice);
+                }
+            }
+            const owned = try self.alloc.dupe(u8, text);
+            const turn: types.UserTurn = .{ .text = @constCast(owned), .images = @constCast(images) };
+            self.last_user_entry = self.shell.writeUserPromptCard(
+                self.alloc,
+                &self.metrics,
+                turn,
+                self.messages.items.len > 0,
+                &.{},
+            ) catch |err| {
+                self.alloc.free(owned);
+                return err;
+            };
+            var user_msg: std.json.ObjectMap = .empty;
+            try user_msg.put(self.alloc, "role", .{ .string = "user" });
+            try user_msg.put(self.alloc, "content", try self.buildUserContent(text, send_images));
+            try self.messages.append(self.alloc, .{ .object = user_msg });
+        }
+        // Historial del composer (fx composer_history): todo submit no
+        // vacío queda grabado para recall con ↑/↓.
+        if (text.len > 0 and !is_command) {
+            self.composer.composer_history.record(
+                self.alloc,
+                100,
+                text,
+                &.{},
+                &.{},
+                &.{},
+                &.{},
+            ) catch {};
+        }
+        if (is_exit) {
+            self.requestExit();
+            return;
+        }
+        if (is_help) {
+            const help = try std.fmt.allocPrint(
+                self.alloc,
+                "{s}Commands{s}\n" ++
+                    "  {s}/help{s} — show this list\n" ++
+                    "  {s}/exit{s} — end the session\n" ++
+                    "  {s}/usage{s} — session cost and tokens\n" ++
+                    "  {s}/clear{s} — clear conversation and transcript\n" ++
+                    "  {s}/theme light|dark{s} — switch color theme\n\n",
+                .{
+                    ui_render.subtitle_style,
+                    ui_render.reset_style,
+                    ui_render.dim_style,
+                    ui_render.reset_style,
+                    ui_render.dim_style,
+                    ui_render.reset_style,
+                    ui_render.dim_style,
+                    ui_render.reset_style,
+                    ui_render.dim_style,
+                    ui_render.reset_style,
+                    ui_render.dim_style,
+                    ui_render.reset_style,
+                },
+            );
+            defer self.alloc.free(help);
+            try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, help, true, .welcome);
+            try self.paintFrame();
+            return;
+        }
+        if (is_usage) {
+            const cum = self.cumulativeTokens();
+            const card = try std.fmt.allocPrint(
+                self.alloc,
+                "{s}usage{s}\n  {d} calls · ${d:.2} · ↑{d} ↓{d}\n\n",
+                .{
+                    ui_render.subtitle_style,
+                    ui_render.reset_style,
+                    self.usage_turns,
+                    self.total_cost,
+                    cum.prompt,
+                    cum.completion,
+                },
+            );
+            defer self.alloc.free(card);
+            try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, card, true, .welcome);
+            try self.paintFrame();
+            return;
+        }
+        if (is_clear) {
+            self.shell.transcript.clearRetainingCapacity();
+            // Los adjuntos de imagen pertenecen a la conversación limpiada.
+            for (self.attached_images.items) |image| types.freeImageAttachment(self.alloc, image);
+            self.attached_images.clearRetainingCapacity();
+            if (self.messages.items.len > 1) {
+                const first_is_system = blk: {
+                    const r0 = self.messages.items[0];
+                    break :blk r0 == .object and std.mem.eql(
+                        u8,
+                        if (r0.object.get("role")) |rv| (if (rv == .string) rv.string else "") else "",
+                        "system",
+                    );
+                };
+                const keep: usize = if (first_is_system) 1 else 0;
+                self.messages.shrinkRetainingCapacity(keep);
+            }
+            // Inline: /clear reconstruye desde cero — pantalla Y scrollback.
+            self.inline_clear_scrollback = true;
+            self.inline_pending_reconcile = true;
+            try self.paintFrame();
+            return;
+        }
+        if (is_theme) {
+            const arg = std.mem.trim(u8, text["/theme".len..], " ");
+            if (std.mem.eql(u8, arg, "light") or std.mem.eql(u8, arg, "dark")) {
+                ui_render.initTheme(std.mem.eql(u8, arg, "light"), null);
+                self.invalidateFrameRowsCache();
+                const card = try std.fmt.allocPrint(
+                    self.alloc,
+                    "{s}theme {s}{s}\n\n",
+                    .{ ui_render.subtitle_style, arg, ui_render.reset_style },
+                );
+                defer self.alloc.free(card);
+                try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, card, true, .welcome);
+            } else {
+                const card = try std.fmt.allocPrint(
+                    self.alloc,
+                    "{s}usage{s}: /theme light|dark\n\n",
+                    .{ ui_render.dim_style, ui_render.reset_style },
+                );
+                defer self.alloc.free(card);
+                try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, card, true, .welcome);
+            }
+            try self.paintFrame();
+            return;
+        }
+        if (text.len == 0) return;
+        // Semántica mini-swe-agent: step_limit 0 = SIN límite.
+        if (self.opts.step_limit > 0 and self.steps_used >= self.opts.step_limit) return;
+        // Pinta el turno del usuario y el indicador "• Thinking" ANTES de
+        // la consulta (la red puede tardar segundos): feedback inmediato en
+        // pantalla, como fx.
+        self.turn_started_s = fsutil.nowF64();
+        // fx StreamState: reloj del label y blink de 500 ms del marcador.
+        self.stream = .{
+            .turn_started_ms = io_mod.milliTimestamp(),
+            .phase = .thinking,
+        };
+        self.cancel_armed = false;
+        self.format_errors_in_turn = 0;
+        const cum = self.cumulativeTokens();
+        self.turn_tokens_in = @intCast(cum.prompt);
+        self.turn_tokens_out = @intCast(cum.completion);
+        self.thinking = true;
+        try self.paintFrame();
+        if (self.model) |m| {
+            defer self.thinking = false;
+            // Thrifty UX (post-entrega 9): el turno NUNCA tumba el event
+            // loop; cualquier fuga se pinta como notice y el prompt vive.
+            self.runAgentTurn(m) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                self.writeApiErrorNotice(err) catch {};
+                self.paintFrame() catch {};
+            };
+            try self.paintFrame();
+        }
+    }
+
+    fn runAgentTurn(self: *ThriftyApp, m: root.Model) anyerror!void {
+        {
+            // Thrifty UX (post-entrega 6): BUCLE DEL AGENTE del arnés con
+            // estatus visible como fx: query (hilo + bullet parpadeante) →
+            // si trae tool calls: fila "● bash" + "$ cmd", ejecución en el
+            // entorno, salida atenuada, observación → siguiente query; sin
+            // tool calls: respuesta final markdown + resumen del turno.
+            agent_loop: while (true) {
+                // Semántica mini-swe-agent: 0 = sin límite; al cortar por
+                // límite se pinta el exit (nunca silencio, como el original).
+                if (self.opts.step_limit > 0 and self.steps_used >= self.opts.step_limit) {
+                    try self.writeLimitsNotice();
+                    break :agent_loop;
+                }
+                switch (try self.fetchReply(m)) {
+                    .done => break :agent_loop,
+                    .retry => {
+                        try self.paintFrame();
+                        continue :agent_loop;
+                    },
+                    .msg => |raw_msg| {
+                        var msg = raw_msg;
+                        self.repairMessage(&msg);
+                        try self.messages.append(self.alloc, msg);
+                        const actions = root.models.litellm.actionsOf(msg);
+                        const content = try repairMojibake(self.alloc, self.assistantContentOf(msg));
+                        if (actions.len == 0 or self.opts.env == null) {
+                            // Respuesta final (o turno sin entorno): markdown + resumen.
+                            try self.appendAssistant(msg);
+                            break :agent_loop;
+                        }
+                        if (try self.runActions(m, msg, actions, content)) break :agent_loop;
+                        try self.paintFrame();
+                    },
+                }
+            }
+            self.saveSession() catch {};
+            self.thinking = false;
+            try self.paintFrame();
+        }
+    }
+
+    /// Ejecuta las acciones bash del mensaje, pinta filas/salidas/estatus y
+    /// realimenta la observación. Un COMPLETE_TASK del arnés (Submitted)
+    /// cierra el turno renderizando la entrega como respuesta final.
+    /// Devuelve true cuando el turno debe cerrarse (entrega Submitted,
+    /// interrupción o error de ejecución); false para continuar el bucle.
+    fn runActions(
+        self: *ThriftyApp,
+        m: root.Model,
+        msg: std.json.Value,
+        actions: []const std.json.Value,
+        content: []const u8,
+    ) anyerror!bool {
+        self.stream.phase = .running;
+        // El contenido intermedio del assistant (el que acompaña a un tool
+        // call) NO es una respuesta: solo se pinta en dim si /verbose está
+        // activo, y nunca en el paso que hace submit (esa es la respuesta).
+        var submits = false;
+        for (actions) |action| {
+            if (isSubmitCommand(self.commandOf(action))) {
+                submits = true;
+                break;
+            }
+        }
+        if (self.verbose and content.len > 0 and !submits) try self.renderPreambleDim(content);
+        var outputs: std.ArrayList(std.json.Value) = .empty;
+        var results: std.ArrayList(StepCommandResult) = .empty;
+        defer results.deinit(self.alloc);
+        // Feedback en vivo mientras el paso corre: "• Running (Ns)" en la
+        // fila de actividad (el bloque del transcript se compromete al
+        // cerrar el paso, cuando ya se conocen los outcomes).
+        try self.paintFrame();
+        for (actions) |action| {
+            if (self.pollCancelled()) {
+                try self.flushCommandStep(results.items);
+                try self.writeCancellationNotice();
+                try self.paintFrame();
+                return true;
+            }
+            // Defensa contra mojibake del proveedor en el comando.
+            const cmd = try repairMojibake(self.alloc, self.commandOf(action));
+            self.stream.command_count += 1;
+            var command_obj: std.json.ObjectMap = .empty;
+            try command_obj.put(self.alloc, "command", .{ .string = cmd });
+            const out = self.opts.env.?.execute(
+                self.alloc,
+                .{ .object = command_obj },
+                self.opts.cwd,
+                null,
+                &self.ib,
+            ) catch |err| {
+                try self.flushCommandStep(results.items);
+                try self.writeNotice(@errorName(err));
+                return true;
+            };
+            if (self.ib.take()) |interrupt| {
+                // El comando actual SÍ corrió (p. ej. el echo que dispara
+                // COMPLETE_TASK): su bloque se conserva antes de cerrar.
+                try results.append(self.alloc, .{ .cmd = cmd, .out = out });
+                try self.flushCommandStep(results.items);
+                if (interrupt.err == error.Submitted) {
+                    // fx: la entrega del arnés ES la respuesta final.
+                    const submission_raw = if (interrupt.messages.len > 0)
+                        self.assistantContentOf(interrupt.messages[0])
+                    else
+                        "";
+                    const submission = try repairMojibake(self.alloc, submission_raw);
+                    var synth: std.json.ObjectMap = .empty;
+                    try synth.put(self.alloc, "role", .{ .string = "assistant" });
+                    try synth.put(self.alloc, "content", .{ .string = submission });
+                    if (msg == .object) {
+                        if (msg.object.get("extra")) |x| try synth.put(self.alloc, "extra", x);
+                    }
+                    if (submission.len > 0) {
+                        try self.appendAssistant(.{ .object = synth });
+                    } else if (content.len > 0) {
+                        // Entrega vacía (echo COMPLETE_TASK sin argumento): la
+                        // respuesta final es el contenido del mensaje que
+                        // disparó el submit (no se pinta el echo).
+                        try self.renderAssistantMarkdown(content);
+                        try self.writeTurnSummary(.{ .object = synth });
+                    } else {
+                        try self.writeTurnSummary(.{ .object = synth });
+                    }
+                    return true;
+                }
+                if (interrupt.messages.len > 0) try self.appendAssistant(interrupt.messages[0]);
+                return true;
+            }
+            // Protección de contexto: la observación que va al modelo se
+            // recorta (cola de 16 KB con aviso); el display conserva su
+            // propio recorte visual.
+            var out_v = out;
+            if (out_v == .object) {
+                if (out_v.object.get("output")) |ov| {
+                    if (ov == .string and ov.string.len > 16_000) {
+                        const dropped = ov.string.len - 16_000;
+                        const tail = ov.string[ov.string.len - 16_000 ..];
+                        const capped_out = try std.fmt.allocPrint(
+                            self.alloc,
+                            "... [salida recortada: {d} B] ...\n{s}",
+                            .{ dropped, tail },
+                        );
+                        var obj = out_v.object;
+                        try obj.put(self.alloc, "output", .{ .string = capped_out });
+                        out_v = .{ .object = obj };
+                    }
+                }
+            }
+            try outputs.append(self.alloc, out_v);
+            try results.append(self.alloc, .{ .cmd = cmd, .out = out });
+        }
+        try self.flushCommandStep(results.items);
+        try self.paintFrame();
+        const obs = m.formatObservationMessages(self.alloc, msg, outputs.items, null) catch |err| {
+            try self.writeNotice(@errorName(err));
+            return true;
+        };
+        for (obs) |o| try self.messages.append(self.alloc, o);
+        return false;
+    }
+
+    /// Resultado de un query del turno.
+    pub const FetchOutcome = union(enum) {
+        /// Mensaje del modelo con acciones (o final sin entorno).
+        msg: std.json.Value,
+        /// Respuesta sin tool calls: FormatError realimentado al arnés y
+        /// nuevo query (semántica mini-swe-agent, como fx).
+        retry: void,
+        /// Turno terminado (ya pintado).
+        done: void,
+    };
+
+    /// Un query con parpadeo "• Thinking" (hilo + repaint).
+    fn fetchReply(self: *ThriftyApp, m: root.Model) anyerror!FetchOutcome {
+        // Guardas de terminación del original (default.py query()): el
+        // costo se revisa ANTES de cada query; al cortar, exit visible.
+        if (self.opts.cost_limit > 0 and self.total_cost >= self.opts.cost_limit) {
+            try self.writeLimitsNotice();
+            return .done;
+        }
+        self.thinking = true;
+        self.query_result = null;
+        self.query_err = null;
+        self.query_pending.store(true, .release);
+        // Fix race §8: el hilo del query alloca en SU arena, no en la del
+        // loop de render (que pinta cada 160 ms).
+        const qa = try self.takeQueryArena();
+        const th = try std.Thread.spawn(.{}, runQueryThread, .{ self, m, qa.allocator() });
+        var cancelled = false;
+        while (self.query_pending.load(.acquire)) {
+            if (self.pollCancelled()) {
+                cancelled = true;
+                break;
+            }
+            sleepMs(120);
+            try self.paintFrame();
+        }
+        // El query en vuelo no se puede abortar (transporte bloqueante): se
+        // espera al hilo y su resultado se descarta; el notice se pinta ya.
+        th.join();
+        self.thinking = false;
+        if (cancelled) {
+            _ = self.ib.take();
+            try self.writeCancellationNotice();
+            try self.paintFrame();
+            return .done;
+        }
+        const msg = self.query_result orelse {
+            const err = self.query_err orelse error.QueryFailed;
+            if (self.ib.take()) |interrupt| {
+                if (interrupt.messages.len > 0) {
+                    const fe = interrupt.messages[0];
+                    // Respuesta conversacional ("hola", una explicación): se
+                    // cierra el turno AQUÍ. Antes se realimentaba el template
+                    // de herramienta y el modelo gastaba 1-2 llamadas extra
+                    // (el "parpadeo" de dos pasos en una pregunta simple).
+                    if (conversationalAnswerOf(fe)) |answer| {
+                        self.steps_used += 1;
+                        self.registerMsgCost(fe);
+                        self.format_errors_in_turn = 0;
+                        var final_msg: std.json.ObjectMap = .empty;
+                        try final_msg.put(self.alloc, "role", .{ .string = "assistant" });
+                        try final_msg.put(self.alloc, "content", .{ .string = answer });
+                        // Tokens del turno para la línea resumen "Ns (↑a ↓b)";
+                        // el costo NO se copia (ya se registró arriba).
+                        if (fe.object.get("extra")) |x| {
+                            if (x == .object) {
+                                var summary_extra: std.json.ObjectMap = .empty;
+                                var has_tokens = false;
+                                for ([_][]const u8{ "prompt_tokens", "completion_tokens" }) |key| {
+                                    if (x.object.get(key)) |value| {
+                                        try summary_extra.put(self.alloc, key, value);
+                                        has_tokens = true;
+                                    }
+                                }
+                                if (has_tokens) {
+                                    try final_msg.put(self.alloc, "extra", .{ .object = summary_extra });
+                                }
+                            }
+                        }
+                        const synth = std.json.Value{ .object = final_msg };
+                        try self.messages.append(self.alloc, synth);
+                        try self.appendAssistant(synth);
+                        return .done;
+                    }
+                    // Semántica del arnés (DefaultAgent.step): respuesta sin
+                    // tool calls = FormatError → se realimenta el template y
+                    // se reintenta (fx: ↑4 en una pregunta = reintentos). La
+                    // llamada SÍ se facturó (default.py: cost += antes del parse).
+                    self.steps_used += 1;
+                    self.registerMsgCost(fe);
+                    self.format_errors_in_turn += 1;
+                    if (self.format_errors_in_turn >= self.format_error_limit) {
+                        // Sin cooperación tras el límite: la última narración
+                        // se muestra como cierre del turno (mejor que un
+                        // muro de template), y si no hubo contenido, aviso.
+                        try self.messages.append(self.alloc, fe);
+                        const raw = self.rawContentOf(fe) orelse "";
+                        if (raw.len > 0) {
+                            var final_msg: std.json.ObjectMap = .empty;
+                            try final_msg.put(self.alloc, "role", .{ .string = "assistant" });
+                            try final_msg.put(self.alloc, "content", .{ .string = raw });
+                            // CONTRATO_CACHE_TOKENS: el `extra` NO se copia.
+                            // El mensaje facturado (`fe`) ya quedó en el
+                            // historial con su `extra` (costo y tokens); este
+                            // mensaje es sólo la narración de cierre y
+                            // duplicar el `extra` contaba la llamada dos veces.
+                            const synth = std.json.Value{ .object = final_msg };
+                            try self.appendAssistant(synth);
+                        } else {
+                            try self.appendAssistant(fe);
+                        }
+                        return .done;
+                    }
+                    try self.messages.append(self.alloc, fe);
+                    return .retry;
+                }
+            }
+            // Thrifty UX (post-entrega 9): NINGÚN error del query mata la
+            // TUI — se pinta notice (como el blocking status de fx) y el
+            // turno cierra limpio; el prompt queda vivo para reintentar.
+            if (err == error.OutOfMemory) return err;
+            try self.writeApiErrorNotice(err);
+            try self.paintFrame();
+            return .done;
+        };
+        self.format_errors_in_turn = 0;
+        self.steps_used += 1;
+        self.registerMsgCost(msg);
+        return .{ .msg = msg };
+    }
+
+    /// Registra el costo reportado por el modelo (extra.cost) — una vez
+    /// por query, como el original.
+    fn registerMsgCost(self: *ThriftyApp, msg: std.json.Value) void {
+        if (msg != .object) return;
+        const extra = msg.object.get("extra") orelse return;
+        if (extra != .object) return;
+        if (extra.object.get("cost")) |cost| {
+            if (cost == .float and cost.float > 0) self.registerTurnCost(cost.float);
+        }
+    }
+
+    fn assistantContentOf(_: *ThriftyApp, msg: std.json.Value) []const u8 {
+        if (msg != .object) return "";
+        const c = msg.object.get("content") orelse return "";
+        return if (c == .string) c.string else "";
+    }
+
+    fn commandOf(_: *ThriftyApp, action: std.json.Value) []const u8 {
+        if (action != .object) return "";
+        const c = action.object.get("command") orelse return "";
+        return if (c == .string) c.string else "";
+    }
+
+    /// Exit code reportado por el arnés (0 cuando no hay campo).
+    fn returnCodeOf(_: *ThriftyApp, out: std.json.Value) i64 {
+        if (out != .object) return 0;
+        const value = out.object.get("returncode") orelse return 0;
+        return if (value == .integer) value.integer else 0;
+    }
+
+    /// Repara el mojibake del mensaje del modelo (content, argumentos de tool
+    /// calls y acciones) antes de meterlo en la conversación.
+    fn repairMessage(self: *ThriftyApp, msg: *std.json.Value) void {
+        if (msg.* != .object) return;
+        if (msg.object.getPtr("content")) |content| {
+            if (content.* == .string) {
+                const fixed = repairMojibake(self.alloc, content.string) catch return;
+                if (fixed.ptr != content.string.ptr) content.* = .{ .string = fixed };
+            }
+        }
+        if (msg.object.getPtr("tool_calls")) |calls| {
+            if (calls.* != .array) return;
+            for (calls.array.items) |*call| {
+                if (call.* != .object) continue;
+                if (call.object.getPtr("function")) |function| {
+                    if (function.* != .object) continue;
+                    if (function.object.getPtr("arguments")) |args| {
+                        if (args.* != .string) continue;
+                        const fixed = repairMojibake(self.alloc, args.string) catch continue;
+                        if (fixed.ptr != args.string.ptr) args.* = .{ .string = fixed };
+                    }
+                }
+            }
+        }
+        if (msg.object.getPtr("extra")) |extra| {
+            if (extra.* != .object) return;
+            if (extra.object.getPtr("actions")) |actions| {
+                if (actions.* != .array) return;
+                for (actions.array.items) |*action| {
+                    if (action.* != .object) continue;
+                    if (action.object.getPtr("command")) |cmd| {
+                        if (cmd.* != .string) continue;
+                        const fixed = repairMojibake(self.alloc, cmd.string) catch continue;
+                        if (fixed.ptr != cmd.string.ptr) cmd.* = .{ .string = fixed };
+                    }
+                }
+            }
+        }
+    }
+
+    /// Catálogo de modelos para /model: los verificados (context_windows)
+    /// más el modelo vigente si no está en la lista.
+    fn buildModelCatalog(self: *ThriftyApp) !void {
+        // Catálogo portado 1:1 desde Maka + el gateway local: 89 modelos con
+        // contexto, salida máxima, esfuerzos y visión.
+        for (root.models.model_registry.entries) |entry| try self.appendRegistryModel(entry);
+        if (self.opts.model_name.len > 0) {
+            var found = false;
+            for (self.model_items.items) |item| {
+                if (std.mem.eql(u8, item.id, self.opts.model_name)) found = true;
+            }
+            if (!found) {
+                try self.appendModelItem(
+                    self.opts.model_name,
+                    root.models.context_windows.lookup(self.opts.model_name),
+                );
+            }
+        }
+        self.current_model_name = if (self.opts.model_name.len > 0)
+            self.opts.model_name
+        else
+            self.opts.model_label;
+    }
+
+    fn appendModelItem(self: *ThriftyApp, id: []const u8, window: ?u32) !void {
+        const owned = try self.alloc.dupe(u8, id);
+        errdefer self.alloc.free(owned);
+        const provider = if (std.mem.indexOfScalar(u8, owned, '/')) |slash| owned[0..slash] else "zai";
+        try self.model_items.append(self.alloc, .{
+            .id = owned,
+            .provider = provider,
+            .capabilities = .{
+                .supports_reasoning = true,
+                .supports_tool_use = true,
+                .context_window = window,
+                .max_output_tokens = 128_000,
+            },
+        });
+    }
+
+    /// Entrada del catálogo portado: el proveedor de la fila es la RUTA real
+    /// (cliproxy/zai/kimi) y las capacidades salen del mismo registro que usa
+    /// el envío, así que `/model` y la puerta de visión nunca discrepan.
+    fn appendRegistryModel(self: *ThriftyApp, entry: root.models.model_registry.Entry) !void {
+        const owned = try self.alloc.dupe(u8, entry.id);
+        errdefer self.alloc.free(owned);
+        try self.model_items.append(self.alloc, .{
+            .id = owned,
+            .provider = @tagName(entry.route),
+            .capabilities = self.resolvedModelCapabilities(entry.id),
+        });
+    }
+
+    /// Capacidades del catálogo portado de Maka (contexto, salida máxima,
+    /// esfuerzos y visión), sobre las de la tabla genérica. `resolveForApp` usa
+    /// esta función cuando existe, así que la UI y el envío comparten fuente.
+    pub fn resolvedModelCapabilities(self: *const ThriftyApp, model: []const u8) model_capabilities.Capabilities {
+        _ = self;
+        var capabilities = model_capabilities.capabilitiesForModel(model);
+        const entry = root.models.model_registry.find(model) orelse return capabilities;
+        capabilities.context_window = entry.context_window;
+        if (entry.max_output > 0) capabilities.max_output_tokens = entry.max_output;
+        capabilities.supports_tool_use = true;
+        capabilities.supports_vision = entry.vision;
+        // Sin visión conocida se bloquea el envío de imágenes; con visión se
+        // manda como nativa.
+        capabilities.image_input_support = if (entry.vision) .native else .non_native;
+        var options: model_capabilities.ReasoningEffortOptions = .{};
+        for (entry.efforts) |name| {
+            const effort = types.ReasoningEffort.parseDisplayLabel(name) orelse continue;
+            if (options.len >= options.values.len) break;
+            options.values[options.len] = effort;
+            options.len += 1;
+        }
+        capabilities.reasoning_efforts = options;
+        capabilities.supports_reasoning = options.len > 0;
+        return capabilities;
+    }
+
+    fn modelMenuProjection(self: *ThriftyApp) render_input.ModelMenuProjection {
+        // En la etapa de effort el picker reutiliza el mismo render: las filas
+        // son los niveles del modelo elegido.
+        const items: []const model_cache_runtime.ModelMenuItem = switch (self.model_picker.stage) {
+            .models => self.model_items.items,
+            .effort => self.model_picker.effort_items.items,
+        };
+        return .{
+            .active = self.model_picker.open,
+            .load_state = .ready,
+            .items = items,
+            .selected_index = self.model_picker.index,
+            .window_start = self.model_picker.window_start,
+            .query = "",
+        };
+    }
+
+    fn openModelPicker(self: *ThriftyApp) !void {
+        if (self.model_items.items.len == 0) {
+            try self.writeNotice("no hay modelos en el catálogo");
+            return;
+        }
+        self.closeModelPicker();
+        self.model_picker.open = true;
+        for (self.model_items.items, 0..) |item, index| {
+            if (std.mem.eql(u8, item.id, self.current_model_name)) {
+                self.model_picker.index = index;
+                break;
+            }
+        }
+        try self.paintFrame();
+    }
+
+    /// Cierra el picker de modelos y libera las filas de effort.
+    fn closeModelPicker(self: *ThriftyApp) void {
+        for (self.model_picker.effort_items.items) |item| self.alloc.free(item.id);
+        self.model_picker.effort_items.clearRetainingCapacity();
+        self.model_picker.open = false;
+        self.model_picker.stage = .models;
+        self.model_picker.index = 0;
+        self.model_picker.window_start = 0;
+    }
+
+    /// Cuántos niveles declara el modelo vigente (0 = no expone esfuerzos).
+    /// OJO: no devolver `slice()` de un temporal de `resolvedModelCapabilities`,
+    /// que vive en su frame; el slice quedaría colgando.
+    fn modelReasoningEffortCount(self: *const ThriftyApp) usize {
+        const capabilities = self.resolvedModelCapabilities(self.current_model_name);
+        return capabilities.reasoning_efforts.len;
+    }
+
+    /// Segunda etapa del menú: los niveles del modelo elegido, con `auto`
+    /// delante (deja el modelo sin forzar effort).
+    fn openEffortPicker(self: *ThriftyApp) !void {
+        // `caps` vive todo el frame: su slice de esfuerzos es válido aquí.
+        const caps = self.resolvedModelCapabilities(self.current_model_name);
+        const efforts = caps.reasoning_efforts.slice();
+        if (efforts.len == 0) return;
+        for (self.model_picker.effort_items.items) |item| self.alloc.free(item.id);
+        self.model_picker.effort_items.clearRetainingCapacity();
+        try self.appendEffortItem("auto");
+        for (efforts) |effort| try self.appendEffortItem(effort.displayLabel());
+        self.model_picker.stage = .effort;
+        self.model_picker.open = true;
+        self.model_picker.window_start = 0;
+        self.model_picker.index = 0;
+        for (self.model_picker.effort_items.items, 0..) |item, index| {
+            if (std.mem.eql(u8, item.id, self.effort.label())) {
+                self.model_picker.index = index;
+                break;
+            }
+        }
+        try self.paintFrame();
+    }
+
+    fn appendEffortItem(self: *ThriftyApp, label: []const u8) !void {
+        try self.model_picker.effort_items.append(self.alloc, .{
+            .id = try self.alloc.dupe(u8, label),
+            .provider = "effort",
+            .capabilities = .{},
+        });
+    }
+
+    fn moveModelSelection(self: *ThriftyApp, delta: i32) void {
+        const count = self.modelMenuProjection().filteredItemCount();
+        if (count == 0) return;
+        const count_i: i32 = @intCast(count);
+        var index: i32 = @intCast(self.model_picker.index % count);
+        index += delta;
+        if (index < 0) index = count_i - 1;
+        if (index >= count_i) index = 0;
+        self.model_picker.index = @intCast(index);
+    }
+
+    fn selectModel(self: *ThriftyApp) !void {
+        const item = self.modelMenuProjection().itemAt(self.model_picker.index) orelse return;
+        // Etapa de effort: aplica el nivel y cierra.
+        if (self.model_picker.stage == .effort) {
+            const label = try self.alloc.dupe(u8, item.id);
+            defer self.alloc.free(label);
+            self.closeModelPicker();
+            try self.applyEffortLabel(label);
+            return;
+        }
+        const id = try self.alloc.dupe(u8, item.id);
+        defer self.alloc.free(id);
+        try self.applyModel(id);
+        // Encadena el effort del modelo recién elegido (fx: modelo → nivel).
+        if (self.modelReasoningEffortCount() > 0) try self.openEffortPicker();
+    }
+
+    /// Cambia el modelo real de la sesión (fx /model): la fábrica del binario
+    /// reconstruye el Model del arnés con el effort vigente.
+    fn applyModel(self: *ThriftyApp, name: []const u8) !void {
+        const factory = self.opts.model_factory orelse {
+            try self.writeNotice("cambio de modelo no disponible: el binario no inyectó la fábrica");
+            return;
+        };
+        const model = factory.make(factory.ctx, self.alloc, name, self.effort.label()) catch |err| {
+            try self.writeNotice(@errorName(err));
+            return;
+        };
+        self.model = model;
+        const owned = try self.alloc.dupe(u8, name);
+        if (self.model_label_owned) |old| self.alloc.free(old);
+        self.model_label_owned = owned;
+        self.opts.model_label = owned;
+        self.current_model_name = owned;
+        self.opts.model_name = owned;
+        self.opts.context_window = root.models.context_windows.lookup(name) orelse self.opts.context_window;
+        self.closeModelPicker();
+        const notice = try std.fmt.allocPrint(self.alloc, "{s}model · {s}{s}\n", .{
+            ui_render.dim_style,
+            name,
+            ui_render.reset_style,
+        });
+        defer self.alloc.free(notice);
+        try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, notice, true, .welcome);
+        // El catálogo portado conserva modelos sin cuota: avisar al elegirlos
+        // en vez de dejar que falle la primera petición.
+        if (root.models.model_registry.find(name)) |entry| {
+            if (entry.health != .ok) {
+                const note = try std.fmt.allocPrint(self.alloc, "{s}aviso · {s}: {s}{s}{s}{s}\n", .{
+                    ui_render.warning_style,
+                    name,
+                    root.models.model_registry.healthNote(entry.health),
+                    if (entry.note.len > 0) " · " else "",
+                    entry.note,
+                    ui_render.reset_style,
+                });
+                defer self.alloc.free(note);
+                try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, note, true, .welcome);
+            }
+        }
+        try self.paintFrame();
+    }
+
+    fn effortFromLabel(label: []const u8) ?types.ReasoningEffort {
+        if (std.mem.eql(u8, label, "auto")) return .auto;
+        // Cualquier nivel del catálogo (minimal/none/low/…/xhigh/max).
+        return types.ReasoningEffort.parseDisplayLabel(label);
+    }
+
+    fn applyEffortLabel(self: *ThriftyApp, label: []const u8) !void {
+        const effort = effortFromLabel(label) orelse {
+            const msg = try std.fmt.allocPrint(self.alloc, "{s}effort desconocido: {s} (auto|low|medium|high){s}\n", .{
+                ui_render.warning_style,
+                label,
+                ui_render.reset_style,
+            });
+            defer self.alloc.free(msg);
+            try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, msg, true, .welcome);
+            try self.paintFrame();
+            return;
+        };
+        self.effort = effort;
+        // Reconstruye el modelo para que la próxima petición lleve el effort.
+        const name = try self.alloc.dupe(u8, self.current_model_name);
+        defer self.alloc.free(name);
+        if (name.len > 0 and self.opts.model_factory != null) try self.applyModel(name);
+        const msg = try std.fmt.allocPrint(self.alloc, "{s}effort · {s}{s}\n", .{
+            ui_render.dim_style,
+            self.effort.label(),
+            ui_render.reset_style,
+        });
+        defer self.alloc.free(msg);
+        try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, msg, true, .welcome);
+        try self.paintFrame();
+    }
+
+    fn writeEffortNotice(self: *ThriftyApp) !void {
+        // `/effort` sin argumento abre el menú de niveles del modelo vigente.
+        if (self.modelReasoningEffortCount() > 0) {
+            try self.openEffortPicker();
+            return;
+        }
+        const msg = try std.fmt.allocPrint(
+            self.alloc,
+            "{s}effort · {s} (este modelo no expone niveles configurables){s}\n",
+            .{ ui_render.dim_style, self.effort.label(), ui_render.reset_style },
+        );
+        defer self.alloc.free(msg);
+        try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, msg, true, .welcome);
+        try self.paintFrame();
+    }
+
+    /// Razonamiento intermedio del assistant en dim (solo con /verbose).
+    fn renderPreambleDim(self: *ThriftyApp, content: []const u8) !void {
+        const trimmed = std.mem.trim(u8, content, "\n\r\t ");
+        if (trimmed.len == 0) return;
+        const line = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}\n", .{
+            ui_render.dim_style,
+            trimmed,
+            ui_render.reset_style,
+        });
+        defer self.alloc.free(line);
+        try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, line, true, .unknown_raw);
+    }
+
+    fn sessionMenuProjection(self: *ThriftyApp) render_input.SessionMenuProjection {
+        return .{
+            .active = self.session_picker.open,
+            .load_state = .ready,
+            .summaries = self.session_summaries.items,
+            .selected_index = self.session_picker.index,
+            .window_start = self.session_picker.window_start,
+            .now_ms = io_mod.milliTimestamp(),
+        };
+    }
+
+    /// Carga el catálogo de sesiones desde el disco (más recientes primero).
+    fn loadSessionSummaries(self: *ThriftyApp) !void {
+        for (self.session_summaries.items) |summary| self.alloc.free(summary.id);
+        self.session_summaries.clearRetainingCapacity();
+        const io = io_mod.getIo();
+        var dir = std.Io.Dir.cwd().openDir(io, self.sessions_dir, .{ .iterate = true }) catch return;
+        defer dir.close(io);
+        var iterator = dir.iterate();
+        while (true) {
+            const entry = (iterator.next(io) catch break) orelse break;
+            if (entry.kind != .file) continue;
+            if (!std.mem.endsWith(u8, entry.name, ".json")) continue;
+            const path = try std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ self.sessions_dir, entry.name });
+            defer self.alloc.free(path);
+            const bytes = fsutil.readFileAlloc(self.alloc, path) catch continue;
+            const parsed = std.json.parseFromSlice(std.json.Value, self.alloc, bytes, .{}) catch continue;
+            if (parsed.value != .object) continue;
+            const obj = parsed.value.object;
+            const id = if (obj.get("id")) |v| (if (v == .string) v.string else "") else "";
+            if (id.len == 0) continue;
+            const title = if (obj.get("title")) |v| (if (v == .string) v.string else null) else null;
+            const updated = if (obj.get("updated_at_ms")) |v| (if (v == .integer) v.integer else 0) else 0;
+            const history_len = if (obj.get("messages")) |v| (if (v == .array) v.array.items.len else 0) else 0;
+            try self.session_summaries.append(self.alloc, .{
+                .id = try self.alloc.dupe(u8, id),
+                .title = title,
+                .updated_at_ms = updated,
+                .history_len = history_len,
+            });
+        }
+        std.mem.sort(session_store.SessionSummary, self.session_summaries.items, {}, struct {
+            fn less(_: void, a: session_store.SessionSummary, b: session_store.SessionSummary) bool {
+                return a.updated_at_ms > b.updated_at_ms;
+            }
+        }.less);
+        if (self.session_picker.index >= self.session_summaries.items.len) self.session_picker.index = 0;
+    }
+
+    fn openSessionPicker(self: *ThriftyApp) !void {
+        try self.loadSessionSummaries();
+        if (self.session_summaries.items.len == 0) {
+            try self.writeNotice("no hay sesiones guardadas");
+            return;
+        }
+        self.session_picker = .{ .open = true, .index = 0, .window_start = 0 };
+        try self.paintFrame();
+    }
+
+    fn moveSessionSelection(self: *ThriftyApp, delta: i32) void {
+        const count = self.session_summaries.items.len;
+        if (count == 0) return;
+        const count_i: i32 = @intCast(count);
+        var index: i32 = @intCast(self.session_picker.index % count);
+        index += delta;
+        if (index < 0) index = count_i - 1;
+        if (index >= count_i) index = 0;
+        self.session_picker.index = @intCast(index);
+    }
+
+    /// Guarda la conversación de esta sesión (best-effort, al cerrar el turno).
+    fn saveSession(self: *ThriftyApp) !void {
+        if (self.messages.items.len == 0 or self.sessions_dir.len == 0 or self.session_id.len == 0) return;
+        var obj: std.json.ObjectMap = .empty;
+        try obj.put(self.alloc, "id", .{ .string = self.session_id });
+        try obj.put(self.alloc, "model", .{ .string = self.opts.model_label });
+        try obj.put(self.alloc, "effort", .{ .string = self.effort.label() });
+        try obj.put(self.alloc, "updated_at_ms", .{ .integer = io_mod.milliTimestamp() });
+        if (self.session_title) |title| try obj.put(self.alloc, "title", .{ .string = title });
+        var messages = std.json.Array.init(self.alloc);
+        for (self.messages.items) |message| try messages.append(message);
+        try obj.put(self.alloc, "messages", .{ .array = messages });
+        const bytes = try root.template.tojson(self.alloc, .{ .object = obj });
+        const path = try std.fmt.allocPrint(self.alloc, "{s}/{s}.json", .{ self.sessions_dir, self.session_id });
+        defer self.alloc.free(path);
+        try fsutil.writeFile(self.alloc, path, bytes);
+    }
+
+    /// Carga una sesión del catálogo en la conversación viva.
+    fn loadSessionAt(self: *ThriftyApp, index: usize) !void {
+        if (index >= self.session_summaries.items.len) return;
+        const summary = self.session_summaries.items[index];
+        const path = try std.fmt.allocPrint(self.alloc, "{s}/{s}.json", .{ self.sessions_dir, summary.id });
+        defer self.alloc.free(path);
+        const bytes = fsutil.readFileAlloc(self.alloc, path) catch {
+            try self.writeNotice("no se pudo leer la sesión");
+            return;
+        };
+        const parsed = std.json.parseFromSlice(std.json.Value, self.alloc, bytes, .{}) catch {
+            try self.writeNotice("sesión inválida");
+            return;
+        };
+        if (parsed.value != .object) return;
+        const obj = parsed.value.object;
+        if (obj.get("messages")) |value| {
+            if (value == .array) {
+                self.messages.clearRetainingCapacity();
+                for (value.array.items) |message| try self.messages.append(self.alloc, message);
+            }
+        }
+        if (obj.get("effort")) |value| {
+            if (value == .string) {
+                if (effortFromLabel(value.string)) |effort| self.effort = effort;
+            }
+        }
+        if (obj.get("model")) |value| {
+            if (value == .string and value.string.len > 0) {
+                const owned = try self.alloc.dupe(u8, value.string);
+                if (self.model_label_owned) |old| self.alloc.free(old);
+                self.model_label_owned = owned;
+                self.opts.model_label = owned;
+                self.current_model_name = owned;
+                self.opts.model_name = owned;
+                if (self.opts.model_factory) |factory| {
+                    if (factory.make(factory.ctx, self.alloc, owned, self.effort.label())) |model| {
+                        self.model = model;
+                    } else |_| {}
+                }
+            }
+        }
+        self.session_picker = .{};
+        const notice = try std.fmt.allocPrint(self.alloc, "{s}sesión {s} cargada · {d} mensajes{s}\n", .{
+            ui_render.dim_style,
+            summary.id,
+            self.messages.items.len,
+            ui_render.reset_style,
+        });
+        defer self.alloc.free(notice);
+        try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, notice, true, .welcome);
+        try self.paintFrame();
+    }
+
+    const max_indexed_files: usize = 4000;
+    const max_file_results: usize = 200;
+
+    /// Índice del workspace: walk del cwd (sin red) saltando directorios
+    /// ruidosos. Es la fuente del picker `@`.
+    fn buildFileIndex(self: *ThriftyApp) !void {
+        const io = io_mod.getIo();
+        const workspace_root = if (self.opts.cwd.len > 0) self.opts.cwd else ".";
+        var dir = std.Io.Dir.cwd().openDir(io, workspace_root, .{ .iterate = true }) catch return;
+        defer dir.close(io);
+        var walker = std.Io.Dir.walk(dir, self.alloc) catch return;
+        defer walker.deinit();
+        var count: usize = 0;
+        while (count < max_indexed_files) {
+            const entry = (walker.next(io) catch break) orelse break;
+            switch (entry.kind) {
+                .directory => {
+                    if (excludedPathComponent(entry.basename)) walker.leave(io);
+                },
+                .file => {
+                    const path = self.alloc.dupe(u8, entry.path) catch break;
+                    self.file_paths.append(self.alloc, path) catch {
+                        self.alloc.free(path);
+                        break;
+                    };
+                    count += 1;
+                },
+                else => {},
+            }
+        }
+    }
+
+    fn filePickerQuery(self: *ThriftyApp) ?file_picker_path.Query {
+        return file_picker_path.query_at(self.composer.edit_state.input.items, self.composer.edit_state.cursor);
+    }
+
+    fn filePickerActive(self: *ThriftyApp) bool {
+        if (self.file_picker.dismissed) return false;
+        if (self.filePickerQuery() == null) return false;
+        return self.file_picker.results.items.len > 0;
+    }
+
+    fn refreshFileResults(self: *ThriftyApp) void {
+        self.file_picker.results.clearRetainingCapacity();
+        const query = self.filePickerQuery() orelse return;
+        var buf: [256]u8 = undefined;
+        const key = query.decoded_query(&buf) catch query.query;
+        // Primero los que empiezan por la clave en el basename; luego el resto.
+        for (self.file_paths.items) |path| {
+            if (std.ascii.startsWithIgnoreCase(std.fs.path.basename(path), key)) self.pushFileResult(path);
+        }
+        for (self.file_paths.items) |path| {
+            if (std.ascii.startsWithIgnoreCase(std.fs.path.basename(path), key)) continue;
+            if (indexOfIgnoreCase(path, key) != null) self.pushFileResult(path);
+        }
+        if (self.file_picker.index >= self.file_picker.results.items.len) self.file_picker.index = 0;
+    }
+
+    fn pushFileResult(self: *ThriftyApp, path: []const u8) void {
+        if (self.file_picker.results.items.len >= max_file_results) return;
+        self.file_picker.results.append(self.alloc, .{
+            .path = path,
+            .kind = .file,
+            .matched_spans = &.{},
+        }) catch {};
+    }
+
+    fn moveFileSelection(self: *ThriftyApp, delta: i32) void {
+        const count = self.file_picker.results.items.len;
+        if (count == 0) return;
+        const count_i: i32 = @intCast(count);
+        var index: i32 = @intCast(self.file_picker.index % count);
+        index += delta;
+        if (index < 0) index = count_i - 1;
+        if (index >= count_i) index = 0;
+        self.file_picker.index = @intCast(index);
+    }
+
+    /// Tab/Enter: sustituye el token `@query` por la ruta elegida.
+    fn insertFileSelection(self: *ThriftyApp) !void {
+        const query = self.filePickerQuery() orelse return;
+        if (self.file_picker.results.items.len == 0) return;
+        const result = self.file_picker.results.items[self.file_picker.index % self.file_picker.results.items.len];
+        const encoded = file_picker_path.encode(self.alloc, result.path, .{ .workspace_relative = true }) catch return;
+        defer self.alloc.free(encoded);
+        const input = self.composer.edit_state.input.items;
+        const before = input[0..query.token_start];
+        const after = input[query.replace_end..];
+        const joined = try std.fmt.allocPrint(self.alloc, "{s}{s} {s}", .{ before, encoded, after });
+        defer self.alloc.free(joined);
+        try self.composer.edit_state.setText(self.alloc, joined);
+        self.file_picker.results.clearRetainingCapacity();
+        self.file_picker.dismissed = true;
+    }
+
+    /// Bloque de grupo de herramientas de fx: cabecera
+    /// "● N tool call(s) · N command(s)" + hijos "├/└ Ran <cmd>" con el
+    /// comando resaltado (sh) y clipeado a UNA fila. Se genera con la MISMA
+    /// proyección que usa fx (tool_group_projection), sobre entradas y
+    /// detalles sintéticos del paso: la cabecera se emite ANTES de ejecutar
+    /// (se conoce actions.len) y las salidas se apilan después, igual que el
+    /// orden de entradas de fx.
+    /// Compromete el bloque del paso: primero el grupo (cabecera con los
+    /// outcomes reales + hijos) y luego la salida compacta de cada comando,
+    /// en el orden de entradas de fx.
+    /// Plumbing del arnés que NO se pinta (mini-swe-agent submite con un echo).
+    fn isSubmitCommand(cmd: []const u8) bool {
+        return std.mem.indexOf(u8, cmd, "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT") != null;
+    }
+
+    /// Compromete el paso en modo compacto: guarda el detalle completo de cada
+    /// comando (para ctrl+o) y pinta UNA fila "● Ran <cmd>" por comando. La
+    /// cabecera del grupo, la salida y el exit code no invaden el transcript.
+    fn flushCommandStep(self: *ThriftyApp, results: []const StepCommandResult) !void {
+        var printed: usize = 0;
+        for (results) |result| {
+            if (isSubmitCommand(result.cmd)) continue;
+            try self.storeCommandBlock(result.cmd, result.out);
+            printed += 1;
+        }
+        if (printed == 0) return;
+        // Por defecto la actividad de herramientas NO se pinta: el detalle
+        // queda en ctrl+o y el transcript se ve como fx (solo respuesta).
+        if (!self.show_tools) return;
+        try self.writeCommandLines(results);
+    }
+
+    /// Una fila por comando, con el comando resaltado por la proyección de fx:
+    /// se descarta la cabecera del grupo y el conector "├/└" pasa a "●".
+    fn writeCommandLines(self: *ThriftyApp, results: []const StepCommandResult) !void {
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+
+        var count: usize = 0;
+        for (results) |result| {
+            if (!isSubmitCommand(result.cmd)) count += 1;
+        }
+        if (count == 0) return;
+
+        const entries = try scratch.alloc(transcript_blocks.TranscriptEntry, count);
+        const details = try scratch.alloc(transcript_blocks.ToolDetailRecord, count);
+        const group_id: types.ToolPresentationGroupId = .{ .turn_id = 0, .anchor_step_id = 0 };
+        var index: usize = 0;
+        for (results) |result| {
+            if (isSubmitCommand(result.cmd)) continue;
+            const cmd = result.cmd;
+            const rc = self.returnCodeOf(result.out);
+            const phrase = try std.fmt.allocPrint(scratch, "● Ran {s}\n", .{cmd});
+            entries[index] = .{ .raw_bytes = .{
+                .id = @intCast(index + 1),
+                .bytes = phrase,
+                .class = .tool_status,
+            } };
+            details[index] = .{
+                .entry_id = @intCast(index + 1),
+                .tool_name = @constCast("run_command"),
+                .captured_command = true,
+                .activity_kind = .command,
+                .command_display = @constCast(cmd),
+                .command_action_label = @constCast("Ran"),
+                .outcome = if (rc == 0) .completed else .failed,
+                .command_process_presentation = .{ .exit_code = rc },
+                .presentation_group_id = group_id,
+            };
+            index += 1;
+        }
+
+        var projection = try tool_group_projection.buildStyledFocusedInterruptible(
+            self.alloc,
+            entries,
+            details,
+            self.shell.layout.cols,
+            null,
+            false,
+            .{
+                .marker_style = user_message_card.promptMarkerStyle(),
+                .text_style = ui_render.statusline_style,
+                .reset_style = ui_render.reset_style,
+            },
+            commandOutputStyles(),
+            null,
+        );
+        defer projection.deinit(self.alloc);
+
+        const block = switch (projection.entry_actions.items[0]) {
+            .override => |override| override.bytes,
+            else => return,
+        };
+        if (block.len == 0) return;
+
+        var lines = std.mem.splitScalar(u8, block, '\n');
+        _ = lines.next(); // cabecera del grupo
+        for (results) |result| {
+            if (isSubmitCommand(result.cmd)) continue;
+            const line = lines.next() orelse break;
+            if (line.len == 0) continue;
+            const phrase = phraseAfterConnector(line);
+            // Solo un fallo añade el exit (información relevante); el éxito
+            // queda en una fila limpia.
+            const rc = self.returnCodeOf(result.out);
+            const row = if (rc != 0)
+                try std.fmt.allocPrint(self.alloc, "● {s}{s}{s} · exit {d}{s}\n", .{
+                    ui_render.dim_style,
+                    phrase,
+                    ui_render.red_style,
+                    rc,
+                    ui_render.reset_style,
+                })
+            else
+                try std.fmt.allocPrint(self.alloc, "● {s}{s}{s}\n", .{
+                    ui_render.dim_style,
+                    phrase,
+                    ui_render.reset_style,
+                });
+            try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, row, true, .tool_status);
+            self.alloc.free(row);
+        }
+    }
+
+    /// Estilos del pipeline de salida de comandos de fx.
+    fn commandOutputStyles() transcript_blocks.Styles {
+        return .{
+            .system_notice_label_style = ui_render.system_notice_label_style,
+            .system_notice_text_style = ui_render.system_notice_text_style,
+            .reset_style = ui_render.reset_style,
+            .dim_style = ui_render.dim_style,
+            .red_style = ui_render.red_style,
+        };
+    }
+
+    /// Proyección compacta EXACTA de fx para un bloque de comando: gutter
+    /// "│", máximo `compact_output_row_limit` (5) filas físicas, hint
+    /// "│ … N lines more (ctrl+o to view)" y "│ exit code N". Es la misma
+    /// función que usa fx (command_output_runtime).
+    fn renderCommandBlock(self: *ThriftyApp, text: []const u8, rc: i64) ![]u8 {
+        var block: command_output_runtime.CommandOutputBlock = .{};
+        defer block.deinit(self.alloc);
+        if (text.len > 0) {
+            var it = std.mem.splitScalar(u8, text, '\n');
+            var ordinal: usize = 0;
+            while (it.next()) |line| : (ordinal += 1) {
+                const owned = try self.alloc.dupe(u8, line);
+                errdefer self.alloc.free(owned);
+                try block.lines.append(self.alloc, .{
+                    .stream = .stdout,
+                    .text = owned,
+                    .record_ordinal = ordinal,
+                    // La proyección exige identidad por línea.
+                    .entry_id = @intCast(ordinal + 1),
+                });
+            }
+            block.total_lines = block.lines.items.len;
+        }
+        var projection = try command_output_runtime.renderCompactCommandOutputWithProcessPresentation(
+            self.alloc,
+            block,
+            .{ .styles = commandOutputStyles() },
+            self.shell.layout.cols,
+            .{ .exit_code = rc },
+        );
+        defer projection.deinit(self.alloc);
+        return try self.alloc.dupe(u8, projection.bytes.items);
+    }
+
+    /// Resultado de un comando con la presentación de fx: bloque compacto
+    /// (5 filas + hint ctrl+o + exit code) y detalle completo guardado para
+    /// el visor ctrl+o. Sustituye el recorte manual 2000 B / 15 líneas.
+    /// Guarda el detalle completo del comando (para el visor ctrl+o), sin
+    /// pintar nada: la salida y el exit code no invaden el transcript.
+    fn storeCommandBlock(self: *ThriftyApp, cmd: []const u8, out: std.json.Value) !void {
+        if (out != .object) return;
+        const o = out.object.get("output") orelse return;
+        if (o != .string) return;
+        const cmd_dup = try self.alloc.dupe(u8, cmd);
+        errdefer self.alloc.free(cmd_dup);
+        const out_dup = try self.alloc.dupe(u8, o.string);
+        errdefer self.alloc.free(out_dup);
+        try self.command_blocks.append(self.alloc, .{
+            .cmd = cmd_dup,
+            .output = out_dup,
+            .rc = self.returnCodeOf(out),
+        });
+    }
+
+    /// ctrl+o: abre/cierra el detalle completo del último comando (el "full
+    /// transcript" de fx). Usa la pantalla alterna temporal, así el
+    /// scrollback nativo queda intacto al volver.
+    fn toggleCommandDetail(self: *ThriftyApp) !void {
+        if (self.detail.open) {
+            self.detail.open = false;
+            self.detail.scroll = 0;
+            self.detail_just_closed = true;
+            self.invalidateFrameRowsCache();
+            try self.paintFrame();
+            return;
+        }
+        if (self.command_blocks.items.len == 0) return;
+        self.detail = .{
+            .open = true,
+            .block = self.command_blocks.items.len - 1,
+            .scroll = 0,
+            .just_opened = true,
+        };
+        self.invalidateFrameRowsCache();
+        try self.paintFrame();
+    }
+
+    fn scrollDetail(self: *ThriftyApp, dir: i32) !void {
+        const step: usize = @intCast(@max(@as(u16, 1), self.shell.layout.rows -| 8));
+        if (dir < 0) self.detail.scroll -|= step else self.detail.scroll +|= step;
+        try self.paintFrame();
+    }
+
+    /// Panel de detalle sobre [1..band_top): encabezado "● Ran <cmd>",
+    /// salida COMPLETA con el gutter y el dim de fx
+    /// (renderFullCommandOutputRecord) y hint de teclas.
+    fn paintDetailPanel(self: *ThriftyApp, band_top: u16) !void {
+        const layout = self.shell.layout;
+        if (self.command_blocks.items.len == 0 or band_top <= 4) return;
+        const idx = @min(self.detail.block, self.command_blocks.items.len - 1);
+        const block = self.command_blocks.items[idx];
+
+        var head: std.ArrayList(u8) = .empty;
+        defer head.deinit(self.alloc);
+        try head.appendSlice(self.alloc, ui_render.permission_auto_style);
+        try head.appendSlice(self.alloc, "●");
+        try head.appendSlice(self.alloc, ui_render.reset_style);
+        try head.appendSlice(self.alloc, " Ran ");
+        try head.appendSlice(self.alloc, block.cmd);
+        try self.emitFrameRow(1, head.items);
+
+        const full = try command_output_runtime.renderFullCommandOutputRecord(
+            self.alloc,
+            commandOutputStyles(),
+            block.output,
+            layout.cols,
+        );
+        defer self.alloc.free(full);
+
+        var rows: std.ArrayList([]const u8) = .empty;
+        defer rows.deinit(self.alloc);
+        var it = std.mem.splitScalar(u8, full, '\n');
+        while (it.next()) |line| try rows.append(self.alloc, line);
+        if (rows.items.len > 0 and rows.items[rows.items.len - 1].len == 0) _ = rows.pop();
+
+        const first_row: u16 = 2;
+        const last_row: u16 = band_top - 2;
+        if (last_row < first_row) return;
+        const avail: usize = @intCast(last_row - first_row + 1);
+        const max_scroll = rows.items.len -| avail;
+        if (self.detail.scroll > max_scroll) self.detail.scroll = max_scroll;
+        var i: usize = 0;
+        while (i < avail and self.detail.scroll + i < rows.items.len) : (i += 1) {
+            try self.emitFrameRow(first_row + @as(u16, @intCast(i)), rows.items[self.detail.scroll + i]);
+        }
+
+        var hint: std.ArrayList(u8) = .empty;
+        defer hint.deinit(self.alloc);
+        try hint.appendSlice(self.alloc, ui_render.dim_style);
+        try hint.appendSlice(self.alloc, "full detail · ctrl+o close · pgup/pgdn scroll");
+        try hint.appendSlice(self.alloc, ui_render.reset_style);
+        try self.emitFrameRow(band_top - 1, hint.items);
+    }
+
+    /// Notice de error de API/transporte: "API: <error>" en rojo. La TUI
+    /// sigue viva (fx pinta status de peligro, no muere).
+    fn writeApiErrorNotice(self: *ThriftyApp, err: anyerror) !void {
+        const row = try std.fmt.allocPrint(self.alloc, "{s}API: {s} — el turno se cerró; reintenta{s}\n", .{
+            ui_render.red_style,
+            @errorName(err),
+            ui_render.reset_style,
+        });
+        try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, row, true, .unknown_raw);
+    }
+
+    /// Exit del arnés al agotar el límite de pasos (default.py query():
+    /// LimitsExceeded). Visible, nunca silencio.
+    fn writeLimitsNotice(self: *ThriftyApp) !void {
+        const row = try std.fmt.allocPrint(self.alloc, "{s}LimitsExceeded — paso máximo alcanzado; el turno se cerró{s}\n", .{
+            ui_render.warning_style,
+            ui_render.reset_style,
+        });
+        try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, row, true, .turn_cancellation);
+    }
+
+    fn writeNotice(self: *ThriftyApp, text: []const u8) !void {
+        const row = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}\n", .{ ui_render.red_style, text, ui_render.reset_style });
+        try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, row, true, .unknown_raw);
+    }
+
+    /// Adjunta una imagen capturada: la guarda para el turno y escribe su
+    /// placeholder `[Image #N]` en el composer (fx image placeholders).
+    fn attachImage(self: *ThriftyApp, captured: *clipboard_image.Captured) !void {
+        if (self.attached_images.items.len >= image_attachments.max_libtx_prompt_images) {
+            try self.writeNotice("límite de imágenes por turno alcanzado");
+            try self.paintFrame();
+            return;
+        }
+        if (captured.bytes.len > image_attachments.max_image_bytes) {
+            try self.writeNotice(image_attachments.image_too_large_notice);
+            try self.paintFrame();
+            return;
+        }
+        const id = image_attachments.allocateImageId(&self.image_counter);
+        const media_type = try self.alloc.dupe(u8, captured.media_type);
+        const path = try self.alloc.dupe(u8, captured.path);
+        const kb = captured.bytes.len / 1024;
+        try self.attached_images.append(self.alloc, .{
+            .id = id,
+            .path = path,
+            .media_type = media_type,
+            // los bytes pasan a ser propiedad del adjunto
+            .inline_data = captured.bytes,
+        });
+        captured.bytes = &.{};
+
+        var placeholder_buf: [32]u8 = undefined;
+        const placeholder = image_attachments.formatImagePlaceholder(&placeholder_buf, id) catch "[Image]";
+        try self.composer.insertionState().insertSlice(self.alloc, placeholder, .clear);
+        const note = try std.fmt.allocPrint(self.alloc, "imagen adjunta {s} · {s} · {d} KB\n", .{
+            placeholder,
+            media_type,
+            kb,
+        });
+        defer self.alloc.free(note);
+        const styled = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}", .{
+            ui_render.dim_style,
+            note,
+            ui_render.reset_style,
+        });
+        defer self.alloc.free(styled);
+        try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, styled, true, .welcome);
+        try self.paintFrame();
+    }
+
+    /// `/paste`: captura la imagen del portapapeles (macOS) y la adjunta.
+    fn pasteImageFromClipboard(self: *ThriftyApp) !void {
+        var captured = clipboard_image.captureFromClipboard(self.alloc) catch |err| {
+            const msg = switch (err) {
+                error.ClipboardUnavailable => "portapapeles no soportado en esta plataforma: usa /image <ruta>",
+                error.NoImageInClipboard => "no hay una imagen en el portapapeles: cópiala o usa /image <ruta>",
+                error.ImageTooLarge => image_attachments.image_too_large_notice,
+                error.UnsupportedImage => "formato no soportado (png, jpeg, gif, webp)",
+                else => image_attachments.image_preparation_failed_notice,
+            };
+            try self.writeNotice(msg);
+            try self.paintFrame();
+            return;
+        };
+        defer captured.deinit(self.alloc);
+        try self.attachImage(&captured);
+    }
+
+    /// `/image <ruta>`: adjunta un archivo de imagen del disco.
+    fn attachImagePath(self: *ThriftyApp, path: []const u8) !void {
+        var captured = clipboard_image.loadImageFile(self.alloc, path) catch |err| {
+            const msg = switch (err) {
+                error.ImageTooLarge => image_attachments.image_too_large_notice,
+                error.UnsupportedImage => "el archivo no es una imagen soportada (png, jpeg, gif, webp)",
+                error.ImageUnreadable => "no se pudo leer el archivo",
+                else => image_attachments.image_preparation_failed_notice,
+            };
+            try self.writeNotice(msg);
+            try self.paintFrame();
+            return;
+        };
+        defer captured.deinit(self.alloc);
+        try self.attachImage(&captured);
+    }
+
+    /// Imágenes cuyos placeholders `[Image #N]` aparecen en el texto enviado.
+    fn imagesReferencedByText(self: *ThriftyApp, text: []const u8) ![]const types.ImageAttachment {
+        var list: std.ArrayList(types.ImageAttachment) = .empty;
+        defer list.deinit(self.alloc);
+        for (self.attached_images.items) |image| {
+            var buf: [32]u8 = undefined;
+            const placeholder = image_attachments.formatImagePlaceholder(&buf, image.id) catch continue;
+            if (std.mem.indexOf(u8, text, placeholder) != null) try list.append(self.alloc, image);
+        }
+        return try list.toOwnedSlice(self.alloc);
+    }
+
+    /// El modelo vigente acepta imágenes salvo que el catálogo diga que no.
+    fn modelAcceptsImages(self: *const ThriftyApp) bool {
+        const caps = self.resolvedModelCapabilities(self.current_model_name);
+        return caps.image_input_support != .non_native;
+    }
+
+    /// Contenido del mensaje de usuario: texto plano o content-parts con las
+    /// imágenes en base64 (formato OpenAI `image_url` con data URL).
+    fn buildUserContent(
+        self: *ThriftyApp,
+        text: []const u8,
+        images: []const types.ImageAttachment,
+    ) !std.json.Value {
+        if (images.len == 0) return .{ .string = try self.alloc.dupe(u8, text) };
+        var parts = std.json.Array.init(self.alloc);
+        var text_part: std.json.ObjectMap = .empty;
+        try text_part.put(self.alloc, "type", .{ .string = "text" });
+        try text_part.put(self.alloc, "text", .{ .string = try self.alloc.dupe(u8, text) });
+        try parts.append(.{ .object = text_part });
+        for (images) |image| {
+            const bytes = image.inline_data orelse continue;
+            const encoded_len = std.base64.standard.Encoder.calcSize(bytes.len);
+            const encoded = try self.alloc.alloc(u8, encoded_len);
+            defer self.alloc.free(encoded);
+            _ = std.base64.standard.Encoder.encode(encoded, bytes);
+            const url = try std.fmt.allocPrint(self.alloc, "data:{s};base64,{s}", .{ image.media_type, encoded });
+            var image_obj: std.json.ObjectMap = .empty;
+            try image_obj.put(self.alloc, "url", .{ .string = url });
+            var part: std.json.ObjectMap = .empty;
+            try part.put(self.alloc, "type", .{ .string = "image_url" });
+            try part.put(self.alloc, "image_url", .{ .object = image_obj });
+            try parts.append(.{ .object = part });
+        }
+        return .{ .array = parts };
+    }
+
+    /// Input que llega MIENTRAS el turno corre: los bytes imprimibles van
+    /// al composer (el usuario los ve en vivo como fx), 0x03 cancela el
+    /// turno y el enter queda diferido para ejecutarse al terminar.
+    pub fn handleTurnInput(self: *ThriftyApp, bytes: []const u8) void {
+        for (bytes) |b| {
+            if (b == 0x03) {
+                // fx: la primera pulsación arma ("press ctrl+c again to
+                // exit"); la segunda confirma la cancelación del turno.
+                if (!self.cancel_armed) {
+                    self.cancel_armed = true;
+                    const row = std.fmt.allocPrint(
+                        self.alloc,
+                        "{s}press ctrl+c again to exit{s}\n",
+                        .{ ui_render.dim_style, ui_render.reset_style },
+                    ) catch return;
+                    self.shell.writeTranscriptClassified(self.alloc, &self.metrics, row, true, .turn_cancellation) catch {};
+                } else {
+                    self.cancel_requested = true;
+                }
+                continue;
+            }
+            if (b == '\r' or b == '\n') {
+                // fx steering: el mensaje pasa a la cola con preview en el
+                // footer y el composer queda libre para seguir escribiendo.
+                const text = self.composer.edit_state.input.items;
+                if (text.len > 0) {
+                    if (self.alloc.dupe(u8, text)) |owned| {
+                        self.steering_queue.append(self.alloc, owned) catch {
+                            self.alloc.free(owned);
+                            return;
+                        };
+                        self.composer.edit_state.setText(self.alloc, "") catch {};
+                    } else |_| return;
+                }
+                continue;
+            }
+            if (b == 0x7f) {
+                _ = self.composer.deletionState(null).delete(self.alloc, .character_left, .clear);
+                continue;
+            }
+            if (b >= 0x20) {
+                var one: [1]u8 = .{b};
+                self.composer.insertionState().insertSlice(self.alloc, &one, .clear) catch {};
+            }
+        }
+    }
+
+    /// Mensajes en la cola de steering (contratos/tests).
+    pub fn steeringCountForTesting(self: *const ThriftyApp) usize {
+        return self.steering_queue.items.len;
+    }
+
+    /// true si llegó Ctrl+C durante el turno. Con hook inyectado lo
+    /// consulta; si no, sondea fd 0 sin bloquear (poll timeout 0) y el
+    /// input capturado alimenta handleTurnInput (nada se descarta).
+    fn pollCancelled(self: *ThriftyApp) bool {
+        if (self.cancel_requested) return true;
+        if (self.opts.cancel_hook) |h| {
+            if (self.opts.cancel_ctx) |ctx| return h(ctx);
+            return false;
+        }
+        var fds = [_]std.posix.pollfd{.{ .fd = 0, .events = std.posix.POLL.IN, .revents = 0 }};
+        const n = std.posix.poll(&fds, 0) catch return false;
+        if (n == 0) return false;
+        var buf: [256]u8 = undefined;
+        const got = std.posix.read(0, &buf) catch return false;
+        if (got == 0) return false;
+        self.handleTurnInput(buf[0..got]);
+        return self.cancel_requested;
+    }
+
+    /// Notice de cancelación con la gramática exacta de fx
+    /// (lifecycleTerminalLine .cancelled): "■ Cancelled · What can tx do
+    /// differently?" en warning_style, class turn_cancellation.
+    fn writeCancellationNotice(self: *ThriftyApp) !void {
+        const row = try std.fmt.allocPrint(self.alloc, "{s}■ Cancelled · What can tx do differently?{s}\n", .{
+            ui_render.warning_style,
+            ui_render.reset_style,
+        });
+        try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, row, true, .turn_cancellation);
+    }
+
+    /// Tokens acumulados (in, out) de toda la conversación: suma de
+    /// Totales de tokens de la sesión, tal como el badge del footer los
+    /// publica (CONTRATO_CACHE_TOKENS; mecanismo de Maka `usageTokenSplit`,
+    /// portado al fork tx de fx):
+    ///   - `prompt` es la entrada TOTAL facturada, incluye lo cacheado;
+    ///   - `cached` es lo que sirvió el cache, TAL CUAL lo reportó el
+    ///     proveedor (sin clampear al prompt);
+    ///   - `cache_miss` es el miss declarado, piso de la banda uncached.
+    /// Sin campos de cache el badge deja toda la entrada en la banda
+    /// uncached, que es lo que el proveedor cobró.
+    pub const TokenTotals = struct {
+        prompt: u64 = 0,
+        completion: u64 = 0,
+        cached: u64 = 0,
+        cache_miss: u64 = 0,
+
+        /// Entrada fresca publicada: `max(input - cached, cache_miss, 0)`,
+        /// igual que Maka (`usageTokenSplit`). El residual cubre a los
+        /// proveedores que sólo reportan el cache; el miss queda de piso para
+        /// los registros que lo declararon sin total de prompt.
+        pub fn uncached(self: TokenTotals) u64 {
+            return @max(self.prompt -| self.cached, self.cache_miss);
+        }
+    };
+
+    /// Suma `extra.prompt_tokens` / `extra.completion_tokens` /
+    /// `extra.cached_tokens` de CADA llamada facturada.
+    ///
+    /// El uso viaja en el mensaje que devolvió la llamada, no en un rol: en
+    /// el camino FormatError ese mensaje lleva rol `user` (el template que se
+    /// realimenta al modelo) y `registerMsgCost` ya lo cobra sin mirar el
+    /// rol. Filtrar por `assistant` dejaba fuera esas llamadas — que son las
+    /// que un turno de reintentos factura de verdad.
+    pub fn cumulativeTokens(self: *const ThriftyApp) TokenTotals {
+        var out = TokenTotals{};
+        for (self.messages.items) |m| {
+            if (m != .object) continue;
+            const extra = m.object.get("extra") orelse continue;
+            if (extra != .object) continue;
+            // Un mensaje es una llamada facturada si trae cualquier métrica de
+            // uso; el prompt del usuario, las observaciones de bash y el
+            // system prompt viajan sin `extra`.
+            if (extra.object.get("prompt_tokens") == null and
+                extra.object.get("completion_tokens") == null and
+                extra.object.get("cached_tokens") == null and
+                extra.object.get("cache_miss_tokens") == null) continue;
+            if (extra.object.get("prompt_tokens")) |v| {
+                if (v == .integer and v.integer > 0) out.prompt +|= @intCast(v.integer);
+            }
+            if (extra.object.get("completion_tokens")) |v| {
+                if (v == .integer and v.integer > 0) out.completion +|= @intCast(v.integer);
+            }
+            if (extra.object.get("cached_tokens")) |v| {
+                if (v == .integer and v.integer > 0) out.cached +|= @intCast(v.integer);
+            }
+            if (extra.object.get("cache_miss_tokens")) |v| {
+                if (v == .integer and v.integer > 0) out.cache_miss +|= @intCast(v.integer);
+            }
+        }
+        return out;
+    }
+
+    /// Prompt de la ÚLTIMA llamada facturada: lo que ocupa el contexto AHORA.
+    ///
+    /// fx: `total_input_tokens = input` (asignación, no suma) — la suma de la
+    /// sesión vive en las bandas del badge, la ventana se mide contra la
+    /// llamada más reciente. Sumar la sesión aquí inflaba el numerador y lo
+    /// hacía crecer sin techo contra un denominador fijo.
+    pub fn contextTokens(self: *const ThriftyApp) u64 {
+        var i = self.messages.items.len;
+        while (i > 0) {
+            i -= 1;
+            const m = self.messages.items[i];
+            if (m != .object) continue;
+            const extra = m.object.get("extra") orelse continue;
+            if (extra != .object) continue;
+            const v = extra.object.get("prompt_tokens") orelse continue;
+            if (v != .integer or v.integer < 0) continue;
+            return @intCast(v.integer);
+        }
+        return 0;
+    }
+
+    /// Label de la fila de actividad con la gramática EXACTA de fx
+    /// (activity_status.buildTurnLabel): "• Thinking (18m0s) (↑4.3k ↓1.2M)"
+    /// — duración humana y tokens compactos. Devuelve el label SIN bullet.
+    pub fn thinkingLabel(self: *const ThriftyApp, alloc: std.mem.Allocator) ![]u8 {
+        var stream = self.stream;
+        if (stream.turn_started_ms <= 0) stream.turn_started_ms = io_mod.milliTimestamp();
+        const cum = self.cumulativeTokens();
+        const turn_in: u64 = @intCast(@max(self.turn_tokens_in, 0));
+        const turn_out: u64 = @intCast(@max(self.turn_tokens_out, 0));
+        stream.token_progress = .{
+            .input_tokens = @intCast(cum.prompt -| turn_in),
+            .output_tokens = @intCast(cum.completion -| turn_out),
+        };
+        var buf: [128]u8 = undefined;
+        const full = activity_status.buildTurnLabel(&buf, stream, io_mod.milliTimestamp()) orelse return alloc.dupe(u8, " Thinking");
+        if (std.mem.startsWith(u8, full, "•")) {
+            return alloc.dupe(u8, full["•".len..]);
+        }
+        return alloc.dupe(u8, full);
+    }
+
+    /// Visibilidad del marcador con el reloj de fx: half-period de 500 ms
+    /// anclado al arranque del turno (activityBlinkVisible).
+    pub fn thinkingMarkerVisible(self: *const ThriftyApp, now_ms: i64) bool {
+        return activity_status.activityBlinkVisible(self.stream, now_ms) orelse true;
+    }
+
+    /// Filas visibles del composer (fx inputRowLimit: media pantalla).
+    pub fn composerWindowRowsForTesting(self: *ThriftyApp) usize {
+        return self.footerPlannerInput().input_window.row_count;
+    }
+
+    /// Reloj del sistema (contratos: offset determinista del stream).
+    pub fn nowMillisForTesting() i64 {
+        return io_mod.milliTimestamp();
+    }
+
+    /// Duración humana "1h2m3s" (misma gramática de fx writeElapsed).
+    fn fmtElapsed(buf: []u8, seconds_in: i64) []const u8 {
+        const secs = @mod(seconds_in, 60);
+        const total_minutes = @divTrunc(seconds_in, 60);
+        const mins = @mod(total_minutes, 60);
+        const hours = @divTrunc(total_minutes, 60);
+        return std.fmt.bufPrint(buf, "{d}h{d}m{d}s", .{ hours, mins, secs }) catch "";
+    }
+
+    /// Hilo del query: deja el mensaje (o el error) en query_result /
+    /// query_err y baja query_pending.
+    fn runQueryThread(self: *ThriftyApp, m: root.Model, qalloc: std.mem.Allocator) void {
+        // El historial se reenvía completo en cada query: solo el mensaje de
+        // usuario más reciente conserva sus imágenes para no arrastrar el
+        // base64 de todos los turnos anteriores.
+        const messages = self.prunedMessagesForQuery(qalloc) catch self.messages.items;
+        const res = m.query(qalloc, messages, &self.ib) catch |err| {
+            self.query_err = err;
+            self.query_pending.store(false, .release);
+            return;
+        };
+        self.query_result = res;
+        self.query_pending.store(false, .release);
+    }
+
+    /// Copia del historial donde las imágenes de turnos viejos se sustituyen
+    /// por una nota de texto. Sin esto, cada request reenvía el base64 de
+    /// TODAS las imágenes de la conversación. Solo el ÚLTIMO mensaje de
+    /// usuario puede llevar imágenes: en cuanto llega un turno nuevo, las
+    /// anteriores dejan de viajar (el modelo conserva la nota de que existían).
+    fn prunedMessagesForQuery(self: *ThriftyApp, alloc: std.mem.Allocator) ![]const std.json.Value {
+        const items = self.messages.items;
+        var last_user: ?usize = null;
+        var index = items.len;
+        while (index > 0) {
+            index -= 1;
+            const msg = items[index];
+            if (msg != .object) continue;
+            const role = msg.object.get("role") orelse continue;
+            if (role != .string or !std.mem.eql(u8, role.string, "user")) continue;
+            last_user = index;
+            break;
+        }
+        const keep = last_user orelse return items;
+
+        var has_old_images = false;
+        for (items[0..keep]) |msg| {
+            if (msg != .object) continue;
+            const content = msg.object.get("content") orelse continue;
+            if (contentHasImagePart(content)) {
+                has_old_images = true;
+                break;
+            }
+        }
+        if (!has_old_images) return items;
+
+        const pruned = try alloc.alloc(std.json.Value, items.len);
+        for (items, 0..) |msg, idx| {
+            if (idx < keep and msg == .object) {
+                if (msg.object.get("content")) |content| {
+                    if (contentHasImagePart(content)) {
+                        pruned[idx] = .{ .object = try stripImageParts(alloc, msg.object) };
+                        continue;
+                    }
+                }
+            }
+            pruned[idx] = msg;
+        }
+        return pruned;
+    }
+
+    /// Contenido textual crudo que el modelo produjo aunque no trajera tool
+    /// calls (extra.raw_content, inyectado por litellm para la UX).
+    fn rawContentOf(_: *ThriftyApp, msg: std.json.Value) ?[]const u8 {
+        if (msg != .object) return null;
+        const extra = msg.object.get("extra") orelse return null;
+        if (extra != .object) return null;
+        const rc = extra.object.get("raw_content") orelse return null;
+        if (rc != .string) return null;
+        return rc.string;
+    }
+
+    fn appendAssistant(self: *ThriftyApp, msg: std.json.Value) !void {
+        const content = self.assistantContentOf(msg);
+        if (content.len > 0) {
+            try self.renderAssistantMarkdown(content);
+            try self.writeTurnSummary(msg);
+        }
+    }
+
+    /// Contenido del assistant por el presentador markdown VERBATIM de fx
+    /// (tui/agent/): negritas, bullets, código con tema, tablas. Se revela
+    /// en trozos pequeños con repaint (pacer de fx) para que la respuesta
+    /// se vea llegar en vez de saltar de golpe.
+    fn renderAssistantMarkdown(self: *ThriftyApp, content: []const u8) !void {
+        // Defensa contra mojibake del proveedor (doble codificación UTF-8).
+        const body = try repairMojibake(self.alloc, content);
+        var md: assistant_presentation.MarkdownProcessor = .{};
+        defer md.deinit(self.alloc);
+        var styled: std.ArrayList(u8) = .empty;
+        defer styled.deinit(self.alloc);
+        // Prosa del assistant indentada como fx: gutter de 2 columnas.
+        var indent_buf = [_]u8{ ' ', ' ' };
+        var gutter: AssistantGutter = .{
+            .indent = indent_buf[0..assistantGutterWidth(self.shell.layout.cols)],
+        };
+        var indented: std.ArrayList(u8) = .empty;
+        defer indented.deinit(self.alloc);
+        // fx separa la respuesta del bloque anterior con una línea en blanco.
+        try self.ensureBlankLineBefore();
+        var last_byte: u8 = 0;
+        var i: usize = 0;
+        while (i < body.len) {
+            const n = @min(64, body.len - i);
+            try md.push(self.alloc, body[i .. i + n], &styled);
+            i += n;
+            if (styled.items.len > 0) {
+                indented.clearRetainingCapacity();
+                try gutter.write(&indented, self.alloc, styled.items);
+                last_byte = indented.items[indented.items.len - 1];
+                try self.shell.writeTranscript(self.alloc, &self.metrics, indented.items, true);
+                styled.clearRetainingCapacity();
+                try self.paintFrame();
+                sleepMs(18);
+            }
+        }
+        try md.flush(self.alloc, &styled);
+        if (styled.items.len > 0) {
+            indented.clearRetainingCapacity();
+            try gutter.write(&indented, self.alloc, styled.items);
+            last_byte = indented.items[indented.items.len - 1];
+            try self.shell.writeTranscript(self.alloc, &self.metrics, indented.items, true);
+        }
+        // La respuesta debe cerrar su línea: sin esto, el siguiente paint
+        // concatena el divisor del footer al último renglón de la respuesta.
+        if (last_byte != '\n') {
+            try self.shell.writeTranscript(self.alloc, &self.metrics, "\n", true);
+        }
+    }
+
+    /// Label completo con bullet para contratos: "• Thinking (Ns) (↑a ↓b)".
+    pub fn thinkingLabelForTesting(self: *const ThriftyApp, alloc: std.mem.Allocator) ![]u8 {
+        const rest = try self.thinkingLabel(alloc);
+        return std.fmt.allocPrint(alloc, "•{s}", .{rest});
+    }
+
+    /// Línea resumen del turno al estilo fx: "19s (↑4 ↓310)" en dim,
+    /// debajo de la respuesta, con los tokens reportados por el modelo.
+    fn writeTurnSummary(self: *ThriftyApp, msg: std.json.Value) !void {
+        if (msg != .object) return;
+        const extra = msg.object.get("extra") orelse return;
+        if (extra != .object) return;
+        const pt = extra.object.get("prompt_tokens");
+        const ct = extra.object.get("completion_tokens");
+        if (pt == null and ct == null) return;
+        const p: i64 = if (pt) |v| (if (v == .integer) v.integer else 0) else 0;
+        const c: i64 = if (ct) |v| (if (v == .integer) v.integer else 0) else 0;
+        const elapsed_f = fsutil.nowF64() - self.turn_started_s;
+        const elapsed_s: i64 = @intFromFloat(@max(elapsed_f, 0));
+        var eb: [24]u8 = undefined;
+        var tb1: [16]u8 = undefined;
+        var tb2: [16]u8 = undefined;
+        const elapsed_txt: []const u8 = if (elapsed_s >= 3600)
+            fmtElapsed(&eb, elapsed_s)
+        else
+            (std.fmt.bufPrint(&eb, "{d}s", .{elapsed_s}) catch "");
+        const line = try std.fmt.allocPrint(
+            self.alloc,
+            "\x1b[2m{s} (↑{s} ↓{s})\x1b[0m\n\n",
+            .{
+                elapsed_txt,
+                activity_status.formatTokenCountCompact(&tb1, @intCast(@max(p, 0))),
+                activity_status.formatTokenCountCompact(&tb2, @intCast(@max(c, 0))),
+            },
+        );
+        // fx deja una línea en blanco entre la respuesta y el resumen.
+        try self.ensureBlankLineBefore();
+        try self.shell.writeTranscript(self.alloc, &self.metrics, line, true);
+    }
+
+    /// Garantiza al menos UNA línea en blanco al final del transcript antes de
+    /// escribir el siguiente bloque (fx separa con "\n\n").
+    fn ensureBlankLineBefore(self: *ThriftyApp) !void {
+        const transcript = self.shell.transcript.items;
+        var trailing_newlines: usize = 0;
+        while (trailing_newlines < transcript.len and
+            transcript[transcript.len - 1 - trailing_newlines] == '\n') : (trailing_newlines += 1)
+        {}
+        if (trailing_newlines >= 2) return;
+        const filler: []const u8 = if (trailing_newlines == 1) "\n" else "\n\n";
+        try self.shell.writeTranscript(self.alloc, &self.metrics, filler, true);
+    }
+
+    // ---------- frame: footer fx real (composeFooterFrame) ----------
+
+    /// Construye el FooterPlannerInput con el estado real del composer.
+    pub fn footerPlannerInput(self: *ThriftyApp) footer_paint_plan.FooterPlannerInput {
+        const text = self.composer.edit_state.input.items;
+        const source: visual_layout.Source = .{
+            .input = text,
+            .cursor = self.composer.edit_state.cursor,
+            .terminal_cols = self.shell.layout.cols,
+        };
+        const summary = visual_layout.summarize(source, self.composer.edit_state.selection_anchor);
+        // fx inputRowLimit: el composer puede crecer a media pantalla.
+        const row_limit = input_presentation.inputRowLimit(self.shell.layout.content_bottom);
+        const capped = input_presentation.cappedInputRows(summary.total_rows, self.shell.layout.content_bottom, true);
+        // Banda del picker (fx): /model usa el model menu; el slash menu se
+        // reserva cuando el composer empieza con "/" y hay resultados.
+        var picker_rows: u16 = 0;
+        var picker_kind: input_presentation.PickerKind = .slash;
+        if (self.model_picker.open) {
+            const budget = picker_presentation.inlinePickerRowBudgetCapped(
+                self.shell.layout.rows,
+                capped.input_extra,
+                0,
+                model_menu_presentation.max_inline_rows,
+            );
+            picker_rows = model_menu_presentation.menuRowCount(
+                self.modelMenuProjection(),
+                self.shell.layout.cols,
+                budget,
+            );
+            picker_kind = .models;
+        } else if (self.session_picker.open) {
+            const budget = picker_presentation.inlinePickerRowBudgetCapped(
+                self.shell.layout.rows,
+                capped.input_extra,
+                0,
+                resume_menu_presentation.max_inline_rows,
+            );
+            picker_rows = resume_menu_presentation.menuRowCount(
+                self.sessionMenuProjection(),
+                self.shell.layout.cols,
+                budget,
+            );
+            picker_kind = .sessions;
+        } else if (self.filePickerActive()) {
+            picker_rows = picker_presentation.filePickerReservedRows(
+                self.shell.layout.rows,
+                capped.input_extra,
+                0,
+            );
+            picker_kind = .file;
+        } else if (self.slashMenuActive()) {
+            const budget: usize = picker_presentation.inlinePickerRowBudget(
+                self.shell.layout.rows,
+                capped.input_extra,
+                0,
+            );
+            picker_rows = @intCast(@min(self.slashCompletionCount(), budget));
+            picker_kind = .slash;
+        }
+        return .{
+            .active_label = if (self.thinking) "• Thinking" else null,
+            .activity_projection = if (self.thinking)
+                .{ .turn_thinking = .{ .label = "• Thinking" } }
+            else
+                .none,
+            .ctx = self.renderContext(),
+            .place_mid_line_active = false,
+            .input_extra = capped.input_extra,
+            .picker_rows = picker_rows,
+            .show_picker = picker_rows > 0,
+            .picker_kind = picker_kind,
+            .picker_selection_index = switch (picker_kind) {
+                .file => self.file_picker.index,
+                .models => self.model_picker.index,
+                .sessions => self.session_picker.index,
+                else => self.composer.picker.slash_completion_index,
+            },
+            .picker_window_start = switch (picker_kind) {
+                .file => self.file_picker.window_start,
+                .models => self.model_picker.window_start,
+                .sessions => self.session_picker.window_start,
+                else => self.composer.picker.slash_completion_window_start,
+            },
+            .file_picker_items = if (picker_kind == .file) self.file_picker.results.items else &.{},
+            .picker_start_col = 1,
+            .footer_extra_rows = if (picker_rows > 0) capped.input_extra +| picker_rows +| 1 else null,
+            .banner_active = false,
+            .input_display = text,
+            .input_cursor = self.composer.edit_state.cursor,
+            .input_summary = .{
+                .total_rows = @max(summary.total_rows, 1),
+                .cursor = summary.cursor,
+                .anchor = summary.anchor,
+            },
+            .input_window = visual_layout.visibleWindow(summary.cursor.row_index, @max(summary.total_rows, 1), row_limit),
+        };
+    }
+
+    /// RenderContext mínimo del cascarón (la forma del testContext de fx).
+    pub fn renderContext(self: *ThriftyApp) render_input.RenderContext {
+        const cum = self.cumulativeTokens();
+        return .{
+            .slash_registry = self.slash_registry,
+            .stream = self.stream,
+            // Thrifty UX (post-entrega 4): mientras el query está en vuelo
+            // la bandera nativa de fx proyecta "• Thinking" en el footer
+            // (mismo camino que el test "pending prompt projects thinking
+            // before the worker stream starts" de render_input).
+            .pending_prompt_activity = self.thinking,
+            .has_api_key = true,
+            .model = self.opts.model_label,
+            .effort = self.effort,
+            .model_supports_effort = true,
+            .model_menu = self.modelMenuProjection(),
+            .session_menu = self.sessionMenuProjection(),
+            .file_query_active = self.filePickerActive(),
+            .file_completions = self.file_picker.results.items,
+            .file_completion_has_selection = true,
+            .steering_messages = self.steering_queue.items,
+            .steering_waits_for_boundary = self.thinking,
+            .statusline = .{
+                .workspace_label = self.workspace_label,
+                .git_branch = self.git_branch,
+                // La ventana se mide contra la ÚLTIMA llamada (ocupación
+                // actual), no contra la suma de la sesión; y el denominador es
+                // el real del modelo, o ninguno (sin inventar 200k).
+                .context_used = self.contextTokens(),
+                .context_total = self.opts.context_window,
+                // fx: `statusline_context` es preferencia y su default es
+                // FALSE (app_lifecycle.zig). El cascarón lo forzaba en true y
+                // eso metía la ventana en el statusline, cuyo formato
+                // `{d}k/{d}k` lee `1000k` para 1M y `0k` para 800 tokens. El
+                // badge ya publica la ventana en gramática compacta
+                // (`ctx 16.4k/1M 1%`), así que se respeta el default del fork.
+                .context_in_statusline = false,
+                // CONTRATO_CACHE_TOKENS: split de Maka. `cached` se publica
+                // tal cual lo reportó el proveedor (sin clampear al prompt) y
+                // la banda fresca es `max(prompt - cached, miss, 0)`: el
+                // residual cubre a quien sólo reporta el cache y el miss
+                // declarado queda de piso.
+                .cached_tokens = cum.cached,
+                .uncached_tokens = cum.uncached(),
+                .output_tokens = cum.completion,
+            },
+            .input = &self.composer,
+        };
+    }
+
+    /// Renderiza el footer con el pipeline REAL de fx (planFooterPaint +
+    /// composeFooterFrame). El caller posee el frame devuelto (deinit).
+    pub fn renderFooter(self: *ThriftyApp) !footer_viewport.ComposedFooterFrame {
+        var planner_input = self.footerPlannerInput();
+        // Menú slash de fx: prepareSlashMenu + layout (cabecera y hint
+        // incluidos). El preparado vive en la app hasta el siguiente render.
+        self.prepared_slash_menu.deinit(self.alloc);
+        self.prepared_slash_menu = .{};
+        if (planner_input.show_picker and planner_input.picker_kind == .slash) {
+            const prefix = input_presentation.slashInputPrefix(
+                self.slash_registry,
+                self.composer.edit_state.input.items,
+            );
+            self.prepared_slash_menu = try picker_presentation.prepareSlashMenu(
+                self.alloc,
+                self.slash_registry,
+                prefix,
+                &.{},
+            );
+            planner_input.prepared_slash_menu = &self.prepared_slash_menu;
+            if (picker_presentation.preparedSlashMenuLayout(
+                &self.prepared_slash_menu,
+                planner_input.picker_selection_index,
+                planner_input.picker_window_start,
+                self.shell.layout.rows,
+                planner_input.input_extra,
+                0,
+            )) |layout| {
+                planner_input.slash_menu_layout = layout;
+                planner_input.picker_rows = layout.row_count;
+                planner_input.footer_extra_rows = planner_input.input_extra +| layout.row_count +| 1;
+            } else {
+                planner_input.show_picker = false;
+                planner_input.picker_rows = 0;
+                planner_input.footer_extra_rows = null;
+            }
+        }
+        const frame_plan = footer_paint_plan.planFooterPaint(&self.shell, planner_input);
+        return footer_paint_plan.composeFooterFrame(self.alloc, &self.shell, planner_input, frame_plan.paint);
+    }
+
+    // ---------- frame: composición con filas absolutas (fx frame_layout) ----------
+
+    /// Arma el frame con GEOMETRÍA ABSOLUTA, como el pipeline de fx: la
+    /// banda del transcript (filas 1..N, anclada abajo), la fila de
+    /// actividad "• Thinking" y la banda del footer en las filas que el plan
+    /// fx les asigna. Cada fila se posiciona con CUP — el terminal nunca
+    /// scrollea por el frame — y el cursor del composer queda en su fila.
+    fn paintFrame(self: *ThriftyApp) !void {
+        self.frame_delta.clearRetainingCapacity();
+        self.frame_seq += 1;
+        // Visor de detalle: entra/sale de la pantalla alterna (fx full
+        // transcript). Al salir, ?1049l restaura el scrollback y el
+        // reconcile re-asienta la franja inline.
+        if (self.detail_just_closed) {
+            self.detail_just_closed = false;
+            try self.emitRawBoth("\x1b[?1049l");
+        }
+        if (self.detail.open and self.detail.just_opened) {
+            self.detail.just_opened = false;
+            try self.emitRawBoth("\x1b[?1049h\x1b[2J\x1b[H");
+            self.invalidateFrameRowsCache();
+            self.inline_pending_reconcile = true;
+        }
+        const layout = self.shell.layout;
+        if (self.inline_owned_top == 0) {
+            self.inline_owned_top = if (self.opts.start_row > 0)
+                @min(self.opts.start_row, layout.rows)
+            else
+                layout.rows;
+        }
+        var footer = try self.renderFooter();
+        defer footer.deinit(self.alloc);
+        // Banda del footer (filas LOCALES del plan fx) y fila de actividad.
+        var footer_max: u16 = 0;
+        var top_local: u16 = layout.rows;
+        for (footer.rows.items) |r| {
+            footer_max = @max(footer_max, r.row);
+            top_local = @min(top_local, r.row);
+        }
+        footer_max = @max(footer_max, footer.cursor.row);
+        const footer_h: u16 = if (footer.rows.items.len > 0)
+            footer_max - top_local + 1
+        else
+            0;
+        const thinking_on = self.thinking and layout.rows > 1;
+        var band_h: u16 = footer_h + @as(u16, if (thinking_on) 1 else 0);
+
+        const overlay = self.detail.open;
+
+        // Documento: líneas completas liberables + cola parcial del streaming.
+        const doc = self.shell.transcript.items;
+        const release_up_to = docReleaseBoundary(doc);
+        const partial = doc[release_up_to..];
+        const partial_rows: u32 = if (overlay) 0 else @min(docVisualRows(partial, layout.cols), @as(u32, layout.rows));
+
+        // Pantalla diminuta: la franja propia nunca excede la pantalla.
+        if (!overlay and @as(u32, band_h) + partial_rows > layout.rows) {
+            band_h = @intCast(@as(u32, layout.rows) - partial_rows);
+        }
+
+        const doc_tick = !overlay and (self.inline_pending_reconcile or
+            !self.inline_ever_painted or
+            self.inline_doc_emitted < release_up_to or
+            self.inline_partial_len != partial.len or
+            self.inline_prev_band_bottom != inlineBandWant(self.inline_owned_top, partial_rows, band_h));
+
+        var band_bottom: u32 = undefined;
+        var band_top: u32 = undefined;
+        if (overlay) {
+            band_bottom = layout.rows;
+            band_top = band_bottom - @as(u32, band_h) + 1;
+            try self.paintDetailPanel(@intCast(band_top));
+        } else {
+            if (self.inline_pending_reconcile) {
+                try self.emitInlineReconcile(release_up_to, partial_rows, band_h);
+            } else if (doc_tick) {
+                try self.emitInlineAppend(release_up_to);
+            }
+
+            // Asiento: la franja sigue el borde vivo; al desbordar, los
+            // newlines scrollean el tope del documento hacia el scrollback y
+            // la banda queda anclada al borde inferior (fx: release).
+            const want = inlineBandWant(self.inline_owned_top, partial_rows, band_h);
+            if (want > layout.rows) {
+                try self.seatOwnedBand(want - layout.rows);
+                self.inline_seated = true;
+            }
+            band_bottom = if (self.inline_seated) layout.rows else want;
+            if (band_bottom > layout.rows) band_bottom = layout.rows;
+            band_top = band_bottom - partial_rows - @as(u32, band_h) + 1;
+            if (self.inline_seated) self.inline_owned_top = @intCast(band_top);
+        }
+
+        // Cola parcial del streaming: fila propia con wrap nativo (fx
+        // transcriptRowBytes is_partial_tail) — se repinta entera hasta que
+        // su '\n' la libera al documento.
+        if (partial.len > 0 and !overlay) {
+            var phead: [24]u8 = undefined;
+            const pcup = try std.fmt.bufPrint(&phead, "\x1b[{d};1H", .{band_top});
+            try self.emitRawBoth(pcup);
+            try self.emitRawBoth("\x1b[?7h");
+            try self.emitRawBoth(partial);
+            try self.emitRawBoth("\x1b[?7l");
+        }
+        if (thinking_on and !overlay) {
+            var trow: std.ArrayList(u8) = .empty;
+            defer trow.deinit(self.alloc);
+            try self.thinkingRowText(&trow);
+            try self.emitFrameRow(@intCast(band_top + partial_rows), trow.items);
+        }
+        const footer_offset: i32 = @as(i32, @intCast(band_bottom)) - @as(i32, footer_max);
+        for (footer.rows.items) |r| {
+            const abs: u16 = @intCast(@max(1, @as(i32, r.row) + footer_offset));
+            try self.emitFrameRow(abs, r.text.items);
+        }
+        // Solo el tick de banda (sin documento) necesita limpiar filas que la
+        // franja dejó libres (p.ej. al encoger el composer).
+        if (!doc_tick) try self.clearStaleFrameRows();
+        // Cursor del composer en fila/col absolutas, visible (fx termina cada
+        // frame posicionando el cursor del composer). Al DELTA solo va el
+        // cursor cuando hubo filas o el cursor cambió: un tick en reposo no
+        // escribe NADA al terminal (sin tráfico, sin flicker).
+        const cursor_row_abs: u16 = @intCast(@max(1, @as(i32, footer.cursor.row) + footer_offset));
+        var cup: [24]u8 = undefined;
+        const cup_bytes = try std.fmt.bufPrint(&cup, "\x1b[{d};{d}H", .{ cursor_row_abs, footer.cursor.col });
+        const show_bytes: []const u8 = if (footer.cursor_visible) "\x1b[?25h" else "\x1b[?25l";
+        const rows_dirty = self.frame_delta.items.len > 0;
+        const cursor_moved = cursor_row_abs != self.last_cursor_row or
+            footer.cursor.col != self.last_cursor_col or
+            footer.cursor_visible != self.last_cursor_visible;
+        try self.frame.appendSlice(self.alloc, cup_bytes);
+        try self.frame.appendSlice(self.alloc, show_bytes);
+        if (rows_dirty or cursor_moved) {
+            try self.frame_delta.appendSlice(self.alloc, cup_bytes);
+            try self.frame_delta.appendSlice(self.alloc, show_bytes);
+            self.last_cursor_row = cursor_row_abs;
+            self.last_cursor_col = footer.cursor.col;
+            self.last_cursor_visible = footer.cursor_visible;
+        }
+
+        self.inline_partial_len = partial.len;
+        self.inline_prev_band_bottom = band_bottom;
+        self.inline_ever_painted = true;
+        self.inline_pending_reconcile = false;
+        self.inline_clear_scrollback = false;
+
+        if (self.opts.frame_sink) |sink| sink.write(sink.ctx, self.frame_delta.items);
+    }
+
+    /// Fila de actividad "• Thinking" con el estilo exacto de fx (bullet en
+    /// permission_auto_style; sufijo de tokens en dim).
+    fn thinkingRowText(self: *ThriftyApp, buf: *std.ArrayList(u8)) !void {
+        const label = try self.thinkingLabel(self.alloc);
+        defer self.alloc.free(label);
+        if (self.thinkingMarkerVisible(io_mod.milliTimestamp())) {
+            try buf.appendSlice(self.alloc, ui_render.permission_auto_style);
+            try buf.appendSlice(self.alloc, "•");
+            try buf.appendSlice(self.alloc, ui_render.reset_style);
+        } else {
+            try buf.appendSlice(self.alloc, " ");
+        }
+        try buf.appendSlice(self.alloc, ui_render.permission_auto_style);
+        if (std.mem.indexOf(u8, label, " (↑")) |tok| {
+            try buf.appendSlice(self.alloc, label[0..tok]);
+            try buf.appendSlice(self.alloc, ui_render.dim_style);
+            try buf.appendSlice(self.alloc, label[tok..]);
+            try buf.appendSlice(self.alloc, ui_render.reset_style);
+        } else {
+            try buf.appendSlice(self.alloc, label);
+            try buf.appendSlice(self.alloc, ui_render.reset_style);
+        }
+    }
+
+    /// Bytes que van al frame COMPLETO (contratos) y al delta del terminal.
+    fn emitRawBoth(self: *ThriftyApp, bytes: []const u8) !void {
+        try self.frame.appendSlice(self.alloc, bytes);
+        try self.frame_delta.appendSlice(self.alloc, bytes);
+    }
+
+    /// Emite una fila absoluta (CUP + EL 2K + texto). El frame completo
+    /// siempre la lleva; el delta del terminal solo si cambio (anti-flicker,
+    /// la funcion del shadow grid de fx).
+    fn emitFrameRow(self: *ThriftyApp, row: u16, text: []const u8) !void {
+        var slot: ?*FrameRowCache = null;
+        for (self.frame_rows_cache.items) |*c| {
+            if (c.row == row) {
+                slot = c;
+                break;
+            }
+        }
+        var changed = true;
+        if (slot) |c| {
+            c.last_seq = self.frame_seq;
+            if (std.mem.eql(u8, c.text, text)) {
+                changed = false;
+            } else {
+                self.alloc.free(c.text);
+            }
+        }
+        var head: [24]u8 = undefined;
+        const head_bytes = try std.fmt.bufPrint(&head, "\x1b[{d};1H\x1b[2K", .{row});
+        try self.frame.appendSlice(self.alloc, head_bytes);
+        try self.frame.appendSlice(self.alloc, text);
+        if (changed) {
+            try self.frame_delta.appendSlice(self.alloc, head_bytes);
+            try self.frame_delta.appendSlice(self.alloc, text);
+        }
+        const owned = try self.alloc.dupe(u8, text);
+        if (slot) |c| {
+            c.text = owned;
+        } else {
+            try self.frame_rows_cache.append(
+                self.alloc,
+                .{ .row = row, .text = owned, .last_seq = self.frame_seq },
+            );
+        }
+    }
+
+    /// Borra las filas que tuvieron contenido en el frame previo y ya no.
+    fn clearStaleFrameRows(self: *ThriftyApp) !void {
+        const layout = self.shell.layout;
+        var i: usize = 0;
+        while (i < self.frame_rows_cache.items.len) {
+            const c = &self.frame_rows_cache.items[i];
+            if (c.last_seq == self.frame_seq) {
+                i += 1;
+                continue;
+            }
+            if (c.text.len > 0 and c.row <= layout.rows) {
+                var head: [24]u8 = undefined;
+                try self.frame_delta.appendSlice(
+                    self.alloc,
+                    try std.fmt.bufPrint(&head, "\x1b[{d};1H\x1b[2K", .{c.row}),
+                );
+            }
+            self.alloc.free(c.text);
+            _ = self.frame_rows_cache.orderedRemove(i);
+        }
+    }
+
+    /// Append del documento (fx: el transcript se imprime al buffer
+    /// PRIMARIO). Borra la franja propia previa (CUP + ED 0J), escribe las
+    /// líneas completas nuevas al borde vivo — el terminal scrollea lo que
+    /// no cabe hacia el scrollback nativo — y deja el cursor en la fila
+    /// siguiente del documento. La cola parcial vieja se borra con la
+    /// franja y la línea completa se re-emite una sola vez (sin duplicar).
+    fn emitInlineAppend(self: *ThriftyApp, release_up_to: usize) !void {
+        if (self.inline_ever_painted) {
+            var head: [24]u8 = undefined;
+            const erase = try std.fmt.bufPrint(&head, "\x1b[{d};1H\x1b[0J", .{self.inline_owned_top});
+            try self.emitRawBoth(erase);
+        } else {
+            // Primer frame: el cursor puede estar en cualquier columna del
+            // prompt del shell; CR lo normaliza a la columna 1.
+            try self.emitRawBoth("\r");
+        }
+        self.invalidateFrameRowsCache();
+        const doc = self.shell.transcript.items;
+        const released = doc[self.inline_doc_emitted..release_up_to];
+        if (released.len > 0) {
+            // El cuerpo usa el wrap nativo del terminal (la medición visual
+            // ya contó esas filas envueltas).
+            try self.emitRawBoth("\x1b[?7h");
+            try self.emitRawBoth(released);
+            try self.emitRawBoth("\x1b[?7l");
+            const advanced = docVisualRows(released, self.shell.layout.cols);
+            const next: u32 = @as(u32, self.inline_owned_top) + advanced;
+            self.inline_owned_top = @intCast(@min(next, self.shell.layout.rows));
+        }
+        self.inline_doc_emitted = release_up_to;
+    }
+
+    /// Reconstrucción completa (resize y /clear): limpia la pantalla visible
+    /// (con o sin scrollback), re-emite la cola del documento que cabe sobre
+    /// la franja propia (el resto ya vive en el scrollback, refloweado por
+    /// el terminal) y repinta desde arriba. Aproximación documentada del
+    /// resize: fx reconcilia con scroll attribution (cursor probe); aquí la
+    /// cola re-emitida puede duplicarse en el scrollback tras el reflow.
+    fn emitInlineReconcile(self: *ThriftyApp, release_up_to: usize, partial_rows: u32, band_h: u16) !void {
+        try self.emitRawBoth("\x1b[2J");
+        if (self.inline_clear_scrollback) try self.emitRawBoth("\x1b[3J");
+        try self.emitRawBoth("\x1b[H");
+        self.invalidateFrameRowsCache();
+        const capacity: u32 = @as(u32, self.shell.layout.rows) - partial_rows - @as(u32, band_h);
+        const doc = self.shell.transcript.items[0..release_up_to];
+        const tail = try self.docTailForCapacity(doc, capacity);
+        if (tail.bytes.len > 0) {
+            try self.emitRawBoth("\x1b[?7h");
+            try self.emitRawBoth(tail.bytes);
+            try self.emitRawBoth("\x1b[?7l");
+        }
+        self.inline_doc_emitted = release_up_to;
+        self.inline_owned_top = @intCast(1 + tail.rows);
+        self.inline_seated = false;
+    }
+
+    /// Newlines de asiento (fx: release de filas propias): scrollean k filas
+    /// del documento hacia arriba para que la franja propia caiga en el
+    /// borde inferior de la pantalla; las filas que salen quedan en el
+    /// scrollback nativo.
+    fn seatOwnedBand(self: *ThriftyApp, k: u32) !void {
+        var head: [16]u8 = undefined;
+        const cup = try std.fmt.bufPrint(&head, "\x1b[{d};1H", .{self.shell.layout.rows});
+        try self.emitRawBoth(cup);
+        var i: u32 = 0;
+        while (i < k) : (i += 1) try self.emitRawBoth("\n");
+    }
+
+    const DocTail = struct { bytes: []const u8, rows: u32 };
+
+    /// Cola del documento (líneas completas) que cabe en capacity filas
+    /// visuales — el replay del reconcile; lo que no cabe ya vive en el
+    /// scrollback del terminal.
+    fn docTailForCapacity(self: *ThriftyApp, doc: []const u8, capacity: u32) !DocTail {
+        const cols = self.shell.layout.cols;
+        var starts: std.ArrayList(usize) = .empty;
+        defer starts.deinit(self.alloc);
+        var offset: usize = 0;
+        {
+            var it = std.mem.splitScalar(u8, doc, '\n');
+            while (it.next()) |line| {
+                try starts.append(self.alloc, offset);
+                offset += line.len + 1;
+            }
+        }
+        var total_lines = starts.items.len;
+        // Cola tras el \n final: no es una línea.
+        if (total_lines > 0 and starts.items[total_lines - 1] >= doc.len) total_lines -= 1;
+        if (total_lines == 0) return .{ .bytes = "", .rows = 0 };
+        var used: u32 = 0;
+        var start_line: usize = total_lines;
+        var idx: usize = total_lines;
+        while (idx > 0) {
+            idx -= 1;
+            const line = trimOneNl(transcriptLineAt(doc, starts.items, idx, total_lines));
+            const v: u32 = transcript_blocks.visualRowsForLine(line, cols);
+            if (used + v > capacity) break;
+            used += v;
+            start_line = idx;
+        }
+        if (start_line >= total_lines) return .{ .bytes = "", .rows = 0 };
+        return .{ .bytes = doc[starts.items[start_line]..], .rows = used };
+    }
+
+    /// Re-resuelve la geometría tras un cambio de tamaño del terminal (fx:
+    /// resize_runtime): layout nuevo + reconcile completo (el terminal
+    /// refloweó su scrollback; la ventana visible se reconstruye).
+    pub fn applyTerminalSize(self: *ThriftyApp, rows: u16, cols: u16) !void {
+        self.shell.layout = try terminal_mod.layoutFromSize(rows, cols, 4);
+        self.opts.rows = rows;
+        self.opts.cols = cols;
+        self.inline_pending_reconcile = true;
+    }
+
+    fn invalidateFrameRowsCache(self: *ThriftyApp) void {
+        for (self.frame_rows_cache.items) |*c| self.alloc.free(c.text);
+        self.frame_rows_cache.clearRetainingCapacity();
+    }
+
+    /// Arena dedicada para un query del modelo (fix race §8).
+    fn takeQueryArena(self: *ThriftyApp) !*std.heap.ArenaAllocator {
+        const qa = try self.alloc.create(std.heap.ArenaAllocator);
+        errdefer self.alloc.destroy(qa);
+        qa.* = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        try self.query_arenas.append(self.alloc, qa);
+        return qa;
+    }
+
+    /// Queries ejecutados con arena propia (contrato de aislamiento §8).
+    pub fn queryArenaCount(self: *const ThriftyApp) usize {
+        return self.query_arenas.items.len;
+    }
+
+    /// Salida inline (fx finishLeavingInteractiveMode + eraseCurrentFrame):
+    /// borra la franja propia (CUP al borde superior + ED 0J) y deja el
+    /// cursor en una fila fresca bajo el contenido — el shell retoma ABAJO
+    /// de la conversación, que permanece en el scrollback nativo. El binario
+    /// escribe después inline_exit_restore_sequence (sin ?1049l).
+    pub fn prepareInlineExit(self: *ThriftyApp) void {
+        self.frame_delta.clearRetainingCapacity();
+        // Si el visor de detalle está abierto, primero se sale de la
+        // pantalla alterna (el terminal restaura el scrollback).
+        if (self.detail.open) {
+            self.detail.open = false;
+            self.frame_delta.appendSlice(self.alloc, "\x1b[?1049l") catch {};
+            self.frame.appendSlice(self.alloc, "\x1b[?1049l") catch {};
+        }
+        var head: [24]u8 = undefined;
+        if (self.inline_owned_top > 0) {
+            const erase = std.fmt.bufPrint(&head, "\x1b[{d};1H\x1b[0J", .{self.inline_owned_top}) catch return;
+            self.frame_delta.appendSlice(self.alloc, erase) catch return;
+            self.frame.appendSlice(self.alloc, erase) catch {};
+        }
+        self.frame_delta.appendSlice(self.alloc, "\r\n") catch return;
+        self.frame.appendSlice(self.alloc, "\r\n") catch {};
+        if (self.opts.frame_sink) |sink| sink.write(sink.ctx, self.frame_delta.items);
+    }
+
+    /// Fila superior de la franja propia (contratos del modelo inline).
+    pub fn inlineOwnedTopForTesting(self: *const ThriftyApp) u16 {
+        return self.inline_owned_top;
+    }
+
+    /// Bytes del documento ya liberados al terminal (contratos inline).
+    pub fn inlineDocEmittedForTesting(self: *const ThriftyApp) usize {
+        return self.inline_doc_emitted;
+    }
+
+    /// Wire incremental del último tick (contratos inline: anti-flicker).
+    pub fn lastDeltaBytesForTesting(self: *const ThriftyApp) []const u8 {
+        return self.frame_delta.items;
+    }
+
+    fn commitFrame(ctx: *anyopaque) anyerror!void {
+        const self: *ThriftyApp = @ptrCast(@alignCast(ctx));
+        // ESC desnudo: el decoder aguarda un timeout para distinguirlo de una
+        // secuencia CSI/SS3 (fx escape timeout). El tick del frame lo resuelve
+        // — sin esto, "esc close" del menú slash nunca llegaría.
+        if (self.decoder.stage != 0) {
+            const ingress = self.decoder.flush(io_mod.milliTimestamp(), 25, self.paste.active());
+            if (ingress.event) |event| try self.routeEvent(event);
+            if (ingress.replay_byte_after_routing) |replay| try self.ingestByte(replay);
+        }
+        // Resize (fx resize_runtime): sondea el tamaño real del terminal en
+        // cada commit; si cambió, re-suelve la geometría antes de pintar.
+        if (self.opts.size_probe) |probe| {
+            if (probe.read(probe.ctx)) |next| {
+                if (next.rows != self.shell.layout.rows or next.cols != self.shell.layout.cols) {
+                    self.applyTerminalSize(next.rows, next.cols) catch {};
+                }
+            }
+        }
+        // fx steering: al terminar el turno, la cola se envía en orden.
+        if (!self.thinking and self.steering_queue.items.len > 0) {
+            const first = self.steering_queue.orderedRemove(0);
+            defer self.alloc.free(first);
+            self.submitText(first) catch {};
+        }
+        try self.paintFrame();
+    }
+
+    fn collectFacts(ctx: *anyopaque) anyerror!void {
+        _ = ctx;
+    }
+
+    fn nextCollectedByte(ctx: *anyopaque) ?u8 {
+        _ = ctx;
+        return null;
+    }
+
+    fn settleEpoch(ctx: *anyopaque) anyerror!void {
+        _ = ctx;
+    }
+};
