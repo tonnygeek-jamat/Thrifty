@@ -121,6 +121,19 @@ lleno está el contexto **ahora**?". Sus dos números estaban mal:
 
 La suma de la sesión sigue viviendo donde corresponde: las bandas del badge.
 
+`/usage` publica las dos lecturas que hacen falta para medir el cache: la
+banda acumulada de la sesión y la de la **última llamada** facturada — la que
+dice si el prefijo se reusó después de compactar. El badge sólo promedia la
+sesión y esconde ese efecto:
+
+    usage
+      2 calls · $0.00 · ↑44k ↓20
+      cached 16k 36% · fresh 28k
+      last call ↑24k ↓10 · cached 16k 67%
+
+La tasa es `cached / (cached + fresh)`; sin entrada no hay tasa (`-`), no un
+0% inventado.
+
 ---
 
 ## Contrato unitario
@@ -161,6 +174,9 @@ Superficie: `ThriftyApp.cumulativeTokens()`, `ThriftyApp.renderContext()`,
 - Sin ventana configurada ⇒ `context_total = null` (ningún `200k` inventado).
 - Con `context_window = 1_048_576` ⇒ el total publicado es ese.
 - `contextTokens` ignora mensajes sin facturación (tool/user).
+- `/usage` (tarjeta del transcript): `cached 16k 36% · fresh 28k` de la
+  sesión y `last call ↑24k ↓10 · cached 16k 67%` de la última llamada.
+- `/usage` sin llamadas: `0 calls`, sin bandas ni tasa (no se inventa 0%).
 
 ---
 
