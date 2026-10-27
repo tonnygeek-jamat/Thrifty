@@ -1,5 +1,6 @@
 //! Clon de minisweagent/models/utils/actions_toolcall.py.
 const std = @import("std");
+const grepy_mod = @import("../grepy.zig");
 const Value = std.json.Value;
 const template = @import("../template.zig");
 const multimodal = @import("openai_multimodal.zig");
@@ -29,6 +30,45 @@ pub fn bashTool(alloc: std.mem.Allocator) std.mem.Allocator.Error!Value {
     return .{ .object = tool };
 }
 
+/// Esquema de Grepy: el unico buscador. `mode` es obligatorio de hecho (lo
+/// valida el parser): el modelo declara que trae — la cadena exacta o la idea.
+pub fn grepyTool(alloc: std.mem.Allocator) !Value {
+    const props: []const struct { k: []const u8, v: []const u8 } = &.{
+        .{ .k = "query", .v = "\"type\":\"string\",\"description\":\"Regex for exact, natural-language question for concept, symbol name for graph.\"" },
+        .{ .k = "mode", .v = "\"type\":\"string\",\"enum\":[\"exact\",\"concept\",\"graph\",\"auto\"],\"description\":\"What you bring: exact (you know the name), concept (you don't), graph (relationships), auto (unsure).\"" },
+        .{ .k = "graph_op", .v = "\"type\":\"string\",\"enum\":[\"callers\",\"callees\",\"impact\",\"explore\",\"node\",\"affected\"]" },
+        .{ .k = "path", .v = "\"type\":\"string\"" },
+        .{ .k = "include", .v = "\"type\":\"string\",\"description\":\"One positive glob filter, e.g. *.zig\"" },
+        .{ .k = "ignore_case", .v = "\"type\":\"boolean\"" },
+        .{ .k = "word", .v = "\"type\":\"boolean\"" },
+        .{ .k = "fixed", .v = "\"type\":\"boolean\",\"description\":\"Literal, not regex\"" },
+        .{ .k = "context", .v = "\"type\":\"number\"" },
+        .{ .k = "file_type", .v = "\"type\":\"string\"" },
+        .{ .k = "count", .v = "\"type\":\"boolean\"" },
+        .{ .k = "files", .v = "\"type\":\"boolean\"" },
+        .{ .k = "only_match", .v = "\"type\":\"boolean\"" },
+        .{ .k = "limit", .v = "\"type\":\"number\"" },
+    };
+    var properties: std.json.ObjectMap = .empty;
+    for (props) |prop| {
+        const parsed = try std.json.parseFromSliceLeaky(Value, alloc, try std.fmt.allocPrint(alloc, "{{{s}}}", .{prop.v}), .{});
+        try properties.put(alloc, prop.k, parsed);
+    }
+    var required = std.json.Array.init(alloc);
+    try required.append(.{ .string = "query" });
+    var parameters: std.json.ObjectMap = .empty;
+    try parameters.put(alloc, "type", .{ .string = "object" });
+    try parameters.put(alloc, "properties", .{ .object = properties });
+    try parameters.put(alloc, "required", .{ .array = required });
+    var function: std.json.ObjectMap = .empty;
+    try function.put(alloc, "name", .{ .string = "Grepy" });
+    try function.put(alloc, "description", .{ .string = "Search the repository. The ONLY way to search files or code: never run rg, grep, ag, find -name or codegraph in bash. Pick the mode by what you bring: exact (you know the name), concept (you don't), graph (relationships: callers, impact), auto (unsure)." });
+    try function.put(alloc, "parameters", .{ .object = parameters });
+    var tool: std.json.ObjectMap = .empty;
+    try tool.put(alloc, "type", .{ .string = "function" });
+    try tool.put(alloc, "function", .{ .object = function });
+    return .{ .object = tool };
+}
 pub fn parseToolcallActions(
     alloc: std.mem.Allocator,
     tool_calls: []const Value,
@@ -49,19 +89,32 @@ pub fn parseToolcallActions(
         } else |_| {
             try error_msg.appendSlice(alloc, "Error parsing tool call arguments: Expecting value. ");
         }
-        if (!std.mem.eql(u8, name, "bash")) {
+        const is_grepy = std.mem.eql(u8, name, "Grepy");
+        var grepy_command: ?[]const u8 = null;
+        if (is_grepy) {
+            grepy_command = grepyCommandFromArgs(alloc, args) catch null;
+            if (grepy_command == null) {
+                try error_msg.appendSlice(alloc, "Invalid Grepy arguments: 'query' is required and 'mode' must be exact, concept, graph or auto. ");
+            }
+        } else if (!std.mem.eql(u8, name, "bash")) {
             try error_msg.appendSlice(alloc, try std.fmt.allocPrint(alloc, "Unknown tool '{s}'.", .{name}));
         }
-        const has_command = if (args) |v| (v == .object and v.object.get("command") != null) else false;
-        if (!has_command) {
-            try error_msg.appendSlice(alloc, "Missing 'command' argument in bash tool call.");
+        if (!is_grepy) {
+            const has_command = if (args) |v| (v == .object and v.object.get("command") != null) else false;
+            if (!has_command) {
+                try error_msg.appendSlice(alloc, "Missing 'command' argument in bash tool call.");
+            }
         }
         if (error_msg.items.len > 0) {
             const msg = std.mem.trim(u8, error_msg.items, " \t\n\r");
             return formatError(alloc, format_error_template, template_kwargs, msg, true);
         }
         var o: std.json.ObjectMap = .empty;
-        try o.put(alloc, "command", args.?.object.get("command").?);
+        if (grepy_command) |cmd| {
+            try o.put(alloc, "command", .{ .string = cmd });
+        } else {
+            try o.put(alloc, "command", args.?.object.get("command").?);
+        }
         try o.put(alloc, "tool_call_id", .{ .string = try alloc.dupe(u8, strOf(tc.object.get("id"))) });
         try actions.append(alloc, .{ .object = o });
     }
@@ -100,6 +153,52 @@ fn formatError(
     return .{ .format_error = .{ .object = fe } };
 }
 
+
+fn boolField(o: std.json.ObjectMap, key: []const u8) bool {
+    const v = o.get(key) orelse return false;
+    return v == .bool and v.bool;
+}
+
+fn numField(o: std.json.ObjectMap, key: []const u8) ?u32 {
+    const v = o.get(key) orelse return null;
+    if (v != .integer or v.integer < 0) return null;
+    return @intCast(v.integer);
+}
+
+/// Traduce los argumentos del tool call Grepy al comando que ejecuta el
+/// environment. Cualquier argumento invalido es FormatError: nunca se
+/// inventa un comando a medias.
+fn grepyCommandFromArgs(alloc: std.mem.Allocator, args: ?Value) ![]const u8 {
+    const v = args orelse return error.InvalidArgs;
+    if (v != .object) return error.InvalidArgs;
+    const o = v.object;
+    var a: grepy_mod.Args = .{ .query = strOf(o.get("query")) };
+    if (a.query.len == 0) return error.InvalidArgs;
+    if (o.get("mode")) |m| {
+        a.mode = grepy_mod.parseMode(strOf(m)) orelse return error.InvalidMode;
+    }
+    if (o.get("graph_op")) |g| {
+        a.graph_op = grepy_mod.parseGraphOp(strOf(g)) orelse .explore;
+    }
+    if (o.get("path")) |pv| {
+        if (strOf(pv).len > 0) a.path = strOf(pv);
+    }
+    if (o.get("include")) |iv| {
+        if (strOf(iv).len > 0) a.include = strOf(iv);
+    }
+    if (o.get("file_type")) |fv| {
+        if (strOf(fv).len > 0) a.file_type = strOf(fv);
+    }
+    a.ignore_case = boolField(o, "ignore_case");
+    a.word = boolField(o, "word");
+    a.fixed = boolField(o, "fixed");
+    a.count = boolField(o, "count");
+    a.files = boolField(o, "files");
+    a.only_match = boolField(o, "only_match");
+    a.context = numField(o, "context");
+    a.limit = numField(o, "limit");
+    return grepy_mod.buildCommand(alloc, a);
+}
 fn funcField(tc: Value, key: []const u8) ?Value {
     if (tc != .object) return null;
     const f = tc.object.get("function") orelse return null;

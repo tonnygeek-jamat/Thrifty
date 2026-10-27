@@ -399,7 +399,18 @@ pub const Options = struct {
     format_error_template: []const u8 = DEFAULT_FORMAT_ERROR_TEMPLATE,
     observation_template: []const u8 = DEFAULT_OBSERVATION_TEMPLATE,
     multimodal_regex: []const u8 = "",
+    /// Buscador expuesto al modelo (MSWEA_SEARCH_TOOL). Con `bash` el arnes
+    /// manda UN tool, como siempre; con `grepy` manda bash + Grepy.
+    search_tool: SearchTool = .bash,
 };
+
+/// Que buscador ve el modelo. El default mantiene el arnes de un solo tool.
+pub const SearchTool = enum { bash, grepy };
+
+pub fn parseSearchTool(s: []const u8) SearchTool {
+    if (std.mem.eql(u8, s, "grepy")) return .grepy;
+    return .bash;
+}
 
 const AUTH_HINT = " You can permanently set your API key with \x60mini-extra config set KEY VALUE\x60.";
 
@@ -435,6 +446,12 @@ pub const LitellmModel = struct {
                 .format_error_template = try alloc.dupe(u8, opts.format_error_template),
                 .observation_template = try alloc.dupe(u8, opts.observation_template),
                 .multimodal_regex = try alloc.dupe(u8, opts.multimodal_regex),
+                // La bandera viaja por env (MSWEA_SEARCH_TOOL) y el opt la
+                // puede fijar en codigo; con "bash" todo queda como siempre.
+                .search_tool = if (opts.search_tool == .grepy)
+                    .grepy
+                else
+                    parseSearchTool(env_copy.get("MSWEA_SEARCH_TOOL") orelse "bash"),
             },
             .env = env_copy,
             .runtime = runtime,
@@ -578,6 +595,9 @@ pub const LitellmModel = struct {
         }
         var tools = std.json.Array.init(alloc);
         try tools.append(try actions_toolcall.bashTool(alloc));
+        if (self.opts.search_tool == .grepy) {
+            try tools.append(try actions_toolcall.grepyTool(alloc));
+        }
         try body.put(alloc, "tools", .{ .array = tools });
         if (self.opts.model_kwargs == .object) {
             var it = self.opts.model_kwargs.object.iterator();

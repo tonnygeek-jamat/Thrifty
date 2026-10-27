@@ -459,3 +459,39 @@ test "serialize: model_type de LitellmModel" {
     );
     litellm.clearRegisteredCostsForTests();
 }
+
+test "search_tool=grepy manda DOS tools: bash y Grepy" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fr = FakeTransport{ .bodies = .empty, .statuses = &.{200}, .responses = &.{RESP_WITH_TOOLCALL} };
+    var model = try litellm.LitellmModel.init(a, .{
+        .model_name = "openai/gpt-test",
+        .cost_tracking = "ignore_errors",
+        .search_tool = .grepy,
+    }, null, .{ .transport = fr.transport(), .sleep_fn = noopSleep });
+    const msgs = [_]std.json.Value{try helpers.parseJson(a, "{\"role\":\"user\",\"content\":\"hola\"}")};
+    var ib = exceptions.InterruptBuffer{};
+    _ = try model.query(a, &msgs, &ib);
+    const body = try helpers.parseJson(a, fr.bodies.items[0]);
+    const tools = body.object.get("tools").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), tools.len);
+    try std.testing.expectEqualStrings("bash", helpers.str(tools[0].object.get("function").?.object.get("name").?));
+    try std.testing.expectEqualStrings("Grepy", helpers.str(tools[1].object.get("function").?.object.get("name").?));
+}
+
+test "search_tool=bash (default) sigue mandando UN solo tool" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fr = FakeTransport{ .bodies = .empty, .statuses = &.{200}, .responses = &.{RESP_WITH_TOOLCALL} };
+    var model = try litellm.LitellmModel.init(a, .{
+        .model_name = "openai/gpt-test",
+        .cost_tracking = "ignore_errors",
+    }, null, .{ .transport = fr.transport(), .sleep_fn = noopSleep });
+    const msgs = [_]std.json.Value{try helpers.parseJson(a, "{\"role\":\"user\",\"content\":\"hola\"}")};
+    var ib = exceptions.InterruptBuffer{};
+    _ = try model.query(a, &msgs, &ib);
+    const body = try helpers.parseJson(a, fr.bodies.items[0]);
+    try std.testing.expectEqual(@as(usize, 1), body.object.get("tools").?.array.items.len);
+}

@@ -277,3 +277,51 @@ test "parse: call válido seguido de call inválido -> FormatError (sin acciones
         "Error parsing tool call arguments: ",
     ));
 }
+
+// ---------- Grepy: el buscador unificado ----------
+
+test "grepyTool: esquema con los cuatro modos y el veto en la descripcion" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tool = try actions_toolcall.grepyTool(a);
+    const fnv = tool.object.get("function").?.object;
+    try std.testing.expectEqualStrings("Grepy", helpers.str(fnv.get("name").?));
+    const desc = helpers.str(fnv.get("description").?);
+    try std.testing.expect(std.mem.indexOf(u8, desc, "ONLY way to search") != null);
+    const props = fnv.get("parameters").?.object.get("properties").?.object;
+    const modes = props.get("mode").?.object.get("enum").?;
+    try std.testing.expectEqual(@as(usize, 4), modes.array.items.len);
+    try std.testing.expectEqualStrings("exact", modes.array.items[0].string);
+    try std.testing.expectEqualStrings("concept", modes.array.items[1].string);
+    try std.testing.expectEqualStrings("graph", modes.array.items[2].string);
+    try std.testing.expectEqualStrings("auto", modes.array.items[3].string);
+}
+
+test "parse: Grepy se traduce al comando del buscador" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const calls = [_]std.json.Value{try tc(a, "call_1", "Grepy",
+        \\{"query":"usageOf","mode":"exact","path":"src"}
+    )};
+    const res = try actions_toolcall.parseToolcallActions(a, &calls, "tpl", null);
+    try std.testing.expectEqual(@as(usize, 1), res.actions.len);
+    const act = res.actions[0].object;
+    try std.testing.expectEqualStrings("rg -n -- 'usageOf' 'src'", helpers.str(act.get("command").?));
+    try std.testing.expectEqualStrings("call_1", helpers.str(act.get("tool_call_id").?));
+}
+
+test "parse: Grepy con modo desconocido es FormatError, no un comando" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const calls = [_]std.json.Value{try tc(a, "call_1", "Grepy",
+        \\{"query":"x","mode":"rg"}
+    )};
+    const res = try actions_toolcall.parseToolcallActions(a, &calls, "err={{error}}", null);
+    switch (res) {
+        .format_error => {},
+        .actions => return error.TestUnexpectedResult,
+    }
+}
