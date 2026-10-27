@@ -355,6 +355,31 @@ test "prepareMessagesForApi: quita extra, reordena thinking y aplica cache_contr
     litellm.clearRegisteredCostsForTests();
 }
 
+test "prepareMessagesForApi: el system prompt del arnés lleva su propio cache_control" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fr = FakeTransport{ .bodies = .empty, .statuses = &.{200}, .responses = &.{RESP_WITH_TOOLCALL} };
+    const m = try litellm.LitellmModel.init(a, .{
+        .model_name = "anthropic/claude-test",
+        .cost_tracking = "ignore_errors",
+        .set_cache_control = "default_end",
+    }, null, .{ .transport = fr.transport(), .sleep_fn = noopSleep });
+
+    const src = try helpers.parseJson(a, "[{\"role\":\"system\",\"content\":\"reglas del arnés\"},{\"role\":\"user\",\"content\":\"u1\"}]");
+    const out = try m.prepareMessagesForApi(a, src.array.items);
+    try std.testing.expectEqual(@as(usize, 2), out.len);
+    // Cabeza: el system prompt gana su punto de cache.
+    const head = out[0].object.get("content").?;
+    try std.testing.expect(head == .array);
+    try std.testing.expect(head.array.items[0].object.get("cache_control") != null);
+    // Cola: como siempre.
+    const tail = out[1].object.get("content").?;
+    try std.testing.expect(tail == .array);
+    try std.testing.expect(tail.array.items[0].object.get("cache_control") != null);
+    litellm.clearRegisteredCostsForTests();
+}
+
 test "reintentos: 500 se reintenta; 401 aborta de inmediato" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

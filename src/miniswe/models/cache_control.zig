@@ -1,4 +1,8 @@
-//! Clon de minisweagent/models/utils/cache_control.py.
+//! Clon de minisweagent/models/utils/cache_control.py, con una desviación
+//! deliberada: además del punto de cache al final de la conversación (lo que
+//! hace el original), se marca también el final del system prompt del arnés.
+//! Son 2 de los 4 puntos que admite Anthropic; el de la cabeza es el que
+//! conserva el prefijo estable cuando la cola se reescribe.
 const std = @import("std");
 const Value = std.json.Value;
 const serialize = @import("../serialize.zig");
@@ -30,6 +34,13 @@ fn clearCacheControl(alloc: std.mem.Allocator, entry: *Value) std.mem.Allocator.
         _ = entry.object.orderedRemove("cache_control");
     }
     _ = alloc;
+}
+
+fn isSystemEntry(entry: Value) bool {
+    if (entry != .object) return false;
+    const role = entry.object.get("role") orelse return false;
+    if (role != .string) return false;
+    return std.mem.eql(u8, role.string, "system");
 }
 
 fn contentText(entry: Value) ?[]const u8 {
@@ -113,6 +124,15 @@ pub fn setCacheControl(
         out.items[b - 1] = tmp;
         a += 1;
         b -= 1;
+    }
+    // Cabeza: el system prompt del arnés es política estable. Marcar también
+    // su final le da al proveedor un punto de cache que SOBREVIVE cuando la
+    // cola se reescribe (poda de imágenes, compactación, /clear); con sólo el
+    // punto de la cola, ese prefijo se vuelve a escribir entero. Anthropic
+    // admite hasta 4 puntos por petición: aquí se usan 2. Si el system es el
+    // único mensaje, la marca de cola ya lo cubre.
+    if (out.items.len > 1 and isSystemEntry(out.items[0])) {
+        try setCacheControlOnEntry(alloc, &out.items[0]);
     }
     return out.items;
 }
