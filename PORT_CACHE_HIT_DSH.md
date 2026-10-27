@@ -168,6 +168,18 @@ se reescribe (poda de imágenes, compactación).
 - `prepareMessagesForApi` (litellm) promueve `content` string a bloque con
   `cache_control`, igual que ya hacía para la cola.
 
+**Ojo con el mínimo de Anthropic.** Un prefijo sólo se cachea si tiene al menos
+1 024 tokens (2 048 en Haiku). En el flujo actual de la TUI el system prompt es
+la plantilla corta de `mini.yaml` (*"You are a helpful assistant that can
+interact with a computer."*, ~17 tokens) y el instance template **no se manda
+por este camino**: la TUI renderiza sólo `system_template` en
+`src/bin/mini_tui.zig`. Con eso, el breakpoint de cabeza **hoy no cachea nada
+por sí solo** — el que cachea de verdad es el de la cola, que cubre system +
+tools + conversación. La marca queda puesta porque no cuesta nada (Anthropic
+ignora los breakpoints bajo el mínimo, no falla) y pasa a servir en cuanto el
+system prompt crezca (instrucciones tipo AGENTS.md) o se mueva ahí el instance
+template.
+
 ### 4.5 El fix del cierre conversacional -- `app.zig`
 
 Las cuatro cifras del uso viajan juntas:
@@ -286,6 +298,9 @@ si `cachedContentTokenCount > 0`. No se pudo distinguir entre "no hubo hit" y
   `replayFitsWindow` sólo acota el tamaño, no el estado del cache.
 - No hay medición automática de "hit rate" por turno en una serie histórica:
   `/usage` muestra la última llamada, no una gráfica.
+- El breakpoint de cabeza de Anthropic es **inerte con el system prompt por
+  defecto** (~17 tokens, muy por debajo del mínimo cacheable de 1 024). No
+  rompe nada; simplemente todavía no gana nada.
 
 ## 10. Estado
 
