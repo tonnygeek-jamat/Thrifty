@@ -401,7 +401,7 @@ pub const Options = struct {
     multimodal_regex: []const u8 = "",
     /// Buscador expuesto al modelo (MSWEA_SEARCH_TOOL). Con `bash` el arnes
     /// manda UN tool, como siempre; con `grepy` manda bash + Grepy.
-    search_tool: SearchTool = .bash,
+    search_tool: ?SearchTool = null,
 };
 
 /// Que buscador ve el modelo. El default mantiene el arnes de un solo tool.
@@ -448,10 +448,8 @@ pub const LitellmModel = struct {
                 .multimodal_regex = try alloc.dupe(u8, opts.multimodal_regex),
                 // La bandera viaja por env (MSWEA_SEARCH_TOOL) y el opt la
                 // puede fijar en codigo; con "bash" todo queda como siempre.
-                .search_tool = if (opts.search_tool == .grepy)
-                    .grepy
-                else
-                    parseSearchTool(env_copy.get("MSWEA_SEARCH_TOOL") orelse "bash"),
+                // Sin opt explicito manda la bandera; por defecto, Grepy.
+                .search_tool = opts.search_tool orelse parseSearchTool(env_copy.get("MSWEA_SEARCH_TOOL") orelse "grepy"),
             },
             .env = env_copy,
             .runtime = runtime,

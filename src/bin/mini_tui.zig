@@ -158,7 +158,7 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     // Gate de Grepy (MSWEA_SEARCH_TOOL): o el buscador puede trabajar en
     // este proyecto, o el proceso no arranca. Sin fallback ni modo
     // degradado: la bandera encendida es una promesa, no un deseo.
-    const search_tool = miniswe.models.litellm.parseSearchTool(env.get("MSWEA_SEARCH_TOOL") orelse "bash");
+    const search_tool = miniswe.models.litellm.parseSearchTool(env.get("MSWEA_SEARCH_TOOL") orelse "grepy");
     if (search_tool == .grepy) {
         // 1) Motor instalado (se instala solo si falta, avisando en terminal).
         const installed = miniswe.grepy.ensureBinaries(a) catch |e| {

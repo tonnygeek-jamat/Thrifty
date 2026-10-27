@@ -146,6 +146,9 @@ pub fn processEnv(alloc: std.mem.Allocator) !EnvMap {
     return makeEnv(alloc, &[_][2][]const u8{
         .{ "PATH", "/usr/bin:/bin:/usr/sbin:/sbin" },
         .{ "TMPDIR", "/tmp" },
+        // Los contratos e2e ejercitan el arnes de UN tool (bash). El camino
+        // Grepy se prueba en su propio escenario.
+        .{ "MSWEA_SEARCH_TOOL", "bash" },
     });
 }
 

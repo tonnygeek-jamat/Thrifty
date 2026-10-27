@@ -480,7 +480,7 @@ test "search_tool=grepy manda DOS tools: bash y Grepy" {
     try std.testing.expectEqualStrings("Grepy", helpers.str(tools[1].object.get("function").?.object.get("name").?));
 }
 
-test "search_tool=bash (default) sigue mandando UN solo tool" {
+test "search_tool=bash explicito sigue mandando UN solo tool" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -488,6 +488,7 @@ test "search_tool=bash (default) sigue mandando UN solo tool" {
     var model = try litellm.LitellmModel.init(a, .{
         .model_name = "openai/gpt-test",
         .cost_tracking = "ignore_errors",
+        .search_tool = .bash,
     }, null, .{ .transport = fr.transport(), .sleep_fn = noopSleep });
     const msgs = [_]std.json.Value{try helpers.parseJson(a, "{\"role\":\"user\",\"content\":\"hola\"}")};
     var ib = exceptions.InterruptBuffer{};
