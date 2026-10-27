@@ -158,8 +158,9 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     // Gate de Grepy (MSWEA_SEARCH_TOOL): o el buscador puede trabajar en
     // este proyecto, o el proceso no arranca. Sin fallback ni modo
     // degradado: la bandera encendida es una promesa, no un deseo.
-    if (env.get("MSWEA_SEARCH_TOOL")) |tool| {
-        if (std.mem.eql(u8, tool, "grepy")) {
+    const search_tool = miniswe.models.litellm.parseSearchTool(env.get("MSWEA_SEARCH_TOOL") orelse "bash");
+    if (search_tool == .grepy) {
+        {
             const facts = miniswe.grepy.collectFacts(a) catch |e| {
                 std.debug.print("Grepy could not verify this project: {s}\n", .{@errorName(e)});
                 return 1;
@@ -257,11 +258,18 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     try template_vars.put(a, "model_cost", .{ .float = 0 });
     try template_vars.put(a, "elapsed_seconds", .{ .integer = 0 });
     try template_vars.put(a, "model_name", .{ .string = model_name orelse "zai/glm-5.3-flash" });
-    const system_prompt = try miniswe.template.render(
+    var system_prompt = try miniswe.template.render(
         a,
         agent_conf.system_template,
         .{ .object = template_vars },
     );
+    // Con Grepy encendido el prompt explica el unico buscador permitido.
+    if (search_tool == .grepy) {
+        if (agent_conf.search_template) |search_block| {
+            const rendered = try miniswe.template.render(a, search_block, .{ .object = template_vars });
+            system_prompt = try std.fmt.allocPrint(a, "{s}\n{s}", .{ system_prompt, rendered });
+        }
+    }
     const local_env = try miniswe.environments.local.LocalEnvironment.init(a, .{
         .cwd = cwd,
         .timeout = 30,

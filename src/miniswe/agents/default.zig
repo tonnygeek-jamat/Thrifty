@@ -24,6 +24,10 @@ pub const AgentConfig = struct {
     /// se inyecta como variable al renderizar observaciones. No forma parte
     /// del dump de 7 claves (upstream lo lleva el modelo).
     observation_template: ?[]const u8 = null,
+    /// Bloque que se ANEXA al system prompt solo cuando el buscador unificado
+    /// esta encendido (MSWEA_SEARCH_TOOL=grepy). Vive en el YAML para que la
+    /// redaccion sea configurable sin tocar codigo.
+    search_template: ?[]const u8 = null,
 
     pub fn fromValue(alloc: std.mem.Allocator, v: Value) !AgentConfig {
         if (v != .object) return .{};
@@ -44,6 +48,10 @@ pub const AgentConfig = struct {
             .output_path = if (outp.len > 0) try alloc.dupe(u8, outp) else null,
             .observation_template = if (litellm.strOf(o.get("observation_template")).len > 0)
                 try alloc.dupe(u8, litellm.strOf(o.get("observation_template")))
+            else
+                null,
+            .search_template = if (litellm.strOf(o.get("search_template")).len > 0)
+                try alloc.dupe(u8, litellm.strOf(o.get("search_template")))
             else
                 null,
         };

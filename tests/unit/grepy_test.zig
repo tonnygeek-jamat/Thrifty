@@ -115,3 +115,20 @@ test "veredicto: solo ready con archivos y zg indexado pasa" {
     // Sin binario: no pasa.
     try std.testing.expect(grepy.verdict(.{ .codegraph = .ready, .files = 10, .zg_indexed = true, .rg_present = true, .zg_present = false, .codegraph_present = true }) == .zg_missing);
 }
+
+test "mini.yaml trae el bloque de Grepy, sin variables de plantilla" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const full = try miniswe.config.getConfigFromSpec(a, "mini", null);
+    const agent = try miniswe.agents.default.AgentConfig.fromValue(a, full.object.get("agent").?);
+    const block = agent.search_template orelse return error.TestExpectedSearchTemplate;
+    // El veto y los cuatro modos son el contrato visible del bloque.
+    try std.testing.expect(std.mem.indexOf(u8, block, "ONLY way to search") != null);
+    try std.testing.expect(std.mem.indexOf(u8, block, "forbidden in bash") != null);
+    for ([_][]const u8{ "exact", "concept", "graph", "auto" }) |mode| {
+        try std.testing.expect(std.mem.indexOf(u8, block, mode) != null);
+    }
+    // Sin variables: el prefijo del cache tiene que quedar estable.
+    try std.testing.expect(std.mem.indexOf(u8, block, "{{") == null);
+}
