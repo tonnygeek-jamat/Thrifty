@@ -250,7 +250,12 @@ test "resize reconcilia: limpia la ventana y replaya la cola" {
     // terminal se conserva) y replaya la cola que cabe: con el welcome corto
     // la banda vuelve a seguir el borde vivo en la geometría nueva (filas
     // 3..6 de las 14), sin tocar el fondo.
-    try testing.expect(std.mem.indexOf(u8, delta, "\x1b[2J") != null);
+    // Se borra con ED 0 desde home, NUNCA con ED 2: Terminal.app (y kitty)
+    // empujan la pantalla entera al scrollback con ED 2, y cada resize
+    // dejaba la cola duplicada y las filas vacías de la ventana en el
+    // historial (verificado con el history de Terminal.app).
+    try testing.expect(std.mem.indexOf(u8, delta, "\x1b[H\x1b[J") != null);
+    try testing.expect(std.mem.indexOf(u8, delta, "\x1b[2J") == null);
     try testing.expect(std.mem.indexOf(u8, delta, "\x1b[6;1H") != null);
     try testing.expect(std.mem.indexOf(u8, delta, "\x1b[14;1H") == null);
 }

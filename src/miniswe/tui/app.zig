@@ -4367,16 +4367,23 @@ pub const ThriftyApp = struct {
         self.inline_doc_emitted = release_up_to;
     }
 
-    /// Reconstrucción completa (resize y /clear): limpia la pantalla visible
-    /// (con o sin scrollback), re-emite la cola del documento que cabe sobre
+    /// Reconstrucción completa (resize, cierre de ctrl+o y /clear): limpia
+    /// la pantalla visible, re-emite la cola del documento que cabe sobre
     /// la franja propia (el resto ya vive en el scrollback, refloweado por
-    /// el terminal) y repinta desde arriba. Aproximación documentada del
-    /// resize: fx reconcilia con scroll attribution (cursor probe); aquí la
-    /// cola re-emitida puede duplicarse en el scrollback tras el reflow.
+    /// el terminal) y repinta desde arriba.
     fn emitInlineReconcile(self: *ThriftyApp, release_up_to: usize, partial_rows: u32, band_h: u16) !void {
-        try self.emitRawBoth("\x1b[2J");
-        if (self.inline_clear_scrollback) try self.emitRawBoth("\x1b[3J");
-        try self.emitRawBoth("\x1b[H");
+        if (self.inline_clear_scrollback) {
+            // /clear: pantalla Y scrollback. ED 2 empuja al historial y ED 3
+            // lo vacía entero, empujado incluido.
+            try self.emitRawBoth("\x1b[2J\x1b[3J\x1b[H");
+        } else {
+            // Solo lo visible, con ED 0 desde home. ED 2 aquí era un bug:
+            // Terminal.app (y kitty) mueven la pantalla entera al scrollback,
+            // así que cada resize dejaba la cola duplicada y las filas vacías
+            // de la ventana en el historial. ED 0 borra sin empujar
+            // (verificado leyendo el history de Terminal.app).
+            try self.emitRawBoth("\x1b[H\x1b[J");
+        }
         self.invalidateFrameRowsCache();
         const capacity: u32 = @as(u32, self.shell.layout.rows) - partial_rows - @as(u32, band_h);
         const doc = self.shell.transcript.items[0..release_up_to];
