@@ -344,16 +344,9 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     const ModelFactory = struct {
         fn make(ctx_ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8, effort: []const u8) anyerror!miniswe.models.Model {
             const ctx: *ModelFactoryCtx = @ptrCast(@alignCast(ctx_ptr));
-            var cfg = ctx.model_cfg.*;
-            if (cfg == .object) {
-                var obj = cfg.object;
-                if (std.mem.eql(u8, effort, "auto")) {
-                    _ = obj.fetchOrderedRemove("reasoning_effort");
-                } else {
-                    try obj.put(alloc, "reasoning_effort", .{ .string = try alloc.dupe(u8, effort) });
-                }
-                cfg = .{ .object = obj };
-            }
+            // El effort va en model_kwargs (lo que viaja en el request); la
+            // config compartida no se toca.
+            const cfg = try miniswe.models.configWithReasoningEffort(alloc, ctx.model_cfg.*, effort);
             const rebuilt = try miniswe.models.getModel(alloc, name, &cfg, ctx.env, .{});
             switch (rebuilt) {
                 .litellm => |m| m.runtime = litellm.defaultRuntime(),

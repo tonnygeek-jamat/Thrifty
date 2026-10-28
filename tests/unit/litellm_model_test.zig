@@ -500,3 +500,50 @@ test "search_tool=bash explicito sigue mandando UN solo tool" {
     const body = try helpers.parseJson(a, fr.bodies.items[0]);
     try std.testing.expectEqual(@as(usize, 1), body.object.get("tools").?.array.items.len);
 }
+
+// ---------- effort: tiene que VIAJAR en el request ----------
+// Bug real: la fábrica del TUI ponía reasoning_effort en el nivel superior de
+// la config y nadie lo leía; el request a cliproxy no lo llevaba. Opus 5-5
+// "xhigh" respondía en 1.7 s / 87 tokens; con reasoning_effort=xhigh tarda
+// 24.7 s / 3094 tokens (medido contra el gateway real).
+
+test "effort: configWithReasoningEffort lo pone en model_kwargs sin mutar la config" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = try helpers.parseJson(a, "{\"model_class\":\"litellm\",\"model_kwargs\":{\"temperature\":0.5}}");
+    const cfg = try miniswe.models.configWithReasoningEffort(a, base, "xhigh");
+    try std.testing.expectEqualStrings("xhigh", helpers.str(cfg.object.get("model_kwargs").?.object.get("reasoning_effort").?));
+    try std.testing.expectEqual(@as(f64, 0.5), helpers.f64v(cfg.object.get("model_kwargs").?.object.get("temperature").?));
+    // Nada en el nivel superior (ahí nadie lo lee).
+    try std.testing.expect(cfg.object.get("reasoning_effort") == null);
+    // La config original queda intacta.
+    try std.testing.expect(base.object.get("model_kwargs").?.object.get("reasoning_effort") == null);
+    // auto = dejar el default del proveedor: se quita.
+    const auto = try miniswe.models.configWithReasoningEffort(a, cfg, "auto");
+    try std.testing.expect(auto.object.get("model_kwargs").?.object.get("reasoning_effort") == null);
+    // Sin model_kwargs previos también funciona.
+    const bare = try miniswe.models.configWithReasoningEffort(a, try helpers.parseJson(a, "{}"), "low");
+    try std.testing.expectEqualStrings("low", helpers.str(bare.object.get("model_kwargs").?.object.get("reasoning_effort").?));
+}
+
+test "effort: el request al gateway lleva reasoning_effort" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    litellm.clearRegisteredCostsForTests();
+    var fr = FakeTransport{ .bodies = .empty, .statuses = &.{200}, .responses = &.{RESP_WITH_TOOLCALL} };
+    var env = try helpers.makeEnv(a, &[_][2][]const u8{ .{ "MSWEA_COST_TRACKING", "ignore_errors" }, .{ "MSWEA_SEARCH_TOOL", "bash" } });
+    const base = try helpers.parseJson(a, "{\"model_class\":\"litellm\",\"cost_tracking\":\"ignore_errors\"}");
+    const cfg = try miniswe.models.configWithReasoningEffort(a, base, "xhigh");
+    const model = try miniswe.models.getModel(a, "claude-opus-5-5", &cfg, &env, .{});
+    switch (model) {
+        .litellm => |lm| lm.runtime = .{ .transport = fr.transport(), .sleep_fn = noopSleep },
+        else => return error.TestUnexpectedResult,
+    }
+    var ib = exceptions.InterruptBuffer{};
+    const messages = [_]std.json.Value{try helpers.parseJson(a, "{\"role\":\"user\",\"content\":\"hola\"}")};
+    _ = try model.query(a, &messages, &ib);
+    const body = try helpers.parseJson(a, fr.bodies.items[0]);
+    try std.testing.expectEqualStrings("xhigh", helpers.str(body.object.get("reasoning_effort").?));
+}

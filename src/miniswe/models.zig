@@ -243,6 +243,39 @@ pub const Model = union(enum) {
     }
 };
 
+// ---------- effort ----------
+
+/// Config del modelo con el reasoning effort elegido. Va en `model_kwargs`,
+/// que es lo que se fusiona en el body del request; en el nivel superior nadie
+/// lo lee (bug real: el selector cambiaba solo la etiqueta). "auto" lo quita
+/// para dejar el default del proveedor. Copia: la config original no cambia.
+pub fn configWithReasoningEffort(alloc: std.mem.Allocator, cfg: Value, effort: []const u8) !Value {
+    var top: std.json.ObjectMap = .empty;
+    var kwargs: std.json.ObjectMap = .empty;
+    if (cfg == .object) {
+        var it = cfg.object.iterator();
+        while (it.next()) |e| {
+            // Clave heredada del bug: no debe sobrevivir arriba.
+            if (std.mem.eql(u8, e.key_ptr.*, "reasoning_effort")) continue;
+            if (std.mem.eql(u8, e.key_ptr.*, "model_kwargs")) {
+                if (e.value_ptr.* == .object) {
+                    var kit = e.value_ptr.object.iterator();
+                    while (kit.next()) |k| try kwargs.put(alloc, k.key_ptr.*, k.value_ptr.*);
+                }
+                continue;
+            }
+            try top.put(alloc, e.key_ptr.*, e.value_ptr.*);
+        }
+    }
+    if (std.mem.eql(u8, effort, "auto") or effort.len == 0) {
+        _ = kwargs.orderedRemove("reasoning_effort");
+    } else {
+        try kwargs.put(alloc, "reasoning_effort", .{ .string = try alloc.dupe(u8, effort) });
+    }
+    try top.put(alloc, "model_kwargs", .{ .object = kwargs });
+    return .{ .object = top };
+}
+
 // ---------- get_model ----------
 
 pub const GetModelOptions = struct {};
