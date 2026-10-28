@@ -507,11 +507,14 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         .sessions_dir = sessions_dir orelse "",
         .lock_sessions = true,
         .session_cache_key = !user_cache_key,
+        // El header con el robot de Thrifty y el cwd con `~`.
+        .welcome_art = true,
+        .home = env.get("HOME") orelse "",
     });
 
-    // Pintado inicial: el welcome header ("𝒕hrifty vX · Run /help...") y el
-    // composer aparecen apenas arranca la sesión, justo bajo el prompt del
-    // shell (fila sembrada por el probe), sin esperar teclas.
+    // Pintado inicial: el welcome header (robot + "𝒕hrifty vX", modelo, cwd,
+    // "Run /help...") y el composer aparecen apenas arranca la sesión, justo
+    // bajo el prompt del shell (fila sembrada por el probe), sin esperar teclas.
     {
         var should_exit0 = false;
         const cb0 = app.callbacks(&should_exit0);

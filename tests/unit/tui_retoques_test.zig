@@ -1,0 +1,311 @@
+//! CONTRATO unit:tui-retoques — tres retoques de la TUI.
+//!
+//! - Comandos slash: el menú de `/` ofrecía el registro de fx completo (40
+//!   comandos) y casi todos contestaban "todavía no está cableado"; /quit
+//!   entre ellos (solo /exit tenía rama). Ahora el menú, /help y el despacho
+//!   salen de la misma tabla (slash_commands/thrifty_commands) y TODO lo que
+//!   el menú ofrece está cableado.
+//! - "• Thinking" lleva una fila de aire encima: antes quedaba pegado al
+//!   último párrafo o a la salida de la herramienta.
+//! - Header con el robot de Thrifty (welcome_art): robot redondo a la
+//!   izquierda; título, modelo, cwd con `~` y la ayuda a su lado. Apagado,
+//!   el header sigue siendo la línea de fx que fijan los contratos.
+const std = @import("std");
+const tui = @import("miniswe").tui;
+const app_mod = tui.app;
+const command_specs = tui.slash_commands.command_specs;
+const testing = std.testing;
+
+fn commitOnce(app: *app_mod.ThriftyApp) !void {
+    var should_exit = false;
+    const cb = app.callbacks(&should_exit);
+    try cb.commit_frame(cb.ctx);
+}
+
+fn typeText(app: *app_mod.ThriftyApp, text: []const u8) !void {
+    for (text) |b| try app.ingestByte(b);
+}
+
+fn writeDoc(app: *app_mod.ThriftyApp, alloc: std.mem.Allocator, text: []const u8) !void {
+    try app.shell.writeTranscriptClassified(alloc, &app.metrics, text, true, .unknown_raw);
+}
+
+const ThinkingRow = struct { row: usize, gap: bool };
+
+/// La última fila "Thinking" que pintó la banda y si la fila de encima salió
+/// vacía justo antes (la fila de aire: CUP + EL sin texto).
+fn lastThinkingRow(wire: []const u8) ?ThinkingRow {
+    const at = std.mem.lastIndexOf(u8, wire, "Thinking") orelse return null;
+    const head_end = std.mem.lastIndexOf(u8, wire[0..at], ";1H\x1b[2K") orelse return null;
+    const esc = std.mem.lastIndexOf(u8, wire[0..head_end], "\x1b[") orelse return null;
+    const row = std.fmt.parseInt(usize, wire[esc + 2 .. head_end], 10) catch return null;
+    var buf: [32]u8 = undefined;
+    const gap_head = std.fmt.bufPrint(&buf, "\x1b[{d};1H\x1b[2K", .{row - 1}) catch return null;
+    return .{ .row = row, .gap = std.mem.endsWith(u8, wire[0..esc], gap_head) };
+}
+
+// ---------- comandos slash ----------
+
+test "todo comando que ofrece el menú está cableado" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const probe = try app_mod.ThriftyApp.init(alloc, .{});
+    const registry = probe.slash_registry;
+    probe.deinit();
+
+    for (registry.commands) |spec| {
+        // /paste lee el portapapeles del sistema (osascript): fuera de un
+        // contrato unitario. Su rama no cambió.
+        if (std.mem.eql(u8, spec.command, "/paste")) continue;
+        var names: std.ArrayList([]const u8) = .empty;
+        try names.append(alloc, spec.command);
+        try names.appendSlice(alloc, spec.aliases);
+        for (names.items) |name| {
+            const app = try app_mod.ThriftyApp.init(alloc, .{ .replies = &.{"r"}, .rows = 24, .cols = 80 });
+            defer app.deinit();
+            try typeText(app, name);
+            try app.ingestByte('\r');
+            const t = try app.transcriptTextForTesting(alloc);
+            if (std.mem.indexOf(u8, t, "todavía no está cableado") != null) {
+                std.debug.print("\n{s} sale en el menú pero no está cableado\n", .{name});
+                return error.SlashCommandNotWired;
+            }
+            // Ningún comando del menú es una pregunta para el modelo.
+            try testing.expectEqual(@as(usize, 0), app.stepsUsed());
+        }
+    }
+}
+
+test "/quit sale, igual que /exit" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    for ([_][]const u8{ "/quit", "/exit" }) |cmd| {
+        const app = try app_mod.ThriftyApp.init(alloc, .{ .replies = &.{"r"} });
+        defer app.deinit();
+        try typeText(app, cmd);
+        try app.ingestByte('\r');
+        try testing.expect(app.exitRequested());
+        const t = try app.transcriptTextForTesting(alloc);
+        try testing.expect(std.mem.indexOf(u8, t, "todavía no está cableado") == null);
+    }
+}
+
+test "/q + enter usa /quit del menú y sale" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const app = try app_mod.ThriftyApp.init(alloc, .{ .replies = &.{"r"}, .rows = 24, .cols = 80 });
+    defer app.deinit();
+    try typeText(app, "/q");
+    try app.ingestByte('\r');
+    try testing.expect(app.exitRequested());
+}
+
+test "el menú solo ofrece lo cableado: nada de /permissions, /mcp ni /shell" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const app = try app_mod.ThriftyApp.init(alloc, .{});
+    defer app.deinit();
+    const registry = app.slash_registry;
+    for ([_][]const u8{ "/permissions", "/mcp", "/shell", "/login", "/fork", "/undo" }) |cmd| {
+        try testing.expect(registry.lookup(cmd) == null);
+        try testing.expect(command_specs.nthSlashCompletion(registry, cmd, 0) == null);
+    }
+    // Y todo lo que despacha submitText sale en el menú.
+    for ([_][]const u8{ "/help", "/clear", "/new", "/resume", "/rename", "/compact", "/records", "/usage", "/model", "/effort", "/image", "/img", "/paste", "/verbose", "/tools", "/theme", "/quit", "/exit" }) |cmd| {
+        try testing.expect(registry.lookup(cmd) != null);
+    }
+}
+
+test "/help lista exactamente lo que ofrece el menú" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const app = try app_mod.ThriftyApp.init(alloc, .{});
+    defer app.deinit();
+    try typeText(app, "/help");
+    try app.ingestByte('\r');
+    const t = try app.transcriptTextForTesting(alloc);
+    const card = t[std.mem.indexOf(u8, t, "Commands").?..];
+    var rows: usize = 0;
+    var it = std.mem.splitScalar(u8, card, '\n');
+    while (it.next()) |line| {
+        if (std.mem.indexOf(u8, line, " — ") != null) rows += 1;
+    }
+    try testing.expectEqual(app.slash_registry.commands.len, rows);
+    for (app.slash_registry.commands) |spec| {
+        try testing.expect(std.mem.indexOf(u8, card, spec.help_entry.?) != null);
+    }
+}
+
+test "/img es alias de /image" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const app = try app_mod.ThriftyApp.init(alloc, .{});
+    defer app.deinit();
+    try typeText(app, "/img");
+    try app.ingestByte('\r');
+    const t = try app.transcriptTextForTesting(alloc);
+    try testing.expect(std.mem.indexOf(u8, t, "usa /image <ruta>") != null);
+    // /images (otro comando de fx) no se confunde con el alias.
+    try typeText(app, "/images");
+    try app.ingestByte('\r');
+    const t2 = try app.transcriptTextForTesting(alloc);
+    try testing.expect(std.mem.indexOf(u8, t2, "/images todavía no está cableado") != null);
+}
+
+// ---------- aire encima de "• Thinking" ----------
+
+test "Thinking lleva una fila en blanco encima del último párrafo" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const app = try app_mod.ThriftyApp.init(alloc, .{ .rows = 20, .cols = 80 });
+    defer app.deinit();
+    try commitOnce(app);
+    try writeDoc(app, alloc, "un párrafo del assistant pegado al label\n");
+    app.thinking = true;
+    try commitOnce(app);
+    const got = lastThinkingRow(app.frameBytes()) orelse return error.NoThinkingRow;
+    try testing.expect(got.gap);
+}
+
+test "si lo de arriba ya es una línea en blanco, no se duplica el aire" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const app = try app_mod.ThriftyApp.init(alloc, .{ .rows = 20, .cols = 80 });
+    defer app.deinit();
+    try commitOnce(app);
+    // La fila en blanco lleva un reset de estilo: sigue contando como vacía.
+    try writeDoc(app, alloc, "párrafo\n\x1b[0m\n");
+    app.thinking = true;
+    try commitOnce(app);
+    const got = lastThinkingRow(app.frameBytes()) orelse return error.NoThinkingRow;
+    try testing.expect(!got.gap);
+}
+
+test "la cola parcial del streaming también se separa del label" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const app = try app_mod.ThriftyApp.init(alloc, .{ .rows = 20, .cols = 80 });
+    defer app.deinit();
+    try commitOnce(app);
+    try writeDoc(app, alloc, "línea completa\ncola que sigue llegando");
+    app.thinking = true;
+    try commitOnce(app);
+    const got = lastThinkingRow(app.frameBytes()) orelse return error.NoThinkingRow;
+    try testing.expect(got.gap);
+}
+
+test "al cerrar el turno la fila de aire se va con el label" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const app = try app_mod.ThriftyApp.init(alloc, .{ .rows = 20, .cols = 80 });
+    defer app.deinit();
+    try commitOnce(app);
+    try writeDoc(app, alloc, "párrafo\n");
+    try commitOnce(app);
+    const top_idle = app.inlineOwnedTopForTesting();
+    app.thinking = true;
+    try commitOnce(app);
+    app.thinking = false;
+    try commitOnce(app);
+    // La banda vuelve a su sitio: ni el label ni su aire dejan filas.
+    try testing.expectEqual(top_idle, app.inlineOwnedTopForTesting());
+}
+
+// ---------- header con el robot ----------
+
+test "welcome_art: el robot y a su lado título, modelo, cwd con ~ y ayuda" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const app = try app_mod.ThriftyApp.init(alloc, .{
+        .cols = 100,
+        .welcome_art = true,
+        .model_label = "zai/glm-5.1",
+        .cwd = "/Users/ana/proyectos/tienda",
+        .home = "/Users/ana",
+    });
+    defer app.deinit();
+    const t = try app.transcriptTextForTesting(alloc);
+    var lines = std.mem.splitScalar(u8, t, '\n');
+    const want = [_][2][]const u8{
+        .{ "   ▐▌   ", "hrifty" },
+        .{ "▗▄████▄▖", "zai/glm-5.1" },
+        .{ "██ ██ ██", "~/proyectos/tienda" },
+        .{ "▝▀█▄▄█▀▘", "Run /help for commands" },
+    };
+    for (want) |pair| {
+        const line = lines.next() orelse return error.HeaderTooShort;
+        try testing.expect(std.mem.indexOf(u8, line, pair[0]) != null);
+        try testing.expect(std.mem.indexOf(u8, line, pair[1]) != null);
+        // El texto va a la DERECHA del robot.
+        try testing.expect(std.mem.indexOf(u8, line, pair[0]).? < std.mem.indexOf(u8, line, pair[1]).?);
+    }
+    // Fila de aire bajo el header, como el de fx.
+    try testing.expectEqualStrings("", lines.next().?);
+}
+
+test "welcome_art: un cwd largo se recorta por delante y no envuelve" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const app = try app_mod.ThriftyApp.init(alloc, .{
+        .cols = 44,
+        .welcome_art = true,
+        .cwd = "/srv/un/directorio/muy/profundo/que/no/cabe/en/la/terminal/proyecto-final",
+    });
+    defer app.deinit();
+    const t = try app.transcriptTextForTesting(alloc);
+    try testing.expect(std.mem.indexOf(u8, t, "…") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "proyecto-final") != null);
+    // Ninguna fila del header pasa del ancho (sin wrap que lo descuadre).
+    var lines = std.mem.splitScalar(u8, t, '\n');
+    var n: usize = 0;
+    while (lines.next()) |line| : (n += 1) {
+        if (n >= 4) break;
+        try testing.expect(visibleWidth(line) <= 44);
+    }
+}
+
+test "welcome_art en una terminal angosta y sin él: el header de una línea" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    for ([_]app_mod.Options{
+        .{ .cols = 30, .welcome_art = true },
+        .{ .cols = 100 },
+    }) |opts| {
+        const app = try app_mod.ThriftyApp.init(alloc, opts);
+        defer app.deinit();
+        const t = try app.transcriptTextForTesting(alloc);
+        try testing.expect(std.mem.indexOf(u8, t, "▗▄████▄▖") == null);
+        const first = t[0..std.mem.indexOfScalar(u8, t, '\n').?];
+        try testing.expect(std.mem.indexOf(u8, first, "Run /help for commands") != null);
+    }
+}
+
+/// Columnas visibles: code points fuera de los escapes CSI.
+fn visibleWidth(line: []const u8) usize {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < line.len) {
+        if (line[i] == 0x1b and i + 1 < line.len and line[i + 1] == '[') {
+            i += 2;
+            while (i < line.len and !(line[i] >= 0x40 and line[i] <= 0x7e)) : (i += 1) {}
+            i += 1;
+            continue;
+        }
+        i += std.unicode.utf8ByteSequenceLength(line[i]) catch 1;
+        n += 1;
+    }
+    return n;
+}

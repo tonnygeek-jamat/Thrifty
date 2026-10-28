@@ -38,3 +38,9 @@ pub const system_prompt = @import("config/system_prompt.zig");
 pub const session_history = @import("session/session_history.zig");
 /// Listado de sesiones para la terminal (`thrifty sessions`).
 pub const session_list = @import("session/session_list.zig");
+/// Registro y completado de comandos slash (fx) y la tabla de Thrifty: lo
+/// que el menú de `/` ofrece y /help lista.
+pub const slash_commands = struct {
+    pub const command_specs = @import("slash_commands/command_specs.zig");
+    pub const thrifty_commands = @import("slash_commands/thrifty_commands.zig");
+};

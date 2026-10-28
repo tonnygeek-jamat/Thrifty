@@ -55,7 +55,7 @@ const tool_rows = @import("output/tool_rows.zig");
 const edit_watch = @import("execution/edit_watch.zig");
 const edit_radius = @import("execution/edit_radius.zig");
 const user_message_card = @import("assistant/user_message_card.zig");
-const builtins = @import("builtins/commands.zig");
+const thrifty_commands = @import("slash_commands/thrifty_commands.zig");
 const command_specs = @import("slash_commands/command_specs.zig");
 const usage_series = @import("usage_series.zig");
 const picker_presentation = @import("footer/picker_presentation.zig");
@@ -151,6 +151,12 @@ pub const Options = struct {
     /// el arnés corre `codegraph impact` sobre la firma vieja y anexa los
     /// dependientes a la observación. Requiere codegraph listo (Grepy).
     edit_radius: bool = false,
+    /// Header de bienvenida con el robot de Thrifty (welcomeArtHeader). Lo
+    /// enciende el binario; apagado, el header es la línea de fx que fijan
+    /// los contratos de geometría (2 filas con la de aire).
+    welcome_art: bool = false,
+    /// $HOME, solo para mostrar el cwd del header con `~` (init no lee env).
+    home: []const u8 = "",
 };
 
 pub const ToolRowsMode = enum { fx_compact, detailed };
@@ -234,6 +240,119 @@ fn docVisualRows(bytes: []const u8, cols: u16) u32 {
 /// del borde vivo actual.
 fn inlineBandWant(owned_top: u16, partial_rows: u32, band_h: u16) u32 {
     return @as(u32, owned_top) + partial_rows + @as(u32, band_h) - 1;
+}
+
+/// El robot de Thrifty: cabeza redonda de bloques y cuadrantes (los bordes
+/// ▗▖▝▘ redondean el contorno), antena, dos ojos y boca. 8 × 4 celdas.
+const welcome_art_rows = [_][]const u8{
+    "   ▐▌   ",
+    "▗▄████▄▖",
+    "██ ██ ██",
+    "▝▀█▄▄█▀▘",
+};
+const welcome_art_width: u16 = 8;
+const welcome_art_gap = "   ";
+/// Teal 256 colores: se lee igual sobre fondo claro y oscuro.
+const welcome_art_style = "\x1b[38;5;37m";
+/// Por debajo, el texto al lado del robot no cabe: header de una línea.
+const welcome_art_min_cols: u16 = 40;
+
+/// Header con el robot: título y versión, modelo, cwd y la ayuda, cada uno
+/// en una fila al lado del arte y recortado al ancho (sin wrap que lo
+/// descuadre). Termina con la fila de aire, como el header de fx.
+fn welcomeArtHeader(alloc: std.mem.Allocator, opts: Options) ![]u8 {
+    const text_cols: usize = opts.cols - welcome_art_width - welcome_art_gap.len;
+    const cwd = try session_list.tildePath(alloc, opts.cwd, if (opts.home.len > 0) opts.home else null);
+    defer alloc.free(cwd);
+    const model = try fitText(alloc, opts.model_label, text_cols, false);
+    defer alloc.free(model);
+    const place = try fitText(alloc, cwd, text_cols, true);
+    defer alloc.free(place);
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    for (welcome_art_rows, 0..) |art, i| {
+        try out.print(alloc, "{s}{s}{s}{s}", .{ welcome_art_style, art, ui_render.reset_style, welcome_art_gap });
+        switch (i) {
+            0 => try out.print(alloc, "{s}𝒕hrifty{s}{s} v{s}{s}", .{
+                ui_render.subtitle_style,
+                ui_render.reset_style,
+                ui_render.dim_style,
+                build_options.app_version,
+                ui_render.reset_style,
+            }),
+            1 => try out.appendSlice(alloc, model),
+            2 => try out.print(alloc, "{s}{s}{s}", .{ ui_render.dim_style, place, ui_render.reset_style }),
+            else => try out.print(alloc, "{s}Run /help for commands{s}", .{ ui_render.dim_style, ui_render.reset_style }),
+        }
+        try out.append(alloc, '\n');
+    }
+    try out.append(alloc, '\n');
+    return out.toOwnedSlice(alloc);
+}
+
+/// `text` recortado a `max` code points con "…"; `keep_end` conserva el
+/// final (rutas: lo que importa es el directorio, no la raíz).
+fn fitText(alloc: std.mem.Allocator, text: []const u8, max: usize, keep_end: bool) ![]u8 {
+    const n = std.unicode.utf8CountCodepoints(text) catch text.len;
+    if (n <= max) return alloc.dupe(u8, text);
+    if (max == 0) return alloc.dupe(u8, "");
+    const keep = max - 1;
+    if (keep_end) return std.fmt.allocPrint(alloc, "…{s}", .{text[codepointByteIndex(text, n - keep)..]});
+    return std.fmt.allocPrint(alloc, "{s}…", .{text[0..codepointByteIndex(text, keep)]});
+}
+
+fn codepointByteIndex(text: []const u8, k: usize) usize {
+    var i: usize = 0;
+    var seen: usize = 0;
+    while (i < text.len and seen < k) : (seen += 1) {
+        i += std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+    }
+    return @min(i, text.len);
+}
+
+/// El argumento de `cmd` (sin espacios alrededor) si `text` es ese comando,
+/// solo o seguido de espacio; null si es otro.
+fn slashArg(text: []const u8, cmd: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, text, cmd)) return null;
+    const rest = text[cmd.len..];
+    if (rest.len > 0 and rest[0] != ' ' and rest[0] != '\t') return null;
+    return std.mem.trim(u8, rest, " \t");
+}
+
+/// La fila "• Thinking" lleva una fila en blanco encima salvo que lo que
+/// tiene arriba (la cola parcial o la última línea liberada) ya esté en
+/// blanco: sin esto el label quedaba pegado al último párrafo.
+fn thinkingNeedsGap(released: []const u8, partial: []const u8) bool {
+    if (partial.len > 0) return !lineIsBlank(partial);
+    if (released.len == 0) return false;
+    const body = released[0 .. released.len - 1];
+    const start = if (std.mem.lastIndexOfScalar(u8, body, '\n')) |i| i + 1 else 0;
+    return !lineIsBlank(body[start..]);
+}
+
+/// Una línea sin nada visible: solo espacios y escapes (CSI de estilo, OSC
+/// de hipervínculos).
+fn lineIsBlank(line: []const u8) bool {
+    var i: usize = 0;
+    while (i < line.len) {
+        const b = line[i];
+        if (b == 0x1b and i + 1 < line.len and line[i + 1] == '[') {
+            i += 2;
+            while (i < line.len and !(line[i] >= 0x40 and line[i] <= 0x7e)) : (i += 1) {}
+            i += 1;
+            continue;
+        }
+        if (b == 0x1b and i + 1 < line.len and line[i + 1] == ']') {
+            i += 2;
+            while (i < line.len and line[i] != 0x07 and line[i] != 0x1b) : (i += 1) {}
+            i += if (i < line.len and line[i] == 0x1b) 2 else 1;
+            continue;
+        }
+        if (b != ' ' and b != '\t' and b != '\r' and b != '\n') return false;
+        i += 1;
+    }
+    return true;
 }
 
 fn excludedPathComponent(name: []const u8) bool {
@@ -686,8 +805,9 @@ pub const ThriftyApp = struct {
     command_blocks: std.ArrayList(CommandBlock) = .empty,
     detail: DetailView = .{},
     detail_just_closed: bool = false,
-    /// Registro slash de fx (builtins/commands): alimenta el menú de `/`.
-    slash_registry: command_specs.SlashRegistry = builtins.slash_registry,
+    /// Registro slash del menú de `/`: solo lo que submitText atiende
+    /// (slash_commands/thrifty_commands; el de fx ofrecía 40 sin cablear).
+    slash_registry: command_specs.SlashRegistry = thrifty_commands.slash_registry,
     /// Menú slash preparado para el footer (fx PreparedSlashMenu): vive
     /// mientras el frame lo referencia; se rehace en cada render.
     prepared_slash_menu: picker_presentation.PreparedSlashMenu = .{},
@@ -783,8 +903,13 @@ pub const ThriftyApp = struct {
         }
         // Thrifty UX (post-entrega 5): welcome header al estilo fx
         // (welcomeMessage): "𝒕hrifty vX · Run /help for commands" como
-        // entrada class .welcome del transcript real.
-        {
+        // entrada class .welcome del transcript real. Con welcome_art, el
+        // robot de Thrifty a la izquierda y la misma información a su lado.
+        if (opts.welcome_art and opts.cols >= welcome_art_min_cols) {
+            const welcome = try welcomeArtHeader(alloc, opts);
+            defer alloc.free(welcome);
+            try self.shell.writeTranscriptClassified(alloc, &self.metrics, welcome, true, .welcome);
+        } else {
             const welcome = try std.fmt.allocPrint(
                 alloc,
                 "{s}𝒕hrifty{s}{s} v{s} · Run /help for commands{s}\n\n",
@@ -1293,7 +1418,8 @@ pub const ThriftyApp = struct {
 
     /// Un submit con texto: desde el composer o desde la cola de steering.
     fn submitText(self: *ThriftyApp, text: []const u8) anyerror!void {
-        const is_exit = std.mem.eql(u8, text, "/exit");
+        // /quit es el comando del menú y /exit su alias: los dos salen.
+        const is_exit = std.mem.eql(u8, text, "/exit") or std.mem.eql(u8, text, "/quit");
         const is_help = std.mem.eql(u8, text, "/help");
         const is_usage = std.mem.eql(u8, text, "/usage");
         // /new es /clear con su nombre de sesión: conversación nueva, id
@@ -1420,9 +1546,8 @@ pub const ThriftyApp = struct {
             try self.pasteImageFromClipboard();
             return;
         }
-        // /image <ruta>: adjunta una imagen del disco al turno.
-        if (std.mem.eql(u8, text, "/image") or std.mem.startsWith(u8, text, "/image ")) {
-            const arg = std.mem.trim(u8, text["/image".len..], " \t");
+        // /image <ruta> (alias /img): adjunta una imagen del disco al turno.
+        if (slashArg(text, "/image") orelse slashArg(text, "/img")) |arg| {
             if (arg.len == 0) {
                 try self.writeNotice("usa /image <ruta> (o /paste para el portapapeles)");
                 try self.paintFrame();
@@ -1432,10 +1557,10 @@ pub const ThriftyApp = struct {
             return;
         }
 
-        // El menú slash muestra el registro de fx completo; los comandos que
-        // esta app aún no cablea NO se envían al modelo: aviso explícito.
+        // El menú slash solo ofrece lo cableado (thrifty_commands); un slash
+        // escrito a mano que no existe NO se envía al modelo: aviso explícito.
         if (text.len > 0 and text[0] == '/' and !is_command) {
-            const notice = try std.fmt.allocPrint(self.alloc, "{s}{s} todavía no está cableado en esta TUI{s}\n", .{
+            const notice = try std.fmt.allocPrint(self.alloc, "{s}{s} todavía no está cableado en esta TUI · /help lista los comandos{s}\n", .{
                 ui_render.warning_style,
                 text,
                 ui_render.reset_style,
@@ -1510,46 +1635,21 @@ pub const ThriftyApp = struct {
             return;
         }
         if (is_help) {
-            const help = try std.fmt.allocPrint(
-                self.alloc,
-                "{s}Commands{s}\n" ++
-                    "  {s}/help{s} — show this list\n" ++
-                    "  {s}/exit{s} — end the session\n" ++
-                    "  {s}/usage{s} — session cost and tokens\n" ++
-                    "  {s}/clear{s} — clear conversation and transcript\n" ++
-                    "  {s}/resume [id]{s} — restore a saved session (Tab: every directory)\n" ++
-                    "  {s}/rename <título>{s} — name this session for /resume\n" ++
-                    "  {s}/new{s} — start a new session (the current one stays saved)\n" ++
-                    "  {s}/compact [guía]{s} — summarize old turns into a fresh window\n" ++
-                    "  {s}/records [texto]{s} — search what the last compaction summarized\n" ++
-                    "  {s}/theme light|dark{s} — switch color theme\n\n",
-                .{
-                    ui_render.subtitle_style,
-                    ui_render.reset_style,
+            // Generada del mismo registro que alimenta el menú: lo que /help
+            // lista es exactamente lo que el menú ofrece y submitText atiende.
+            var help: std.ArrayList(u8) = .empty;
+            defer help.deinit(self.alloc);
+            try help.print(self.alloc, "{s}Commands{s}\n", .{ ui_render.subtitle_style, ui_render.reset_style });
+            for (self.slash_registry.commands) |spec| {
+                try help.print(self.alloc, "  {s}{s}{s} — {s}\n", .{
                     ui_render.dim_style,
+                    spec.help_entry orelse spec.command,
                     ui_render.reset_style,
-                    ui_render.dim_style,
-                    ui_render.reset_style,
-                    ui_render.dim_style,
-                    ui_render.reset_style,
-                    ui_render.dim_style,
-                    ui_render.reset_style,
-                    ui_render.dim_style,
-                    ui_render.reset_style,
-                    ui_render.dim_style,
-                    ui_render.reset_style,
-                    ui_render.dim_style,
-                    ui_render.reset_style,
-                    ui_render.dim_style,
-                    ui_render.reset_style,
-                    ui_render.dim_style,
-                    ui_render.reset_style,
-                    ui_render.dim_style,
-                    ui_render.reset_style,
-                },
-            );
-            defer self.alloc.free(help);
-            try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, help, true, .welcome);
+                    spec.completion_description orelse "",
+                });
+            }
+            try help.append(self.alloc, '\n');
+            try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, help.items, true, .welcome);
             try self.paintFrame();
             return;
         }
@@ -5357,6 +5457,14 @@ pub const ThriftyApp = struct {
         const partial = doc[release_up_to..];
         const partial_rows: u32 = if (overlay) 0 else @min(docVisualRows(partial, layout.cols), @as(u32, layout.rows));
 
+        // Aire entre el documento y "• Thinking": una fila en blanco propia
+        // de la franja, salvo que lo de arriba ya sea una línea en blanco o
+        // la pantalla no tenga sitio.
+        const thinking_gap: u16 = if (thinking_on and !overlay and
+            thinkingNeedsGap(doc[0..release_up_to], partial) and
+            @as(u32, band_h) + 1 + partial_rows <= layout.rows) 1 else 0;
+        band_h += thinking_gap;
+
         // Pantalla diminuta: la franja propia nunca excede la pantalla.
         if (!overlay and @as(u32, band_h) + partial_rows > layout.rows) {
             band_h = @intCast(@as(u32, layout.rows) - partial_rows);
@@ -5407,10 +5515,11 @@ pub const ThriftyApp = struct {
             try self.emitRawBoth("\x1b[?7l");
         }
         if (thinking_on and !overlay) {
+            if (thinking_gap > 0) try self.emitFrameRow(@intCast(band_top + partial_rows), "");
             var trow: std.ArrayList(u8) = .empty;
             defer trow.deinit(self.alloc);
             try self.thinkingRowText(&trow);
-            try self.emitFrameRow(@intCast(band_top + partial_rows), trow.items);
+            try self.emitFrameRow(@intCast(band_top + partial_rows + thinking_gap), trow.items);
         }
         const footer_offset: i32 = @as(i32, @intCast(band_bottom)) - @as(i32, footer_max);
         for (footer.rows.items) |r| {
