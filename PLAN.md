@@ -88,7 +88,16 @@ la primera `zig build` truena en todos los contratos y se desbloquea contrato po
 - Jinja: subconjunto exacto que usan default.yaml/mini.yaml y los templates del código:
   `{{ expr }}`, rutas con puntos, filtros `length`/`tojson`, `{% if/elif/else/endif %}`, `{% set %}`,
   operadores de comparación/lógicos/`in`/`is defined`, slicing `[:n]`/`[-n:]`, aritmética `+ -`,
-  control de espacios `{%- -%}`, StrictUndefined.
+  control de espacios `{%- -%}`, StrictUndefined. Sobre strings, `length`, los índices y los
+  slices cuentan code points como el `str` de Python (no bytes); con UTF-8 inválido, cada
+  subparte inválida cuenta como 1, igual que tras `decode(errors="replace")`. Divergencia
+  conocida: el `'\n'` final del template se conserva (Jinja lo quita con
+  keep_trailing_newline=False); solo se nota en templates que terminan en `\n` fuera de un
+  `{%- -%}` (p. ej. format_error_template).
+- Salida de comandos: local/bubblewrap/docker/singularity (y los parciales de timeout/Esc) la
+  sanean a UTF-8 válido como el `errors="replace"` de mini-swe-agent (U+FFFD por subparte
+  inválida). `tojson` emite el UTF-8 válido crudo (por el mojibake de zai) y cualquier byte que
+  no forme un carácter completo como `\u00XX`: el JSON resultante es SIEMPRE UTF-8 válido.
 - La salida "rich" de la CLI se simplifica a texto plano, pero los textos contractuales
   (banner, "Saved trajectory to", mensajes de modos, help) se conservan exactos.
 - Entornos extra (`swerex_*`, `bubblewrap`, `contree`) están registrados a nivel

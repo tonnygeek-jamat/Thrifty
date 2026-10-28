@@ -1,7 +1,14 @@
 //! Motor de plantillas Jinja2 (StrictUndefined) con el subconjunto exacto que
 //! usan default.yaml, mini.yaml y los templates internos del código.
+//!
+//! Sobre strings, `length`, los índices y los slices cuentan code points como
+//! el `str` de Python (no bytes): `output.output[:5000]` nunca parte un
+//! carácter y `| length < 10000` elige la misma rama que Jinja. Con UTF-8
+//! inválido, cada subparte inválida cuenta como un carácter, igual que tras
+//! `decode(errors="replace")`.
 const std = @import("std");
 const Value = std.json.Value;
+const utf8safe = @import("utf8safe.zig");
 
 pub const TemplateError = error{ UndefinedVariable, TemplateSyntaxError, OutOfMemory };
 
@@ -482,36 +489,6 @@ fn toF64(v: Value) ?f64 {
     };
 }
 
-fn utf8CountCodePoints(s: []const u8) usize {
-    var count: usize = 0;
-    var i: usize = 0;
-    while (i < s.len) {
-        const len = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
-        if (i + len <= s.len and (std.unicode.utf8Decode(s[i .. i + len]) catch null) != null) {
-            i += len;
-        } else {
-            i += 1;
-        }
-        count += 1;
-    }
-    return count;
-}
-
-fn utf8CodePointToByteOffset(s: []const u8, cp_index: usize) usize {
-    var count: usize = 0;
-    var i: usize = 0;
-    while (i < s.len and count < cp_index) {
-        const len = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
-        if (i + len <= s.len and (std.unicode.utf8Decode(s[i .. i + len]) catch null) != null) {
-            i += len;
-        } else {
-            i += 1;
-        }
-        count += 1;
-    }
-    return i;
-}
-
 fn evalIn(scope: *Scope, e: *Expr) TemplateError!Value {
     switch (e.*) {
         .lit => |v| return v,
@@ -621,7 +598,8 @@ fn evalIn(scope: *Scope, e: *Expr) TemplateError!Value {
         .slice => |s| {
             const v = try evalIn(scope, s.e);
             const len: i64 = switch (v) {
-                .string => |x| @intCast(utf8CountCodePoints(x)),
+                // str de Python: largo en code points, no en bytes.
+                .string => |x| @intCast(utf8safe.countCodepoints(x)),
                 .array => |x| @intCast(x.items.len),
                 else => return error.TemplateSyntaxError,
             };
@@ -649,9 +627,11 @@ fn evalIn(scope: *Scope, e: *Expr) TemplateError!Value {
             const uhi: usize = @intCast(hi);
             return switch (v) {
                 .string => |x| blk: {
-                    const byte_lo = utf8CodePointToByteOffset(x, ulo);
-                    const byte_hi = utf8CodePointToByteOffset(x, uhi);
-                    break :blk .{ .string = x[byte_lo..byte_hi] };
+                    // Índices de code point → bytes: el corte nunca cae a
+                    // mitad de un carácter.
+                    const blo = utf8safe.byteOffsetOfCodepoint(x, ulo);
+                    const bhi = blo + utf8safe.byteOffsetOfCodepoint(x[blo..], uhi - ulo);
+                    break :blk .{ .string = x[blo..bhi] };
                 },
                 .array => |arr| blk: {
                     var out = std.json.Array.init(scope.alloc);
@@ -667,7 +647,7 @@ fn evalIn(scope: *Scope, e: *Expr) TemplateError!Value {
             const idx_f = toF64(iv) orelse return error.TemplateSyntaxError;
             var idx: i64 = @intFromFloat(@trunc(idx_f));
             const len: i64 = switch (v) {
-                .string => |x| @intCast(utf8CountCodePoints(x)),
+                .string => |x| @intCast(utf8safe.countCodepoints(x)),
                 .array => |x| @intCast(x.items.len),
                 else => return error.TemplateSyntaxError,
             };
@@ -675,10 +655,10 @@ fn evalIn(scope: *Scope, e: *Expr) TemplateError!Value {
             if (idx < 0 or idx >= len) return error.TemplateSyntaxError;
             const ui: usize = @intCast(idx);
             return switch (v) {
+                // s[i] de Python: un carácter completo, no un byte.
                 .string => |x| blk: {
-                    const byte_lo = utf8CodePointToByteOffset(x, ui);
-                    const byte_hi = utf8CodePointToByteOffset(x, ui + 1);
-                    break :blk .{ .string = x[byte_lo..byte_hi] };
+                    const b0 = utf8safe.byteOffsetOfCodepoint(x, ui);
+                    break :blk .{ .string = x[b0 .. b0 + utf8safe.step(x, b0)] };
                 },
                 .array => |arr| arr.items[ui],
                 else => error.TemplateSyntaxError,
@@ -688,7 +668,7 @@ fn evalIn(scope: *Scope, e: *Expr) TemplateError!Value {
             const v = try evalIn(scope, f.e);
             if (std.mem.eql(u8, f.name, "length")) {
                 return switch (v) {
-                    .string => |s| .{ .integer = @intCast(utf8CountCodePoints(s)) },
+                    .string => |s| .{ .integer = @intCast(utf8safe.countCodepoints(s)) },
                     .array => |arr| .{ .integer = @intCast(arr.items.len) },
                     .object => |o| .{ .integer = @intCast(o.count()) },
                     else => error.TemplateSyntaxError,
@@ -842,28 +822,19 @@ fn tojsonString(alloc: std.mem.Allocator, buf: *std.ArrayList(u8), s: []const u8
                 },
             }
             i += 1;
-        } else {
-            const len = std.unicode.utf8ByteSequenceLength(c) catch {
-                try appendUnicodeEscape(alloc, buf, c);
-                i += 1;
-                continue;
-            };
-            if (i + len > s.len) {
-                while (i < s.len) : (i += 1) {
-                    try appendUnicodeEscape(alloc, buf, s[i]);
-                }
-                break;
-            }
-            _ = std.unicode.utf8Decode(s[i .. i + len]) catch {
-                // byte no-UTF8: escaparlo como latin-1 para mantener JSON valido
-                try appendUnicodeEscape(alloc, buf, c);
-                i += 1;
-                continue;
-            };
+        } else if (utf8safe.validSeqLen(s, i)) |n| {
             // UTF-8 crudo (no \uXXXX): el stack de zai/bigmodel alimenta los
             // escapes literales al modelo y este genera mojibake al copiarlos.
-            try buf.appendSlice(alloc, s[i .. i + len]);
-            i += len;
+            try buf.appendSlice(alloc, s[i .. i + n]);
+            i += n;
+        } else {
+            // Byte que no forma un carácter completo y válido (continuación
+            // suelta, secuencia truncada al final, Latin-1): se escapa como
+            // latin-1. Antes la continuación salía cruda (body con UTF-8
+            // inválido → 400) y la secuencia truncada llegaba al assert de
+            // utf8Decode (panic). El JSON sale SIEMPRE como UTF-8 válido.
+            try appendUnicodeEscape(alloc, buf, c);
+            i += 1;
         }
     }
     try buf.append(alloc, '"');

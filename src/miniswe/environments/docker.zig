@@ -5,6 +5,7 @@ const exceptions = @import("../exceptions.zig");
 const procrun = @import("../procrun.zig");
 const fsutil = @import("../fsutil.zig");
 const local = @import("local.zig");
+const utf8safe = @import("../utf8safe.zig");
 const EnvMap = std.process.Environ.Map;
 
 pub const ENVIRONMENT_TYPE_NAME = "minisweagent.environments.docker.DockerEnvironment";
@@ -112,7 +113,7 @@ pub const DockerEnvironment = struct {
             // CalledProcessError del runner real (rc != 0) mapea igual que Python
         }
         var o: std.json.ObjectMap = .empty;
-        try o.put(alloc, "output", .{ .string = try alloc.dupe(u8, res.stdout) });
+        try o.put(alloc, "output", .{ .string = try utf8safe.sanitizeDupe(alloc, res.stdout) });
         try o.put(alloc, "returncode", .{ .integer = res.returncode });
         try o.put(alloc, "exception_info", .{ .string = "" });
         const out = Value{ .object = o };

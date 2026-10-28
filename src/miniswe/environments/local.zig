@@ -5,6 +5,7 @@ const Value = std.json.Value;
 const exceptions = @import("../exceptions.zig");
 const procrun = @import("../procrun.zig");
 const fsutil = @import("../fsutil.zig");
+const utf8safe = @import("../utf8safe.zig");
 
 pub const ENVIRONMENT_TYPE_NAME = "minisweagent.environments.local.LocalEnvironment";
 pub const COMPLETE_MARKER = "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT";
@@ -51,7 +52,9 @@ pub const LocalEnvironment = struct {
         if (res.timed_out) {
             return try procrun.timeoutDict(alloc, command, self.opts.timeout, res.output);
         }
-        try o.put(alloc, "output", .{ .string = try alloc.dupe(u8, res.output) });
+        // decode("utf-8", errors="replace") de local.py: la salida que va al
+        // modelo (y la entrega de COMPLETE_TASK) es siempre UTF-8 válido.
+        try o.put(alloc, "output", .{ .string = try utf8safe.sanitizeDupe(alloc, res.output) });
         try o.put(alloc, "returncode", .{ .integer = res.returncode });
         try o.put(alloc, "exception_info", .{ .string = "" });
         const out = Value{ .object = o };

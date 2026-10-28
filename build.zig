@@ -91,6 +91,8 @@ const contracts = [_]Contract{
     .{ .name = "tui-doc-cap", .path = "tests/unit/tui_doc_cap_test.zig", .kind = .unit },
     // menú slash solo con lo cableado (/quit), aire sobre Thinking, robot
     .{ .name = "tui-retoques", .path = "tests/unit/tui_retoques_test.zig", .kind = .unit },
+    // UTF-8: tojson sin bytes inválidos ni panic, salida saneada, plantillas
+    // en code points y repairMojibake con texto truncado (lote utf8-plantillas)
     .{ .name = "fix-utf8-plantillas", .path = "tests/unit/fix_utf8_plantillas_test.zig", .kind = .unit },
     // compactación de contexto: /compact + auto-compact por presupuesto
     .{ .name = "compaction", .path = "tests/unit/compaction_test.zig", .kind = .unit },

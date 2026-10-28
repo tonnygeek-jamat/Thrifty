@@ -7,6 +7,7 @@ const EnvMap = std.process.Environ.Map;
 const exceptions = @import("../exceptions.zig");
 const procrun = @import("../procrun.zig");
 const fsutil = @import("../fsutil.zig");
+const utf8safe = @import("../utf8safe.zig");
 const litellm = @import("../models/litellm.zig");
 const serialize_mod = @import("../serialize.zig");
 
@@ -135,7 +136,7 @@ pub const BubblewrapEnvironment = struct {
         if (res.timed_out) {
             return try procrun.timeoutDict(alloc, command, self.opts.timeout, res.output);
         }
-        try o.put(alloc, "output", .{ .string = try alloc.dupe(u8, res.output) });
+        try o.put(alloc, "output", .{ .string = try utf8safe.sanitizeDupe(alloc, res.output) });
         try o.put(alloc, "returncode", .{ .integer = res.returncode });
         try o.put(alloc, "exception_info", .{ .string = "" });
         const out = Value{ .object = o };

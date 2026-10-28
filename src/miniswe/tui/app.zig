@@ -79,6 +79,7 @@ const resume_menu_presentation = @import("footer/resume_menu_presentation.zig");
 const activity_status = @import("output/activity_status.zig");
 const input_presentation = @import("footer/input_presentation.zig");
 const fsutil = @import("../fsutil.zig");
+const utf8safe = @import("../utf8safe.zig");
 const ui_render = @import("render.zig");
 const image_attachments = @import("images/image_attachments.zig");
 const clipboard_image = @import("images/clipboard_image.zig");
@@ -735,6 +736,24 @@ fn stripImageParts(alloc: std.mem.Allocator, obj: std.json.ObjectMap) !std.json.
     }
     try copy.put(alloc, "content", .{ .array = parts });
     return copy;
+}
+
+/// Tope (bytes) de la salida de un comando que viaja al modelo.
+const model_output_cap: usize = 16_000;
+
+/// Protección de contexto: la observación que va al modelo conserva la cola
+/// de `limit` bytes con un aviso de lo que se quitó. El corte avanza hasta la
+/// siguiente frontera de carácter: cortar a mitad de un `─` o una `é` dejaba
+/// bytes de continuación sueltos al principio de la cola (UTF-8 inválido en
+/// el body). Si cabe, devuelve `text` tal cual.
+fn capModelOutput(alloc: std.mem.Allocator, text: []const u8, limit: usize) ![]const u8 {
+    if (text.len <= limit) return text;
+    const start = utf8safe.forwardBoundary(text, text.len - limit);
+    return try std.fmt.allocPrint(
+        alloc,
+        "... [salida recortada: {d} B] ...\n{s}",
+        .{ start, text[start..] },
+    );
 }
 
 /// Marcadores típicos de doble codificación. Son solo un filtro barato: la
@@ -1473,6 +1492,11 @@ pub const ThriftyApp = struct {
     /// como respuesta final (sin tool calls) y cuál debe reintentarse.
     pub fn conversationalAnswerForTesting(msg: std.json.Value) ?[]const u8 {
         return conversationalAnswerOf(msg);
+    }
+
+    /// Contrato del recorte de la observación que va al modelo.
+    pub fn capModelOutputForTesting(alloc: std.mem.Allocator, text: []const u8, limit: usize) ![]const u8 {
+        return capModelOutput(alloc, text, limit);
     }
 
     /// Estado del menú de modelos/effort para contratos.

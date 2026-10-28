@@ -3,6 +3,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const fsutil = @import("fsutil.zig");
+const utf8safe = @import("utf8safe.zig");
 
 extern "c" fn waitpid(pid: std.c.pid_t, status: *c_int, options: c_int) std.c.pid_t;
 extern "c" fn execvpe(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8) c_int;
@@ -346,7 +347,7 @@ pub fn abortedDict(alloc: std.mem.Allocator, partial: []const u8) std.mem.Alloca
     var extra: std.json.ObjectMap = .empty;
     try extra.put(alloc, "exception_type", .{ .string = "UserInterrupt" });
     var o: std.json.ObjectMap = .empty;
-    try o.put(alloc, "output", .{ .string = try alloc.dupe(u8, partial) });
+    try o.put(alloc, "output", .{ .string = try utf8safe.sanitizeDupe(alloc, partial) });
     try o.put(alloc, "returncode", .{ .integer = -1 });
     try o.put(alloc, "exception_info", .{ .string = aborted_info });
     try o.put(alloc, "extra", .{ .object = extra });
@@ -357,7 +358,7 @@ pub fn timeoutDict(alloc: std.mem.Allocator, command: []const u8, timeout_s: u32
     var extra: std.json.ObjectMap = .empty;
     try extra.put(alloc, "exception_type", .{ .string = "TimeoutExpired" });
     var o: std.json.ObjectMap = .empty;
-    try o.put(alloc, "output", .{ .string = try alloc.dupe(u8, partial) });
+    try o.put(alloc, "output", .{ .string = try utf8safe.sanitizeDupe(alloc, partial) });
     try o.put(alloc, "returncode", .{ .integer = -1 });
     try o.put(alloc, "exception_info", .{ .string = try std.fmt.allocPrint(
         alloc,
