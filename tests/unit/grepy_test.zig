@@ -116,6 +116,22 @@ test "veredicto: solo ready con archivos y zg indexado pasa" {
     try std.testing.expect(grepy.verdict(.{ .codegraph = .ready, .files = 10, .zg_indexed = true, .rg_present = true, .zg_present = false, .codegraph_present = true }) == .zg_missing);
 }
 
+test "veredicto: sin inicializar se construye, sin gramatica es definitivo" {
+    // Repo nunca indexado (p. ej. Rust/TS recien clonado): codegraph dice
+    // "Not initialized" y no hay linea Files. NO es lenguaje no soportado.
+    const fresh: grepy.Facts = .{ .codegraph = .not_initialized, .files = 0, .zg_indexed = false, .rg_present = true, .zg_present = true, .codegraph_present = true };
+    try std.testing.expect(grepy.verdict(fresh) == .codegraph_not_indexed);
+    try std.testing.expect(grepy.needsBuild(grepy.verdict(fresh)));
+    // El grafo ya existe pero falta zg: tambien se construye.
+    try std.testing.expect(grepy.needsBuild(.zg_not_indexed));
+    // Inactivo o cero archivos tras indexar: definitivo, no se reintenta.
+    try std.testing.expect(!grepy.needsBuild(.codegraph_inactive));
+    try std.testing.expect(!grepy.needsBuild(.codegraph_missing));
+    try std.testing.expect(!grepy.needsBuild(.ok));
+    // Sin binario manda sobre el estado: primero se instala.
+    try std.testing.expect(grepy.verdict(.{ .codegraph = .not_initialized, .files = 0, .zg_indexed = false, .rg_present = true, .zg_present = true, .codegraph_present = false }) == .codegraph_missing);
+}
+
 test "mini.yaml trae el bloque de Grepy, sin variables de plantilla" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

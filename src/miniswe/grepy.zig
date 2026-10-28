@@ -189,15 +189,22 @@ pub const Facts = struct {
 
 /// Veredicto del preflight. `ok` es la unica respuesta que permite arrancar;
 /// el resto para el proceso y dice por que.
-pub const Verdict = enum { ok, codegraph_inactive, codegraph_missing, zg_missing, zg_not_indexed, rg_missing };
+pub const Verdict = enum { ok, codegraph_inactive, codegraph_missing, codegraph_not_indexed, zg_missing, zg_not_indexed, rg_missing };
 
 pub fn verdict(f: Facts) Verdict {
     if (!f.codegraph_present) return .codegraph_missing;
+    // Nunca indexado no es "lenguaje no soportado": se construye.
+    if (f.codegraph == .not_initialized) return .codegraph_not_indexed;
     if (f.codegraph != .ready or f.files == 0) return .codegraph_inactive;
     if (!f.zg_present) return .zg_missing;
     if (!f.zg_indexed) return .zg_not_indexed;
     if (!f.rg_present) return .rg_missing;
     return .ok;
+}
+
+/// Veredictos que se arreglan construyendo el indice. El resto es definitivo.
+pub fn needsBuild(v: Verdict) bool {
+    return v == .codegraph_not_indexed or v == .zg_not_indexed;
 }
 
 // ---------------------------------------------------------------------------
@@ -312,14 +319,34 @@ pub fn ensureBinaries(alloc: std.mem.Allocator) !bool {
     return ok;
 }
 
-/// Construye el indice si falta. Devuelve false si no se pudo.
+/// Construye lo que falte del indice (grafo y/o motor) bajo un solo aviso.
+/// Devuelve false si no se pudo: el llamador para.
 pub fn ensureIndex(alloc: std.mem.Allocator) !bool {
     const envp = try shellEnv(alloc);
     const cwd = try fsutil.getCwd(alloc);
     const index_path = try std.fmt.allocPrint(alloc, "{s}/.zvec-grep/index.zvec", .{cwd});
-    if (fsutil.fileExists(alloc, index_path)) return true;
+    const status = codegraphStatusText(alloc, envp, cwd) catch "";
+    const need_graph = parseCodegraphStatus(status) == .not_initialized;
+    const need_engine = !fsutil.fileExists(alloc, index_path);
+    if (!need_graph and !need_engine) return true;
     std.debug.print("\u{23f3} Building the Grepy index \u{2014} first run here, this takes a few seconds...\n", .{});
     const started = fsutil.nowF64();
+    if (need_graph) {
+        // -y: sin prompts; sin TTY init se quedaria esperando.
+        const g = exec(alloc, envp, cwd, "codegraph init -y", 900) catch {
+            std.debug.print("\u{2717} Grepy index failed \u{2014} could not run the code graph.\n", .{});
+            return false;
+        };
+        if (g.returncode != 0) {
+            std.debug.print("\u{2717} Grepy index failed \u{2014} code graph exit {d}:\n{s}\n", .{ g.returncode, g.output });
+            return false;
+        }
+    }
+    if (!need_engine) {
+        const secs0 = fsutil.nowF64() - started;
+        std.debug.print("\u{2713} Grepy index ready \u{00b7} {d:.1}s\n", .{secs0});
+        return true;
+    }
     const res = exec(alloc, envp, cwd, "zg index", 900) catch {
         std.debug.print("\u{2717} Grepy index failed \u{2014} could not run the engine.\n", .{});
         return false;

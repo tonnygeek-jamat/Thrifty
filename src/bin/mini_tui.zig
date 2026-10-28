@@ -172,7 +172,7 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
             return 1;
         };
         // 3) Indice: se construye solo si el proyecto es soportado y falta.
-        if (miniswe.grepy.verdict(facts) == .zg_not_indexed) {
+        if (miniswe.grepy.needsBuild(miniswe.grepy.verdict(facts))) {
             if (!(miniswe.grepy.ensureIndex(a) catch false)) return 1;
             facts = miniswe.grepy.collectFacts(a) catch |e| {
                 std.debug.print("Grepy could not verify this project: {s}\n", .{@errorName(e)});
@@ -185,14 +185,14 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
             .codegraph_inactive, .codegraph_missing => {
                 // El motivo importa: "sin indice" y "sin gramatica" se
                 // confunden, y solo el segundo es definitivo.
-                std.debug.print("Grepy cannot search this project: codegraph found no symbols here ({d} files; unsupported language or not indexed). Disable Grepy (MSWEA_SEARCH_TOOL=bash) and try again.\n", .{facts.files});
+                std.debug.print("Grepy cannot search this project: codegraph found no symbols here ({d} files indexed; unsupported language). Disable Grepy (MSWEA_SEARCH_TOOL=bash) and try again.\n", .{facts.files});
                 return 1;
             },
             .zg_missing => {
                 std.debug.print("Grepy needs its search engine installed. Disable Grepy (MSWEA_SEARCH_TOOL=bash) and try again.\n", .{});
                 return 1;
             },
-            .zg_not_indexed => {
+            .zg_not_indexed, .codegraph_not_indexed => {
                 std.debug.print("Grepy could not build its index for this project. Disable Grepy (MSWEA_SEARCH_TOOL=bash) and try again.\n", .{});
                 return 1;
             },
