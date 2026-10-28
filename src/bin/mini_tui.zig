@@ -690,10 +690,11 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     // Salida INLINE (fx app_lifecycle normalExitRestoreSequence): la franja
     // propia se borra y el cursor baja bajo el contenido; el restore NO
     // lleva ?1049l — la sesión nunca entró a la pantalla alterna y la
-    // conversación queda en el scrollback nativo del terminal.
+    // conversación queda en el scrollback nativo del terminal. Le sigue la
+    // limpieza final de fx (SGR 0, ?7h, ?25h): sin ella el shell queda sin
+    // autowrap tras /quit o Ctrl+C.
     app.prepareInlineExit();
-    // Teclas que llegaron durante el probe de arranque: nada se descarta.
-    io.write(tui.terminal.inline_exit_restore_sequence);
+    io.write(tui.exit_guard.inline_exit_full_restore);
     io.write("\n");
     if (loop_err) |err| {
         std.debug.print("Error: event loop: {s}\n", .{@errorName(err)});

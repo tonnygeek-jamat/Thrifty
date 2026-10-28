@@ -45,6 +45,10 @@ v3: contenido del pipeline real). Ver C6 ronda 13 abajo para el cierre.**
     ?1l/ESC>, 4l/?6l, ?2004l, program-status 7501 clear, <u, >4;0m). El
     handler de señales fatales conserva session_exit_restore_sequence (el
     catch-all ANORMAL de fx, con 1049l).
+    Auditoría (autowrap-apagado-al-salir): el binario escribe
+    exit_guard.inline_exit_full_restore = esa secuencia + SGR 0, ?7h y
+    ?25h (la limpieza de fx emitShutdownCleanupAndResume); antes el ?7l
+    del arranque nunca se revertía y el shell quedaba sin autowrap.
   - **Contratos:** tui-geometry reescrito al wire inline (18 → 22; ledger
     #32) + test in-file del restore inline en terminal.zig. Verificación
     PTY en vivo con GLM real + render VT Grid: cero ?1049h/?1049l en toda
@@ -127,6 +131,9 @@ v3: contenido del pipeline real). Ver C6 ronda 13 abajo para el cierre.**
   - **14 — salida del terminal (§7):** session_exit_restore_sequence
     revierte TODO lo que el arranque habilita (?1049l, ?2004l, <u,
     >4;0m, ?7h, ?25h) — el shell del usuario queda limpio y con cursor.
+    (Con la salida inline la secuencia pasó a ser
+    exit_guard.inline_exit_full_restore, que también trae ?7h, SGR 0 y
+    ?25h.)
   - **15 — edición fx (§9):** flechas/word/home/end vía moveInputCursor,
     historial ↑/↓ (composer_history.record al submit + navigate),
     Ctrl+W/U/D/Y/_ y undo/redo vía shortcuts del decoder, /help local
