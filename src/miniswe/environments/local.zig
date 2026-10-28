@@ -34,15 +34,19 @@ pub const LocalEnvironment = struct {
         const command = strOf(command_msg);
         const eff_cwd = if (cwd.len > 0) cwd else self.opts.cwd;
         const envp = try buildEnvp(alloc, self.opts.env, extra_env);
-        const res = try procrun.runSession(
+        const res = try procrun.runSessionAbortable(
             alloc,
             &[_][]const u8{ "/bin/sh", "-c", command },
             eff_cwd,
             envp,
             self.opts.timeout,
             true,
+            &ib.abort,
         );
         var o: std.json.ObjectMap = .empty;
+        if (res.aborted) {
+            return try procrun.abortedDict(alloc, res.output);
+        }
         if (res.timed_out) {
             return try procrun.timeoutDict(alloc, command, self.opts.timeout, res.output);
         }

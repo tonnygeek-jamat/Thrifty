@@ -3,6 +3,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 pub const fsutil = @import("miniswe/fsutil.zig");
 pub const httpclient = @import("miniswe/httpclient.zig");
+pub const procrun = @import("miniswe/procrun.zig");
 pub const dataset = @import("miniswe/dataset.zig");
 
 pub const version = "2.4.6";

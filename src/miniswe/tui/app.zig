@@ -50,6 +50,9 @@ const assistant_wrap = @import("render_engine/assistant_wrap.zig");
 const command_output_runtime = @import("transcript/command_output_runtime.zig");
 const display_width = @import("shared/display_width.zig");
 const tool_group_projection = @import("transcript/tool_group_projection.zig");
+const tool_rows = @import("output/tool_rows.zig");
+const edit_watch = @import("execution/edit_watch.zig");
+const edit_radius = @import("execution/edit_radius.zig");
 const user_message_card = @import("assistant/user_message_card.zig");
 const builtins = @import("builtins/commands.zig");
 const command_specs = @import("slash_commands/command_specs.zig");
@@ -123,7 +126,18 @@ pub const Options = struct {
     /// no se conoce: el statusline y el badge publican sólo lo usado, sin un
     /// denominador inventado (CONTRATO_CACHE_TOKENS §ventana).
     context_window: ?u32 = null,
+    /// Cómo se pintan los pasos de herramientas. `fx_compact` es la fila
+    /// "● Ran <cmd>" de fx (la que fijan los contratos de paridad);
+    /// `detailed`, la de Thrifty: "⏺ <qué hace>" + "⎿ $ <cmd>" + vista previa
+    /// del resultado + el diff de cada archivo que el comando cambió.
+    tool_rows: ToolRowsMode = .fx_compact,
+    /// Radio obligatorio tras editar una definición (execution/edit_radius):
+    /// el arnés corre `codegraph impact` sobre la firma vieja y anexa los
+    /// dependientes a la observación. Requiere codegraph listo (Grepy).
+    edit_radius: bool = false,
 };
+
+pub const ToolRowsMode = enum { fx_compact, detailed };
 
 pub const FrameSink = struct {
     ctx: *anyopaque,
@@ -461,7 +475,28 @@ const StepCommandResult = struct {
     /// Etiqueta de una llamada Grepy ("concept 'x'"): la fila dice
     /// "Grepy <etiqueta>" en vez del comando traducido.
     label: ?[]const u8 = null,
+    /// Título del paso que dio el modelo (`description` del tool bash).
+    title: ?[]const u8 = null,
+    /// Archivos que el comando cambió (modo detallado o radio post-edición).
+    changes: []edit_watch.Change = &.{},
+    /// Radio que el arnés corrió porque el comando cambió una definición.
+    radius: []RadiusNote = &.{},
 };
+
+/// Un `codegraph impact` del radio post-edición: etiqueta Grepy y resumen
+/// (lo mismo que se anexa a la observación del modelo).
+const RadiusNote = struct {
+    label: []u8,
+    text: []u8,
+};
+
+fn freeRadius(alloc: std.mem.Allocator, notes: []RadiusNote) void {
+    for (notes) |n| {
+        alloc.free(n.label);
+        alloc.free(n.text);
+    }
+    alloc.free(notes);
+}
 
 /// Estado del visor ctrl+o (detalle completo del bloque enfocado).
 const DetailView = struct {
@@ -601,6 +636,12 @@ pub const ThriftyApp = struct {
     steering_queue: std.ArrayList([]u8) = .empty,
     /// Armado de cancelación (fx "press ctrl+c again to exit").
     cancel_armed: bool = false,
+    /// Decoder mínimo de escapes con el turno en vuelo (Esc vs flechas vs
+    /// bracketed paste). Sobrevive entre lecturas de stdin.
+    turn_esc: enum { none, esc, csi, ss3 } = .none,
+    turn_csi: [8]u8 = undefined,
+    turn_csi_len: usize = 0,
+    turn_paste: bool = false,
     /// Statusline: workspace del cwd y branch de git (leídos al init).
     workspace_label: []const u8 = "",
     git_branch: ?[]const u8 = null,
@@ -1559,6 +1600,11 @@ pub const ThriftyApp = struct {
             .phase = .thinking,
         };
         self.cancel_armed = false;
+        // Un Esc del turno anterior no debe cancelar este.
+        self.cancel_requested = false;
+        self.ib.abort.store(false, .release);
+        self.turn_esc = .none;
+        self.turn_paste = false;
         self.format_errors_in_turn = 0;
         self.empty_submit_retried = false;
         const cum = self.cumulativeTokens();
@@ -1580,6 +1626,27 @@ pub const ThriftyApp = struct {
             self.thinking = false;
             self.endTurnStream();
         }
+    }
+
+    /// Cambia el gutter "  " de la primera fila con texto por "⏺ " (blanco).
+    /// Si la fila no abre con el gutter (p. ej. un bloque de código), null.
+    fn markAnswerLead(alloc: std.mem.Allocator, wrapped: []const u8) !?[]u8 {
+        var i: usize = 0;
+        while (i < wrapped.len) {
+            if (wrapped[i] == 0x1b) {
+                i = @max(display_width.ansiSequenceEnd(wrapped, i), i + 1);
+                continue;
+            }
+            if (wrapped[i] == '\n') {
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        if (i + 2 > wrapped.len or !std.mem.eql(u8, wrapped[i .. i + 2], "  ")) return null;
+        if (i + 2 < wrapped.len and wrapped[i + 2] == ' ') return null;
+        const pal = tool_rows.Palette.forTheme(ui_render.is_light, ui_render.truecolorIsEnabled());
+        return try std.fmt.allocPrint(alloc, "{s}{s}{s}{s} {s}", .{ wrapped[0..i], pal.title, tool_rows.done_glyph, pal.reset, wrapped[i + 2 ..] });
     }
 
     /// Cierra el turno en el StreamState: el label vivo desaparece y el
@@ -1618,6 +1685,11 @@ pub const ThriftyApp = struct {
                     try self.writeLimitsNotice();
                     break :agent_loop;
                 }
+                // Steering (pi/maka/fx): lo que el usuario mandó mientras
+                // corrían las herramientas entra AQUÍ, después de todos los
+                // resultados del paso y antes del siguiente request. Ningún
+                // comando se salta y el modelo sigue con todo su contexto.
+                if (self.steering_queue.items.len > 0) try self.injectSteering();
                 switch (try self.fetchReply(m)) {
                     .done => break :agent_loop,
                     .retry => {
@@ -1646,6 +1718,101 @@ pub const ThriftyApp = struct {
         }
     }
 
+    /// Envoltorio del steering para el modelo (fx <user_steering>, maka
+    /// "while you were working"): deja claro que es una corrección en vivo
+    /// de la tarea en curso, no una tarea nueva que reemplaza a la anterior.
+    pub const steering_preamble = "Apply this live update from the user to the current task. Keep working unless the user asks you to stop, the task is complete, or a real blocker prevents progress.";
+
+    /// Vacía la cola de steering al historial: cada mensaje se pinta como
+    /// turno del usuario (texto tal cual) y viaja envuelto en
+    /// <user_steering>. Los slash commands se quedan en la cola: se ejecutan
+    /// al cerrar el turno, no se le mandan al modelo.
+    fn injectSteering(self: *ThriftyApp) !void {
+        var i: usize = 0;
+        while (i < self.steering_queue.items.len) {
+            const text = self.steering_queue.items[i];
+            if (!steersModel(text)) {
+                i += 1;
+                continue;
+            }
+            _ = self.steering_queue.orderedRemove(i);
+            defer self.alloc.free(text);
+            const images = try self.imagesReferencedByText(text);
+            defer self.alloc.free(images);
+            const send_images: []const types.ImageAttachment = if (images.len > 0 and !self.modelAcceptsImages()) &.{} else images;
+            const owned = try self.alloc.dupe(u8, text);
+            const turn: types.UserTurn = .{ .text = @constCast(owned), .images = @constCast(images) };
+            try self.ensureBlankLineBefore();
+            self.last_user_entry = self.shell.writeUserPromptCard(
+                self.alloc,
+                &self.metrics,
+                turn,
+                true,
+                &.{},
+            ) catch |err| {
+                self.alloc.free(owned);
+                return err;
+            };
+            const wrapped = try std.fmt.allocPrint(self.alloc, "<user_steering>\n{s}\n\n{s}\n</user_steering>", .{ steering_preamble, text });
+            defer self.alloc.free(wrapped);
+            var user_msg: std.json.ObjectMap = .empty;
+            try user_msg.put(self.alloc, "role", .{ .string = "user" });
+            try user_msg.put(self.alloc, "content", try self.buildUserContent(wrapped, send_images));
+            try self.messages.append(self.alloc, .{ .object = user_msg });
+            self.composer.composer_history.record(self.alloc, 100, text, &.{}, &.{}, &.{}, &.{}) catch {};
+        }
+        try self.paintFrame();
+    }
+
+    /// Un mensaje de la cola es para el modelo salvo que esté vacío o sea un
+    /// slash command (esos se ejecutan al cerrar el turno y no cortan nada).
+    fn steersModel(text: []const u8) bool {
+        const trimmed = std.mem.trim(u8, text, " \t\r\n");
+        return trimmed.len > 0 and trimmed[0] != '/';
+    }
+
+    fn hasSteeringForModel(self: *const ThriftyApp) bool {
+        for (self.steering_queue.items) |text| {
+            if (steersModel(text)) return true;
+        }
+        return false;
+    }
+
+    /// Observación de un comando que no llegó a correr porque el usuario
+    /// cortó el turno: cada tool_call necesita su resultado o el siguiente
+    /// request lo rechaza el proveedor (pares call/result inválidos).
+    pub const not_run_info = "Not run: the user interrupted the turn (Esc) before this command started.";
+
+    fn notRunOutput(self: *ThriftyApp) !std.json.Value {
+        var o: std.json.ObjectMap = .empty;
+        try o.put(self.alloc, "output", .{ .string = "" });
+        try o.put(self.alloc, "returncode", .{ .integer = -1 });
+        try o.put(self.alloc, "exception_info", .{ .string = not_run_info });
+        return .{ .object = o };
+    }
+
+    /// Cierra un paso cortado por Esc: los comandos que corrieron conservan
+    /// su salida (el interrumpido, la parcial), los que faltaban reciben
+    /// not_run_info, y todo entra al historial antes del notice. Así la
+    /// conversación sigue válida y el modelo sabe exactamente qué pasó.
+    fn closeCancelledStep(
+        self: *ThriftyApp,
+        m: root.Model,
+        msg: std.json.Value,
+        actions: []const std.json.Value,
+        outputs: *std.ArrayList(std.json.Value),
+        results: []const StepCommandResult,
+    ) !void {
+        while (outputs.items.len < actions.len) try outputs.append(self.alloc, try self.notRunOutput());
+        try self.flushCommandStep(results);
+        self.clearCurrentActivity();
+        if (m.formatObservationMessages(self.alloc, msg, outputs.items, null)) |obs| {
+            for (obs) |o| try self.messages.append(self.alloc, o);
+        } else |_| {}
+        try self.writeCancellationNotice();
+        try self.paintFrame();
+    }
+
     /// Ejecuta las acciones bash del mensaje, pinta filas/salidas/estatus y
     /// realimenta la observación. Un COMPLETE_TASK del arnés (Submitted)
     /// cierra el turno renderizando la entrega como respuesta final.
@@ -1672,25 +1839,39 @@ pub const ThriftyApp = struct {
         if (self.verbose and content.len > 0 and !submits) try self.renderPreambleDim(content);
         var outputs: std.ArrayList(std.json.Value) = .empty;
         var results: std.ArrayList(StepCommandResult) = .empty;
-        defer results.deinit(self.alloc);
+        defer {
+            for (results.items) |r| {
+                edit_watch.freeChanges(self.alloc, r.changes);
+                freeRadius(self.alloc, r.radius);
+            }
+            results.deinit(self.alloc);
+        }
         // Feedback en vivo mientras el paso corre: "• Running (Ns)" en la
         // fila de actividad (el bloque del transcript se compromete al
         // cerrar el paso, cuando ya se conocen los outcomes).
         try self.paintFrame();
         for (actions) |action| {
             if (self.pollCancelled()) {
-                try self.flushCommandStep(results.items);
-                try self.writeCancellationNotice();
-                try self.paintFrame();
+                try self.closeCancelledStep(m, msg, actions, &outputs, results.items);
                 return true;
             }
             // Defensa contra mojibake del proveedor en el comando.
             const cmd = try repairMojibake(self.alloc, self.commandOf(action));
             const label = self.grepyLabelOf(action);
+            const title = if (self.opts.tool_rows == .detailed) descriptionOf(action) else null;
             self.stream.command_count += 1;
             // El footer pasa de "Running (2m31s)" a "Running · bash: <cmd>"
-            // (o "Running · Grepy: concept 'x'" si vino de Grepy).
-            if (label) |l| self.setCurrentActivityAs("Grepy", l) else self.setCurrentActivity(cmd);
+            // (o "Running · Grepy: concept 'x'" si vino de Grepy). En modo
+            // detallado dice lo que el paso hace: "Running · Read the index".
+            if (label) |l| self.setCurrentActivityAs("Grepy", l) else if (title) |t| self.setCurrentActivityText(t) else self.setCurrentActivity(cmd);
+            // Foto de los archivos que el comando nombra: al terminar se sabe
+            // qué editó, se pinta su diff y, si cambió una firma, se corre su
+            // radio (las búsquedas de Grepy no editan).
+            var watch: ?edit_watch.Snapshot = if ((self.opts.tool_rows == .detailed or self.opts.edit_radius) and label == null)
+                edit_watch.capture(self.alloc, if (self.opts.cwd.len > 0) self.opts.cwd else ".", cmd) catch null
+            else
+                null;
+            defer if (watch) |*w| w.deinit(self.alloc);
             // CRÍTICO: pintar ANTES de ejecutar. `execute` es bloqueante y en
             // todo ese tiempo no hay otro frame, así que sin este paint el
             // comando se quedaba invisible: se fijaba y se borraba sin que el
@@ -1708,10 +1889,11 @@ pub const ThriftyApp = struct {
                 return true;
             }
             const out = executed.out.?;
+            const changes: []edit_watch.Change = if (watch) |*w| edit_watch.changes(self.alloc, w) catch &.{} else &.{};
             if (self.ib.take()) |interrupt| {
                 // El comando actual SÍ corrió (p. ej. el echo que dispara
                 // COMPLETE_TASK): su bloque se conserva antes de cerrar.
-                try results.append(self.alloc, .{ .cmd = cmd, .out = out, .label = label });
+                try results.append(self.alloc, .{ .cmd = cmd, .out = out, .label = label, .title = title, .changes = changes });
                 try self.flushCommandStep(results.items);
                 if (interrupt.err == error.Submitted) {
                     // fx: la entrega del arnés ES la respuesta final.
@@ -1795,8 +1977,35 @@ pub const ThriftyApp = struct {
                     }
                 }
             }
+            // Radio obligatorio: si el comando cambió una firma, sus callers
+            // viajan en la misma observación (el modelo no tiene que acordarse
+            // de pedirlo).
+            const radius: []RadiusNote = if (self.opts.edit_radius and changes.len > 0 and !self.cancel_requested)
+                try self.runEditRadius(changes)
+            else
+                &.{};
+            if (radius.len > 0 and out_v == .object) {
+                var note: std.ArrayList(u8) = .empty;
+                defer note.deinit(self.alloc);
+                try note.appendSlice(self.alloc, outputTextOf(out_v));
+                try note.appendSlice(self.alloc, "\n\n<edit_radius>");
+                for (radius) |r| {
+                    try note.append(self.alloc, '\n');
+                    try note.appendSlice(self.alloc, r.text);
+                }
+                try note.appendSlice(self.alloc, "\n</edit_radius>");
+                var obj = try out_v.object.clone(self.alloc);
+                try obj.put(self.alloc, "output", .{ .string = try self.alloc.dupe(u8, note.items) });
+                out_v = .{ .object = obj };
+            }
             try outputs.append(self.alloc, out_v);
-            try results.append(self.alloc, .{ .cmd = cmd, .out = out, .label = label });
+            try results.append(self.alloc, .{ .cmd = cmd, .out = out, .label = label, .title = title, .changes = changes, .radius = radius });
+            // Esc durante el comando: ya se mató y su salida parcial viene
+            // marcada; el resto del paso no corre.
+            if (self.cancel_requested) {
+                try self.closeCancelledStep(m, msg, actions, &outputs, results.items);
+                return true;
+            }
         }
         try self.flushCommandStep(results.items);
         // Vuelta a esperar al modelo: la fase deja de ser "Running" y la fila
@@ -1840,6 +2049,46 @@ pub const ThriftyApp = struct {
         }
         thread.join();
         return .{ .out = self.command_result, .err = self.command_err };
+    }
+
+    /// Radio post-edición: `codegraph impact` (dependientes directos) de cada
+    /// firma que el comando cambió, sacado del índice de ANTES de la edición
+    /// (codegraph no reindexa al consultar), y después `sync` para que las
+    /// consultas siguientes del modelo vean el código nuevo. Corre como un
+    /// comando más: la fila de actividad lo dice y Esc lo corta.
+    fn runEditRadius(self: *ThriftyApp, changes: []const edit_watch.Change) ![]RadiusNote {
+        const defs = try edit_radius.changedDefinitions(self.alloc, changes);
+        defer self.alloc.free(defs);
+        var notes: std.ArrayList(RadiusNote) = .empty;
+        errdefer {
+            for (notes.items) |n| {
+                self.alloc.free(n.label);
+                self.alloc.free(n.text);
+            }
+            notes.deinit(self.alloc);
+        }
+        for (defs) |def| {
+            const label = try edit_radius.label(self.alloc, def.name);
+            var keep_label = false;
+            defer if (!keep_label) self.alloc.free(label);
+            const cmd = try edit_radius.impactCommand(self.alloc, def);
+            defer self.alloc.free(cmd);
+            self.setCurrentActivityAs("Grepy", label);
+            try self.paintFrame();
+            const executed = try self.executeCommandLive(cmd);
+            self.clearCurrentActivity();
+            if (self.cancel_requested) break;
+            const out = executed.out orelse continue;
+            const text = (try edit_radius.summarize(self.alloc, def, outputTextOf(out))) orelse continue;
+            try notes.append(self.alloc, .{ .label = label, .text = text });
+            keep_label = true;
+        }
+        if (!self.cancel_requested) {
+            self.setCurrentActivityAs("Grepy", "sync code graph");
+            _ = self.executeCommandLive(edit_radius.sync_command) catch {};
+            self.clearCurrentActivity();
+        }
+        return notes.toOwnedSlice(self.alloc);
     }
 
     fn runCommandThread(self: *ThriftyApp, cmd: []const u8, calloc: std.mem.Allocator) void {
@@ -1900,16 +2149,25 @@ pub const ThriftyApp = struct {
         const qa = try self.takeQueryArena();
         const th = try std.Thread.spawn(.{}, runQueryThread, .{ self, m, qa.allocator() });
         var cancelled = false;
+        // fx (claimInterrupt): un steer que llega mientras el modelo piensa
+        // corta esa respuesta (todavía no ejecutó nada) y el turno la vuelve
+        // a pedir con el mensaje ya en el historial. Con un comando corriendo
+        // el steer espera al boundary de herramientas (runAgentTurn).
+        var steer_cut = false;
         while (self.query_pending.load(.acquire)) {
             if (self.pollCancelled()) {
                 cancelled = true;
                 break;
             }
+            if (!steer_cut and self.hasSteeringForModel()) {
+                steer_cut = true;
+                self.ib.abort.store(true, .release);
+            }
             sleepMs(120);
             try self.paintFrame();
         }
-        // El query en vuelo no se puede abortar (transporte bloqueante): se
-        // espera al hilo y su resultado se descarta; el notice se pinta ya.
+        // La bandera de abort corta el request en vuelo (y el backoff de un
+        // reintento): el hilo vuelve en milisegundos y su resultado se descarta.
         th.join();
         self.thinking = false;
         if (cancelled) {
@@ -1917,6 +2175,17 @@ pub const ThriftyApp = struct {
             try self.writeCancellationNotice();
             try self.paintFrame();
             return .done;
+        }
+        if (steer_cut) {
+            self.ib.abort.store(false, .release);
+            // Si la respuesta ganó la carrera al corte se procesa normal y el
+            // steer entra en el siguiente boundary.
+            if (self.query_result == null) {
+                if (self.query_err) |err| if (err == error.Aborted) {
+                    _ = self.ib.take();
+                    return .retry;
+                };
+            }
         }
         const msg = self.query_result orelse {
             const err = self.query_err orelse error.QueryFailed;
@@ -2053,6 +2322,15 @@ pub const ThriftyApp = struct {
         if (out != .object) return 0;
         const value = out.object.get("returncode") orelse return 0;
         return if (value == .integer) value.integer else 0;
+    }
+
+    /// Salida de un comando que el usuario cortó con Esc (procrun.abortedDict).
+    fn wasInterrupted(out: std.json.Value) bool {
+        if (out != .object) return false;
+        const extra = out.object.get("extra") orelse return false;
+        if (extra != .object) return false;
+        const kind = extra.object.get("exception_type") orelse return false;
+        return kind == .string and std.mem.eql(u8, kind.string, "UserInterrupt");
     }
 
     /// Repara el mojibake del mensaje del modelo (content, argumentos de tool
@@ -2658,6 +2936,7 @@ pub const ThriftyApp = struct {
     /// comando (para ctrl+o) y pinta UNA fila "● Ran <cmd>" por comando. La
     /// cabecera del grupo, la salida y el exit code no invaden el transcript.
     fn flushCommandStep(self: *ThriftyApp, results: []const StepCommandResult) !void {
+        if (self.opts.tool_rows == .detailed) return self.flushDetailedStep(results);
         var printed: usize = 0;
         for (results) |result| {
             if (isSubmitCommand(result.cmd)) continue;
@@ -2748,9 +3027,17 @@ pub const ThriftyApp = struct {
             if (line.len == 0) continue;
             const phrase = phraseAfterConnector(line);
             // Solo un fallo añade el exit (información relevante); el éxito
-            // queda en una fila limpia.
+            // queda en una fila limpia. El que cortó Esc dice "interrupted"
+            // (fx): su -1 no es un fallo del comando.
             const rc = self.returnCodeOf(result.out);
-            const row = if (rc != 0)
+            const row = if (wasInterrupted(result.out))
+                try std.fmt.allocPrint(self.alloc, "● {s}{s}{s} · interrupted{s}\n", .{
+                    ui_render.dim_style,
+                    phrase,
+                    ui_render.warning_style,
+                    ui_render.reset_style,
+                })
+            else if (rc != 0)
                 try std.fmt.allocPrint(self.alloc, "● {s}{s}{s} · exit {d}{s}\n", .{
                     ui_render.dim_style,
                     phrase,
@@ -2767,6 +3054,124 @@ pub const ThriftyApp = struct {
             try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, row, true, .tool_status);
             self.alloc.free(row);
         }
+    }
+
+    /// Modo detallado: cada comando es un bloque "⏺ <qué hace>" con su
+    /// comando y una vista previa del resultado, y cada archivo que cambió,
+    /// un bloque Update/Write/Delete con su diff. Una edición pura (salió
+    /// bien y no imprimió nada) se cuenta solo con su diff. ctrl+o sigue
+    /// teniendo la salida y el diff completos.
+    fn flushDetailedStep(self: *ThriftyApp, results: []const StepCommandResult) !void {
+        var printed: usize = 0;
+        for (results) |result| {
+            if (isSubmitCommand(result.cmd)) continue;
+            try self.storeCommandBlock(result.cmd, result.out);
+            for (result.changes) |change| try self.storeDiffBlock(change.view());
+            for (result.radius) |note| try self.storeRadiusBlock(note);
+            printed += 1;
+        }
+        if (printed == 0 or !self.show_tools) return;
+        const pal = tool_rows.Palette.forTheme(ui_render.is_light, ui_render.truecolorIsEnabled());
+        const cols = self.shell.layout.cols;
+        for (results) |result| {
+            if (isSubmitCommand(result.cmd)) continue;
+            const rc = self.returnCodeOf(result.out);
+            const outcome = commandOutcome(result.out, rc);
+            const output = outputTextOf(result.out);
+            const pure_edit = result.changes.len > 0 and outcome == .ok and
+                std.mem.trim(u8, output, " \t\r\n").len == 0;
+            if (!pure_edit) {
+                const fallback = if (result.title == null and result.label == null)
+                    try tool_rows.fallbackTitle(self.alloc, result.cmd)
+                else
+                    null;
+                defer if (fallback) |f| self.alloc.free(f);
+                const detail = if (result.label) |l| try std.fmt.allocPrint(self.alloc, "({s})", .{l}) else null;
+                defer if (detail) |d| self.alloc.free(d);
+                const block = try tool_rows.renderCommand(self.alloc, .{
+                    .kind = if (result.label != null) .search else .command,
+                    .title = if (result.label != null) "Grepy" else result.title orelse fallback.?,
+                    .detail = detail orelse "",
+                    .command = if (result.label != null) null else result.cmd,
+                    .output = output,
+                    .outcome = outcome,
+                    .exit_code = rc,
+                }, cols, pal);
+                defer self.alloc.free(block);
+                try self.ensureBlankLineBefore();
+                try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, block, true, .tool_status);
+            }
+            for (result.changes) |change| {
+                const block = try tool_rows.renderFileChange(self.alloc, change.view(), cols, pal);
+                defer self.alloc.free(block);
+                try self.ensureBlankLineBefore();
+                try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, block, true, .tool_status);
+            }
+            // El radio que corrió el arnés se ve como la llamada Grepy que es.
+            for (result.radius) |note| {
+                const detail = try std.fmt.allocPrint(self.alloc, "({s})", .{note.label});
+                defer self.alloc.free(detail);
+                const block = try tool_rows.renderCommand(self.alloc, .{
+                    .kind = .search,
+                    .title = "Grepy",
+                    .detail = detail,
+                    .command = null,
+                    .output = note.text,
+                    .outcome = .ok,
+                    .exit_code = 0,
+                }, cols, pal);
+                defer self.alloc.free(block);
+                try self.ensureBlankLineBefore();
+                try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, block, true, .tool_status);
+            }
+        }
+    }
+
+    /// Radio post-edición completo para el visor ctrl+o.
+    fn storeRadiusBlock(self: *ThriftyApp, note: RadiusNote) !void {
+        const title = try std.fmt.allocPrint(self.alloc, "Grepy({s})", .{note.label});
+        errdefer self.alloc.free(title);
+        const body = try self.alloc.dupe(u8, note.text);
+        errdefer self.alloc.free(body);
+        try self.command_blocks.append(self.alloc, .{ .cmd = title, .output = body, .rc = 0 });
+    }
+
+    /// Diff completo de un archivo para el visor ctrl+o.
+    fn storeDiffBlock(self: *ThriftyApp, change: tool_rows.FileChange) !void {
+        const title = try std.fmt.allocPrint(self.alloc, "{s}({s})", .{ change.verb(), change.path });
+        errdefer self.alloc.free(title);
+        const body = try tool_rows.renderFileChangePlain(self.alloc, change);
+        errdefer self.alloc.free(body);
+        try self.command_blocks.append(self.alloc, .{ .cmd = title, .output = body, .rc = 0 });
+    }
+
+    /// Título que el modelo le puso al comando (`description` del tool bash).
+    fn descriptionOf(action: std.json.Value) ?[]const u8 {
+        if (action != .object) return null;
+        const d = action.object.get("description") orelse return null;
+        if (d != .string) return null;
+        const text = std.mem.trim(u8, d.string, " \t\r\n");
+        return if (text.len > 0) text else null;
+    }
+
+    fn commandOutcome(out: std.json.Value, rc: i64) tool_rows.Outcome {
+        if (wasInterrupted(out)) return .interrupted;
+        if (out == .object) {
+            if (out.object.get("extra")) |extra| {
+                if (extra == .object) {
+                    if (extra.object.get("exception_type")) |kind| {
+                        if (kind == .string and std.mem.eql(u8, kind.string, "TimeoutExpired")) return .timed_out;
+                    }
+                }
+            }
+        }
+        return if (rc != 0) .failed else .ok;
+    }
+
+    fn outputTextOf(out: std.json.Value) []const u8 {
+        if (out != .object) return "";
+        const o = out.object.get("output") orelse return "";
+        return if (o == .string) o.string else "";
     }
 
     /// Estilos del pipeline de salida de comandos de fx.
@@ -3088,6 +3493,59 @@ pub const ThriftyApp = struct {
     /// turno y el enter queda diferido para ejecutarse al terminar.
     pub fn handleTurnInput(self: *ThriftyApp, bytes: []const u8) void {
         for (bytes) |b| {
+            // Secuencias de escape: flechas/función (CSI, SS3) se descartan;
+            // el bracketed paste se inserta literal (sus saltos de línea NO
+            // encolan steering); un ESC desnudo al final del bloque es la
+            // tecla Esc (pollCancelled ya esperó el timeout por si venía
+            // partida).
+            switch (self.turn_esc) {
+                .none => {},
+                .esc => {
+                    if (b == '[') {
+                        self.turn_esc = .csi;
+                        self.turn_csi_len = 0;
+                        continue;
+                    }
+                    if (b == 'O') {
+                        self.turn_esc = .ss3;
+                        continue;
+                    }
+                    if (b == 0x1b) {
+                        // ESC ESC: el primero era la tecla.
+                        self.requestAbort();
+                        continue;
+                    }
+                    // Alt+tecla (Alt+Enter incluido): se trata como la tecla.
+                    self.turn_esc = .none;
+                },
+                .ss3 => {
+                    self.turn_esc = .none;
+                    continue;
+                },
+                .csi => {
+                    if (b >= 0x40 and b <= 0x7e) {
+                        self.turn_esc = .none;
+                        const params = self.turn_csi[0..self.turn_csi_len];
+                        if (b == '~' and std.mem.eql(u8, params, "200")) self.turn_paste = true;
+                        if (b == '~' and std.mem.eql(u8, params, "201")) self.turn_paste = false;
+                    } else if (self.turn_csi_len < self.turn_csi.len) {
+                        self.turn_csi[self.turn_csi_len] = b;
+                        self.turn_csi_len += 1;
+                    }
+                    continue;
+                },
+            }
+            if (b == 0x1b) {
+                self.turn_esc = .esc;
+                continue;
+            }
+            if (self.turn_paste) {
+                if (b == '\r' or b == '\n' or b == '\t' or b >= 0x20) {
+                    var one: [1]u8 = .{if (b == '\r') '\n' else b};
+                    self.composer.insertionState().insertSlice(self.alloc, &one, .clear) catch {};
+                }
+                continue;
+            }
             if (b == 0x03) {
                 // fx: la primera pulsación arma ("press ctrl+c again to
                 // exit"); la segunda confirma la cancelación del turno.
@@ -3100,7 +3558,7 @@ pub const ThriftyApp = struct {
                     ) catch return;
                     self.shell.writeTranscriptClassified(self.alloc, &self.metrics, row, true, .turn_cancellation) catch {};
                 } else {
-                    self.cancel_requested = true;
+                    self.requestAbort();
                 }
                 continue;
             }
@@ -3128,6 +3586,36 @@ pub const ThriftyApp = struct {
                 self.composer.insertionState().insertSlice(self.alloc, &one, .clear) catch {};
             }
         }
+        // ESC desnudo al final del bloque: la tecla Esc.
+        if (self.turn_esc == .esc) {
+            self.turn_esc = .none;
+            self.requestAbort();
+        }
+    }
+
+    /// Esc (o Ctrl+C confirmado) con el turno en vuelo: corta YA. La bandera
+    /// del InterruptBuffer llega al request HTTP (se cancela en vuelo) y al
+    /// comando (SIGTERM/SIGKILL al grupo). Lo que estaba en la cola de
+    /// steering vuelve al composer, delante del borrador (pi/maka): Esc
+    /// significa "para", no "manda lo siguiente".
+    fn requestAbort(self: *ThriftyApp) void {
+        self.cancel_requested = true;
+        self.ib.abort.store(true, .release);
+        if (self.steering_queue.items.len == 0) return;
+        var joined: std.ArrayList(u8) = .empty;
+        defer joined.deinit(self.alloc);
+        for (self.steering_queue.items, 0..) |msg, i| {
+            if (i > 0) joined.appendSlice(self.alloc, "\n\n") catch return;
+            joined.appendSlice(self.alloc, msg) catch return;
+        }
+        const draft = self.composer.edit_state.input.items;
+        if (draft.len > 0) {
+            joined.appendSlice(self.alloc, "\n\n") catch return;
+            joined.appendSlice(self.alloc, draft) catch return;
+        }
+        self.composer.edit_state.setText(self.alloc, joined.items) catch return;
+        for (self.steering_queue.items) |msg| self.alloc.free(msg);
+        self.steering_queue.clearRetainingCapacity();
     }
 
     /// Mensajes en la cola de steering (contratos/tests).
@@ -3141,15 +3629,26 @@ pub const ThriftyApp = struct {
     fn pollCancelled(self: *ThriftyApp) bool {
         if (self.cancel_requested) return true;
         if (self.opts.cancel_hook) |h| {
-            if (self.opts.cancel_ctx) |ctx| return h(ctx);
-            return false;
+            if (self.opts.cancel_ctx) |ctx| {
+                if (h(ctx)) self.requestAbort();
+            }
+            return self.cancel_requested;
         }
         var fds = [_]std.posix.pollfd{.{ .fd = 0, .events = std.posix.POLL.IN, .revents = 0 }};
         const n = std.posix.poll(&fds, 0) catch return false;
         if (n == 0) return false;
-        var buf: [256]u8 = undefined;
-        const got = std.posix.read(0, &buf) catch return false;
+        var buf: [512]u8 = undefined;
+        var got = std.posix.read(0, &buf) catch return false;
         if (got == 0) return false;
+        // Un ESC al final puede ser el inicio de una flecha partida entre
+        // lecturas: se espera un instante (fx 30 ms) antes de llamarlo Esc.
+        while (got < buf.len and buf[got - 1] == 0x1b) {
+            const more = std.posix.poll(&fds, 30) catch break;
+            if (more == 0) break;
+            const extra = std.posix.read(0, buf[got..]) catch break;
+            if (extra == 0) break;
+            got += extra;
+        }
         self.handleTurnInput(buf[0..got]);
         return self.cancel_requested;
     }
@@ -3661,6 +4160,17 @@ pub const ThriftyApp = struct {
         self.stream.activity_label = owned;
     }
 
+    /// La fila viva dice lo que el paso hace ("Read the project index").
+    fn setCurrentActivityText(self: *ThriftyApp, text: []const u8) void {
+        self.clearCurrentActivity();
+        var line = std.mem.trim(u8, text, " \t\r\n");
+        if (std.mem.indexOfScalar(u8, line, '\n')) |newline| line = line[0..newline];
+        if (line.len == 0) return;
+        const owned = self.alloc.dupe(u8, display_width.prefixByWidth(line, 60)) catch return;
+        self.current_activity = owned;
+        self.stream.activity_label = owned;
+    }
+
     fn clearCurrentActivity(self: *ThriftyApp) void {
         if (self.current_activity) |text| self.alloc.free(text);
         self.current_activity = null;
@@ -3859,6 +4369,11 @@ pub const ThriftyApp = struct {
         );
         defer self.alloc.free(wrapped);
         if (wrapped.len == 0) return;
+        // Modo detallado: la respuesta abre con la misma viñeta de trabajo
+        // terminado que los pasos, en el gutter de dos columnas del wrap.
+        const marked = if (self.opts.tool_rows == .detailed) try markAnswerLead(self.alloc, wrapped) else null;
+        defer if (marked) |m| self.alloc.free(m);
+        const body_rows = marked orelse wrapped;
 
         // fx separa la respuesta del bloque anterior con una línea en blanco.
         try self.ensureBlankLineBefore();
@@ -3866,21 +4381,21 @@ pub const ThriftyApp = struct {
         // completas ya envueltas (nunca se parte una secuencia SGR ni una
         // fila visual a medias).
         var start: usize = 0;
-        while (start < wrapped.len) {
-            var end = std.mem.findScalarPos(u8, wrapped, start, '\n') orelse (wrapped.len - 1);
-            if (end + 1 < wrapped.len) {
-                const second = std.mem.findScalarPos(u8, wrapped, end + 1, '\n');
+        while (start < body_rows.len) {
+            var end = std.mem.findScalarPos(u8, body_rows, start, '\n') orelse (body_rows.len - 1);
+            if (end + 1 < body_rows.len) {
+                const second = std.mem.findScalarPos(u8, body_rows, end + 1, '\n');
                 if (second) |s| end = s;
             }
-            const stop = @min(end + 1, wrapped.len);
-            try self.shell.writeTranscript(self.alloc, &self.metrics, wrapped[start..stop], true);
+            const stop = @min(end + 1, body_rows.len);
+            try self.shell.writeTranscript(self.alloc, &self.metrics, body_rows[start..stop], true);
             start = stop;
             try self.paintFrame();
             sleepMs(6);
         }
         // La respuesta debe cerrar su línea: sin esto, el siguiente paint
         // concatena el divisor del footer al último renglón de la respuesta.
-        if (wrapped.len > 0 and wrapped[wrapped.len - 1] != '\n') {
+        if (body_rows.len > 0 and body_rows[body_rows.len - 1] != '\n') {
             try self.shell.writeTranscript(self.alloc, &self.metrics, "\n", true);
         }
     }

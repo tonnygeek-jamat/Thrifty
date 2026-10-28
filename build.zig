@@ -73,6 +73,16 @@ const contracts = [_]Contract{
     .{ .name = "usage-tokens", .path = "tests/unit/usage_tokens_test.zig", .kind = .unit },
     .{ .name = "usage-cache", .path = "tests/unit/usage_cache_test.zig", .kind = .unit },
     .{ .name = "tui-ux-parity", .path = "tests/unit/tui_ux_parity_test.zig", .kind = .unit },
+    // Esc corta en vuelo (HTTP, proceso, turno) y steering en el boundary
+    .{ .name = "turn-abort", .path = "tests/unit/turn_abort_test.zig", .kind = .unit },
+    .{ .name = "tui-interrupt", .path = "tests/unit/tui_interrupt_test.zig", .kind = .unit },
+    // presentación detallada: ⏺ título / ⎿ comando / vista previa / diffs
+    .{ .name = "tui-tool-rows", .path = "tests/unit/tui_tool_rows_test.zig", .kind = .unit },
+    // system prompt de la TUI (charla vs trabajo) y uso del grafo de Grepy
+    .{ .name = "tui-system-prompt", .path = "tests/unit/tui_system_prompt_test.zig", .kind = .unit },
+    .{ .name = "grepy-graph", .path = "tests/unit/grepy_graph_test.zig", .kind = .unit },
+    // radio obligatorio (codegraph impact) tras editar una definición
+    .{ .name = "edit-radius", .path = "tests/unit/edit_radius_test.zig", .kind = .unit },
     .{ .name = "tui-geometry", .path = "tests/unit/tui_geometry_test.zig", .kind = .unit },
     // compactación de contexto: /compact + auto-compact por presupuesto
     .{ .name = "compaction", .path = "tests/unit/compaction_test.zig", .kind = .unit },
@@ -92,6 +102,12 @@ const contracts = [_]Contract{
     .{ .name = "tui-boot", .path = "tests/integration/tui_boot_test.zig", .kind = .integration },
     .{ .name = "usage-cache", .path = "tests/integration/usage_cache_test.zig", .kind = .integration },
     .{ .name = "compaction-app", .path = "tests/integration/compaction_app_test.zig", .kind = .integration },
+    // Esc, steering y pasos detallados con transporte HTTP y bash reales
+    .{ .name = "tui-live-steps", .path = "tests/integration/tui_live_steps_test.zig", .kind = .integration },
+    // prompt de la TUI y grafo de Grepy con transporte HTTP y shell reales
+    .{ .name = "tui-system-prompt", .path = "tests/integration/tui_system_prompt_test.zig", .kind = .integration },
+    // radio obligatorio tras editar una firma, con transporte y shell reales
+    .{ .name = "edit-radius", .path = "tests/integration/edit_radius_test.zig", .kind = .integration },
     // ---- e2e ----
     .{ .name = "mini-cli", .path = "tests/e2e/mini_cli_test.zig", .kind = .e2e },
     .{ .name = "exit-statuses", .path = "tests/e2e/exit_statuses_test.zig", .kind = .e2e },
@@ -100,6 +116,12 @@ const contracts = [_]Contract{
     .{ .name = "tui-cli", .path = "tests/e2e/tui_cli_test.zig", .kind = .e2e },
     .{ .name = "usage-cache", .path = "tests/e2e/tui_usage_cache_test.zig", .kind = .e2e },
     .{ .name = "compact", .path = "tests/e2e/tui_compact_test.zig", .kind = .e2e },
+    // pasos detallados y Esc en el binario real (PTY)
+    .{ .name = "tui-live-steps", .path = "tests/e2e/tui_live_steps_test.zig", .kind = .e2e },
+    // el system prompt que manda el binario con un mini.yaml propio
+    .{ .name = "tui-system-prompt", .path = "tests/e2e/tui_system_prompt_test.zig", .kind = .e2e },
+    // radio obligatorio con el binario y el codegraph reales (PTY)
+    .{ .name = "edit-radius", .path = "tests/e2e/edit_radius_test.zig", .kind = .e2e },
 
 };
 

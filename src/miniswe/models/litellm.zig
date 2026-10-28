@@ -27,6 +27,9 @@ pub const Request = struct {
     url: []const u8,
     headers: []const Header = &.{},
     body: []const u8,
+    /// Abort del usuario (InterruptBuffer.abort): el transporte real corta
+    /// el request en vuelo y runTransport no reintenta.
+    cancel: ?*const std.atomic.Value(bool) = null,
 };
 
 pub const Response = struct {
@@ -46,7 +49,7 @@ fn realCall(_: *anyopaque, alloc: std.mem.Allocator, req: Request) anyerror!Resp
     const httpclient = @import("../httpclient.zig");
     const extra = try alloc.alloc(httpclient.Header, req.headers.len);
     for (req.headers, 0..) |h, i| extra[i] = .{ .name = h.name, .value = h.value };
-    const res = try httpclient.post(alloc, req.url, req.body, .{ .headers = extra });
+    const res = try httpclient.post(alloc, req.url, req.body, .{ .headers = extra, .cancel = req.cancel });
     return .{ .status = res.status, .body = res.body };
 }
 
@@ -69,6 +72,21 @@ pub const Runtime = struct {
     transport: Transport,
     sleep_fn: SleepFn = realSleep,
     sleep_ctx: ?*anyopaque = null,
+
+    /// Espera de backoff que el abort interrumpe: con el sleep real se
+    /// duerme en rebanadas de 100 ms mirando la bandera (un backoff de un
+    /// minuto ya no retiene el Esc). Los sleeps inyectados (tests) se
+    /// respetan tal cual.
+    pub fn waitRetry(self: *const Runtime, seconds: f64, cancel: ?*const std.atomic.Value(bool)) void {
+        const flag = cancel orelse return self.sleep_fn(self.sleep_ctx, seconds);
+        if (self.sleep_fn != realSleep) return self.sleep_fn(self.sleep_ctx, seconds);
+        var left = seconds;
+        while (left > 0 and !flag.load(.acquire)) {
+            const step = @min(left, 0.1);
+            self.sleep_fn(self.sleep_ctx, step);
+            left -= step;
+        }
+    }
 };
 
 pub fn defaultRuntime() Runtime {
@@ -405,10 +423,19 @@ pub const Options = struct {
     /// Buscador expuesto al modelo (MSWEA_SEARCH_TOOL). Con `bash` el arnes
     /// manda UN tool, como siempre; con `grepy` manda bash + Grepy.
     search_tool: ?SearchTool = null,
+    /// bash con `description` opcional (la TUI lo pinta como título del
+    /// paso). También se enciende con THRIFTY_DESCRIBE_COMMANDS=1; apagado,
+    /// el tool es el BASH_TOOL de siempre.
+    describe_commands: bool = false,
 };
 
 /// Que buscador ve el modelo. El default mantiene el arnes de un solo tool.
 pub const SearchTool = enum { bash, grepy };
+
+fn envFlagOn(value: ?[]const u8) bool {
+    const v = value orelse return false;
+    return std.mem.eql(u8, v, "1") or std.ascii.eqlIgnoreCase(v, "on") or std.ascii.eqlIgnoreCase(v, "true");
+}
 
 pub fn parseSearchTool(s: []const u8) SearchTool {
     if (std.mem.eql(u8, s, "grepy")) return .grepy;
@@ -453,6 +480,7 @@ pub const LitellmModel = struct {
                 // puede fijar en codigo; con "bash" todo queda como siempre.
                 // Sin opt explicito manda la bandera; por defecto, Grepy.
                 .search_tool = opts.search_tool orelse parseSearchTool(env_copy.get("MSWEA_SEARCH_TOOL") orelse "grepy"),
+                .describe_commands = opts.describe_commands or envFlagOn(env_copy.get("THRIFTY_DESCRIBE_COMMANDS")),
             },
             .env = env_copy,
             .runtime = runtime,
@@ -524,9 +552,15 @@ pub const LitellmModel = struct {
         return prompt * entry.input_cost_per_token + completion * entry.output_cost_per_token;
     }
 
+    fn waitRetry(self: *LitellmModel, seconds: f64, cancel: ?*const std.atomic.Value(bool)) void {
+        self.runtime.waitRetry(seconds, cancel);
+    }
+
     pub fn runTransport(self: *LitellmModel, alloc: std.mem.Allocator, req: Request) anyerror!Response {
         var state = retry_mod.RetryState{ .policy = retry_mod.policyFromEnv(&self.env) };
         while (true) {
+            // Abort del usuario: ni el primer intento ni un reintento más.
+            if (req.cancel) |c| if (c.load(.acquire)) return error.Aborted;
             if (self.runtime.transport.call(self.runtime.transport.ctx, alloc, req)) |resp| {
                 if (resp.status == 200) return resp;
                 // 400 es ambiguo: casi todos los proveedores lo usan para el
@@ -555,9 +589,11 @@ pub const LitellmModel = struct {
                 switch (d) {
                     .abort => |e| return e,
                     .give_up => |e| return e,
-                    .retry_wait_s => |w| self.runtime.sleep_fn(self.runtime.sleep_ctx, w),
+                    .retry_wait_s => |w| self.waitRetry(w, req.cancel),
                 }
             } else |err| {
+                if (err == error.Aborted) return error.Aborted;
+                if (req.cancel) |c| if (c.load(.acquire)) return error.Aborted;
                 @constCast(self).provider_error_text = try std.fmt.allocPrint(alloc, "Request failed: {any}", .{err});
                 const d = state.recordError(error.ApiConnectionError, struct {
                     fn f(_: anyerror) bool {
@@ -567,7 +603,7 @@ pub const LitellmModel = struct {
                 switch (d) {
                     .abort => |e| return e,
                     .give_up => |e| return e,
-                    .retry_wait_s => |w| self.runtime.sleep_fn(self.runtime.sleep_ctx, w),
+                    .retry_wait_s => |w| self.waitRetry(w, req.cancel),
                 }
             }
         }
@@ -595,7 +631,10 @@ pub const LitellmModel = struct {
             }
         }
         var tools = std.json.Array.init(alloc);
-        try tools.append(try actions_toolcall.bashTool(alloc));
+        try tools.append(if (self.opts.describe_commands)
+            try actions_toolcall.bashToolDescribed(alloc)
+        else
+            try actions_toolcall.bashTool(alloc));
         if (self.opts.search_tool == .grepy) {
             try tools.append(try actions_toolcall.grepyTool(alloc));
         }
@@ -611,7 +650,7 @@ pub const LitellmModel = struct {
         const base = providerBaseUrl(self.opts.model_name, &self.env);
         const url = try chatCompletionsUrl(alloc, base);
         const auth = try authHeaders(alloc, self.opts.model_name, &self.env);
-        const req = Request{ .url = url, .headers = auth, .body = body_str };
+        const req = Request{ .url = url, .headers = auth, .body = body_str, .cancel = &ib.abort };
 
         const response = try self.runTransport(alloc, req);
 
@@ -798,7 +837,7 @@ pub const LitellmTextbasedModel = struct {
         const base = providerBaseUrl(self.inner.opts.model_name, &self.inner.env);
         const url = try chatCompletionsUrl(alloc, base);
         const auth = try authHeaders(alloc, self.inner.opts.model_name, &self.inner.env);
-        const req = Request{ .url = url, .headers = auth, .body = body_str };
+        const req = Request{ .url = url, .headers = auth, .body = body_str, .cancel = &ib.abort };
 
         const response = try self.inner.runTransport(alloc, req);
 

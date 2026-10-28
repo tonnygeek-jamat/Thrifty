@@ -30,13 +30,30 @@ pub fn bashTool(alloc: std.mem.Allocator) std.mem.Allocator.Error!Value {
     return .{ .object = tool };
 }
 
+/// bash con `description` opcional: la TUI la pinta como título del paso
+/// ("⏺ Read the project memory index"). bashTool queda intacto (contrato de
+/// paridad con mini-swe-agent); este lo manda solo quien lo pide.
+pub fn bashToolDescribed(alloc: std.mem.Allocator) std.mem.Allocator.Error!Value {
+    var tool = try bashTool(alloc);
+    const function = tool.object.getPtr("function").?;
+    const properties = function.object.getPtr("parameters").?.object.getPtr("properties").?;
+    var description: std.json.ObjectMap = .empty;
+    try description.put(alloc, "type", .{ .string = "string" });
+    try description.put(alloc, "description", .{ .string = "Short title of what this command does, shown to the user (3-8 words, active voice), e.g. \"Read the project memory index\" or \"Run the unit tests\"" });
+    try properties.object.put(alloc, "description", .{ .object = description });
+    return tool;
+}
+
 /// Esquema de Grepy: el unico buscador. `mode` es obligatorio de hecho (lo
 /// valida el parser): el modelo declara que trae — la cadena exacta o la idea.
+/// La descripcion es lo unico de Grepy que llega en todo request (el bloque
+/// del YAML depende del config del usuario): ahi va CUANDO mirar el radio y
+/// que hace cada op, o el modelo nunca sale de exact.
 pub fn grepyTool(alloc: std.mem.Allocator) !Value {
     const props: []const struct { k: []const u8, v: []const u8 } = &.{
-        .{ .k = "query", .v = "\"type\":\"string\",\"description\":\"Regex for exact, natural-language question for concept, symbol name for graph.\"" },
-        .{ .k = "mode", .v = "\"type\":\"string\",\"enum\":[\"exact\",\"concept\",\"graph\",\"auto\"],\"description\":\"What you bring: exact (you know the name), concept (you don't), graph (relationships), auto (unsure).\"" },
-        .{ .k = "graph_op", .v = "\"type\":\"string\",\"enum\":[\"callers\",\"callees\",\"impact\",\"explore\",\"node\",\"affected\"]" },
+        .{ .k = "query", .v = "\"type\":\"string\",\"description\":\"Regex or string for exact, plain-language question for concept, symbol name for graph (file path for affected).\"" },
+        .{ .k = "mode", .v = "\"type\":\"string\",\"enum\":[\"exact\",\"concept\",\"graph\",\"auto\"],\"description\":\"What you bring: exact (a string or regex), concept (an idea, no name), graph (a symbol: its code or relations), auto (unsure).\"" },
+        .{ .k = "graph_op", .v = "\"type\":\"string\",\"enum\":[\"callers\",\"callees\",\"impact\",\"explore\",\"node\",\"affected\"],\"description\":\"For graph (default impact). impact: everything affected if the symbol changes; callers/callees: direct calls; node: its source and call trail without reading the file; affected: test files for a changed file; explore: broad, large dump.\"" },
         .{ .k = "path", .v = "\"type\":\"string\"" },
         .{ .k = "include", .v = "\"type\":\"string\",\"description\":\"One positive glob filter, e.g. *.zig\"" },
         .{ .k = "ignore_case", .v = "\"type\":\"boolean\"" },
@@ -62,7 +79,17 @@ pub fn grepyTool(alloc: std.mem.Allocator) !Value {
     try parameters.put(alloc, "required", .{ .array = required });
     var function: std.json.ObjectMap = .empty;
     try function.put(alloc, "name", .{ .string = "Grepy" });
-    try function.put(alloc, "description", .{ .string = "Search the repository. The ONLY way to search files or code: never run rg, grep, ag, find -name or codegraph in bash. Pick the mode by what you bring: exact (you know the name), concept (you don't), graph (relationships: callers, impact), auto (unsure)." });
+    // Medido contra glm-5.3-flash: "exact (you know the name)" mandaba a
+    // exact cada función conocida; decir qué ahorra cada op (node lee una
+    // función con su traza en UNA llamada) llevó graph de 4/10 a 7/10.
+    try function.put(alloc, "description", .{ .string = "Search and map the code. The ONLY way to search files or code: never run rg, grep, ag, find -name or codegraph in bash. " ++
+        "Pick the mode by what you bring: exact (a string or regex), concept (an idea, no name), graph (a symbol: its code or its relations).\n" ++
+        "graph reads the code graph, not the text, so one short call answers what takes exact several:\n" ++
+        "- node: a function's source plus who calls it and what it calls. Use it to find and read a function you know by name.\n" ++
+        "- impact: everything that breaks if the symbol changes. Before changing a function, run graph impact on it to see what breaks.\n" ++
+        "- callers / callees: follow a call chain.\n" ++
+        "- affected: the test files that cover a changed file.\n" ++
+        "Use exact for strings, messages, config keys and non-code text. When you change a function's signature, the harness also runs graph impact on it and appends the result to that command's output." });
     try function.put(alloc, "parameters", .{ .object = parameters });
     var tool: std.json.ObjectMap = .empty;
     try tool.put(alloc, "type", .{ .string = "function" });
@@ -140,6 +167,10 @@ pub fn parseToolcallActionsWith(
             if (grepy_label) |lbl| try o.put(alloc, "grepy", .{ .string = lbl });
         } else {
             try o.put(alloc, "command", args.?.object.get("command").?);
+            // Título del paso para la TUI (bashToolDescribed); opcional.
+            if (args.?.object.get("description")) |d| {
+                if (d == .string and std.mem.trim(u8, d.string, " \t\r\n").len > 0) try o.put(alloc, "description", d);
+            }
         }
         try o.put(alloc, "tool_call_id", .{ .string = try alloc.dupe(u8, strOf(tc.object.get("id"))) });
         try actions.append(alloc, .{ .object = o });
@@ -203,7 +234,7 @@ fn grepyArgsFrom(args: ?Value) !grepy_mod.Args {
         a.mode = grepy_mod.parseMode(strOf(m)) orelse return error.InvalidMode;
     }
     if (o.get("graph_op")) |g| {
-        a.graph_op = grepy_mod.parseGraphOp(strOf(g)) orelse .explore;
+        a.graph_op = grepy_mod.parseGraphOp(strOf(g));
     }
     if (o.get("path")) |pv| {
         if (strOf(pv).len > 0) a.path = strOf(pv);

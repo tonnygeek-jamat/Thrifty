@@ -26,3 +26,11 @@ pub const usage_series = @import("usage_series.zig");
 pub const compaction = @import("compaction/root.zig");
 /// Índice y búsqueda del picker `@`.
 pub const file_search = @import("workspace/file_search.zig");
+/// Presentación detallada de herramientas (⏺ título, ⎿ comando, diffs).
+pub const tool_rows = @import("output/tool_rows.zig");
+/// Qué archivos cambió un comando de bash (foto antes/después).
+pub const edit_watch = @import("execution/edit_watch.zig");
+/// Radio obligatorio (codegraph impact) tras editar una definición.
+pub const edit_radius = @import("execution/edit_radius.zig");
+/// System prompt de la TUI (charla vs trabajo, entorno, cierre del turno).
+pub const system_prompt = @import("config/system_prompt.zig");

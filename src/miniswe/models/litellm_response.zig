@@ -140,11 +140,13 @@ pub const LitellmResponseModel = struct {
         const base = litellm.providerBaseUrl(self.opts.model_name, &self.env);
         const url = try std.fmt.allocPrint(alloc, "{s}/responses", .{base});
         const auth = try litellm.authHeaders(alloc, self.opts.model_name, &self.env);
-        const req = litellm.Request{ .url = url, .headers = auth, .body = body_str };
+        const req = litellm.Request{ .url = url, .headers = auth, .body = body_str, .cancel = &ib.abort };
 
         var state = retry_mod.RetryState{ .policy = retry_mod.policyFromEnv(&self.env) };
         var response: litellm.Response = undefined;
         while (true) {
+            // Abort del usuario: ni el primer intento ni un reintento más.
+            if (req.cancel) |c| if (c.load(.acquire)) return error.Aborted;
             if (self.runtime.transport.call(self.runtime.transport.ctx, alloc, req)) |resp| {
                 if (resp.status == 200) {
                     response = resp;
@@ -170,9 +172,11 @@ pub const LitellmResponseModel = struct {
                 switch (d) {
                     .abort => |e| return e,
                     .give_up => |e| return e,
-                    .retry_wait_s => |w| self.runtime.sleep_fn(self.runtime.sleep_ctx, w),
+                    .retry_wait_s => |w| self.runtime.waitRetry(w, req.cancel),
                 }
             } else |err| {
+                if (err == error.Aborted) return error.Aborted;
+                if (req.cancel) |c| if (c.load(.acquire)) return error.Aborted;
                 @constCast(self).provider_error_text = try std.fmt.allocPrint(alloc, "Request failed: {any}", .{err});
                 const d = state.recordError(error.ApiConnectionError, struct {
                     fn f(_: anyerror) bool {
@@ -182,7 +186,7 @@ pub const LitellmResponseModel = struct {
                 switch (d) {
                     .abort => |e| return e,
                     .give_up => |e| return e,
-                    .retry_wait_s => |w| self.runtime.sleep_fn(self.runtime.sleep_ctx, w),
+                    .retry_wait_s => |w| self.runtime.waitRetry(w, req.cancel),
                 }
             }
         }

@@ -140,6 +140,9 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         io.print("Loading global config from '{s}'\n", .{gcf});
     }
     try miniswe.loadGlobalDotenv(a, gcf, &env, false);
+    // Títulos de paso ("⏺ Read the project memory index"): el modelo describe
+    // cada comando. Solo la TUI lo pide; THRIFTY_DESCRIBE_COMMANDS=0 lo apaga.
+    if (env.get("THRIFTY_DESCRIBE_COMMANDS") == null) env.put("THRIFTY_DESCRIBE_COMMANDS", "1") catch {};
 
     var model_name: ?[]const u8 = null;
     var i: usize = 1;
@@ -272,32 +275,32 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     const cwd = try miniswe.fsutil.getCwd(a);
 
     // Thrifty UX (post-entrega 6): loop del agente con estatus visible —
-    // entorno local (bash del arnés) + system prompt del config (mini.yaml)
-    // para que el modelo use tool calls de verdad.
+    // entorno local (bash del arnés) + system prompt para que el modelo use
+    // tool calls de verdad.
     const agent_cfg = if (config == .object) config.object.get("agent") orelse empty_obj else empty_obj;
     const agent_conf = try miniswe.agents.default.AgentConfig.fromValue(a, agent_cfg);
-    var template_vars: std.json.ObjectMap = .empty;
-    try template_vars.put(a, "task", .{ .string = "" });
-    try template_vars.put(a, "n_model_calls", .{ .integer = 0 });
-    try template_vars.put(a, "model_cost", .{ .float = 0 });
-    try template_vars.put(a, "elapsed_seconds", .{ .integer = 0 });
-    try template_vars.put(a, "model_name", .{ .string = model_name orelse "zai/glm-5.3-flash" });
-    var system_prompt = try miniswe.template.render(
-        a,
-        agent_conf.system_template,
-        .{ .object = template_vars },
-    );
-    // Con Grepy encendido el prompt explica el unico buscador permitido.
-    if (search_tool == .grepy) {
-        if (agent_conf.search_template) |search_block| {
-            const rendered = try miniswe.template.render(a, search_block, .{ .object = template_vars });
-            system_prompt = try std.fmt.allocPrint(a, "{s}\n{s}", .{ system_prompt, rendered });
-        }
-    }
     const local_env = try miniswe.environments.local.LocalEnvironment.init(a, .{
         .cwd = cwd,
         .timeout = 30,
     });
+    // Variables del entorno real (cwd, system, timeout, locale): el prompt le
+    // dice al modelo lo que antes averiguaba con pwd/ls o a golpe de errores.
+    var template_vars = try local_env.getTemplateVars(a);
+    try template_vars.object.put(a, "task", .{ .string = "" });
+    try template_vars.object.put(a, "n_model_calls", .{ .integer = 0 });
+    try template_vars.object.put(a, "model_cost", .{ .float = 0 });
+    try template_vars.object.put(a, "elapsed_seconds", .{ .integer = 0 });
+    try template_vars.object.put(a, "model_name", .{ .string = model_name orelse "zai/glm-5.3-flash" });
+    // El prompt de la TUI (charla vs trabajo, entorno, cierre del turno), no
+    // el system_template batch de mini-swe-agent.
+    var system_prompt = try tui.system_prompt.render(a, agent_conf.tui_system_template, template_vars);
+    // Con Grepy encendido el prompt explica el unico buscador permitido.
+    if (search_tool == .grepy) {
+        if (agent_conf.search_template) |search_block| {
+            const rendered = try miniswe.template.render(a, search_block, template_vars);
+            system_prompt = try std.fmt.allocPrint(a, "{s}\n{s}", .{ system_prompt, rendered });
+        }
+    }
     const FrameWriter = struct {
         io: *cli.CliIo,
         fn write(ctx: *anyopaque, bytes: []const u8) void {
@@ -360,6 +363,11 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     var app = try tui.app.ThriftyApp.init(a, .{
         .replies = &.{},
         .cwd = cwd,
+        // Pasos legibles: "⏺ <qué hace>", comando, resultado y diffs.
+        .tool_rows = .detailed,
+        // Con Grepy codegraph está listo (preflight): tras editar una firma
+        // el arnés corre su radio sin esperar a que el modelo lo pida.
+        .edit_radius = search_tool == .grepy,
         .model = model,
         .env = .{ .local = local_env },
         .system_prompt = system_prompt,

@@ -409,6 +409,8 @@ pub const ProviderModel = struct {
     fn runTransport(self: *ProviderModel, alloc: std.mem.Allocator, req: litellm.Request) anyerror!litellm.Response {
         var state = retry_mod.RetryState{ .policy = retry_mod.policyFromEnv(&self.env) };
         while (true) {
+            // Abort del usuario: ni el primer intento ni un reintento más.
+            if (req.cancel) |c| if (c.load(.acquire)) return error.Aborted;
             if (self.runtime.transport.call(self.runtime.transport.ctx, alloc, req)) |resp| {
                 if (resp.status == 200) return resp;
                 if (resp.status == 429) {
@@ -436,9 +438,11 @@ pub const ProviderModel = struct {
                 switch (d) {
                     .abort => |e| return e,
                     .give_up => |e| return e,
-                    .retry_wait_s => |w| self.runtime.sleep_fn(self.runtime.sleep_ctx, w),
+                    .retry_wait_s => |w| self.runtime.waitRetry(w, req.cancel),
                 }
             } else |err| {
+                if (err == error.Aborted) return error.Aborted;
+                if (req.cancel) |c| if (c.load(.acquire)) return error.Aborted;
                 @constCast(self).provider_error_text = try std.fmt.allocPrint(alloc, "Request failed: {any}", .{err});
                 const d = state.recordError(error.ApiConnectionError, struct {
                     fn f(_: anyerror) bool {
@@ -448,7 +452,7 @@ pub const ProviderModel = struct {
                 switch (d) {
                     .abort => |e| return e,
                     .give_up => |e| return e,
-                    .retry_wait_s => |w| self.runtime.sleep_fn(self.runtime.sleep_ctx, w),
+                    .retry_wait_s => |w| self.runtime.waitRetry(w, req.cancel),
                 }
             }
         }
@@ -494,7 +498,7 @@ pub const ProviderModel = struct {
             try headers.append(alloc, .{ .name = "authorization", .value = val });
         }
         for (self.spec.extra_headers) |h| try headers.append(alloc, h);
-        const req = litellm.Request{ .url = self.spec.base_url, .headers = headers.items, .body = body_str };
+        const req = litellm.Request{ .url = self.spec.base_url, .headers = headers.items, .body = body_str, .cancel = &ib.abort };
 
         const response = try self.runTransport(alloc, req);
         const parsed = try std.json.parseFromSliceLeaky(Value, alloc, response.body, .{});

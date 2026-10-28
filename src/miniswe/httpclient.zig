@@ -11,7 +11,23 @@ pub const Options = struct {
     content_type: []const u8 = "application/json",
     user_agent: []const u8 = "mini-swe-agent-zig/2.4.6",
     timeout_seconds: u32 = 120,
+    /// Bandera de abort (Esc del usuario). Con ella el request corre como
+    /// tarea cancelable: al levantarse, el syscall bloqueado recibe la
+    /// cancelación de Io y la llamada devuelve error.Aborted en ~50 ms.
+    cancel: ?*const std.atomic.Value(bool) = null,
 };
+
+const FetchResult = anyerror!Response;
+const WatchResult = std.Io.Cancelable!void;
+const Race = union(enum) { fetch: FetchResult, abort: WatchResult };
+
+/// Vigía del abort: duerme en rebanadas cortas (cada sleep es punto de
+/// cancelación) y termina en cuanto la bandera se levanta.
+fn watchAbort(io: std.Io, flag: *const std.atomic.Value(bool)) WatchResult {
+    while (!flag.load(.acquire)) {
+        try std.Io.sleep(io, std.Io.Duration.fromMilliseconds(40), .awake);
+    }
+}
 
 fn clientFetch(
     alloc: std.mem.Allocator,
@@ -24,6 +40,44 @@ fn clientFetch(
     defer threaded.deinit();
     var client = std.http.Client{ .allocator = alloc, .io = threaded.io() };
     defer client.deinit();
+    const flag = opts.cancel orelse return fetchOnce(alloc, &client, method, url, payload, opts);
+    if (flag.load(.acquire)) return error.Aborted;
+    // Carrera fetch vs abort: la primera que termina gana y la otra se
+    // cancela (si gana el abort, el read/connect bloqueado vuelve con
+    // error.Canceled y se descarta).
+    const io = threaded.io();
+    var buf: [2]Race = undefined;
+    var sel = std.Io.Select(Race).init(io, &buf);
+    sel.concurrent(.fetch, fetchOnce, .{ alloc, &client, method, url, payload, opts }) catch
+        return fetchOnce(alloc, &client, method, url, payload, opts);
+    sel.concurrent(.abort, watchAbort, .{ io, flag }) catch {
+        sel.cancelDiscard();
+        return fetchOnce(alloc, &client, method, url, payload, opts);
+    };
+    const first = sel.await() catch {
+        sel.cancelDiscard();
+        return error.Aborted;
+    };
+    switch (first) {
+        .fetch => |res| {
+            sel.cancelDiscard();
+            return res;
+        },
+        .abort => {
+            sel.cancelDiscard();
+            return error.Aborted;
+        },
+    }
+}
+
+fn fetchOnce(
+    alloc: std.mem.Allocator,
+    client: *std.http.Client,
+    method: std.http.Method,
+    url: []const u8,
+    payload: ?[]const u8,
+    opts: Options,
+) FetchResult {
 
     var aw = std.Io.Writer.Allocating.init(alloc);
     const extra = try alloc.alloc(std.http.Header, opts.headers.len);

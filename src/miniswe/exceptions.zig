@@ -118,6 +118,13 @@ pub const Interrupt = struct {
 
 pub const InterruptBuffer = struct {
     inner: ?Interrupt = null,
+    /// Abort del usuario (Esc) en vuelo: la TUI la levanta desde su hilo y
+    /// la leen el transporte HTTP y el ejecutor de comandos para cortar YA.
+    abort: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    pub fn aborted(self: *const InterruptBuffer) bool {
+        return self.abort.load(.acquire);
+    }
 
     pub fn set(self: *const InterruptBuffer, i: Interrupt) void {
         // *const: los contratos pasan temporales '&InterruptBuffer{}' cuando

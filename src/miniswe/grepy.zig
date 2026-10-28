@@ -7,16 +7,23 @@
 //!
 //! Rutas: exact -> ripgrep; concept -> zg; graph -> codegraph. `auto` decide
 //! por la forma del query: con metacaracteres de regex o forma de identificador
-//! gana exact; una frase en lenguaje natural va a concept.
+//! gana exact; una frase en lenguaje natural va a concept. Un `graph_op` sin
+//! modo es una pregunta de grafo: nadie pide "callers" de una búsqueda exacta.
 const std = @import("std");
 
 pub const Mode = enum { exact, concept, graph, auto, unknown };
 pub const GraphOp = enum { callers, callees, impact, explore, node, affected };
 
+/// Op de grafo cuando el modelo no la nombra: el radio de impacto del
+/// símbolo (~1 KB). `explore` vuelca código de todo lo que se le parece
+/// (20 KB en un repo mediano) y solo corre si se pide.
+pub const default_graph_op: GraphOp = .impact;
+
 pub const Args = struct {
     query: []const u8,
     mode: Mode = .auto,
-    graph_op: GraphOp = .explore,
+    /// null = el modelo no la pidió (con modo graph corre `default_graph_op`).
+    graph_op: ?GraphOp = null,
     path: ?[]const u8 = null,
     include: ?[]const u8 = null,
     ignore_case: bool = false,
@@ -86,9 +93,13 @@ fn looksLikeExact(q: []const u8) bool {
 
 pub fn resolveMode(args: Args) Mode {
     return switch (args.mode) {
-        .auto => if (looksLikeExact(args.query)) .exact else .concept,
+        .auto => if (args.graph_op != null) .graph else if (looksLikeExact(args.query)) .exact else .concept,
         else => args.mode,
     };
+}
+
+fn graphOpOf(args: Args) GraphOp {
+    return args.graph_op orelse default_graph_op;
 }
 
 pub fn buildCommand(alloc: std.mem.Allocator, args: Args) ![]const u8 {
@@ -139,7 +150,7 @@ pub fn buildCommand(alloc: std.mem.Allocator, args: Args) ![]const u8 {
         },
         .graph => {
             try out.appendSlice(alloc, "codegraph ");
-            try out.appendSlice(alloc, opName(args.graph_op));
+            try out.appendSlice(alloc, opName(graphOpOf(args)));
             try out.append(alloc, ' ');
             try out.appendSlice(alloc, try quoted(alloc, args.query));
         },
@@ -407,7 +418,7 @@ pub fn displayLabel(alloc: std.mem.Allocator, args: Args) ![]const u8 {
     const mode = resolveMode(args);
     const q = try quoted(alloc, args.query);
     const base = switch (mode) {
-        .graph => try std.fmt.allocPrint(alloc, "graph {s} {s}", .{ opName(args.graph_op), q }),
+        .graph => try std.fmt.allocPrint(alloc, "graph {s} {s}", .{ opName(graphOpOf(args)), q }),
         .exact => try std.fmt.allocPrint(alloc, "exact {s}", .{q}),
         .concept => try std.fmt.allocPrint(alloc, "concept {s}", .{q}),
         .auto, .unknown => return error.InvalidMode,

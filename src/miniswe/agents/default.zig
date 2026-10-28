@@ -28,6 +28,9 @@ pub const AgentConfig = struct {
     /// esta encendido (MSWEA_SEARCH_TOOL=grepy). Vive en el YAML para que la
     /// redaccion sea configurable sin tocar codigo.
     search_template: ?[]const u8 = null,
+    /// System prompt propio de la TUI (`tui/config/system_prompt.zig`); sin
+    /// él la TUI usa el de fábrica. El flujo batch no lo lee.
+    tui_system_template: ?[]const u8 = null,
 
     pub fn fromValue(alloc: std.mem.Allocator, v: Value) !AgentConfig {
         if (v != .object) return .{};
@@ -52,6 +55,10 @@ pub const AgentConfig = struct {
                 null,
             .search_template = if (litellm.strOf(o.get("search_template")).len > 0)
                 try alloc.dupe(u8, litellm.strOf(o.get("search_template")))
+            else
+                null,
+            .tui_system_template = if (litellm.strOf(o.get("tui_system_template")).len > 0)
+                try alloc.dupe(u8, litellm.strOf(o.get("tui_system_template")))
             else
                 null,
         };
