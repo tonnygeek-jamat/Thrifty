@@ -38,6 +38,7 @@ const input_action = @import("input/input_action.zig");
 const paste_framing = @import("input/paste_framing.zig");
 const composer_runtime = @import("input/runtime.zig");
 const transcript_runtime = @import("transcript/runtime.zig");
+const transcript_store = @import("transcript/store.zig");
 const visual_layout = @import("input/visual_layout.zig");
 const render_input = @import("footer/render_input.zig");
 const footer_paint_plan = @import("footer/paint_plan.zig");
@@ -646,6 +647,12 @@ pub const ThriftyApp = struct {
     /// asiento (fx: adopción/release de filas propias).
     inline_owned_top: u16 = 0,
     inline_doc_emitted: usize = 0,
+    /// Ancla de `inline_doc_emitted`: los últimos bytes liberados y el largo
+    /// del documento que vio el último frame. Prueban que el offset sigue
+    /// apuntando al mismo lugar (ver `keepInlineDocInBounds`).
+    inline_doc_anchor: [64]u8 = undefined,
+    inline_doc_anchor_len: usize = 0,
+    inline_doc_len_seen: usize = 0,
     inline_partial_len: usize = 0,
     inline_prev_band_bottom: u32 = 0,
     inline_seated: bool = false,
@@ -5344,6 +5351,7 @@ pub const ThriftyApp = struct {
         const overlay = self.detail.open;
 
         // Documento: líneas completas liberables + cola parcial del streaming.
+        try self.keepInlineDocInBounds();
         const doc = self.shell.transcript.items;
         const release_up_to = docReleaseBoundary(doc);
         const partial = doc[release_up_to..];
@@ -5552,7 +5560,7 @@ pub const ThriftyApp = struct {
         }
         self.invalidateFrameRowsCache();
         const doc = self.shell.transcript.items;
-        const released = doc[self.inline_doc_emitted..release_up_to];
+        const released = doc[@min(self.inline_doc_emitted, release_up_to)..release_up_to];
         if (released.len > 0) {
             // El cuerpo usa el wrap nativo del terminal (la medición visual
             // ya contó esas filas envueltas).
@@ -5563,7 +5571,61 @@ pub const ThriftyApp = struct {
             const next: u32 = @as(u32, self.inline_owned_top) + advanced;
             self.inline_owned_top = @intCast(@min(next, self.shell.layout.rows));
         }
-        self.inline_doc_emitted = release_up_to;
+        self.markDocEmitted(release_up_to);
+    }
+
+    /// Liberado hasta `at`: guarda el ancla (los bytes justo antes de `at`)
+    /// y el largo del documento que vio este frame.
+    fn markDocEmitted(self: *ThriftyApp, at: usize) void {
+        const doc = self.shell.transcript.items;
+        const n = @min(at, self.inline_doc_anchor.len);
+        @memcpy(self.inline_doc_anchor[0..n], doc[at - n .. at]);
+        self.inline_doc_anchor_len = n;
+        self.inline_doc_emitted = at;
+        self.inline_doc_len_seen = doc.len;
+    }
+
+    /// `shell.transcript` es un caché con tope (`max_transcript_bytes`) que
+    /// el shell recorta POR DELANTE, y `inline_doc_emitted` es un offset
+    /// absoluto en él. Sin esto una sesión larga pasaba el tope: el offset
+    /// quedaba corrido (el wire retomaba a media línea, con escapes ANSI
+    /// partidos) y luego `doc[emitted..release]` terminaba en panic.
+    ///
+    /// Compacta lo ya liberado antes de que el shell lo recorte: con el
+    /// documento por debajo de la mitad del tope, las escrituras entre dos
+    /// frames tienen medio tope de margen. Si aun así el shell recortó (una
+    /// escritura más grande que ese margen), el ancla ya no coincide, el
+    /// offset no significa nada y el frame reconcilia desde un borde de
+    /// línea.
+    fn keepInlineDocInBounds(self: *ThriftyApp) !void {
+        const doc = self.shell.transcript.items;
+        const at = self.inline_doc_emitted;
+        const n = self.inline_doc_anchor_len;
+        const aligned = at <= doc.len and n <= at and doc.len >= self.inline_doc_len_seen and
+            std.mem.eql(u8, doc[at - n .. at], self.inline_doc_anchor[0..n]);
+        if (!aligned) {
+            self.inline_doc_emitted = 0;
+            self.inline_doc_anchor_len = 0;
+            self.inline_doc_len_seen = 0;
+            self.inline_pending_reconcile = true;
+            return;
+        }
+        const cap = self.shell.max_transcript_bytes;
+        if (doc.len <= cap / 2) return;
+        // Solo lo liberado: `at` cae justo después de un '\n', así que el
+        // corte (que avanza hasta el siguiente '\n') nunca pasa de `at`.
+        const keep = @max(cap / 4, doc.len - at + 1);
+        if (keep >= doc.len) return;
+        self.shell.transcript_cache_origin_untrimmed = false;
+        _ = try transcript_store.appendCappedWithinCapacity(
+            &self.shell.transcript,
+            self.alloc,
+            "",
+            keep,
+            &self.shell.replaceable_last_line,
+            &self.shell.replaceable_start,
+        );
+        self.markDocEmitted(at - (doc.len - self.shell.transcript.items.len));
     }
 
     /// Reconstrucción completa (resize, cierre de ctrl+o y /clear): limpia
@@ -5592,7 +5654,7 @@ pub const ThriftyApp = struct {
             try self.emitRawBoth(tail.bytes);
             try self.emitRawBoth("\x1b[?7l");
         }
-        self.inline_doc_emitted = release_up_to;
+        self.markDocEmitted(release_up_to);
         self.inline_owned_top = @intCast(1 + tail.rows);
         self.inline_seated = false;
     }
