@@ -163,24 +163,39 @@ pub fn parseCodegraphStatus(text: []const u8) CodegraphState {
     return .unknown;
 }
 
-/// Cuenta de archivos indexados (linea `Files: N`), o null si no aparece.
-pub fn parseFileCount(text: []const u8) ?u64 {
-    const key = "Files:";
+/// Numero tras `key` en `codegraph status` (admite "1,889"), o null.
+fn parseStat(text: []const u8, key: []const u8) ?u64 {
     const at = std.mem.indexOf(u8, text, key) orelse return null;
     var i = at + key.len;
     while (i < text.len and (text[i] == ' ' or text[i] == '\t')) i += 1;
     var n: u64 = 0;
     var digits: usize = 0;
-    while (i < text.len and text[i] >= '0' and text[i] <= '9') : (i += 1) {
-        n = n * 10 + (text[i] - '0');
-        digits += 1;
+    while (i < text.len) : (i += 1) {
+        const c = text[i];
+        if (c >= '0' and c <= '9') {
+            n = n * 10 + (c - '0');
+            digits += 1;
+        } else if (c == ',' and digits > 0) {
+            continue;
+        } else break;
     }
     return if (digits == 0) null else n;
+}
+
+/// Cuenta de archivos indexados (linea `Files: N`), o null si no aparece.
+pub fn parseFileCount(text: []const u8) ?u64 {
+    return parseStat(text, "Files:");
+}
+
+/// Simbolos extraidos (linea `Nodes: N`). Archivos sin simbolos = sin gramatica.
+pub fn parseNodeCount(text: []const u8) ?u64 {
+    return parseStat(text, "Nodes:");
 }
 
 pub const Facts = struct {
     codegraph: CodegraphState,
     files: u64,
+    nodes: u64,
     zg_indexed: bool,
     rg_present: bool,
     zg_present: bool,
@@ -195,7 +210,8 @@ pub fn verdict(f: Facts) Verdict {
     if (!f.codegraph_present) return .codegraph_missing;
     // Nunca indexado no es "lenguaje no soportado": se construye.
     if (f.codegraph == .not_initialized) return .codegraph_not_indexed;
-    if (f.codegraph != .ready or f.files == 0) return .codegraph_inactive;
+    // Archivos sin simbolos (p. ej. solo YAML en un repo Zig): sin gramatica.
+    if (f.codegraph != .ready or f.files == 0 or f.nodes == 0) return .codegraph_inactive;
     if (!f.zg_present) return .zg_missing;
     if (!f.zg_indexed) return .zg_not_indexed;
     if (!f.rg_present) return .rg_missing;
@@ -246,10 +262,12 @@ pub fn collectFacts(alloc: std.mem.Allocator) !Facts {
     const cg = try whichShell(alloc, envp, "codegraph");
     var state: CodegraphState = .unknown;
     var files: u64 = 0;
+    var nodes: u64 = 0;
     if (cg) {
         const text = codegraphStatusText(alloc, envp, cwd) catch "";
         state = parseCodegraphStatus(text);
         files = parseFileCount(text) orelse 0;
+        nodes = parseNodeCount(text) orelse 0;
     }
     // El indice es un DIRECTORIO (.zvec-grep/index.zvec/), no un archivo.
     const index_path = try std.fmt.allocPrint(alloc, "{s}/.zvec-grep/index.zvec", .{cwd});
@@ -257,6 +275,7 @@ pub fn collectFacts(alloc: std.mem.Allocator) !Facts {
     return .{
         .codegraph = state,
         .files = files,
+        .nodes = nodes,
         .zg_indexed = zg_indexed,
         .rg_present = rg,
         .zg_present = zg,
@@ -320,46 +339,59 @@ pub fn ensureBinaries(alloc: std.mem.Allocator) !bool {
 }
 
 /// Construye lo que falte del indice (grafo y/o motor) bajo un solo aviso.
-/// Devuelve false si no se pudo: el llamador para.
-pub fn ensureIndex(alloc: std.mem.Allocator) !bool {
+/// `failed` y `unsupported` paran el proceso; el llamador dice el motivo.
+pub const Built = struct {
+    outcome: enum { ready, failed, unsupported },
+    /// Archivos que vio codegraph cuando resulto no soportado.
+    files: u64 = 0,
+};
+
+pub fn ensureIndex(alloc: std.mem.Allocator) !Built {
     const envp = try shellEnv(alloc);
     const cwd = try fsutil.getCwd(alloc);
     const index_path = try std.fmt.allocPrint(alloc, "{s}/.zvec-grep/index.zvec", .{cwd});
     const status = codegraphStatusText(alloc, envp, cwd) catch "";
     const need_graph = parseCodegraphStatus(status) == .not_initialized;
     const need_engine = !fsutil.fileExists(alloc, index_path);
-    if (!need_graph and !need_engine) return true;
+    if (!need_graph and !need_engine) return .{ .outcome = .ready };
     std.debug.print("\u{23f3} Building the Grepy index \u{2014} first run here, this takes a few seconds...\n", .{});
     const started = fsutil.nowF64();
     if (need_graph) {
         // -y: sin prompts; sin TTY init se quedaria esperando.
         const g = exec(alloc, envp, cwd, "codegraph init -y", 900) catch {
             std.debug.print("\u{2717} Grepy index failed \u{2014} could not run the code graph.\n", .{});
-            return false;
+            return .{ .outcome = .failed };
         };
         if (g.returncode != 0) {
             std.debug.print("\u{2717} Grepy index failed \u{2014} code graph exit {d}:\n{s}\n", .{ g.returncode, g.output });
-            return false;
+            return .{ .outcome = .failed };
+        }
+        // Sin simbolos el proyecto no es soportado: se deshace lo creado
+        // (el repo queda como estaba) y el veredicto rechaza con el motivo.
+        const after = codegraphStatusText(alloc, envp, cwd) catch "";
+        if ((parseNodeCount(after) orelse 0) == 0) {
+            _ = exec(alloc, envp, cwd, "codegraph uninit -f", 60) catch {};
+            return .{ .outcome = .unsupported, .files = parseFileCount(after) orelse 0 };
         }
     }
     if (!need_engine) {
         const secs0 = fsutil.nowF64() - started;
         std.debug.print("\u{2713} Grepy index ready \u{00b7} {d:.1}s\n", .{secs0});
-        return true;
+        return .{ .outcome = .ready };
     }
     const res = exec(alloc, envp, cwd, "zg index", 900) catch {
         std.debug.print("\u{2717} Grepy index failed \u{2014} could not run the engine.\n", .{});
-        return false;
+        return .{ .outcome = .failed };
     };
     if (res.returncode != 0) {
         std.debug.print("\u{2717} Grepy index failed \u{2014} exit {d}:\n{s}\n", .{ res.returncode, res.output });
-        return false;
+        return .{ .outcome = .failed };
     }
     if (!fsutil.fileExists(alloc, index_path)) {
         std.debug.print("\u{2717} Grepy index failed \u{2014} the engine reported success but no index exists.\n", .{});
-        return false;
+        return .{ .outcome = .failed };
     }
     const secs = fsutil.nowF64() - started;
     std.debug.print("\u{2713} Grepy index ready \u{00b7} {d:.1}s\n", .{secs});
-    return true;
+    return .{ .outcome = .ready };
 }

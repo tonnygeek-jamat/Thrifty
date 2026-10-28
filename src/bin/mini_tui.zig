@@ -173,7 +173,15 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         };
         // 3) Indice: se construye solo si el proyecto es soportado y falta.
         if (miniswe.grepy.needsBuild(miniswe.grepy.verdict(facts))) {
-            if (!(miniswe.grepy.ensureIndex(a) catch false)) return 1;
+            const built = miniswe.grepy.ensureIndex(a) catch miniswe.grepy.Built{ .outcome = .failed };
+            switch (built.outcome) {
+                .ready => {},
+                .failed => return 1,
+                .unsupported => {
+                    refuseUnsupported(built.files, 0);
+                    return 1;
+                },
+            }
             facts = miniswe.grepy.collectFacts(a) catch |e| {
                 std.debug.print("Grepy could not verify this project: {s}\n", .{@errorName(e)});
                 return 1;
@@ -185,7 +193,7 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
             .codegraph_inactive, .codegraph_missing => {
                 // El motivo importa: "sin indice" y "sin gramatica" se
                 // confunden, y solo el segundo es definitivo.
-                std.debug.print("Grepy cannot search this project: codegraph found no symbols here ({d} files indexed; unsupported language). Disable Grepy (MSWEA_SEARCH_TOOL=bash) and try again.\n", .{facts.files});
+                refuseUnsupported(facts.files, facts.nodes);
                 return 1;
             },
             .zg_missing => {
@@ -405,4 +413,9 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     io.write(tui.terminal.inline_exit_restore_sequence);
     io.write("\n");
     return 0;
+}
+
+/// Rechazo definitivo: el proyecto no tiene simbolos que codegraph entienda.
+fn refuseUnsupported(files: u64, nodes: u64) void {
+    std.debug.print("Grepy cannot search this project: codegraph found no code symbols here ({d} files, {d} symbols; unsupported language). Disable Grepy (MSWEA_SEARCH_TOOL=bash) and try again.\n", .{ files, nodes });
 }

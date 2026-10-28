@@ -104,22 +104,34 @@ test "codegraph: el conteo de archivos decide si sirve" {
     try std.testing.expectEqual(@as(?u64, null), grepy.parseFileCount("sin numeros"));
 }
 
+test "codegraph: los simbolos se cuentan, con separador de miles" {
+    try std.testing.expectEqual(@as(?u64, 0), grepy.parseNodeCount("  Files:     8\n  Nodes:     0\n"));
+    try std.testing.expectEqual(@as(?u64, 785), grepy.parseNodeCount("  Nodes:     785\n  Edges:     1,889"));
+    try std.testing.expectEqual(@as(?u64, 12345), grepy.parseNodeCount("Nodes: 12,345"));
+    try std.testing.expectEqual(@as(?u64, null), grepy.parseNodeCount("Files: 3"));
+}
+
+test "veredicto: archivos sin simbolos (solo YAML en un repo Zig) no pasa" {
+    // Caso real: codegraph init en Thrifty indexa 8 .yaml y 0 nodos.
+    try std.testing.expect(grepy.verdict(.{ .codegraph = .ready, .files = 8, .nodes = 0, .zg_indexed = true, .rg_present = true, .zg_present = true, .codegraph_present = true }) == .codegraph_inactive);
+}
+
 test "veredicto: solo ready con archivos y zg indexado pasa" {
-    try std.testing.expect(grepy.verdict(.{ .codegraph = .ready, .files = 353, .zg_indexed = true, .rg_present = true, .zg_present = true, .codegraph_present = true }) == .ok);
+    try std.testing.expect(grepy.verdict(.{ .codegraph = .ready, .files = 353, .nodes = 100, .zg_indexed = true, .rg_present = true, .zg_present = true, .codegraph_present = true }) == .ok);
     // Inactivo: no pasa, aunque exista el binario.
-    try std.testing.expect(grepy.verdict(.{ .codegraph = .inactive, .files = 0, .zg_indexed = true, .rg_present = true, .zg_present = true, .codegraph_present = true }) == .codegraph_inactive);
+    try std.testing.expect(grepy.verdict(.{ .codegraph = .inactive, .files = 0, .nodes = 0, .zg_indexed = true, .rg_present = true, .zg_present = true, .codegraph_present = true }) == .codegraph_inactive);
     // Ready pero cero archivos: tampoco.
-    try std.testing.expect(grepy.verdict(.{ .codegraph = .ready, .files = 0, .zg_indexed = true, .rg_present = true, .zg_present = true, .codegraph_present = true }) == .codegraph_inactive);
+    try std.testing.expect(grepy.verdict(.{ .codegraph = .ready, .files = 0, .nodes = 0, .zg_indexed = true, .rg_present = true, .zg_present = true, .codegraph_present = true }) == .codegraph_inactive);
     // Sin indice de zg: no pasa.
-    try std.testing.expect(grepy.verdict(.{ .codegraph = .ready, .files = 10, .zg_indexed = false, .rg_present = true, .zg_present = true, .codegraph_present = true }) == .zg_not_indexed);
+    try std.testing.expect(grepy.verdict(.{ .codegraph = .ready, .files = 10, .nodes = 100, .zg_indexed = false, .rg_present = true, .zg_present = true, .codegraph_present = true }) == .zg_not_indexed);
     // Sin binario: no pasa.
-    try std.testing.expect(grepy.verdict(.{ .codegraph = .ready, .files = 10, .zg_indexed = true, .rg_present = true, .zg_present = false, .codegraph_present = true }) == .zg_missing);
+    try std.testing.expect(grepy.verdict(.{ .codegraph = .ready, .files = 10, .nodes = 100, .zg_indexed = true, .rg_present = true, .zg_present = false, .codegraph_present = true }) == .zg_missing);
 }
 
 test "veredicto: sin inicializar se construye, sin gramatica es definitivo" {
     // Repo nunca indexado (p. ej. Rust/TS recien clonado): codegraph dice
     // "Not initialized" y no hay linea Files. NO es lenguaje no soportado.
-    const fresh: grepy.Facts = .{ .codegraph = .not_initialized, .files = 0, .zg_indexed = false, .rg_present = true, .zg_present = true, .codegraph_present = true };
+    const fresh: grepy.Facts = .{ .codegraph = .not_initialized, .files = 0, .nodes = 0, .zg_indexed = false, .rg_present = true, .zg_present = true, .codegraph_present = true };
     try std.testing.expect(grepy.verdict(fresh) == .codegraph_not_indexed);
     try std.testing.expect(grepy.needsBuild(grepy.verdict(fresh)));
     // El grafo ya existe pero falta zg: tambien se construye.
@@ -129,7 +141,7 @@ test "veredicto: sin inicializar se construye, sin gramatica es definitivo" {
     try std.testing.expect(!grepy.needsBuild(.codegraph_missing));
     try std.testing.expect(!grepy.needsBuild(.ok));
     // Sin binario manda sobre el estado: primero se instala.
-    try std.testing.expect(grepy.verdict(.{ .codegraph = .not_initialized, .files = 0, .zg_indexed = false, .rg_present = true, .zg_present = true, .codegraph_present = false }) == .codegraph_missing);
+    try std.testing.expect(grepy.verdict(.{ .codegraph = .not_initialized, .files = 0, .nodes = 0, .zg_indexed = false, .rg_present = true, .zg_present = true, .codegraph_present = false }) == .codegraph_missing);
 }
 
 test "mini.yaml trae el bloque de Grepy, sin variables de plantilla" {
