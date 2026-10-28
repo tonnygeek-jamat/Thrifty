@@ -10,6 +10,8 @@ pub const terminal = @import("terminal/terminal.zig");
 /// Restauración del terminal al salir (normal, error de arranque, señal o
 /// crash): lo que Thrifty agrega sobre las secuencias verbatim de fx.
 pub const exit_guard = @import("terminal/exit_guard.zig");
+/// Sonda CPR del arranque inline (fila viva y teclas a reinyectar).
+pub const startup_probe = @import("terminal/startup_probe.zig");
 pub const vt = @import("terminal/engine.zig");
 pub const input_action = @import("input/input_action.zig");
 pub const escape_parser = @import("input/escape_parser.zig");

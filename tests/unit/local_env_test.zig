@@ -144,7 +144,10 @@ test "execute: timeout mata a los hijos del shell (kill del grupo, start_new_ses
                 found = true;
             }
         }
-        { var t = std.Io.Threaded.init(a, .{}); std.Io.sleep(t.io(), std.Io.Duration.fromMilliseconds(100), .awake) catch {}; }
+        {
+            var t = std.Io.Threaded.init(a, .{});
+            std.Io.sleep(t.io(), std.Io.Duration.fromMilliseconds(100), .awake) catch {};
+        }
     }
     try std.testing.expect(found);
 
@@ -152,8 +155,11 @@ test "execute: timeout mata a los hijos del shell (kill del grupo, start_new_ses
     var exited = false;
     tries = 0;
     while (tries < 50 and !exited) : (tries += 1) {
-        if (std.posix.kill(child_pid, @enumFromInt(0))) |_| {
-            { var t = std.Io.Threaded.init(a, .{}); std.Io.sleep(t.io(), std.Io.Duration.fromMilliseconds(100), .awake) catch {}; }
+        if (std.posix.kill(child_pid, @fromBackingInt(@intCast(0)))) |_| {
+            {
+                var t = std.Io.Threaded.init(a, .{});
+                std.Io.sleep(t.io(), std.Io.Duration.fromMilliseconds(100), .awake) catch {};
+            }
         } else |_| {
             exited = true;
         }

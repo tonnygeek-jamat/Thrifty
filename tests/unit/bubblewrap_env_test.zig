@@ -11,16 +11,31 @@ const environments = miniswe.environments;
 test "DEFAULT_WRAPPER_ARGS: lista exacta de upstream bubblewrap.py" {
     const expected = [_][]const u8{
         "--unshare-user-try",
-        "--ro-bind",   "/usr",   "/usr",
-        "--ro-bind",   "/bin",   "/bin",
-        "--ro-bind",   "/lib",   "/lib",
-        "--ro-bind",   "/lib64", "/lib64",
-        "--ro-bind",   "/etc",   "/etc",
-        "--tmpfs",     "/tmp",
-        "--proc",      "/proc",
-        "--dev",       "/dev",
+        "--ro-bind",
+        "/usr",
+        "/usr",
+        "--ro-bind",
+        "/bin",
+        "/bin",
+        "--ro-bind",
+        "/lib",
+        "/lib",
+        "--ro-bind",
+        "/lib64",
+        "/lib64",
+        "--ro-bind",
+        "/etc",
+        "/etc",
+        "--tmpfs",
+        "/tmp",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
         "--new-session",
-        "--setenv",    "PATH",   "/usr/local/bin:/usr/sbin:/usr/bin:/bin",
+        "--setenv",
+        "PATH",
+        "/usr/local/bin:/usr/sbin:/usr/bin:/bin",
     };
     try std.testing.expectEqual(expected.len, bubblewrap.DEFAULT_WRAPPER_ARGS.len);
     for (expected, bubblewrap.DEFAULT_WRAPPER_ARGS) |e, g| {
@@ -47,12 +62,12 @@ test "buildCommand: [exe] ++ wrapper ++ bind/chdir cwd ++ setenvs ++ bash -c cmd
     };
     const argv = try bubblewrap.buildCommand(a, opts, "/w", "echo hola");
     const expected = [_][]const u8{
-        "bwrap-bin",  "--alpha", "--beta",
-        "--bind",     "/w",      "/w",
-        "--chdir",    "/w",
-        "--setenv",   "K1",      "V1",
-        "--setenv",   "K2",      "V2",
-        "bash",       "-c",      "echo hola",
+        "bwrap-bin", "--alpha",   "--beta",
+        "--bind",    "/w",        "/w",
+        "--chdir",   "/w",        "--setenv",
+        "K1",        "V1",        "--setenv",
+        "K2",        "V2",        "bash",
+        "-c",        "echo hola",
     };
     try std.testing.expectEqual(expected.len, argv.len);
     for (expected, argv) |e, g| try std.testing.expectEqualStrings(e, g);

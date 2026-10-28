@@ -220,10 +220,10 @@ test "getConfigPath: todos los configs builtin son encontrables por su stem" {
     // el conjunto EXACTO de configs builtin, en orden estable
     // (config/*.yaml + config/benchmarks/*.yaml de la fuente Python)
     const expected = [_][]const u8{
-        "default.yaml",                     "mini.yaml",
-        "mini_textbased.yaml",              "benchmarks/programbench.yaml",
-        "benchmarks/swebench.yaml",         "benchmarks/swebench_backticks.yaml",
-        "benchmarks/swebench_modal.yaml",   "benchmarks/swebench_xml.yaml",
+        "default.yaml",                   "mini.yaml",
+        "mini_textbased.yaml",            "benchmarks/programbench.yaml",
+        "benchmarks/swebench.yaml",       "benchmarks/swebench_backticks.yaml",
+        "benchmarks/swebench_modal.yaml", "benchmarks/swebench_xml.yaml",
     };
     try std.testing.expectEqual(expected.len, names.len);
     for (expected, names) |e, g| try std.testing.expectEqualStrings(e, g);

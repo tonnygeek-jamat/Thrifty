@@ -440,3 +440,29 @@ test "arranque-error-sin-restaurar: una plantilla rota sale sin armar el termina
         \\  cost_tracking: ignore_errors
     });
 }
+
+// ---------- sonda-cpr-fallback ----------
+
+test "sonda-cpr-fallback: con un terminal que no contesta la sonda el header queda entero" {
+    if (!supports_pty) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // El harness nunca contesta el DSR 6n (SSH lento, consola sin CPR).
+    const t = try Tui.start(alloc, &threaded, &tmp, .{ .rows = 24, .cols = 100 });
+    defer t.deinit();
+    try t.waitFor("Run /help for commands");
+    try t.pumpFor(200);
+    var g = try t.grid();
+    defer g.deinit();
+    // Título («𝒕hrifty vX») y la fila del modelo siguen en pantalla.
+    try std.testing.expect(try gridRowContaining(g, "hrifty") != null);
+    try std.testing.expect(try gridRowContaining(g, "openai/fake") != null);
+    t.send("\x03");
+    _ = try t.waitExit(15_000);
+}

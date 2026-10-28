@@ -86,9 +86,9 @@ test "buildStartCommand: argv exacto de `docker run` con defaults" {
     const a = arena.allocator();
     const argv = try docker.buildStartCommand(a, .{ .image = "swe.img" }, "docker", "minisweagent-abcd1234");
     try expectArgv(argv, &.{
-        "docker",     "run",     "-d",       "--name", "minisweagent-abcd1234",
-        "-w",         "/",       "--rm",     "swe.img",
-        "sleep",      "2h",
+        "docker", "run", "-d",   "--name",  "minisweagent-abcd1234",
+        "-w",     "/",   "--rm", "swe.img", "sleep",
+        "2h",
     });
 }
 
@@ -103,9 +103,9 @@ test "buildStartCommand con run_args e imagen custom (argv real)" {
         .container_timeout = "1h",
     }, "docker", "minisweagent-00000000");
     try expectArgv(argv, &.{
-        "docker", "run",     "-d",         "--name", "minisweagent-00000000",
-        "-w",     "/testbed", "--rm",      "--memory", "4g",
-        "swe.img", "sleep",   "1h",
+        "docker",  "run",      "-d",   "--name",   "minisweagent-00000000",
+        "-w",      "/testbed", "--rm", "--memory", "4g",
+        "swe.img", "sleep",    "1h",
     });
 }
 
@@ -148,12 +148,10 @@ test "buildExecCommand: forward_env solo si está en el host; config env va desp
         .forward_env = &.{ "HOST_VAR", "NONEXISTENT_VAR", "CONFLICT_VAR" },
     }, "docker", "cid9", "echo hi", "/", host);
     try expectArgv(argv, &.{
-        "docker", "exec", "-w", "/",
-        "-e",     "HOST_VAR=host_value",
-        "-e",     "CONFLICT_VAR=from_host",
-        "-e",     "SET_VAR=from_config",
-        "-e",     "CONFLICT_VAR=from_config",
-        "cid9",   "bash", "-lc", "echo hi",
+        "docker", "exec",                "-w",  "/",
+        "-e",     "HOST_VAR=host_value", "-e",  "CONFLICT_VAR=from_host",
+        "-e",     "SET_VAR=from_config", "-e",  "CONFLICT_VAR=from_config",
+        "cid9",   "bash",                "-lc", "echo hi",
     });
 }
 

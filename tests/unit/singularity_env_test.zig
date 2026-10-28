@@ -144,10 +144,10 @@ test "buildExecCommand con cwd default '/': SIN --pwd" {
         &host,
     );
     try expectArgv(argv, &.{
-        "singularity", "--quiet", "exec",
-        "--contain",  "--cleanenv",  "--fakeroot",
-        "--writable", "/tmp/sb1",    "bash",
-        "-c",         "echo hi",
+        "singularity", "--quiet",    "exec",
+        "--contain",   "--cleanenv", "--fakeroot",
+        "--writable",  "/tmp/sb1",   "bash",
+        "-c",          "echo hi",
     });
 }
 
@@ -174,13 +174,13 @@ test "buildExecCommand con cwd != '/': --pwd justo antes de los --env" {
         &host,
     );
     try expectArgv(argv, &.{
-        "singularity",   "--quiet",        "exec",
-        "--contain",     "--cleanenv",     "--fakeroot",
-        "--pwd",         "/testbed",       "--env",
-        "HOST_VAR=host_value", "--env",    "CONFLICT_VAR=from_host",
-        "--env",         "SET_VAR=from_config", "--env",
-        "CONFLICT_VAR=from_config", "--writable", "/tmp/sb2",
-        "bash",          "-c",             "echo hi",
+        "singularity",              "--quiet",             "exec",
+        "--contain",                "--cleanenv",          "--fakeroot",
+        "--pwd",                    "/testbed",            "--env",
+        "HOST_VAR=host_value",      "--env",               "CONFLICT_VAR=from_host",
+        "--env",                    "SET_VAR=from_config", "--env",
+        "CONFLICT_VAR=from_config", "--writable",          "/tmp/sb2",
+        "bash",                     "-c",                  "echo hi",
     });
 }
 

@@ -12,6 +12,78 @@ const tui = miniswe.tui;
 const testing = std.testing;
 
 const exit_guard = tui.exit_guard;
+const startup_probe = tui.startup_probe;
+
+const supports_pty = switch (builtin.target.os.tag) {
+    .linux, .macos => true,
+    else => false,
+};
+
+const c = struct {
+    extern "c" fn posix_openpt(flags: c_int) c_int;
+    extern "c" fn grantpt(fd: c_int) c_int;
+    extern "c" fn unlockpt(fd: c_int) c_int;
+    extern "c" fn ptsname(fd: c_int) ?[*:0]u8;
+    extern "c" fn write(fd: c_int, buf: [*]const u8, n: usize) isize;
+};
+
+const o_rdwr: c_int = 0x2;
+
+fn closeFd(threaded: *std.Io.Threaded, fd: std.posix.fd_t) void {
+    (std.Io.File{ .handle = fd, .flags = .{ .nonblocking = false } }).close(threaded.io());
+}
+
+/// PTY real con el esclavo en raw (como lo deja el binario antes de sondear).
+const RawPty = struct {
+    master: std.posix.fd_t,
+    slave: std.posix.fd_t,
+    state: tui.shell_runtime.TerminalState,
+
+    fn open() !RawPty {
+        const master = c.posix_openpt(o_rdwr);
+        if (master < 0) return error.OpenptFailed;
+        if (c.grantpt(master) != 0 or c.unlockpt(master) != 0) return error.GrantptFailed;
+        const slave_name = c.ptsname(master) orelse return error.PtsnameFailed;
+        const slave = try std.posix.openatZ(std.posix.AT.FDCWD, slave_name, .{
+            .ACCMODE = .RDWR,
+            .NOCTTY = true,
+            .CLOEXEC = true,
+        }, 0);
+        var self = RawPty{ .master = master, .slave = slave, .state = .{ .stdin_fd = slave } };
+        try self.state.captureOriginalTermios();
+        try self.state.enableRawMode();
+        return self;
+    }
+
+    /// Lee lo que el esclavo escribió (el FLUSH de disableRawMode espera a
+    /// que la salida se drene) y cierra todo.
+    fn close(self: *RawPty, threaded: *std.Io.Threaded, out: ?*std.ArrayList(u8), alloc: std.mem.Allocator) !void {
+        while (true) {
+            var fds = [_]std.posix.pollfd{.{ .fd = self.master, .events = std.posix.POLL.IN, .revents = 0 }};
+            const n = std.posix.poll(&fds, 50) catch break;
+            if (n == 0) break;
+            var buf: [4096]u8 = undefined;
+            const got = std.posix.read(self.master, &buf) catch break;
+            if (got == 0) break;
+            if (out) |o| try o.appendSlice(alloc, buf[0..got]);
+        }
+        self.state.disableRawMode();
+        closeFd(threaded, self.slave);
+        closeFd(threaded, self.master);
+    }
+
+    fn type_(self: *RawPty, bytes: []const u8) void {
+        _ = c.write(self.master, bytes.ptr, bytes.len);
+    }
+};
+
+/// `out` de la sonda: escribe al esclavo, como el CliIo del binario a fd 1.
+const FdOut = struct {
+    fd: std.posix.fd_t,
+    pub fn write(self: FdOut, bytes: []const u8) void {
+        _ = c.write(self.fd, bytes.ptr, bytes.len);
+    }
+};
 
 /// Grid del motor VT de fx alimentado con `wire` (cols x rows).
 fn gridOf(alloc: std.mem.Allocator, wire: []const u8, cols: u16, rows: u16) !tui.vt.Grid {
@@ -68,4 +140,60 @@ test "arranque-error-sin-restaurar: la restauración de un arranque fallido revi
     defer grid.deinit();
     try testing.expect(grid.autowrap);
     try testing.expect(grid.cursor_visible);
+}
+
+// ---------- sonda-cpr-fallback ----------
+
+test "sonda-cpr-fallback: sin respuesta la sonda vuelve en la fila 1 dentro del presupuesto" {
+    if (!supports_pty) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var pty = try RawPty.open();
+
+    const t0 = tui.app.ThriftyApp.nowMillisForTesting();
+    const seed = startup_probe.probeLiveRow(FdOut{ .fd = pty.slave }, pty.slave, startup_probe.fallback_row_after_clear);
+    const took = tui.app.ThriftyApp.nowMillisForTesting() - t0;
+    var wire: std.ArrayList(u8) = .empty;
+    try pty.close(&threaded, &wire, alloc);
+
+    try testing.expectEqual(@as(u16, 1), startup_probe.fallback_row_after_clear);
+    try testing.expectEqual(@as(u16, 1), seed.row);
+    try testing.expect(!seed.answered);
+    try testing.expect(took < 400);
+    // La consulta DSR 6n sí salió hacia el terminal.
+    try testing.expect(std.mem.indexOf(u8, wire.items, "\x1b[6n") != null);
+}
+
+test "sonda-cpr-fallback: con respuesta la fila es la del terminal y se marca contestada" {
+    if (!supports_pty) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var pty = try RawPty.open();
+    // Las dos posiciones de la sonda (columna 1 y 2) de un terminal real.
+    pty.type_("\x1b[7;1R\x1b[7;2R");
+    const seed = startup_probe.probeLiveRow(FdOut{ .fd = pty.slave }, pty.slave, startup_probe.fallback_row_after_clear);
+    try pty.close(&threaded, null, arena.allocator());
+    try testing.expectEqual(@as(u16, 7), seed.row);
+    try testing.expect(seed.answered);
+    try testing.expectEqual(@as(usize, 0), seed.forwarded_len);
+}
+
+test "sonda-cpr-fallback: las teclas que llegan antes de la respuesta se devuelven" {
+    if (!supports_pty) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var pty = try RawPty.open();
+    pty.type_("ab\x1b[7;1R\x1b[7;2R");
+    const seed = startup_probe.probeLiveRow(FdOut{ .fd = pty.slave }, pty.slave, startup_probe.fallback_row_after_clear);
+    try pty.close(&threaded, null, arena.allocator());
+    try testing.expectEqual(@as(u16, 7), seed.row);
+    try testing.expect(seed.answered);
+    try testing.expectEqualStrings("ab", seed.forwarded[0..seed.forwarded_len]);
 }

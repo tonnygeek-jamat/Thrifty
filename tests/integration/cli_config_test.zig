@@ -147,9 +147,10 @@ test "buildConfig: -l 0 vía flag sobrevive (0 es explícito, no UNSET)" {
 test "helpText contiene todos los flags del CLI mini" {
     const h = mini.helpText();
     for ([_][]const u8{
-        "-m",     "--model",           "--model-class", "--agent-class", "--environment-class",
-        "-t",     "--task",            "-y",            "--yolo",        "-l",
-        "--cost-limit", "-c", "--config", "-o", "--output", "--exit-immediately",
+        "-m",                 "--model", "--model-class", "--agent-class", "--environment-class",
+        "-t",                 "--task",  "-y",            "--yolo",        "-l",
+        "--cost-limit",       "-c",      "--config",      "-o",            "--output",
+        "--exit-immediately",
     }) |flag| {
         try std.testing.expect(std.mem.indexOf(u8, h, flag) != null);
     }

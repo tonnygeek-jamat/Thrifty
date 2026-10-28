@@ -33,7 +33,9 @@ v3: contenido del pipeline real). Ver C6 ronda 13 abajo para el cierre.**
     se reinyectan) siembra la fila viva — welcome y composer caen bajo el
     prompt del shell. Verificado en tmux (emulador real que responde DSR):
     welcome en fila 3, banda en filas 5-8, NO al fondo. Fallback sin
-    respuesta: asiento al fondo (comportamiento previo).
+    respuesta: fila 1 (el arranque deja el cursor en home; auditoría,
+    sonda-cpr-fallback — antes era el asiento al fondo y el header perdía
+    título, modelo y cwd). La sonda vive en terminal/startup_probe.zig.
     Orden (auditoría, arranque-error-sin-restaurar): argv → historial/-r →
     gate de Grepy → ensureInteractive → config, modelo y plantillas →
     termios raw + modos → sonda. Un error de config sale en modo cocido

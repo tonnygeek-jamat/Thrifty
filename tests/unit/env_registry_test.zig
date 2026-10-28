@@ -7,8 +7,8 @@ const miniswe = @import("miniswe");
 
 test "los shortcuts de entorno son exactamente los de _ENVIRONMENT_MAPPING" {
     const expected = [_][]const u8{
-        "docker", "singularity", "local", "swerex_docker",
-        "swerex_modal", "bubblewrap", "contree",
+        "docker",       "singularity", "local",   "swerex_docker",
+        "swerex_modal", "bubblewrap",  "contree",
     };
     const got = environments.ENVIRONMENT_SHORTCUTS;
     try std.testing.expectEqual(expected.len, got.len);

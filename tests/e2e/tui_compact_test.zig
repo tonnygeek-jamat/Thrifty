@@ -91,10 +91,7 @@ fn buildPayload(alloc: std.mem.Allocator) ![]const u8 {
     @memset(body, 'A');
     return std.fmt.allocPrint(
         alloc,
-        "{{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":0,\"model\":\"fake\","
-        ++ "\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{s}FIN-DE-RESPUESTA\"}},"
-        ++ "\"finish_reason\":\"stop\"}}],"
-        ++ "\"usage\":{{\"prompt_tokens\":42000,\"completion_tokens\":9000}}}}",
+        "{{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":0,\"model\":\"fake\"," ++ "\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{s}FIN-DE-RESPUESTA\"}}," ++ "\"finish_reason\":\"stop\"}}]," ++ "\"usage\":{{\"prompt_tokens\":42000,\"completion_tokens\":9000}}}}",
         .{body},
     );
 }

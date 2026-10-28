@@ -38,15 +38,24 @@ test "mini: flujo Submitted con modelo deterministic, trayectoria completa" {
     var env = try baseEnv(a, global_dir, true);
     const argv = [_][]const u8{
         mini_bin,
-        "--agent-class",      "default",
-        "-m",                 "test-model",
-        "-c",                 "model.model_class=deterministic",
-        "-c",                 "model.outputs=" ++ OUTPUTS_JSON,
-        "-c",                 "agent.system_template=You are a sys.",
-        "-c",                 "agent.instance_template=TASK: {{task}}",
-        "-c",                 "agent.cost_limit=5",
-        "-t",                 "do the thing",
-        "-o",                 out,
+        "--agent-class",
+        "default",
+        "-m",
+        "test-model",
+        "-c",
+        "model.model_class=deterministic",
+        "-c",
+        "model.outputs=" ++ OUTPUTS_JSON,
+        "-c",
+        "agent.system_template=You are a sys.",
+        "-c",
+        "agent.instance_template=TASK: {{task}}",
+        "-c",
+        "agent.cost_limit=5",
+        "-t",
+        "do the thing",
+        "-o",
+        out,
     };
     const res = try runChild(a, &argv, &env);
     if (res.code != 0) std.debug.print("stdout:\n{s}\nstderr:\n{s}\n", .{ res.stdout, res.stderr });
@@ -90,15 +99,15 @@ test "mini: banner de arranque cuando MSWEA_SILENT_STARTUP no está" {
     const tmp_abs = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     var env = try baseEnv(a, try std.fmt.allocPrint(a, "{s}/global", .{tmp_abs}), false);
     const argv = [_][]const u8{
-        mini_bin,        "--agent-class",
-        "default",       "-m",
-        "test-model",    "-c",
-        "model.model_class=deterministic",
-        "-c",            "model.outputs=" ++ OUTPUTS_JSON,
-        "-c",            "agent.system_template=S",
-        "-c",            "agent.instance_template=T",
-        "-t",            "x",
-        "-o",            try std.fmt.allocPrint(a, "{s}/out.traj.json", .{tmp_abs}),
+        mini_bin,                                                   "--agent-class",
+        "default",                                                  "-m",
+        "test-model",                                               "-c",
+        "model.model_class=deterministic",                          "-c",
+        "model.outputs=" ++ OUTPUTS_JSON,                           "-c",
+        "agent.system_template=S",                                  "-c",
+        "agent.instance_template=T",                                "-t",
+        "x",                                                        "-o",
+        try std.fmt.allocPrint(a, "{s}/out.traj.json", .{tmp_abs}),
     };
     const res = try runChild(a, &argv, &env);
     try std.testing.expectEqual(@as(u8, 0), res.code);
@@ -157,15 +166,22 @@ test "mini: flujo con el agente INTERACTIVO por defecto (--yolo --exit-immediate
     // y --exit-immediately evita el prompt de salida (stdin no interactivo)
     const argv = [_][]const u8{
         "zig-out/bin/mini",
-        "-m",                 "test-model",
-        "-c",                 "model.model_class=deterministic",
-        "-c",                 "model.outputs=" ++ OUTPUTS_JSON,
-        "-c",                 "agent.system_template=S",
-        "-c",                 "agent.instance_template=T",
+        "-m",
+        "test-model",
+        "-c",
+        "model.model_class=deterministic",
+        "-c",
+        "model.outputs=" ++ OUTPUTS_JSON,
+        "-c",
+        "agent.system_template=S",
+        "-c",
+        "agent.instance_template=T",
         "-y",
         "--exit-immediately",
-        "-t",                 "task",
-        "-o",                 out,
+        "-t",
+        "task",
+        "-o",
+        out,
     };
     const res = try runChild(a, &argv, &env);
     if (res.code != 0) std.debug.print("stdout:\n{s}\nstderr:\n{s}\n", .{ res.stdout, res.stderr });
@@ -196,14 +212,22 @@ test "mini: imprime 'Building agent config from specs' antes de correr" {
     var env = try baseEnv(a, try std.fmt.allocPrint(a, "{s}/global", .{tmp_abs}), true);
     const argv = [_][]const u8{
         "zig-out/bin/mini",
-        "--agent-class", "default",
-        "-m",            "test-model",
-        "-c",            "model.model_class=deterministic",
-        "-c",            "model.outputs=" ++ OUTPUTS_JSON,
-        "-c",            "agent.system_template=S",
-        "-c",            "agent.instance_template=T",
-        "-t",            "x",
-        "-o",            try std.fmt.allocPrint(a, "{s}/out.traj.json", .{tmp_abs}),
+        "--agent-class",
+        "default",
+        "-m",
+        "test-model",
+        "-c",
+        "model.model_class=deterministic",
+        "-c",
+        "model.outputs=" ++ OUTPUTS_JSON,
+        "-c",
+        "agent.system_template=S",
+        "-c",
+        "agent.instance_template=T",
+        "-t",
+        "x",
+        "-o",
+        try std.fmt.allocPrint(a, "{s}/out.traj.json", .{tmp_abs}),
     };
     const res = try runChild(a, &argv, &env);
     try std.testing.expectEqual(@as(u8, 0), res.code);
@@ -221,13 +245,20 @@ test "mini sin -t: pregunta 'What do you want to do?' y lee la tarea de stdin ha
     var env = try baseEnv(a, try std.fmt.allocPrint(a, "{s}/global", .{tmp_abs}), true);
     const argv = [_][]const u8{
         "zig-out/bin/mini",
-        "--agent-class", "default",
-        "-m",            "test-model",
-        "-c",            "model.model_class=deterministic",
-        "-c",            "model.outputs=" ++ OUTPUTS_JSON,
-        "-c",            "agent.system_template=S",
-        "-c",            "agent.instance_template=TASK: {{task}}",
-        "-o",            out,
+        "--agent-class",
+        "default",
+        "-m",
+        "test-model",
+        "-c",
+        "model.model_class=deterministic",
+        "-c",
+        "model.outputs=" ++ OUTPUTS_JSON,
+        "-c",
+        "agent.system_template=S",
+        "-c",
+        "agent.instance_template=TASK: {{task}}",
+        "-o",
+        out,
         // SIN -t: la tarea llega por el prompt multilinea
     };
     const res = try helpers.runChildWithStdin(a, &argv, &env, "do the thing\n");
@@ -253,13 +284,20 @@ test "mini sin -o: guarda trayectoria default last_mini_run.traj.json e imprime 
     var env = try baseEnv(a, global_dir, true);
     const argv = [_][]const u8{
         "zig-out/bin/mini",
-        "--agent-class", "default",
-        "-m",            "test-model",
-        "-c",            "model.model_class=deterministic",
-        "-c",            "model.outputs=" ++ OUTPUTS_JSON,
-        "-c",            "agent.system_template=S",
-        "-c",            "agent.instance_template=T",
-        "-t",            "x",
+        "--agent-class",
+        "default",
+        "-m",
+        "test-model",
+        "-c",
+        "model.model_class=deterministic",
+        "-c",
+        "model.outputs=" ++ OUTPUTS_JSON,
+        "-c",
+        "agent.system_template=S",
+        "-c",
+        "agent.instance_template=T",
+        "-t",
+        "x",
         // SIN -o: el default de typer es DEFAULT_OUTPUT_FILE (mini.py:23,64)
     };
     const res = try runChild(a, &argv, &env);
@@ -315,7 +353,8 @@ test "mini sin -c: MSWEA_MINI_CONFIG_PATH reemplaza el config default (mini.py:2
     const argv = [_][]const u8{
         "zig-out/bin/mini",
         // SIN ningún -c: el config default viene de la env var
-        "-t", "la tarea",
+        "-t",
+        "la tarea",
     };
     const res = try runChild(a, &argv, &env);
     if (res.code != 0) std.debug.print("stdout:\n{s}\nstderr:\n{s}\n", .{ res.stdout, res.stderr });

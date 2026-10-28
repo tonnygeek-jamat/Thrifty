@@ -126,7 +126,10 @@ test "parse: errores por llamada con los textos exactos del parser chat" {
     const a = arena.allocator();
     // herramienta desconocida
     const out1 = try atr.parseToolcallActionsResponse(
-        a, &[_]std.json.Value{try fc(a, "c1", "search", "{\"command\":\"x\"}")}, "{{ error }}", null,
+        a,
+        &[_]std.json.Value{try fc(a, "c1", "search", "{\"command\":\"x\"}")},
+        "{{ error }}",
+        null,
     );
     try std.testing.expectEqualStrings(
         "Unknown tool 'search'.",
@@ -134,14 +137,20 @@ test "parse: errores por llamada con los textos exactos del parser chat" {
     );
     // arguments no JSON -> prefijo + missing command
     const out2 = try atr.parseToolcallActionsResponse(
-        a, &[_]std.json.Value{try fc(a, "c1", "bash", "no-json")}, "{{ error }}", null,
+        a,
+        &[_]std.json.Value{try fc(a, "c1", "bash", "no-json")},
+        "{{ error }}",
+        null,
     );
     const text2 = helpers.str(out2.format_error.object.get("content").?.array.items[0].object.get("text").?);
     try std.testing.expect(std.mem.startsWith(u8, text2, "Error parsing tool call arguments: "));
     try std.testing.expect(std.mem.indexOf(u8, text2, "Missing 'command' argument in bash tool call.") != null);
     // dict sin command
     const out3 = try atr.parseToolcallActionsResponse(
-        a, &[_]std.json.Value{try fc(a, "c1", "bash", "{\"foo\":1}")}, "{{ error }}", null,
+        a,
+        &[_]std.json.Value{try fc(a, "c1", "bash", "{\"foo\":1}")},
+        "{{ error }}",
+        null,
     );
     try std.testing.expectEqualStrings(
         "Missing 'command' argument in bash tool call.",

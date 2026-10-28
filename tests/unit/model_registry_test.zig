@@ -137,9 +137,9 @@ test "getModelName: input > config > env MSWEA_MODEL_NAME" {
 
 test "MODEL_CLASS_SHORTCUTS: la lista exacta de _MODEL_CLASS_MAPPING" {
     const expected = [_][]const u8{
-        "litellm",         "litellm_textbased",    "litellm_response",
-        "openrouter",      "openrouter_textbased", "openrouter_response",
-        "portkey",         "portkey_response",     "requesty",
+        "litellm",       "litellm_textbased",    "litellm_response",
+        "openrouter",    "openrouter_textbased", "openrouter_response",
+        "portkey",       "portkey_response",     "requesty",
         "deterministic",
     };
     const got = models.MODEL_CLASS_SHORTCUTS;
@@ -257,7 +257,6 @@ test "re-exports de modelos" {
     _ = models.retry;
     _ = miniswe.Model;
 }
-
 
 // ---------- Salud de modelos: solo de fallos REALES ----------
 // El catálogo marcaba la salud con una medición congelada y avisaba al

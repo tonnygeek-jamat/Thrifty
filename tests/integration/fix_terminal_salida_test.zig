@@ -64,6 +64,19 @@ const Pty = struct {
         closeFd(threaded, self.master);
     }
 
+    /// Lo que ya está en el master (sin bloquear más de 50 ms por lectura).
+    fn drainNow(self: Pty, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+        while (true) {
+            var fds = [_]std.posix.pollfd{.{ .fd = self.master, .events = std.posix.POLL.IN, .revents = 0 }};
+            const n = std.posix.poll(&fds, 50) catch return;
+            if (n == 0) return;
+            var buf: [8192]u8 = undefined;
+            const got = std.posix.read(self.master, &buf) catch return;
+            if (got == 0) return;
+            try out.appendSlice(alloc, buf[0..got]);
+        }
+    }
+
     fn termios(self: Pty) !std.posix.termios {
         var t: std.posix.termios = undefined;
         if (c.tcgetattr(self.slave, &t) != 0) return error.TcgetattrFailed;
@@ -276,4 +289,83 @@ test "arranque-error-sin-restaurar: un fallo con el terminal armado lo devuelve 
     try testing.expectEqual(original.lflag.ECHO, after.lflag.ECHO);
     try testing.expectEqual(original.lflag.ISIG, after.lflag.ISIG);
     try testing.expectEqual(original.iflag.ICRNL, after.iflag.ICRNL);
+}
+
+// ---------- sonda-cpr-fallback ----------
+
+/// `out` de la sonda sobre un fd (el CliIo del binario escribe a fd 1).
+const FdOut = struct {
+    fd: std.posix.fd_t,
+    pub fn write(self: FdOut, bytes: []const u8) void {
+        writeFd(self.fd, bytes);
+    }
+};
+
+/// Primer frame del welcome con el robot sembrado en `start_row`, leído por
+/// el Grid tras el borrado de arranque del binario.
+fn welcomeGrid(alloc: std.mem.Allocator, start_row: u16, sink: *WireSink) !struct { grid: tui.vt.Grid, top: u16 } {
+    const app = try app_mod.ThriftyApp.init(alloc, .{
+        .rows = 20,
+        .cols = 80,
+        .start_row = start_row,
+        .welcome_art = true,
+        .model_label = "openai/fake",
+        .model_name = "openai/fake",
+        .cwd = "/tmp/proyecto",
+        .frame_sink = sink.frameSink(),
+    });
+    defer app.deinit();
+    try commitOnce(app);
+    var wire: std.ArrayList(u8) = .empty;
+    try wire.appendSlice(alloc, "\x1b[H\x1b[2J");
+    try wire.appendSlice(alloc, sink.bytes.items);
+    return .{ .grid = try gridOf(alloc, wire.items, 80, 20), .top = app.inlineOwnedTopForTesting() };
+}
+
+fn gridHas(grid: tui.vt.Grid, needle: []const u8) !bool {
+    var row: u16 = 1;
+    while (row <= grid.rows) : (row += 1) {
+        if (std.mem.indexOf(u8, try rowText(grid, row), needle) != null) return true;
+    }
+    return false;
+}
+
+test "sonda-cpr-fallback: un terminal mudo arranca en la fila 1 con el header entero" {
+    if (!supports_pty) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const pty = try Pty.open(20, 80);
+    defer pty.close(&threaded);
+
+    // La sonda sobre un PTY que nadie contesta: respaldo.
+    var state: tui.shell_runtime.TerminalState = .{ .stdin_fd = pty.slave };
+    try state.captureOriginalTermios();
+    try state.enableRawMode();
+    const seed = tui.startup_probe.probeLiveRow(FdOut{ .fd = pty.slave }, pty.slave, tui.startup_probe.fallback_row_after_clear);
+    var query: std.ArrayList(u8) = .empty;
+    try pty.drainNow(alloc, &query);
+    state.disableRawMode();
+    try testing.expect(!seed.answered);
+    try testing.expect(std.mem.indexOf(u8, query.items, "\x1b[6n") != null);
+
+    var sink = WireSink{ .alloc = alloc };
+    const seeded = try welcomeGrid(alloc, seed.row, &sink);
+    var grid = seeded.grid;
+    defer grid.deinit();
+    try testing.expect(try gridHas(grid, "hrifty"));
+    try testing.expect(try gridHas(grid, "openai/fake"));
+    try testing.expect(try gridHas(grid, "Run /help"));
+    // Sin asiento al fondo: la franja sigue bajo el header.
+    try testing.expect(std.mem.indexOf(u8, sink.bytes.items, "\x1b[20;1H\n") == null);
+    try testing.expect(seeded.top < 10);
+
+    // Control: el respaldo viejo (última fila) perdía el título.
+    var old_sink = WireSink{ .alloc = alloc };
+    const old = try welcomeGrid(alloc, 20, &old_sink);
+    var old_grid = old.grid;
+    defer old_grid.deinit();
+    try testing.expect(!try gridHas(old_grid, "hrifty"));
 }

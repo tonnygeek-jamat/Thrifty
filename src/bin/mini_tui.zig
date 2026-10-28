@@ -123,61 +123,6 @@ pub fn panic(msg: []const u8, error_return_trace: ?*std.builtin.StackTrace, ret_
     _ = std.c.write(1, fatal_restore.ptr, @intCast(fatal_restore.len));
     std.debug.defaultPanic(msg, ret_addr);
 }
-
-/// Semilla de la fila viva para la sesión inline (fx main.zig): escribe la
-/// sonda CPR (DSR 6n, verbatim del cursor_probe de fx) y lee la respuesta
-/// con presupuesto de tiempo; la fila devuelta es donde el shell dejó el
-/// cursor. Los bytes que llegan y NO son respuesta del probe (teclas del
-/// usuario durante el arranque) se devuelven para reinyectarlos al app.
-fn probeLiveRow(io: *cli.CliIo, fallback: u16) ProbeSeed {
-    const probe_mod = tui.terminal.cursor_probe;
-    var seed = ProbeSeed{ .row = fallback };
-    io.write(probe_mod.queryBytes(.ansi_tagged));
-    var parser: probe_mod.Parser = .{};
-    const t0 = tui.app.ThriftyApp.nowMillisForTesting();
-    parser.begin(.ansi_tagged, t0 + 250) catch return seed;
-    const deadline = t0 + 250;
-    while (true) {
-        const now = tui.app.ThriftyApp.nowMillisForTesting();
-        if (now >= deadline) break;
-        var fds = [_]std.posix.pollfd{.{ .fd = 0, .events = std.posix.POLL.IN, .revents = 0 }};
-        const wait_ms: i32 = @intCast(@min(deadline - now, 20));
-        const n = std.posix.poll(&fds, wait_ms) catch break;
-        if (n == 0) {
-            if (parser.poll(now) == .probe_timed_out) break;
-            continue;
-        }
-        var buf: [64]u8 = undefined;
-        const got = std.posix.read(0, &buf) catch break;
-        if (got == 0) break;
-        for (buf[0..got]) |b| {
-            switch (parser.feed(b)) {
-                .position => |p| {
-                    seed.row = p.row;
-                    return seed;
-                },
-                .forward => |f| {
-                    for (f.slice()) |fb| {
-                        if (seed.forwarded_len < seed.forwarded.len) {
-                            seed.forwarded[seed.forwarded_len] = fb;
-                            seed.forwarded_len += 1;
-                        }
-                    }
-                },
-                .pending, .late_response => {},
-            }
-        }
-    }
-    parser.cancel();
-    return seed;
-}
-
-const ProbeSeed = struct {
-    row: u16,
-    forwarded: [128]u8 = undefined,
-    forwarded_len: usize = 0,
-};
-
 fn installFatalHandlers() void {
     var act: std.posix.Sigaction = .{
         .handler = .{ .handler = onFatalSignal },
@@ -546,9 +491,11 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     // MODELO INLINE de fx (FIX POST-ENTREGA 25): la sesión vive en el buffer
     // PRIMARIO — sin ?1049h. La conversación se imprime al scrollback nativo
     // del terminal (buscable, copiable, tmux) y la TUI solo posee la franja
-    // inferior. El probe CPR pregunta dónde está el cursor para que el
-    // welcome y el composer caigan justo debajo del prompt del shell.
-    const probe = probeLiveRow(io, layout.rows);
+    // inferior. El probe CPR pregunta dónde está el cursor (y rescata las
+    // teclas que lleguen mientras tanto); tras el borrado de arriba la
+    // respuesta es la fila 1, y si el terminal no contesta el respaldo es
+    // esa misma fila, no la última (el header subía fuera de la pantalla).
+    const probe = tui.startup_probe.probeLiveRow(io, 0, tui.startup_probe.fallback_row_after_clear);
 
     const FrameWriter = struct {
         io: *cli.CliIo,
