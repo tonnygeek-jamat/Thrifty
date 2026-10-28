@@ -2561,7 +2561,7 @@ pub const ThriftyApp = struct {
             // loop; cualquier fuga se pinta como notice y el prompt vive.
             self.runAgentTurn(m) catch |err| {
                 if (err == error.OutOfMemory) return err;
-                self.writeApiErrorNotice(err, m.lastProviderErrorText()) catch {};
+                self.writeApiErrorNotice(err, m.lastProviderErrorText(), m.errorContext()) catch {};
             };
             self.thinking = false;
             if (self.turn_paste) {
@@ -3381,7 +3381,7 @@ pub const ThriftyApp = struct {
             // TUI — se pinta notice (como el blocking status de fx) y el
             // turno cierra limpio; el prompt queda vivo para reintentar.
             if (err == error.OutOfMemory) return err;
-            try self.writeApiErrorNotice(err, m.lastProviderErrorText());
+            try self.writeApiErrorNotice(err, m.lastProviderErrorText(), m.errorContext());
             try self.paintFrame();
             return .done;
         };
@@ -5218,15 +5218,17 @@ pub const ThriftyApp = struct {
 
     /// Notice de error de API/transporte en rojo. Con la respuesta real del
     /// gateway dice el motivo ("el plan no incluye este modelo (HTTP 426:
-    /// Upgrade Required)"); sin señal clara, solo el error. La TUI sigue viva.
-    fn writeApiErrorNotice(self: *ThriftyApp, err: anyerror, provider_text: []const u8) !void {
+    /// Upgrade Required)"); sin señal clara, el status y el mensaje del
+    /// proveedor. `ctx` es la ruta del modelo: en una ruta directa un 401
+    /// nombra la clave, no al gateway local. La TUI sigue viva.
+    fn writeApiErrorNotice(self: *ThriftyApp, err: anyerror, provider_text: []const u8, ctx: root.models.model_registry.ErrorContext) !void {
         try self.ensureBlankLineBefore();
         const reg = root.models.model_registry;
-        const base = try reg.apiErrorLine(self.alloc, @errorName(err), provider_text);
+        const base = try reg.apiErrorLineFor(self.alloc, @errorName(err), provider_text, ctx);
         defer self.alloc.free(base);
         // Aclaración del catálogo (p. ej. "por antigravity está como X-high"),
-        // solo cuando el fallo es real y explicado.
-        const extra: []const u8 = if (reg.explainProviderError(provider_text) != null)
+        // solo cuando el fallo es real, explicado y pasó por el gateway.
+        const extra: []const u8 = if (ctx.gateway and reg.explainProviderErrorFor(provider_text, ctx) != null)
             if (reg.find(self.current_model_name)) |e| e.note else ""
         else
             "";

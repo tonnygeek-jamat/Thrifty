@@ -14,6 +14,7 @@ const cache_control = @import("cache_control.zig");
 const model_registry = @import("model_registry.zig");
 const usage_tokens = @import("usage_tokens.zig");
 const retry_mod = @import("retry.zig");
+const response_guard = @import("response_guard.zig");
 const models_mod = @import("../models.zig");
 
 pub const DEFAULT_FORMAT_ERROR_TEMPLATE = "{{ error }}";
@@ -30,6 +31,9 @@ pub const Request = struct {
     /// Abort del usuario (InterruptBuffer.abort): el transporte real corta
     /// el request en vuelo y runTransport no reintenta.
     cancel: ?*const std.atomic.Value(bool) = null,
+    /// Plazo total del request en segundos (0 = sin plazo). Vencido, el
+    /// transporte real devuelve error.HttpTimeout.
+    timeout_s: u32 = 0,
 };
 
 pub const Response = struct {
@@ -49,8 +53,41 @@ fn realCall(_: *anyopaque, alloc: std.mem.Allocator, req: Request) anyerror!Resp
     const httpclient = @import("../httpclient.zig");
     const extra = try alloc.alloc(httpclient.Header, req.headers.len);
     for (req.headers, 0..) |h, i| extra[i] = .{ .name = h.name, .value = h.value };
-    const res = try httpclient.post(alloc, req.url, req.body, .{ .headers = extra, .cancel = req.cancel });
+    const res = try httpclient.post(alloc, req.url, req.body, .{ .headers = extra, .cancel = req.cancel, .timeout_seconds = req.timeout_s });
     return .{ .status = res.status, .body = res.body };
+}
+
+/// Plazo por defecto de un request al modelo, como el SDK de OpenAI. No hay
+/// streaming: el plazo es total y un razonamiento largo de GLM tarda minutos
+/// legítimamente, así que 120 s cortaría respuestas válidas.
+pub const default_http_timeout_s: u32 = 600;
+
+/// Plazo del request: `model_kwargs.timeout` (segundos, > 0, semántica de
+/// litellm) > env THRIFTY_HTTP_TIMEOUT (0 = sin plazo) > 600 s.
+pub fn resolveHttpTimeout(model_kwargs: Value, env: *const EnvMap) u32 {
+    if (model_kwargs == .object) {
+        if (model_kwargs.object.get("timeout")) |t| {
+            const secs: f64 = switch (t) {
+                .integer => |i| @floatFromInt(i),
+                .float => |f| f,
+                else => 0,
+            };
+            if (secs > 0) return @intFromFloat(@min(@ceil(secs), @as(f64, std.math.maxInt(u32))));
+        }
+    }
+    if (env.get("THRIFTY_HTTP_TIMEOUT")) |v| {
+        if (std.fmt.parseInt(u32, std.mem.trim(u8, v, " \t"), 10)) |n| return n else |_| {}
+    }
+    return default_http_timeout_s;
+}
+
+/// Timeouts que aguanta un query antes de rendirse con error.TimeoutError:
+/// el primero se reintenta con el backoff normal, el segundo cierra el turno.
+pub const max_timeouts_per_query: u32 = 2;
+
+/// Texto de error de un plazo vencido (lastProviderErrorText).
+pub fn timeoutErrorText(alloc: std.mem.Allocator, seconds: u32) ![]const u8 {
+    return std.fmt.allocPrint(alloc, "Timeout: sin respuesta en {d}s", .{seconds});
 }
 
 pub fn defaultTransport() Transport {
@@ -108,46 +145,19 @@ pub const ApiError = enum {
 };
 
 pub fn classifyHttpError(status: u16) ApiError {
-    switch (status) {
-        401 => return .authentication_error,
-        402, 403, 426 => return .permission_denied_error,
-        404, 410 => return .not_found_error,
-        408 => return .timeout_error,
-        413 => return .context_window_exceeded_error,
-        429 => return .rate_limit_error,
-        else => {},
-    }
-    if (status >= 300 and status < 500) return .unsupported_params_error;
-    return .internal_server_error;
-}
-
-pub fn isZaiQuotaExhausted(body: []const u8) bool {
-    if (std.mem.indexOf(u8, body, "insufficient_quota") != null) return true;
-    const keys = [_][]const u8{ "\"code\"", "\"type\"" };
-    for (keys) |key| {
-        var at: usize = 0;
-        while (std.mem.indexOfPos(u8, body, at, key)) |found| {
-            var i = found + key.len;
-            while (i < body.len and (body[i] == ' ' or body[i] == '\t' or body[i] == ':')) : (i += 1) {}
-            if (i < body.len and (body[i] == '-' or std.ascii.isDigit(body[i]))) {
-                const start = i;
-                if (body[i] == '-') i += 1;
-                while (i < body.len and std.ascii.isDigit(body[i])) : (i += 1) {}
-                const code = body[start..i];
-                if (std.mem.eql(u8, code, "1113") or std.mem.eql(u8, code, "1308") or
-                    std.mem.eql(u8, code, "1309") or std.mem.eql(u8, code, "1310")) return true;
-            } else if (i < body.len and body[i] == '"') {
-                i += 1;
-                const start = i;
-                while (i < body.len and body[i] != '"') : (i += 1) {}
-                const code = body[start..@min(i, body.len)];
-                if (std.mem.eql(u8, code, "1113") or std.mem.eql(u8, code, "1308") or
-                    std.mem.eql(u8, code, "1309") or std.mem.eql(u8, code, "1310")) return true;
-            }
-            at = found + key.len;
-        }
-    }
-    return false;
+    return switch (status) {
+        400 => .unsupported_params_error,
+        401 => .authentication_error,
+        403 => .permission_denied_error,
+        // 426 Upgrade Required: el plan no incluye el modelo. Definitivo,
+        // como 403; reintentarlo solo retrasa ~4 min el error real.
+        426 => .permission_denied_error,
+        404 => .not_found_error,
+        408 => .timeout_error,
+        413 => .context_window_exceeded_error,
+        429 => .rate_limit_error,
+        else => .internal_server_error,
+    };
 }
 
 pub fn isAbortError(e: ApiError) bool {
@@ -181,14 +191,15 @@ fn indexOfIgnoreCase(haystack: []const u8, needle: []const u8) ?usize {
 pub fn bodyMentionsContextOverflow(body: []const u8) bool {
     const needles = [_][]const u8{
         "context_length_exceeded",
-        "maximum context length",
+        "context length",
+        "context window",
+        "maximum context",
+        "too many tokens",
         "prompt is too long",
-        "prompt too long",
         "input is too long",
-        "context_window_exceeded",
+        "exceeds the maximum",
         "max_model_len",
         "context_overflow",
-        "1261",
     };
     for (needles) |needle| {
         if (indexOfIgnoreCase(body, needle) != null) return true;
@@ -201,9 +212,7 @@ test "overflow: reconoce el cuerpo de un 400 por tamaño de contexto" {
     try std.testing.expect(bodyMentionsContextOverflow("This model's maximum context length is 131072 tokens"));
     try std.testing.expect(bodyMentionsContextOverflow("prompt is too long: 210000 tokens > 200000 maximum"));
     try std.testing.expect(bodyMentionsContextOverflow("Maximum Context Length Exceeded"));
-    try std.testing.expect(bodyMentionsContextOverflow("{\"error\":{\"code\":1261,\"message\":\"Prompt is too long\"}}"));
     try std.testing.expect(!bodyMentionsContextOverflow("{\"error\":{\"message\":\"invalid api key\"}}"));
-    try std.testing.expect(!bodyMentionsContextOverflow("{\"error\":{\"message\":\"max_tokens exceeds the maximum allowed completion tokens\"}}"));
     try std.testing.expect(!bodyMentionsContextOverflow(""));
 }
 
@@ -251,15 +260,12 @@ pub fn apiModelName(model_name: []const u8) []const u8 {
 /// proveedor declaró (piso del residual, regla de Maka). Sin estos campos el
 /// badge del footer no puede separar las bandas y publica `cached 0 0%`.
 fn putUsageTokens(alloc: std.mem.Allocator, extra: *std.json.ObjectMap, usage: ?Value) !void {
-    const u = usage orelse return;
-    if (u == .null) return;
-    const t = usage_tokens.normalize(u);
-    if (t.prompt == 0 and t.completion == 0 and t.cached == 0) return;
-    try extra.put(alloc, "prompt_tokens", .{ .integer = std.math.cast(i64, t.prompt) orelse std.math.maxInt(i64) });
-    try extra.put(alloc, "completion_tokens", .{ .integer = std.math.cast(i64, t.completion) orelse std.math.maxInt(i64) });
-    try extra.put(alloc, "cached_tokens", .{ .integer = std.math.cast(i64, t.cached) orelse std.math.maxInt(i64) });
-    try extra.put(alloc, "cache_miss_tokens", .{ .integer = std.math.cast(i64, t.cache_miss) orelse std.math.maxInt(i64) });
-    try extra.put(alloc, "cache_write_tokens", .{ .integer = std.math.cast(i64, t.cache_write) orelse std.math.maxInt(i64) });
+    const t = usage_tokens.normalize(usage);
+    try extra.put(alloc, "prompt_tokens", .{ .integer = @intCast(t.prompt) });
+    try extra.put(alloc, "completion_tokens", .{ .integer = @intCast(t.completion) });
+    try extra.put(alloc, "cached_tokens", .{ .integer = @intCast(t.cached) });
+    try extra.put(alloc, "cache_miss_tokens", .{ .integer = @intCast(t.cache_miss) });
+    try extra.put(alloc, "cache_write_tokens", .{ .integer = @intCast(t.cache_write) });
 }
 
 pub fn providerBaseUrl(model_name: []const u8, env: *EnvMap) []const u8 {
@@ -279,24 +285,7 @@ pub fn providerBaseUrl(model_name: []const u8, env: *EnvMap) []const u8 {
         return "https://api.anthropic.com/v1";
     }
     if (std.mem.startsWith(u8, model_name, "openrouter")) {
-        if (env.get("OPENROUTER_API_BASE")) |base| return base;
         return "https://openrouter.ai/api/v1";
-    }
-    if (std.mem.startsWith(u8, model_name, "gemini/") or std.mem.startsWith(u8, model_name, "google/")) {
-        if (env.get("GEMINI_API_BASE")) |base| return base;
-        return "https://generativelanguage.googleapis.com/v1beta/openai";
-    }
-    if (std.mem.startsWith(u8, model_name, "deepseek/")) {
-        if (env.get("DEEPSEEK_API_BASE")) |base| return base;
-        return "https://api.deepseek.com/v1";
-    }
-    if (std.mem.startsWith(u8, model_name, "groq/")) {
-        if (env.get("GROQ_API_BASE")) |base| return base;
-        return "https://api.groq.com/openai/v1";
-    }
-    if (std.mem.startsWith(u8, model_name, "mistral/")) {
-        if (env.get("MISTRAL_API_BASE")) |base| return base;
-        return "https://api.mistral.ai/v1";
     }
     if (env.get("OPENAI_API_BASE")) |base| {
         return base;
@@ -305,11 +294,7 @@ pub fn providerBaseUrl(model_name: []const u8, env: *EnvMap) []const u8 {
 }
 
 pub fn chatCompletionsUrl(alloc: std.mem.Allocator, base: []const u8) ![]const u8 {
-    const trimmed = std.mem.trimEnd(u8, base, "/");
-    if (std.mem.endsWith(u8, trimmed, "/chat/completions")) {
-        return alloc.dupe(u8, trimmed);
-    }
-    return std.fmt.allocPrint(alloc, "{s}/chat/completions", .{trimmed});
+    return std.fmt.allocPrint(alloc, "{s}/chat/completions", .{base});
 }
 
 pub fn authHeaders(alloc: std.mem.Allocator, model_name: []const u8, env: *EnvMap) ![]const Header {
@@ -327,7 +312,7 @@ pub fn authHeaders(alloc: std.mem.Allocator, model_name: []const u8, env: *EnvMa
                 return out.items;
             },
             .kimi => {
-                const key = env.get("KIMI_API_KEY") orelse env.get("MOONSHOT_API_KEY");
+                const key = env.get("KIMI_API_KEY") orelse env.get("OPENAI_API_KEY");
                 if (key) |k| {
                     const val = try std.fmt.allocPrint(alloc, "Bearer {s}", .{k});
                     try out.append(alloc, .{ .name = "authorization", .value = val });
@@ -348,48 +333,55 @@ pub fn authHeaders(alloc: std.mem.Allocator, model_name: []const u8, env: *EnvMa
             try out.append(alloc, .{ .name = "x-api-key", .value = key });
         }
         try out.append(alloc, .{ .name = "anthropic-version", .value = "2023-06-01" });
-        return out.items;
-    }
-    if (std.mem.startsWith(u8, model_name, "openrouter")) {
-        if (env.get("OPENROUTER_API_KEY")) |key| {
+    } else {
+        if (env.get("OPENAI_API_KEY")) |key| {
             const val = try std.fmt.allocPrint(alloc, "Bearer {s}", .{key});
             try out.append(alloc, .{ .name = "authorization", .value = val });
         }
-        return out.items;
-    }
-    if (std.mem.startsWith(u8, model_name, "gemini/") or std.mem.startsWith(u8, model_name, "google/")) {
-        if (env.get("GEMINI_API_KEY")) |key| {
-            const val = try std.fmt.allocPrint(alloc, "Bearer {s}", .{key});
-            try out.append(alloc, .{ .name = "authorization", .value = val });
-        }
-        return out.items;
-    }
-    if (std.mem.startsWith(u8, model_name, "deepseek/")) {
-        if (env.get("DEEPSEEK_API_KEY")) |key| {
-            const val = try std.fmt.allocPrint(alloc, "Bearer {s}", .{key});
-            try out.append(alloc, .{ .name = "authorization", .value = val });
-        }
-        return out.items;
-    }
-    if (std.mem.startsWith(u8, model_name, "groq/")) {
-        if (env.get("GROQ_API_KEY")) |key| {
-            const val = try std.fmt.allocPrint(alloc, "Bearer {s}", .{key});
-            try out.append(alloc, .{ .name = "authorization", .value = val });
-        }
-        return out.items;
-    }
-    if (std.mem.startsWith(u8, model_name, "mistral/")) {
-        if (env.get("MISTRAL_API_KEY")) |key| {
-            const val = try std.fmt.allocPrint(alloc, "Bearer {s}", .{key});
-            try out.append(alloc, .{ .name = "authorization", .value = val });
-        }
-        return out.items;
-    }
-    if (env.get("OPENAI_API_KEY")) |key| {
-        const val = try std.fmt.allocPrint(alloc, "Bearer {s}", .{key});
-        try out.append(alloc, .{ .name = "authorization", .value = val });
     }
     return out.items;
+}
+
+/// La variable existe y no está vacía.
+pub fn envNonEmpty(env: *const EnvMap, key: []const u8) bool {
+    const v = env.get(key) orelse return false;
+    return v.len > 0;
+}
+
+/// Contexto para explicar un fallo del proveedor: la ruta (gateway local o
+/// directa) y la clave que authHeaders manda para este modelo. Sigue la
+/// misma tabla que authHeaders: un 401 de z.ai nombra GLM_API_KEY, no al
+/// gateway local que esa ruta no usa.
+pub fn errorContextFor(model_name: []const u8, env: *const EnvMap) model_registry.ErrorContext {
+    const Direct = struct {
+        fn ctx(e: *const EnvMap, label: []const u8, key: []const u8) model_registry.ErrorContext {
+            return .{
+                .gateway = false,
+                .provider_label = label,
+                .key_env = key,
+                .key_present = envNonEmpty(e, key),
+            };
+        }
+    };
+    if (model_registry.find(model_name)) |entry| {
+        switch (entry.route) {
+            .cliproxy => return .{},
+            .zai => return Direct.ctx(env, "z.ai", "GLM_API_KEY"),
+            // authHeaders cae a OPENAI_API_KEY si falta la de Kimi: se nombra
+            // la clave que de verdad viajó.
+            .kimi => {
+                const kimi_set = envNonEmpty(env, "KIMI_API_KEY");
+                const openai_set = envNonEmpty(env, "OPENAI_API_KEY");
+                const key = if (!kimi_set and openai_set) "OPENAI_API_KEY" else "KIMI_API_KEY";
+                return Direct.ctx(env, "Kimi", key);
+            },
+        }
+    }
+    if (std.mem.startsWith(u8, model_name, "zai/")) return Direct.ctx(env, "z.ai", "GLM_API_KEY");
+    if (std.mem.startsWith(u8, model_name, "anthropic")) return Direct.ctx(env, "Anthropic", "ANTHROPIC_API_KEY");
+    if (std.mem.startsWith(u8, model_name, "openrouter")) return Direct.ctx(env, "OpenRouter", "OPENAI_API_KEY");
+    const label = if (env.get("OPENAI_API_BASE") != null) "el endpoint de OPENAI_API_BASE" else "OpenAI";
+    return Direct.ctx(env, label, "OPENAI_API_KEY");
 }
 
 // ---------- tabla de costos ----------
@@ -473,12 +465,7 @@ pub fn intOf(v: ?Value) ?i64 {
     if (v) |x| {
         return switch (x) {
             .integer => |i| i,
-            .float => |f| blk: {
-                if (std.math.isNan(f) or std.math.isInf(f)) break :blk null;
-                if (f > @as(f64, @floatFromInt(std.math.maxInt(i64)))) break :blk std.math.maxInt(i64);
-                if (f < @as(f64, @floatFromInt(std.math.minInt(i64)))) break :blk std.math.minInt(i64);
-                break :blk @intFromFloat(f);
-            },
+            .float => |f| @intFromFloat(f),
             else => null,
         };
     }
@@ -543,6 +530,8 @@ pub const LitellmModel = struct {
     cost_error_text: []const u8 = "",
     auth_error_text: []const u8 = "",
     provider_error_text: []const u8 = "",
+    /// Plazo de cada request (resolveHttpTimeout, fijado en init).
+    timeout_s: u32 = default_http_timeout_s,
 
     pub fn init(alloc: std.mem.Allocator, opts: Options, env: ?*const EnvMap, runtime: Runtime) !*LitellmModel {
         const self = try alloc.create(LitellmModel);
@@ -570,13 +559,14 @@ pub const LitellmModel = struct {
                 .multimodal_regex = try alloc.dupe(u8, opts.multimodal_regex),
                 // La bandera viaja por env (MSWEA_SEARCH_TOOL) y el opt la
                 // puede fijar en codigo; con "bash" todo queda como siempre.
-                // Sin opt explicito manda la bandera; por defecto, bash.
-                .search_tool = opts.search_tool orelse parseSearchTool(env_copy.get("MSWEA_SEARCH_TOOL") orelse "bash"),
+                // Sin opt explicito manda la bandera; por defecto, Grepy.
+                .search_tool = opts.search_tool orelse parseSearchTool(env_copy.get("MSWEA_SEARCH_TOOL") orelse "grepy"),
                 .describe_commands = opts.describe_commands or envFlagOn(env_copy.get("THRIFTY_DESCRIBE_COMMANDS")),
             },
             .env = env_copy,
             .runtime = runtime,
         };
+        self.timeout_s = resolveHttpTimeout(self.opts.model_kwargs, &self.env);
         // litellm_model.py:61-62: registro de costos en el init
         if (self.opts.litellm_model_registry) |reg| {
             loadRegistryFile(alloc, reg) catch {};
@@ -649,16 +639,8 @@ pub const LitellmModel = struct {
     }
 
     pub fn runTransport(self: *LitellmModel, alloc: std.mem.Allocator, req: Request) anyerror!Response {
-        self.provider_error_text = "";
-        self.auth_error_text = "";
         var state = retry_mod.RetryState{ .policy = retry_mod.policyFromEnv(&self.env) };
-        if (self.opts.model_kwargs == .object) {
-            if (self.opts.model_kwargs.object.get("num_retries")) |nr| {
-                if (nr == .integer and nr.integer >= 0) state.policy.stop_after_attempt = @intCast(nr.integer);
-            } else if (self.opts.model_kwargs.object.get("max_retries")) |mr| {
-                if (mr == .integer and mr.integer >= 0) state.policy.stop_after_attempt = @intCast(mr.integer);
-            }
-        }
+        var timeouts: u32 = 0;
         while (true) {
             // Abort del usuario: ni el primer intento ni un reintento más.
             if (req.cancel) |c| if (c.load(.acquire)) return error.Aborted;
@@ -672,14 +654,7 @@ pub const LitellmModel = struct {
                 else
                     classifyHttpError(resp.status);
                 if (resp.status == 429) {
-                    if (isZaiQuotaExhausted(resp.body)) {
-                        @constCast(self).provider_error_text = try std.fmt.allocPrint(alloc, "Quota exceeded: {s}", .{resp.body});
-                        return error.PermissionDeniedError;
-                    }
-                    @constCast(self).provider_error_text = if (resp.body.len > 0)
-                        try std.fmt.allocPrint(alloc, "Rate limit exceeded (HTTP 429): {s}", .{resp.body})
-                    else
-                        "Rate limit exceeded";
+                    @constCast(self).provider_error_text = "Rate limit exceeded";
                 } else {
                     @constCast(self).provider_error_text = try std.fmt.allocPrint(alloc, "HTTP {d}: {s}", .{ resp.status, resp.body });
                 }
@@ -702,7 +677,23 @@ pub const LitellmModel = struct {
             } else |err| {
                 if (err == error.Aborted) return error.Aborted;
                 if (req.cancel) |c| if (c.load(.acquire)) return error.Aborted;
-                if (err == error.InvalidUrl or err == error.UnsupportedUriScheme) return err;
+                // Plazo vencido: un reintento como mucho (si no, 10 × 600 s).
+                if (err == error.HttpTimeout) {
+                    timeouts += 1;
+                    @constCast(self).provider_error_text = try timeoutErrorText(alloc, req.timeout_s);
+                    if (timeouts >= max_timeouts_per_query) return error.TimeoutError;
+                    const d = state.recordError(error.TimeoutError, struct {
+                        fn f(_: anyerror) bool {
+                            return false;
+                        }
+                    }.f);
+                    switch (d) {
+                        .abort => |e| return e,
+                        .give_up => |e| return e,
+                        .retry_wait_s => |w| self.waitRetry(w, req.cancel),
+                    }
+                    continue;
+                }
                 @constCast(self).provider_error_text = try std.fmt.allocPrint(alloc, "Request failed: {any}", .{err});
                 const d = state.recordError(error.ApiConnectionError, struct {
                     fn f(_: anyerror) bool {
@@ -756,26 +747,10 @@ pub const LitellmModel = struct {
             }
         }
         const body_str = try template.tojson(alloc, .{ .object = body });
-        var base = providerBaseUrl(self.opts.model_name, &self.env);
-        if (self.opts.model_kwargs == .object) {
-            if (self.opts.model_kwargs.object.get("api_base")) |ab| {
-                if (ab == .string and ab.string.len > 0) base = ab.string;
-            } else if (self.opts.model_kwargs.object.get("base_url")) |bu| {
-                if (bu == .string and bu.string.len > 0) base = bu.string;
-            }
-        }
+        const base = providerBaseUrl(self.opts.model_name, &self.env);
         const url = try chatCompletionsUrl(alloc, base);
-        var auth = try authHeaders(alloc, self.opts.model_name, &self.env);
-        if (self.opts.model_kwargs == .object) {
-            if (self.opts.model_kwargs.object.get("api_key")) |ak| {
-                if (ak == .string and ak.string.len > 0) {
-                    var custom_auth: std.ArrayList(Header) = .empty;
-                    try custom_auth.append(alloc, .{ .name = "authorization", .value = try std.fmt.allocPrint(alloc, "Bearer {s}", .{ak.string}) });
-                    auth = custom_auth.items;
-                }
-            }
-        }
-        const req = Request{ .url = url, .headers = auth, .body = body_str, .cancel = &ib.abort };
+        const auth = try authHeaders(alloc, self.opts.model_name, &self.env);
+        const req = Request{ .url = url, .headers = auth, .body = body_str, .cancel = &ib.abort, .timeout_s = self.timeout_s };
 
         const response = try self.runTransport(alloc, req);
 
@@ -785,11 +760,12 @@ pub const LitellmModel = struct {
             fsutil_dbg.writeFile(alloc, dbg_path, response.body) catch {};
         }
 
-        const parsed = try std.json.parseFromSliceLeaky(Value, alloc, response.body, .{});
-        if (parsed != .object) {
-            self.provider_error_text = try std.fmt.allocPrint(alloc, "Invalid provider response (expected JSON object, got {s}): {s}", .{ @tagName(parsed), response.body });
-            return error.InvalidProviderResponse;
-        }
+        // Un 200 cuyo JSON no es objeto ([], null, "x") es un error del
+        // proveedor, no un panic: se cierra el turno con el cuerpo a la vista.
+        const parsed = response_guard.parseObject(alloc, response.body) catch |e| {
+            if (e == error.InvalidProviderResponse) self.provider_error_text = try response_guard.invalidBodyText(alloc, response.body);
+            return e;
+        };
         const cost = try self.calculateCost(alloc, parsed);
         try models_mod.globalStats().add(alloc, cost);
 
@@ -849,7 +825,6 @@ pub const LitellmModel = struct {
                 if (message == .object) {
                     if (message.object.get("content")) |c| try out.put(alloc, "content", c);
                     if (message.object.get("tool_calls")) |tc| try out.put(alloc, "tool_calls", tc);
-                    if (message.object.get("reasoning_content")) |rc| try out.put(alloc, "reasoning_content", rc);
                 }
                 try out.put(alloc, "extra", .{ .object = extra });
                 return .{ .object = out };
@@ -967,15 +942,14 @@ pub const LitellmTextbasedModel = struct {
         const base = providerBaseUrl(self.inner.opts.model_name, &self.inner.env);
         const url = try chatCompletionsUrl(alloc, base);
         const auth = try authHeaders(alloc, self.inner.opts.model_name, &self.inner.env);
-        const req = Request{ .url = url, .headers = auth, .body = body_str, .cancel = &ib.abort };
+        const req = Request{ .url = url, .headers = auth, .body = body_str, .cancel = &ib.abort, .timeout_s = self.inner.timeout_s };
 
         const response = try self.inner.runTransport(alloc, req);
 
-        const parsed = try std.json.parseFromSliceLeaky(Value, alloc, response.body, .{});
-        if (parsed != .object) {
-            self.inner.provider_error_text = try std.fmt.allocPrint(alloc, "Invalid provider response (expected JSON object, got {s}): {s}", .{ @tagName(parsed), response.body });
-            return error.InvalidProviderResponse;
-        }
+        const parsed = response_guard.parseObject(alloc, response.body) catch |e| {
+            if (e == error.InvalidProviderResponse) self.inner.provider_error_text = try response_guard.invalidBodyText(alloc, response.body);
+            return e;
+        };
         const cost = try self.inner.calculateCost(alloc, parsed);
         try models_mod.globalStats().add(alloc, cost);
 

@@ -16,6 +16,7 @@
 //!   .zai      → open.bigmodel.cn/api/coding/paas/v4 (GLM_API_KEY)
 //!   .kimi     → api.kimi.com/coding/v1 (OPENAI_API_KEY)
 const std = @import("std");
+const response_guard = @import("response_guard.zig");
 
 pub const Route = enum { cliproxy, zai, kimi };
 
@@ -30,6 +31,11 @@ pub const Health = enum {
     not_served,
     /// Límite o cuota temporal del proveedor (429).
     rate,
+    /// Ruta directa: el proveedor rechazó la credencial o no llegó ninguna
+    /// (401, o 403 «invalid api key»).
+    credential,
+    /// Ruta directa: el proveedor no está disponible (502/503/504).
+    unavailable,
 };
 
 pub fn healthNote(health: Health) []const u8 {
@@ -39,8 +45,24 @@ pub fn healthNote(health: Health) []const u8 {
         .auth => "el gateway local no tiene credencial viva para este modelo",
         .not_served => "el upstream no sirve ese id",
         .rate => "límite o cuota temporal del proveedor",
+        .credential => "el proveedor rechazó la credencial",
+        .unavailable => "el proveedor no está disponible o está saturado",
     };
 }
+
+/// Por dónde viajó el request que falló. El default (gateway) reproduce la
+/// explicación de siempre; una ruta directa (z.ai, Kimi, OpenAI…) no puede
+/// culpar al gateway local y nombra la clave que se mandó.
+pub const ErrorContext = struct {
+    gateway: bool = true,
+    /// Quién rechazó la clave en la nota («z.ai», «Kimi»…).
+    provider_label: []const u8 = "",
+    /// Variable de entorno con la clave de esa ruta («GLM_API_KEY»).
+    key_env: []const u8 = "",
+    /// La variable existe y no está vacía (si no, el request salió sin
+    /// cabecera de autorización).
+    key_present: bool = true,
+};
 
 pub const Entry = struct {
     id: []const u8,
@@ -265,20 +287,34 @@ fn parseStatus(text: []const u8) u16 {
     return n;
 }
 
-/// Primer campo "message":"..." del cuerpo, acotado (sin asignar memoria).
+fn isJsonSpace(ch: u8) bool {
+    return ch == ' ' or ch == '\t' or ch == '\n' or ch == '\r';
+}
+
+/// Primer campo "message": "..." del cuerpo, acotado a 140 bytes sin cortar
+/// un carácter UTF-8 (sin asignar memoria). Acepta espacios y saltos de
+/// línea alrededor de los dos puntos (JSON con sangría de OpenAI o el
+/// json.dumps por defecto); un "message" que no es clave se salta.
 fn bodyMessage(text: []const u8) []const u8 {
     const key = "\"message\"";
-    const at = std.mem.indexOf(u8, text, key) orelse return "";
-    var i = at + key.len;
-    while (i < text.len and (text[i] == ' ' or text[i] == '\t' or text[i] == ':')) : (i += 1) {}
-    if (i >= text.len or text[i] != '"') return "";
-    i += 1;
-    const start = i;
-    while (i < text.len and text[i] != '"') : (i += 1) {
-        if (text[i] == '\\' and i + 1 < text.len) i += 1;
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, text, from, key)) |at| {
+        from = at + key.len;
+        var i = from;
+        while (i < text.len and isJsonSpace(text[i])) : (i += 1) {}
+        if (i >= text.len or text[i] != ':') continue;
+        i += 1;
+        while (i < text.len and isJsonSpace(text[i])) : (i += 1) {}
+        if (i >= text.len or text[i] != '"') continue;
+        const start = i + 1;
+        i = start;
+        while (i < text.len and text[i] != '"') : (i += 1) {
+            if (text[i] == '\\') i += 1;
+        }
+        const end = @min(i, text.len);
+        return response_guard.utf8Prefix(text[start..end], 140);
     }
-    const end = @min(i, text.len);
-    return text[start..@min(end, start + 140)];
+    return "";
 }
 
 fn contains(hay: []const u8, needle: []const u8) bool {
@@ -298,6 +334,107 @@ pub fn explainProviderError(text: []const u8) ?Explanation {
         return null;
     };
     return .{ .health = health, .note = healthNote(health), .status = status, .message = bodyMessage(text) };
+}
+
+fn containsIgnoreCase(hay: []const u8, needle: []const u8) bool {
+    if (needle.len == 0 or hay.len < needle.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= hay.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(hay[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+/// Como explainProviderError, pero sabiendo por dónde viajó el request.
+/// Con el gateway (default) la respuesta es idéntica a la de siempre. En una
+/// ruta directa un 401 es la credencial del proveedor, un 503 es el
+/// proveedor caído, y la cuota agotada de z.ai (1113/1308/1311, a veces con
+/// 429) se mira antes que el límite temporal.
+pub fn explainProviderErrorFor(text: []const u8, ctx: ErrorContext) ?Explanation {
+    if (ctx.gateway) return explainProviderError(text);
+    if (text.len == 0) return null;
+    const status = parseStatus(text);
+    const health: Health = blk: {
+        if (contains(text, "\"1311\"") or contains(text, "\"1113\"") or contains(text, "\"1308\"")) break :blk .quota;
+        if (std.mem.eql(u8, text, "Rate limit exceeded") or status == 429) break :blk .rate;
+        if (contains(text, "model_not_found") or status == 404) break :blk .not_served;
+        if (status == 401) break :blk .credential;
+        if (status == 403 and (containsIgnoreCase(text, "invalid api key") or containsIgnoreCase(text, "unauthorized"))) break :blk .credential;
+        if (status == 403 or status == 426) break :blk .quota;
+        if (status == 502 or status == 503 or status == 504) break :blk .unavailable;
+        return null;
+    };
+    return .{ .health = health, .note = healthNote(health), .status = status, .message = bodyMessage(text) };
+}
+
+/// ¿Tiene sentido volver a mandar el mismo mensaje? Solo para fallos
+/// transitorios: un 400 o una credencial mala fallan igual al reintentar.
+fn isRetryable(err_name: []const u8, status: u16) bool {
+    const transient = [_][]const u8{ "RateLimitError", "InternalServerError", "ApiConnectionError", "TimeoutError" };
+    for (transient) |name| {
+        if (std.mem.eql(u8, err_name, name)) return true;
+    }
+    return status == 429 or (status >= 500 and status <= 599);
+}
+
+/// Bytes de control (incluido ESC) a espacio: el cuerpo del proveedor no
+/// puede mover el cursor ni cambiar colores en el transcript.
+fn sanitizeControl(line: []u8) void {
+    for (line) |*ch| {
+        if (ch.* < 0x20 or ch.* == 0x7f) ch.* = ' ';
+    }
+}
+
+/// Línea del notice de error de API con el contexto de la ruta:
+/// - explicado: «API: {err} · {motivo} (HTTP {n}: {mensaje}) — {cola}»; en
+///   una credencial rechazada el motivo nombra la clave («falta GLM_API_KEY…»
+///   o «z.ai rechazó GLM_API_KEY»);
+/// - sin explicación pero con HTTP: «API: {err} (HTTP {n}: {mensaje})», para
+///   que un 400 diga qué parámetro no gustó;
+/// - error de transporte: «API: {err} (ConnectionRefused)».
+/// La cola sugiere reintentar solo si el fallo es transitorio.
+pub fn apiErrorLineFor(alloc: std.mem.Allocator, err_name: []const u8, provider_text: []const u8, ctx: ErrorContext) ![]const u8 {
+    const ex = explainProviderErrorFor(provider_text, ctx);
+    const status: u16 = if (ex) |e| e.status else parseStatus(provider_text);
+    const message: []const u8 = if (ex) |e| e.message else bodyMessage(provider_text);
+    // Un motivo definitivo (cuota agotada, id no servido, credencial) no se
+    // arregla reintentando aunque llegue como 429.
+    const definitive = if (ex) |e| e.health == .quota or e.health == .not_served or e.health == .credential else false;
+    const tail: []const u8 = if (!definitive and isRetryable(err_name, status)) "el turno se cerró; reintenta" else "el turno se cerró";
+
+    var reason_buf: std.ArrayList(u8) = .empty;
+    defer reason_buf.deinit(alloc);
+    if (ex) |e| {
+        try reason_buf.appendSlice(alloc, " · ");
+        if (e.health == .credential and ctx.key_env.len > 0) {
+            if (!ctx.key_present) {
+                try reason_buf.print(alloc, "falta {s}: defínela en el .env de mini-swe-agent o expórtala", .{ctx.key_env});
+            } else {
+                const who = if (ctx.provider_label.len > 0) ctx.provider_label else "el proveedor";
+                try reason_buf.print(alloc, "{s} rechazó {s}", .{ who, ctx.key_env });
+            }
+        } else {
+            try reason_buf.appendSlice(alloc, e.note);
+        }
+    }
+
+    var detail_buf: std.ArrayList(u8) = .empty;
+    defer detail_buf.deinit(alloc);
+    if (status != 0 and message.len > 0) {
+        try detail_buf.print(alloc, " (HTTP {d}: {s})", .{ status, message });
+    } else if (status != 0) {
+        try detail_buf.print(alloc, " (HTTP {d})", .{status});
+    } else if (std.mem.startsWith(u8, provider_text, "Request failed: ")) {
+        var cause = provider_text["Request failed: ".len..];
+        if (std.mem.startsWith(u8, cause, "error.")) cause = cause["error.".len..];
+        if (cause.len > 0) try detail_buf.print(alloc, " ({s})", .{response_guard.utf8Prefix(cause, 140)});
+    } else if (std.mem.startsWith(u8, provider_text, "Timeout: ")) {
+        try detail_buf.print(alloc, " ({s})", .{response_guard.utf8Prefix(provider_text["Timeout: ".len..], 140)});
+    }
+
+    const line = try std.fmt.allocPrint(alloc, "API: {s}{s}{s} — {s}", .{ err_name, reason_buf.items, detail_buf.items, tail });
+    sanitizeControl(line);
+    return line;
 }
 
 /// Línea del notice de error de API. Con explicación: motivo + HTTP + mensaje

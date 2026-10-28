@@ -1,0 +1,318 @@
+//! CONTRATO integration:fix-modelos-http — arreglos de la auditoría en la
+//! capa HTTP de los modelos, con piezas reales: ThriftyApp + LitellmModel con
+//! el transporte HTTP de verdad contra servidores python locales.
+//!
+//! - body-no-objeto-panic: un 200 con `[]` cierra el turno con el aviso
+//!   «InvalidProviderResponse» (antes: panic del proceso) y el turno
+//!   siguiente funciona.
+//! - sin-timeout-http: con `model_kwargs.timeout` un servidor que acepta y no
+//!   responde corta el query con TimeoutError tras dos intentos (antes:
+//!   «Thinking» para siempre); la TUI avisa y el turno siguiente funciona.
+//! - errores-proveedor-mal-atribuidos: un 401 por la ruta z.ai nombra
+//!   GLM_API_KEY y no al gateway local; por cliproxy sigue la nota del
+//!   gateway; un 400 enseña el mensaje del proveedor; un 503 directo dice que
+//!   el proveedor no está disponible.
+const std = @import("std");
+const builtin = @import("builtin");
+const helpers = @import("test_helpers");
+const miniswe = @import("miniswe");
+const tui = miniswe.tui;
+const litellm = miniswe.models.litellm;
+const testing = std.testing;
+
+const supports_shell = switch (builtin.target.os.tag) {
+    .linux, .macos => true,
+    else => false,
+};
+
+/// Servidor guionado: `mode` elige el guion. Cuenta los POST (GET /count).
+/// - noobj: POST#1 → 200 `[]`; después, respuesta válida.
+/// - hang: POST#1..#4 no responden en 30 s; después, respuesta válida.
+/// - errors: el último mensaje de usuario elige status y cuerpo.
+const SERVER_SCRIPT =
+    \\import http.server, json, sys, time, os, threading
+    \\port, mode = int(sys.argv[1]), sys.argv[2]
+    \\count = [0]
+    \\def final(text):
+    \\    return {"id": "x", "object": "chat.completion", "created": 0, "model": "fake",
+    \\            "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+    \\            "usage": {"prompt_tokens": 10, "completion_tokens": 5}}
+    \\class H(http.server.BaseHTTPRequestHandler):
+    \\    def log_message(self, *a): pass
+    \\    def send(self, code, data):
+    \\        self.send_response(code); self.send_header("Content-Type", "application/json")
+    \\        self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+    \\    def do_GET(self):
+    \\        self.send(200, str(count[0]).encode())
+    \\    def do_POST(self):
+    \\        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+    \\        count[0] += 1
+    \\        n = count[0]
+    \\        if mode == "noobj":
+    \\            if n == 1: return self.send(200, b"[]")
+    \\            return self.send(200, json.dumps(final("respuesta-valida")).encode())
+    \\        if mode == "hang":
+    \\            if n <= 4:
+    \\                time.sleep(30)
+    \\            return self.send(200, json.dumps(final("respuesta-tras-timeout")).encode())
+    \\        last = [m for m in body["messages"] if m.get("role") == "user"][-1].get("content", "")
+    \\        if not isinstance(last, str): last = json.dumps(last)
+    \\        if "caso-401" in last:
+    \\            return self.send(401, json.dumps({"error": {"message": "invalid api key", "type": "auth"}}, indent=2).encode())
+    \\        if "caso-400" in last:
+    \\            return self.send(400, json.dumps({"error": {"message": "bad temperature"}}).encode())
+    \\        if "caso-503" in last:
+    \\            return self.send(503, json.dumps({"error": {"message": "overloaded"}}).encode())
+    \\        return self.send(200, json.dumps(final("respuesta-normal")).encode())
+    \\ppid = os.getppid()
+    \\def watchdog():
+    \\    # Si el test muere (panic, kill), el servidor no se queda escuchando.
+    \\    while os.getppid() == ppid: time.sleep(0.5)
+    \\    os._exit(0)
+    \\threading.Thread(target=watchdog, daemon=True).start()
+    \\http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+;
+
+fn sleepMs(io: std.Io, ms: i64) void {
+    std.Io.sleep(io, std.Io.Duration.fromMilliseconds(ms), .awake) catch {};
+}
+
+fn nowMs(io: std.Io) i64 {
+    return @intCast(@divTrunc(std.Io.Clock.awake.now(io).nanoseconds, std.time.ns_per_ms));
+}
+
+const Server = struct {
+    child: std.process.Child,
+    base: []const u8,
+
+    fn start(alloc: std.mem.Allocator, io: std.Io, dir: []const u8, port: u16, mode: []const u8) !Server {
+        const script = try std.fmt.allocPrint(alloc, "{s}/srv_{s}.py", .{ dir, mode });
+        try helpers.writeFile(alloc, script, SERVER_SCRIPT);
+        const port_s = try std.fmt.allocPrint(alloc, "{d}", .{port});
+        const child = try std.process.spawn(io, .{
+            .argv = &.{ "python3", script, port_s, mode },
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        const base = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}", .{port});
+        var tries: usize = 0;
+        while (tries < 200) : (tries += 1) {
+            if (miniswe.httpclient.get(alloc, try std.fmt.allocPrint(alloc, "{s}/count", .{base}), .{})) |r| {
+                if (r.status == 200) return .{ .child = child, .base = base };
+            } else |_| sleepMs(io, 50);
+        }
+        return error.ServerNotReady;
+    }
+
+    fn posts(self: *const Server, alloc: std.mem.Allocator) !usize {
+        const r = try miniswe.httpclient.get(alloc, try std.fmt.allocPrint(alloc, "{s}/count", .{self.base}), .{});
+        return std.fmt.parseInt(usize, r.body, 10);
+    }
+};
+
+fn submit(app: *tui.app.ThriftyApp, text: []const u8) !void {
+    for (text) |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+}
+
+fn makeApp(alloc: std.mem.Allocator, dir: []const u8, home: []const u8, model: miniswe.models.Model, name: []const u8) !*tui.app.ThriftyApp {
+    return tui.app.ThriftyApp.init(alloc, .{
+        .model = model,
+        .model_name = name,
+        .model_label = name,
+        .env = .{ .local = try miniswe.environments.local.LocalEnvironment.init(alloc, .{ .cwd = dir }) },
+        .cwd = dir,
+        .home = home,
+        .rows = 30,
+        .cols = 160,
+        .step_limit = 0,
+        .tool_rows = .detailed,
+    });
+}
+
+fn noSleep(ctx: ?*anyopaque, seconds: f64) void {
+    _ = ctx;
+    _ = seconds;
+}
+
+fn has(hay: []const u8, needle: []const u8) bool {
+    return std.mem.indexOf(u8, hay, needle) != null;
+}
+
+/// Lo que el transcript ganó desde `before`.
+fn since(after: []const u8, before: []const u8) []const u8 {
+    if (after.len >= before.len and std.mem.startsWith(u8, after, before)) return after[before.len..];
+    return after;
+}
+
+test "body-no-objeto-panic: un 200 con `[]` cierra el turno con aviso y el siguiente responde" {
+    if (!supports_shell) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var threaded = std.Io.Threaded.init(alloc, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const repo = try std.process.currentPathAlloc(io, alloc);
+    const dir = try std.fmt.allocPrint(alloc, "{s}/.zig-cache/tmp/{s}", .{ repo, tmp.sub_path[0..] });
+    var server = try Server.start(alloc, io, dir, 20081, "noobj");
+    defer server.child.kill(io);
+
+    var env = try helpers.makeEnv(alloc, &.{
+        .{ "OPENAI_API_BASE", server.base },
+        .{ "OPENAI_API_KEY", "fake-key" },
+        .{ "MSWEA_SEARCH_TOOL", "bash" },
+    });
+    var cfg_obj: std.json.ObjectMap = .empty;
+    try cfg_obj.put(alloc, "cost_tracking", .{ .string = "ignore_errors" });
+    const cfg: std.json.Value = .{ .object = cfg_obj };
+    const model = try miniswe.models.getModel(alloc, "openai/fake", &cfg, &env, .{});
+    const app = try makeApp(alloc, dir, repo, model, "openai/fake");
+    defer app.deinit();
+
+    try submit(app, "hola");
+    const first = try app.transcriptTextForTesting(alloc);
+    try testing.expect(has(first, "API: InvalidProviderResponse (HTTP 200)"));
+    // Sin reintento: un solo POST para ese turno.
+    try testing.expectEqual(@as(usize, 1), try server.posts(alloc));
+    try testing.expectEqualStrings("HTTP 200: []", model.lastProviderErrorText());
+
+    // La app sigue viva y el turno siguiente llega a la respuesta.
+    try submit(app, "otra");
+    const second = try app.transcriptTextForTesting(alloc);
+    try testing.expect(has(since(second, first), "respuesta-valida"));
+}
+
+test "sin-timeout-http: un proveedor colgado corta el query con TimeoutError y la TUI sigue" {
+    if (!supports_shell) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var threaded = std.Io.Threaded.init(alloc, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const repo = try std.process.currentPathAlloc(io, alloc);
+    const dir = try std.fmt.allocPrint(alloc, "{s}/.zig-cache/tmp/{s}", .{ repo, tmp.sub_path[0..] });
+    var server = try Server.start(alloc, io, dir, 20082, "hang");
+    defer server.child.kill(io);
+
+    var env = try helpers.makeEnv(alloc, &.{
+        .{ "OPENAI_API_BASE", server.base },
+        .{ "OPENAI_API_KEY", "fake-key" },
+        .{ "MSWEA_SEARCH_TOOL", "bash" },
+    });
+    var kwargs: std.json.ObjectMap = .empty;
+    try kwargs.put(alloc, "timeout", .{ .integer = 1 });
+    const runtime: litellm.Runtime = .{ .transport = litellm.defaultTransport(), .sleep_fn = noSleep };
+    const opts: litellm.Options = .{
+        .model_name = "openai/fake",
+        .cost_tracking = "ignore_errors",
+        .model_kwargs = .{ .object = kwargs },
+    };
+
+    // El modelo solo: dos POST colgados → TimeoutError en < 5 s.
+    const direct = try litellm.LitellmModel.init(alloc, opts, &env, runtime);
+    var ib = miniswe.exceptions.InterruptBuffer{};
+    var user: std.json.ObjectMap = .empty;
+    try user.put(alloc, "role", .{ .string = "user" });
+    try user.put(alloc, "content", .{ .string = "hola" });
+    const started = nowMs(io);
+    try testing.expectError(error.TimeoutError, direct.query(alloc, &.{.{ .object = user }}, &ib));
+    try testing.expect(nowMs(io) - started < 5_000);
+    try testing.expectEqual(@as(usize, 2), try server.posts(alloc));
+    try testing.expectEqualStrings("Timeout: sin respuesta en 1s", direct.lastProviderErrorText());
+
+    // En la TUI: el turno cierra con el aviso (POST 3 y 4 colgados) y, cuando
+    // el servidor vuelve a responder, el turno siguiente funciona.
+    const m = try litellm.LitellmModel.init(alloc, opts, &env, runtime);
+    const app = try makeApp(alloc, dir, repo, m.interface(), "openai/fake");
+    defer app.deinit();
+    const turn_started = nowMs(io);
+    try submit(app, "hola");
+    try testing.expect(nowMs(io) - turn_started < 10_000);
+    const first = try app.transcriptTextForTesting(alloc);
+    try testing.expect(has(first, "API: TimeoutError (sin respuesta en 1s) — el turno se cerró; reintenta"));
+    try testing.expectEqual(@as(usize, 4), try server.posts(alloc));
+
+    try submit(app, "otra");
+    const second = try app.transcriptTextForTesting(alloc);
+    try testing.expect(has(since(second, first), "respuesta-tras-timeout"));
+}
+
+/// Un turno con `model_name` en una app nueva; devuelve lo que el turno
+/// escribió en el transcript.
+fn turnText(alloc: std.mem.Allocator, dir: []const u8, home: []const u8, env: *helpers.EnvMap, model_name: []const u8, prompt: []const u8) ![]const u8 {
+    var cfg_obj: std.json.ObjectMap = .empty;
+    try cfg_obj.put(alloc, "cost_tracking", .{ .string = "ignore_errors" });
+    const cfg: std.json.Value = .{ .object = cfg_obj };
+    const model = try miniswe.models.getModel(alloc, model_name, &cfg, env, .{});
+    const app = try makeApp(alloc, dir, home, model, model_name);
+    defer app.deinit();
+    const before = try app.transcriptTextForTesting(alloc);
+    try submit(app, prompt);
+    const after = try app.transcriptTextForTesting(alloc);
+    return since(after, before);
+}
+
+test "errores-proveedor-mal-atribuidos: la nota del aviso sigue la ruta y nombra la clave" {
+    if (!supports_shell) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var threaded = std.Io.Threaded.init(alloc, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const repo = try std.process.currentPathAlloc(io, alloc);
+    const dir = try std.fmt.allocPrint(alloc, "{s}/.zig-cache/tmp/{s}", .{ repo, tmp.sub_path[0..] });
+    var server = try Server.start(alloc, io, dir, 20083, "errors");
+    defer server.child.kill(io);
+
+    var env = try helpers.makeEnv(alloc, &.{
+        .{ "ZAI_API_BASE", server.base },
+        .{ "CLIPROXY_API_BASE", server.base },
+        .{ "GLM_API_KEY", "fake" },
+        .{ "MSWEA_SEARCH_TOOL", "bash" },
+        .{ "MSWEA_MODEL_RETRY_STOP_AFTER_ATTEMPT", "1" },
+    });
+
+    // 401 por z.ai con clave: z.ai la rechazó, con el mensaje del cuerpo
+    // (JSON con sangría) y sin culpar al gateway local.
+    const zai_401 = try turnText(alloc, dir, repo, &env, "zai/glm-5.3-flash", "caso-401");
+    try testing.expect(has(zai_401, "z.ai rechazó GLM_API_KEY (HTTP 401: invalid api key)"));
+    try testing.expect(!has(zai_401, "gateway local"));
+    try testing.expect(!has(zai_401, "reintenta"));
+
+    // Sin la clave: dice cuál falta.
+    var no_key = try helpers.makeEnv(alloc, &.{
+        .{ "ZAI_API_BASE", server.base },
+        .{ "MSWEA_SEARCH_TOOL", "bash" },
+        .{ "MSWEA_MODEL_RETRY_STOP_AFTER_ATTEMPT", "1" },
+    });
+    const zai_missing = try turnText(alloc, dir, repo, &no_key, "zai/glm-5.3-flash", "caso-401");
+    try testing.expect(has(zai_missing, "falta GLM_API_KEY"));
+    try testing.expect(!has(zai_missing, "gateway local"));
+
+    // Por el gateway (cliproxy) la nota de siempre.
+    const proxy_401 = try turnText(alloc, dir, repo, &env, "claude-opus-5-5", "caso-401");
+    try testing.expect(has(proxy_401, "el gateway local no tiene credencial viva para este modelo"));
+
+    // 400: el mensaje del proveedor, sin sugerir reintentar.
+    const bad_400 = try turnText(alloc, dir, repo, &env, "zai/glm-5.3-flash", "caso-400");
+    try testing.expect(has(bad_400, "API: UnsupportedParamsError (HTTP 400: bad temperature) — el turno se cerró"));
+    try testing.expect(!has(bad_400, "reintenta"));
+
+    // 503 directo: el proveedor no está disponible (no el gateway).
+    const down_503 = try turnText(alloc, dir, repo, &env, "zai/glm-5.3-flash", "caso-503");
+    try testing.expect(has(down_503, "el proveedor no está disponible o está saturado (HTTP 503: overloaded)"));
+    try testing.expect(!has(down_503, "gateway"));
+}

@@ -15,6 +15,7 @@ const fsutil = @import("../fsutil.zig");
 const serialize_mod = @import("../serialize.zig");
 const exceptions = @import("../exceptions.zig");
 const retry_mod = @import("retry.zig");
+const response_guard = @import("response_guard.zig");
 const models_mod = @import("../models.zig");
 
 pub const AuthStyle = enum { bearer };
@@ -209,6 +210,8 @@ pub const ProviderModel = struct {
     cost_error_text: []const u8 = "",
     auth_error_text: []const u8 = "",
     provider_error_text: []const u8 = "",
+    /// Plazo de cada request (litellm.resolveHttpTimeout, fijado en init).
+    timeout_s: u32 = litellm.default_http_timeout_s,
 
     pub fn init(alloc: std.mem.Allocator, opts: Options, env: ?*const EnvMap, runtime: litellm.Runtime) !*ProviderModel {
         const spec = try specFor(opts.spec_name);
@@ -248,6 +251,7 @@ pub const ProviderModel = struct {
             .env = env_copy,
             .runtime = runtime,
         };
+        self.timeout_s = litellm.resolveHttpTimeout(self.opts.model_kwargs, &self.env);
         return self;
     }
 
@@ -406,6 +410,7 @@ pub const ProviderModel = struct {
 
     fn runTransport(self: *ProviderModel, alloc: std.mem.Allocator, req: litellm.Request) anyerror!litellm.Response {
         var state = retry_mod.RetryState{ .policy = retry_mod.policyFromEnv(&self.env) };
+        var timeouts: u32 = 0;
         while (true) {
             // Abort del usuario: ni el primer intento ni un reintento más.
             if (req.cancel) |c| if (c.load(.acquire)) return error.Aborted;
@@ -441,6 +446,23 @@ pub const ProviderModel = struct {
             } else |err| {
                 if (err == error.Aborted) return error.Aborted;
                 if (req.cancel) |c| if (c.load(.acquire)) return error.Aborted;
+                // Plazo vencido: un reintento como mucho (si no, 10 × 600 s).
+                if (err == error.HttpTimeout) {
+                    timeouts += 1;
+                    @constCast(self).provider_error_text = try litellm.timeoutErrorText(alloc, req.timeout_s);
+                    if (timeouts >= litellm.max_timeouts_per_query) return error.TimeoutError;
+                    const d = state.recordError(error.TimeoutError, struct {
+                        fn f(_: anyerror) bool {
+                            return false;
+                        }
+                    }.f);
+                    switch (d) {
+                        .abort => |e| return e,
+                        .give_up => |e| return e,
+                        .retry_wait_s => |w| self.runtime.waitRetry(w, req.cancel),
+                    }
+                    continue;
+                }
                 @constCast(self).provider_error_text = try std.fmt.allocPrint(alloc, "Request failed: {any}", .{err});
                 const d = state.recordError(error.ApiConnectionError, struct {
                     fn f(_: anyerror) bool {
@@ -496,10 +518,14 @@ pub const ProviderModel = struct {
             try headers.append(alloc, .{ .name = "authorization", .value = val });
         }
         for (self.spec.extra_headers) |h| try headers.append(alloc, h);
-        const req = litellm.Request{ .url = self.spec.base_url, .headers = headers.items, .body = body_str, .cancel = &ib.abort };
+        const req = litellm.Request{ .url = self.spec.base_url, .headers = headers.items, .body = body_str, .cancel = &ib.abort, .timeout_s = self.timeout_s };
 
         const response = try self.runTransport(alloc, req);
-        const parsed = try std.json.parseFromSliceLeaky(Value, alloc, response.body, .{});
+        // Un 200 cuyo JSON no es objeto es un error del proveedor, no un panic.
+        const parsed = response_guard.parseObject(alloc, response.body) catch |e| {
+            if (e == error.InvalidProviderResponse) self.provider_error_text = try response_guard.invalidBodyText(alloc, response.body);
+            return e;
+        };
         const cost = try self.calculateCost(alloc, parsed);
         try models_mod.globalStats().add(alloc, cost);
 

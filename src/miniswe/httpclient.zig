@@ -10,7 +10,10 @@ pub const Options = struct {
     headers: []const Header = &.{},
     content_type: []const u8 = "application/json",
     user_agent: []const u8 = "mini-swe-agent-zig/2.4.6",
-    timeout_seconds: u32 = 120,
+    /// Plazo total del request en segundos; 0 = sin plazo. Vencido, la
+    /// llamada devuelve error.HttpTimeout (std.http no trae timeout propio:
+    /// corre como tercer competidor de la carrera, igual que el abort).
+    timeout_seconds: u32 = 0,
     /// Bandera de abort (Esc del usuario). Con ella el request corre como
     /// tarea cancelable: al levantarse, el syscall bloqueado recibe la
     /// cancelación de Io y la llamada devuelve error.Aborted en ~50 ms.
@@ -29,8 +32,10 @@ fn watchAbort(io: std.Io, flag: *const std.atomic.Value(bool)) WatchResult {
     }
 }
 
-fn watchTimeout(io: std.Io, timeout_s: u32) WatchResult {
-    try std.Io.sleep(io, std.Io.Duration.fromNanoseconds(@as(u64, timeout_s) * std.time.ns_per_s), .awake);
+/// Vigía del plazo: un solo sleep (punto de cancelación); si termina antes
+/// que el fetch, el plazo venció.
+fn watchTimeout(io: std.Io, seconds: u32) WatchResult {
+    try std.Io.sleep(io, std.Io.Duration.fromSeconds(seconds), .awake);
 }
 
 fn clientFetch(
@@ -44,21 +49,30 @@ fn clientFetch(
     defer threaded.deinit();
     var client = std.http.Client{ .allocator = alloc, .io = threaded.io() };
     defer client.deinit();
-    if (opts.cancel) |flag| {
-        if (flag.load(.acquire)) return error.Aborted;
-    }
-    // Carrera fetch vs abort vs timeout: la primera que termina gana y las
-    // otras se cancelan.
+    const need_race = opts.cancel != null or opts.timeout_seconds > 0;
+    if (!need_race) return fetchOnce(alloc, &client, method, url, payload, opts);
+    if (opts.cancel) |flag| if (flag.load(.acquire)) return error.Aborted;
+    // Carrera fetch vs abort vs plazo: la primera que termina gana y las
+    // demás se cancelan (si gana el abort o el plazo, el read/connect
+    // bloqueado vuelve con error.Canceled y se descarta). Si no hay unidad
+    // de concurrencia, se cae al fetch directo como antes: sin abort y sin
+    // plazo.
     const io = threaded.io();
     var buf: [3]Race = undefined;
     var sel = std.Io.Select(Race).init(io, &buf);
     sel.concurrent(.fetch, fetchOnce, .{ alloc, &client, method, url, payload, opts }) catch
         return fetchOnce(alloc, &client, method, url, payload, opts);
     if (opts.cancel) |flag| {
-        sel.concurrent(.abort, watchAbort, .{ io, flag }) catch {};
+        sel.concurrent(.abort, watchAbort, .{ io, flag }) catch {
+            sel.cancelDiscard();
+            return fetchOnce(alloc, &client, method, url, payload, opts);
+        };
     }
     if (opts.timeout_seconds > 0) {
-        sel.concurrent(.timeout, watchTimeout, .{ io, opts.timeout_seconds }) catch {};
+        sel.concurrent(.timeout, watchTimeout, .{ io, opts.timeout_seconds }) catch {
+            sel.cancelDiscard();
+            return fetchOnce(alloc, &client, method, url, payload, opts);
+        };
     }
     const first = sel.await() catch {
         sel.cancelDiscard();
@@ -75,7 +89,7 @@ fn clientFetch(
         },
         .timeout => {
             sel.cancelDiscard();
-            return error.Timeout;
+            return error.HttpTimeout;
         },
     }
 }

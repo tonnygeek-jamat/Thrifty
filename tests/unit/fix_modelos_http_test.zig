@@ -1,0 +1,633 @@
+//! CONTRATO unit:fix-modelos-http — arreglos de la auditoría en la capa HTTP
+//! de los modelos.
+//!
+//! - body-no-objeto-panic: un 200 cuyo JSON no es objeto (`[]`, `null`,
+//!   `"x"`, `42`) tumbaba el proceso con un panic en las cuatro clases HTTP.
+//!   Ahora es error.InvalidProviderResponse con el cuerpo en el texto de
+//!   error, sin reintento.
+//! - sin-timeout-http: `timeout_seconds` era código muerto; un proveedor que
+//!   aceptaba y no respondía dejaba el turno en «Thinking» para siempre. Ahora
+//!   hay plazo total (model_kwargs.timeout > THRIFTY_HTTP_TIMEOUT > 600 s) y
+//!   como mucho un reintento por timeout.
+//! - errores-proveedor-mal-atribuidos: un 401/503 de una ruta directa (z.ai)
+//!   culpaba al «gateway local», un 400 no decía el mensaje del proveedor y
+//!   el JSON con espacios perdía el "message". Ahora la nota depende de la
+//!   ruta y nombra la clave.
+const std = @import("std");
+const helpers = @import("test_helpers");
+const miniswe = @import("miniswe");
+const httpclient = miniswe.httpclient;
+const exceptions = miniswe.exceptions;
+const models = miniswe.models;
+const litellm = models.litellm;
+const litellm_response = models.litellm_response;
+const providers = models.providers;
+const registry = models.model_registry;
+const guard = models.response_guard;
+const testing = std.testing;
+
+// ---------- utilidades ----------
+
+/// Transporte falso: responde siempre lo mismo (o falla con `fail`), cuenta
+/// las llamadas y guarda el último request.
+const FakeTransport = struct {
+    status: u16 = 200,
+    body: []const u8 = "",
+    fail: ?anyerror = null,
+    calls: usize = 0,
+    last: ?litellm.Request = null,
+
+    fn call(ctx: *anyopaque, alloc: std.mem.Allocator, req: litellm.Request) anyerror!litellm.Response {
+        const self: *FakeTransport = @ptrCast(@alignCast(ctx));
+        self.calls += 1;
+        self.last = .{
+            .url = try alloc.dupe(u8, req.url),
+            .body = try alloc.dupe(u8, req.body),
+            .timeout_s = req.timeout_s,
+        };
+        if (self.fail) |e| return e;
+        return .{ .status = self.status, .body = try alloc.dupe(u8, self.body) };
+    }
+
+    fn runtime(self: *FakeTransport) litellm.Runtime {
+        return .{ .transport = .{ .ctx = self, .call = call }, .sleep_fn = countSleep };
+    }
+};
+
+var sleeps: usize = 0;
+fn countSleep(ctx: ?*anyopaque, seconds: f64) void {
+    _ = ctx;
+    _ = seconds;
+    sleeps += 1;
+}
+
+fn userMessages(a: std.mem.Allocator) ![]const std.json.Value {
+    var user: std.json.ObjectMap = .empty;
+    try user.put(a, "role", .{ .string = "user" });
+    try user.put(a, "content", .{ .string = "hola" });
+    const out = try a.alloc(std.json.Value, 1);
+    out[0] = .{ .object = user };
+    return out;
+}
+
+const VALID_CHAT =
+    \\{"id":"x","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"hecho","tool_calls":[{"id":"c1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"echo hola\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"cost":0.01}}
+;
+
+const VALID_TEXT =
+    \\{"id":"x","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"```mswea_bash_command\necho hola\n```"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"cost":0.01}}
+;
+
+const VALID_RESPONSE =
+    \\{"id":"r","object":"response","output":[{"type":"function_call","call_id":"c1","name":"bash","arguments":"{\"command\":\"echo hola\"}"}],"usage":{"input_tokens":3,"output_tokens":2,"cost":0.01}}
+;
+
+const NOT_OBJECTS = [_][]const u8{ "[]", "null", "\"x\"", "42", "true" };
+
+fn sleepMs(ms: i64) void {
+    var t = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    std.Io.sleep(t.io(), std.Io.Duration.fromMilliseconds(ms), .awake) catch {};
+}
+
+fn nowMs() i64 {
+    var t = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    const ts = std.Io.Clock.awake.now(t.io());
+    return @intCast(@divTrunc(ts.nanoseconds, std.time.ns_per_ms));
+}
+
+fn raiseAfter(flag: *std.atomic.Value(bool), ms: i64) void {
+    sleepMs(ms);
+    flag.store(true, .release);
+}
+
+// =====================================================================
+// body-no-objeto-panic
+// =====================================================================
+
+test "body-no-objeto-panic: parseObject rechaza JSON válido que no es objeto" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for (NOT_OBJECTS) |body| {
+        try testing.expectError(error.InvalidProviderResponse, guard.parseObject(a, body));
+    }
+    const ok = try guard.parseObject(a, "{\"choices\":[]}");
+    try testing.expect(ok == .object);
+    // Los errores de sintaxis siguen siendo los de std (un 200 con HTML).
+    const html = guard.parseObject(a, "<html>bad gateway</html>");
+    if (html) |_| return error.TestExpectedError else |e| try testing.expect(e != error.InvalidProviderResponse);
+    const empty = guard.parseObject(a, "");
+    if (empty) |_| return error.TestExpectedError else |e| try testing.expect(e != error.InvalidProviderResponse);
+}
+
+test "body-no-objeto-panic: el extracto del cuerpo no corta un carácter UTF-8" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // 600 bytes de "ñ" (2 bytes cada una) precedidos de un byte: el corte en
+    // 512 caería a la mitad de una "ñ".
+    var body: std.ArrayList(u8) = .empty;
+    try body.append(a, '"');
+    for (0..300) |_| try body.appendSlice(a, "ñ");
+    try body.append(a, '"');
+    const text = try guard.invalidBodyText(a, body.items);
+    try testing.expect(std.mem.startsWith(u8, text, "HTTP 200: \""));
+    try testing.expect(std.unicode.utf8ValidateSlice(text));
+    try testing.expect(text.len <= "HTTP 200: ".len + guard.excerpt_max);
+    try testing.expectEqualStrings("ab", guard.utf8Prefix("abc", 2));
+    try testing.expectEqualStrings("a", guard.utf8Prefix("añ", 2));
+}
+
+test "body-no-objeto-panic: LitellmModel con 200 `[]` devuelve InvalidProviderResponse sin reintentar" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const msgs = try userMessages(a);
+    for (NOT_OBJECTS) |body| {
+        var ft = FakeTransport{ .body = body };
+        sleeps = 0;
+        const m = try litellm.LitellmModel.init(a, .{ .model_name = "openai/fake", .cost_tracking = "ignore_errors" }, null, ft.runtime());
+        var ib = exceptions.InterruptBuffer{};
+        try testing.expectError(error.InvalidProviderResponse, m.query(a, msgs, &ib));
+        try testing.expectEqual(@as(usize, 1), ft.calls);
+        try testing.expectEqual(@as(usize, 0), sleeps);
+        const expected = try std.fmt.allocPrint(a, "HTTP 200: {s}", .{body});
+        try testing.expectEqualStrings(expected, m.lastProviderErrorText());
+        // La interfaz del arnés expone el mismo texto.
+        try testing.expectEqualStrings(expected, m.interface().lastProviderErrorText());
+    }
+    // Control: un objeto válido sigue devolviendo el mensaje con acciones.
+    var ok_t = FakeTransport{ .body = VALID_CHAT };
+    const ok_m = try litellm.LitellmModel.init(a, .{ .model_name = "openai/fake", .cost_tracking = "ignore_errors", .search_tool = .bash }, null, ok_t.runtime());
+    var ib = exceptions.InterruptBuffer{};
+    const msg = try ok_m.query(a, msgs, &ib);
+    try testing.expectEqualStrings("assistant", msg.object.get("role").?.string);
+    try testing.expectEqualStrings("", ok_m.lastProviderErrorText());
+}
+
+test "body-no-objeto-panic: LitellmTextbasedModel con 200 `[]`" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const msgs = try userMessages(a);
+    var ft = FakeTransport{ .body = "[]" };
+    const m = try litellm.LitellmTextbasedModel.init(a, .{ .model_name = "openai/fake", .cost_tracking = "ignore_errors" }, null, ft.runtime());
+    var ib = exceptions.InterruptBuffer{};
+    try testing.expectError(error.InvalidProviderResponse, m.query(a, msgs, &ib));
+    try testing.expectEqual(@as(usize, 1), ft.calls);
+    try testing.expect(std.mem.startsWith(u8, m.interface().lastProviderErrorText(), "HTTP 200: []"));
+
+    var ok_t = FakeTransport{ .body = VALID_TEXT };
+    const ok_m = try litellm.LitellmTextbasedModel.init(a, .{ .model_name = "openai/fake", .cost_tracking = "ignore_errors" }, null, ok_t.runtime());
+    const msg = try ok_m.query(a, msgs, &ib);
+    try testing.expectEqualStrings("assistant", msg.object.get("role").?.string);
+}
+
+test "body-no-objeto-panic: ProviderModel (openrouter, textbased y response) con 200 `[]`" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const msgs = try userMessages(a);
+    const cases = [_]struct { spec: []const u8, valid: []const u8 }{
+        .{ .spec = "openrouter", .valid = VALID_CHAT },
+        .{ .spec = "openrouter_textbased", .valid = VALID_TEXT },
+        .{ .spec = "openrouter_response", .valid = VALID_RESPONSE },
+    };
+    for (cases) |case| {
+        var ft = FakeTransport{ .body = "[]" };
+        const m = try providers.ProviderModel.init(a, .{ .spec_name = case.spec, .model_name = "fake/model" }, null, ft.runtime());
+        var ib = exceptions.InterruptBuffer{};
+        try testing.expectError(error.InvalidProviderResponse, m.query(a, msgs, &ib));
+        try testing.expectEqual(@as(usize, 1), ft.calls);
+        try testing.expect(std.mem.startsWith(u8, m.lastProviderErrorText(), "HTTP 200: []"));
+
+        var ok_t = FakeTransport{ .body = case.valid };
+        const ok_m = try providers.ProviderModel.init(a, .{ .spec_name = case.spec, .model_name = "fake/model" }, null, ok_t.runtime());
+        const msg = try ok_m.query(a, msgs, &ib);
+        try testing.expect(msg == .object);
+        try testing.expectEqualStrings("", ok_m.lastProviderErrorText());
+    }
+}
+
+test "body-no-objeto-panic: LitellmResponseModel con 200 `null`" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const msgs = try userMessages(a);
+    var ft = FakeTransport{ .body = "null" };
+    const m = try litellm_response.LitellmResponseModel.init(a, .{ .model_name = "openai/fake", .cost_tracking = "ignore_errors" }, null, ft.runtime());
+    var ib = exceptions.InterruptBuffer{};
+    try testing.expectError(error.InvalidProviderResponse, m.query(a, msgs, &ib));
+    try testing.expectEqual(@as(usize, 1), ft.calls);
+    try testing.expectEqualStrings("HTTP 200: null", m.lastProviderErrorText());
+
+    var ok_t = FakeTransport{ .body = VALID_RESPONSE };
+    const ok_m = try litellm_response.LitellmResponseModel.init(a, .{ .model_name = "openai/fake", .cost_tracking = "ignore_errors" }, null, ok_t.runtime());
+    const msg = try ok_m.query(a, msgs, &ib);
+    try testing.expect(msg == .object);
+}
+
+test "body-no-objeto-panic: el aviso de la TUI nombra InvalidProviderResponse y el HTTP 200" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const line = try registry.apiErrorLineFor(a, "InvalidProviderResponse", "HTTP 200: []", .{ .gateway = false, .key_env = "OPENAI_API_KEY" });
+    try testing.expectEqualStrings("API: InvalidProviderResponse (HTTP 200) — el turno se cerró", line);
+}
+
+// =====================================================================
+// sin-timeout-http
+// =====================================================================
+
+const TIMEOUT_PORT: u16 = 20080;
+
+/// Servidor que acepta los POST a /hang y no contesta en 30 s; /ok responde.
+const HANG_SERVER =
+    \\import http.server, time, sys, os, threading
+    \\class H(http.server.BaseHTTPRequestHandler):
+    \\    def log_message(self, *a): pass
+    \\    def _ok(self):
+    \\        self.send_response(200); self.send_header("Content-Length", "2"); self.end_headers(); self.wfile.write(b"ok")
+    \\    def do_GET(self):
+    \\        self._ok()
+    \\    def do_POST(self):
+    \\        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+    \\        if self.path == "/hang":
+    \\            time.sleep(30)
+    \\        self._ok()
+    \\ppid = os.getppid()
+    \\def watchdog():
+    \\    # Si el test muere (panic, kill), el servidor no se queda escuchando.
+    \\    while os.getppid() == ppid: time.sleep(0.5)
+    \\    os._exit(0)
+    \\threading.Thread(target=watchdog, daemon=True).start()
+    \\http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+;
+
+const HangServer = struct {
+    child: std.process.Child,
+    threaded: std.Io.Threaded,
+
+    fn start(self: *HangServer, a: std.mem.Allocator, tmp: *std.testing.TmpDir) !void {
+        const rel = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/hang.py", .{tmp.sub_path[0..]});
+        try helpers.writeFile(a, rel, HANG_SERVER);
+        self.threaded = std.Io.Threaded.init(a, .{});
+        const port = try std.fmt.allocPrint(a, "{d}", .{TIMEOUT_PORT});
+        self.child = try std.process.spawn(self.threaded.io(), .{
+            .argv = &[_][]const u8{ "python3", rel, port },
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        var tries: usize = 0;
+        while (tries < 200) : (tries += 1) {
+            if (httpclient.get(a, "http://127.0.0.1:20080/ok", .{})) |r| {
+                if (r.status == 200) return;
+            } else |_| sleepMs(50);
+        }
+        return error.ServerNotReady;
+    }
+
+    fn stop(self: *HangServer) void {
+        self.child.kill(self.threaded.io());
+    }
+};
+
+test "sin-timeout-http: httpclient corta con HttpTimeout un POST que no responde, y el abort sigue ganando" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var srv: HangServer = undefined;
+    try srv.start(a, &tmp);
+    defer srv.stop();
+
+    // (a) plazo de 1 s contra un servidor colgado: HttpTimeout en < 3 s.
+    var start = nowMs();
+    try testing.expectError(error.HttpTimeout, httpclient.post(a, "http://127.0.0.1:20080/hang", "{}", .{ .timeout_seconds = 1 }));
+    try testing.expect(nowMs() - start < 3_000);
+
+    // (b) con abort a los 300 ms y plazo de 5 s gana el abort.
+    var flag = std.atomic.Value(bool).init(false);
+    const t = try std.Thread.spawn(.{}, raiseAfter, .{ &flag, 300 });
+    start = nowMs();
+    const aborted = httpclient.post(a, "http://127.0.0.1:20080/hang", "{}", .{ .timeout_seconds = 5, .cancel = &flag });
+    t.join();
+    try testing.expectError(error.Aborted, aborted);
+    try testing.expect(nowMs() - start < 3_000);
+
+    // (c) sin plazo (default 0) y con plazo holgado, una respuesta rápida pasa.
+    const plain = try httpclient.post(a, "http://127.0.0.1:20080/ok", "{}", .{});
+    try testing.expectEqual(@as(u16, 200), plain.status);
+    const with_deadline = try httpclient.post(a, "http://127.0.0.1:20080/ok", "{}", .{ .timeout_seconds = 5 });
+    try testing.expectEqual(@as(u16, 200), with_deadline.status);
+    try testing.expectEqualStrings("ok", with_deadline.body);
+
+    // (d) el transporte real de litellm pasa el plazo del Request.
+    start = nowMs();
+    const transport = litellm.defaultTransport();
+    try testing.expectError(error.HttpTimeout, transport.call(transport.ctx, a, .{ .url = "http://127.0.0.1:20080/hang", .body = "{}", .timeout_s = 1 }));
+    try testing.expect(nowMs() - start < 3_000);
+}
+
+test "sin-timeout-http: el default de httpclient sigue sin plazo" {
+    const opts: httpclient.Options = .{};
+    try testing.expectEqual(@as(u32, 0), opts.timeout_seconds);
+    const req: litellm.Request = .{ .url = "", .body = "" };
+    try testing.expectEqual(@as(u32, 0), req.timeout_s);
+}
+
+test "sin-timeout-http: dos timeouts seguidos cierran el query con TimeoutError (un solo reintento)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const msgs = try userMessages(a);
+
+    var ft = FakeTransport{ .fail = error.HttpTimeout };
+    sleeps = 0;
+    const m = try litellm.LitellmModel.init(a, .{ .model_name = "openai/fake", .cost_tracking = "ignore_errors" }, null, ft.runtime());
+    var ib = exceptions.InterruptBuffer{};
+    try testing.expectError(error.TimeoutError, m.query(a, msgs, &ib));
+    // Antes: HttpTimeout no existía y el transporte colgado nunca volvía;
+    // como error de conexión serían 10 intentos. Ahora: 2 y un backoff.
+    try testing.expectEqual(@as(usize, 2), ft.calls);
+    try testing.expectEqual(@as(usize, 1), sleeps);
+    try testing.expect(std.mem.indexOf(u8, m.lastProviderErrorText(), "sin respuesta en 600s") != null);
+
+    var rt = FakeTransport{ .fail = error.HttpTimeout };
+    const rm = try litellm_response.LitellmResponseModel.init(a, .{ .model_name = "openai/fake", .cost_tracking = "ignore_errors" }, null, rt.runtime());
+    try testing.expectError(error.TimeoutError, rm.query(a, msgs, &ib));
+    try testing.expectEqual(@as(usize, 2), rt.calls);
+    try testing.expect(std.mem.indexOf(u8, rm.lastProviderErrorText(), "sin respuesta") != null);
+
+    var pt = FakeTransport{ .fail = error.HttpTimeout };
+    const pm = try providers.ProviderModel.init(a, .{ .spec_name = "openrouter", .model_name = "fake/model" }, null, pt.runtime());
+    try testing.expectError(error.TimeoutError, pm.query(a, msgs, &ib));
+    try testing.expectEqual(@as(usize, 2), pt.calls);
+    try testing.expect(std.mem.indexOf(u8, pm.lastProviderErrorText(), "sin respuesta") != null);
+
+    // Con la política de un solo intento, el primer timeout ya se rinde.
+    var env1 = try helpers.makeEnv(a, &.{.{ "MSWEA_MODEL_RETRY_STOP_AFTER_ATTEMPT", "1" }});
+    var one = FakeTransport{ .fail = error.HttpTimeout };
+    const m1 = try litellm.LitellmModel.init(a, .{ .model_name = "openai/fake", .cost_tracking = "ignore_errors" }, &env1, one.runtime());
+    try testing.expectError(error.TimeoutError, m1.query(a, msgs, &ib));
+    try testing.expectEqual(@as(usize, 1), one.calls);
+}
+
+test "sin-timeout-http: el plazo sale de model_kwargs.timeout, luego THRIFTY_HTTP_TIMEOUT, luego 600 s" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const msgs = try userMessages(a);
+    var ib = exceptions.InterruptBuffer{};
+
+    var kwargs: std.json.ObjectMap = .empty;
+    try kwargs.put(a, "timeout", .{ .integer = 5 });
+    try kwargs.put(a, "temperature", .{ .float = 0.5 });
+    var env9 = try helpers.makeEnv(a, &.{.{ "THRIFTY_HTTP_TIMEOUT", "9" }});
+
+    // model_kwargs gana al env; el body no lleva "timeout" (parámetro de cliente).
+    var ft = FakeTransport{ .body = VALID_CHAT };
+    const m = try litellm.LitellmModel.init(a, .{ .model_name = "openai/fake", .cost_tracking = "ignore_errors", .model_kwargs = .{ .object = kwargs } }, &env9, ft.runtime());
+    _ = try m.query(a, msgs, &ib);
+    try testing.expectEqual(@as(u32, 5), ft.last.?.timeout_s);
+    try testing.expect(std.mem.indexOf(u8, ft.last.?.body, "\"timeout\"") == null);
+    try testing.expect(std.mem.indexOf(u8, ft.last.?.body, "\"temperature\"") != null);
+
+    // Sin model_kwargs.timeout manda el env.
+    var ft2 = FakeTransport{ .body = VALID_CHAT };
+    const m2 = try litellm.LitellmModel.init(a, .{ .model_name = "openai/fake", .cost_tracking = "ignore_errors" }, &env9, ft2.runtime());
+    _ = try m2.query(a, msgs, &ib);
+    try testing.expectEqual(@as(u32, 9), ft2.last.?.timeout_s);
+
+    // Sin nada: 600 s, como el SDK de OpenAI.
+    var ft3 = FakeTransport{ .body = VALID_CHAT };
+    const m3 = try litellm.LitellmModel.init(a, .{ .model_name = "openai/fake", .cost_tracking = "ignore_errors" }, null, ft3.runtime());
+    _ = try m3.query(a, msgs, &ib);
+    try testing.expectEqual(litellm.default_http_timeout_s, ft3.last.?.timeout_s);
+    try testing.expectEqual(@as(u32, 600), litellm.default_http_timeout_s);
+
+    // THRIFTY_HTTP_TIMEOUT=0 apaga el plazo; un float se redondea hacia arriba;
+    // un valor inválido cae al siguiente nivel.
+    var env0 = try helpers.makeEnv(a, &.{.{ "THRIFTY_HTTP_TIMEOUT", "0" }});
+    try testing.expectEqual(@as(u32, 0), litellm.resolveHttpTimeout(.{ .object = std.json.ObjectMap.empty }, &env0));
+    var half: std.json.ObjectMap = .empty;
+    try half.put(a, "timeout", .{ .float = 0.5 });
+    try testing.expectEqual(@as(u32, 1), litellm.resolveHttpTimeout(.{ .object = half }, &env0));
+    var neg: std.json.ObjectMap = .empty;
+    try neg.put(a, "timeout", .{ .integer = -3 });
+    try testing.expectEqual(@as(u32, 9), litellm.resolveHttpTimeout(.{ .object = neg }, &env9));
+    var bad = try helpers.makeEnv(a, &.{.{ "THRIFTY_HTTP_TIMEOUT", "mucho" }});
+    try testing.expectEqual(@as(u32, 600), litellm.resolveHttpTimeout(.{ .object = std.json.ObjectMap.empty }, &bad));
+
+    // Las otras clases HTTP también lo llevan en el Request.
+    var tb = FakeTransport{ .body = VALID_TEXT };
+    const tm = try litellm.LitellmTextbasedModel.init(a, .{ .model_name = "openai/fake", .cost_tracking = "ignore_errors" }, &env9, tb.runtime());
+    _ = try tm.query(a, msgs, &ib);
+    try testing.expectEqual(@as(u32, 9), tb.last.?.timeout_s);
+    var rb = FakeTransport{ .body = VALID_RESPONSE };
+    const rm = try litellm_response.LitellmResponseModel.init(a, .{ .model_name = "openai/fake", .cost_tracking = "ignore_errors" }, &env9, rb.runtime());
+    _ = try rm.query(a, msgs, &ib);
+    try testing.expectEqual(@as(u32, 9), rb.last.?.timeout_s);
+    var pb = FakeTransport{ .body = VALID_CHAT };
+    const pm = try providers.ProviderModel.init(a, .{ .spec_name = "openrouter", .model_name = "fake/model" }, &env9, pb.runtime());
+    _ = try pm.query(a, msgs, &ib);
+    try testing.expectEqual(@as(u32, 9), pb.last.?.timeout_s);
+}
+
+test "sin-timeout-http: el aviso de un timeout dice cuánto se esperó y sugiere reintentar" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const text = try litellm.timeoutErrorText(a, 2);
+    const line = try registry.apiErrorLineFor(a, "TimeoutError", text, .{});
+    try testing.expectEqualStrings("API: TimeoutError (sin respuesta en 2s) — el turno se cerró; reintenta", line);
+}
+
+// =====================================================================
+// errores-proveedor-mal-atribuidos
+// =====================================================================
+
+const zai_no_key: registry.ErrorContext = .{ .gateway = false, .provider_label = "z.ai", .key_env = "GLM_API_KEY", .key_present = false };
+const zai_with_key: registry.ErrorContext = .{ .gateway = false, .provider_label = "z.ai", .key_env = "GLM_API_KEY", .key_present = true };
+
+fn has(hay: []const u8, needle: []const u8) bool {
+    return std.mem.indexOf(u8, hay, needle) != null;
+}
+
+test "errores-proveedor-mal-atribuidos: un 401 de z.ai nombra GLM_API_KEY, no al gateway local" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const body = "HTTP 401: {\n  \"error\": {\n    \"message\": \"invalid api key\"\n  }\n}";
+    const missing = try registry.apiErrorLineFor(a, "AuthenticationError", body, zai_no_key);
+    try testing.expectEqualStrings("API: AuthenticationError · falta GLM_API_KEY: defínela en el .env de mini-swe-agent o expórtala (HTTP 401: invalid api key) — el turno se cerró", missing);
+    try testing.expect(!has(missing, "gateway local"));
+    try testing.expect(!has(missing, "reintenta"));
+
+    const rejected = try registry.apiErrorLineFor(a, "AuthenticationError", body, zai_with_key);
+    try testing.expectEqualStrings("API: AuthenticationError · z.ai rechazó GLM_API_KEY (HTTP 401: invalid api key) — el turno se cerró", rejected);
+
+    const ex = registry.explainProviderErrorFor(body, zai_with_key).?;
+    try testing.expectEqual(registry.Health.credential, ex.health);
+    try testing.expectEqualStrings("el proveedor rechazó la credencial", ex.note);
+    // 403 con «invalid api key» también es la credencial; un 403 a secas es cuota.
+    try testing.expectEqual(registry.Health.credential, registry.explainProviderErrorFor("HTTP 403: {\"error\":{\"message\":\"Invalid API key\"}}", zai_with_key).?.health);
+    try testing.expectEqual(registry.Health.quota, registry.explainProviderErrorFor("HTTP 403: {\"error\":{\"message\":\"forbidden\"}}", zai_with_key).?.health);
+}
+
+test "errores-proveedor-mal-atribuidos: por el gateway (cliproxy) la nota es la de siempre" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const line = try registry.apiErrorLineFor(a, "AuthenticationError", "HTTP 401: unauthorized", .{});
+    try testing.expect(has(line, "el gateway local no tiene credencial viva para este modelo"));
+    try testing.expect(has(line, "(HTTP 401)"));
+    const ex = registry.explainProviderErrorFor("HTTP 503: {\"error\":{\"message\":\"auth_unavailable: no auth available\"}}", .{}).?;
+    try testing.expectEqual(registry.Health.auth, ex.health);
+    try testing.expectEqualStrings("auth_unavailable: no auth available", ex.message);
+}
+
+test "errores-proveedor-mal-atribuidos: un 503 directo es el proveedor caído, no el gateway" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const line = try registry.apiErrorLineFor(a, "InternalServerError", "HTTP 503: {\"error\": {\"message\": \"overloaded\"}}", zai_with_key);
+    try testing.expectEqualStrings("API: InternalServerError · el proveedor no está disponible o está saturado (HTTP 503: overloaded) — el turno se cerró; reintenta", line);
+    try testing.expect(!has(line, "gateway"));
+    // auth_unavailable es un marcador de cliproxy: en ruta directa no cuenta.
+    try testing.expectEqual(registry.Health.unavailable, registry.explainProviderErrorFor("HTTP 503: auth_unavailable", zai_with_key).?.health);
+}
+
+test "errores-proveedor-mal-atribuidos: un 400 muestra el mensaje del proveedor aunque el JSON lleve espacios" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const line = try registry.apiErrorLineFor(a, "UnsupportedParamsError", "HTTP 400: {\"error\": {\"message\": \"bad temperature\"}}", zai_with_key);
+    try testing.expectEqualStrings("API: UnsupportedParamsError (HTTP 400: bad temperature) — el turno se cerró", line);
+    // Por el gateway también: el 400 sin explicación ya no pierde el mensaje.
+    const gw = try registry.apiErrorLineFor(a, "UnsupportedParamsError", "HTTP 400: {\"error\":{\"message\":\"Unsupported value: reasoning_effort\"}}", .{});
+    try testing.expectEqualStrings("API: UnsupportedParamsError (HTTP 400: Unsupported value: reasoning_effort) — el turno se cerró", gw);
+    // explainProviderError (la vieja) también extrae el mensaje con espacios.
+    const quota = registry.explainProviderError("HTTP 426: {\"error\" : {\"type\": \"message\", \"message\" :\n \"Upgrade Required\"}}").?;
+    try testing.expectEqualStrings("Upgrade Required", quota.message);
+}
+
+test "errores-proveedor-mal-atribuidos: un error de transporte dice la causa y sugiere reintentar" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const line = try registry.apiErrorLineFor(a, "ApiConnectionError", "Request failed: error.ConnectionRefused", zai_with_key);
+    try testing.expectEqualStrings("API: ApiConnectionError (ConnectionRefused) — el turno se cerró; reintenta", line);
+    const plain = try registry.apiErrorLineFor(a, "SyntaxError", "", .{});
+    try testing.expectEqualStrings("API: SyntaxError — el turno se cerró", plain);
+}
+
+test "errores-proveedor-mal-atribuidos: la cuota agotada de z.ai (1113/1308) no sale como límite temporal" {
+    const t1113 = "HTTP 429: {\"error\":{\"code\":\"1113\",\"message\":\"余额不足或无可用资源包,请充值。\"}}";
+    try testing.expectEqual(registry.Health.quota, registry.explainProviderErrorFor(t1113, zai_with_key).?.health);
+    const t1308 = "HTTP 429: {\"error\":{\"code\":\"1308\",\"message\":\"usage limit reached\"}}";
+    try testing.expectEqual(registry.Health.quota, registry.explainProviderErrorFor(t1308, zai_with_key).?.health);
+    try testing.expectEqual(registry.Health.rate, registry.explainProviderErrorFor("HTTP 429: {\"error\":{\"message\":\"slow down\"}}", zai_with_key).?.health);
+    // La cuota agotada no invita a reintentar; el límite temporal sí.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const quota = try registry.apiErrorLineFor(a, "RateLimitError", t1308, zai_with_key);
+    try testing.expectEqualStrings("API: RateLimitError · el plan de esa cuenta no incluye este modelo (HTTP 429: usage limit reached) — el turno se cerró", quota);
+    const rate = try registry.apiErrorLineFor(a, "RateLimitError", "Rate limit exceeded", zai_with_key);
+    try testing.expectEqualStrings("API: RateLimitError · límite o cuota temporal del proveedor — el turno se cerró; reintenta", rate);
+}
+
+test "errores-proveedor-mal-atribuidos: mensaje largo en chino truncado sin romper UTF-8 y sin bytes de control" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var msg: std.ArrayList(u8) = .empty;
+    try msg.appendSlice(a, "x");
+    for (0..100) |_| try msg.appendSlice(a, "错"); // 3 bytes cada uno: 301 bytes
+    const text = try std.fmt.allocPrint(a, "HTTP 500: {{\"error\": {{\"message\": \"{s}\"}}}}", .{msg.items});
+    const line = try registry.apiErrorLineFor(a, "InternalServerError", text, zai_with_key);
+    try testing.expect(std.unicode.utf8ValidateSlice(line));
+    try testing.expect(has(line, "(HTTP 500: x错"));
+    // El mensaje se acota a 140 bytes (el último carácter entero que cabe).
+    var long: std.ArrayList(u8) = .empty;
+    try long.appendSlice(a, "HTTP 503: {\"message\": \"");
+    for (0..60) |_| try long.appendSlice(a, "错");
+    try long.appendSlice(a, "\"}");
+    const ex = registry.explainProviderErrorFor(long.items, zai_with_key).?;
+    try testing.expect(ex.message.len <= 140);
+    try testing.expect(std.unicode.utf8ValidateSlice(ex.message));
+
+    const evil = try registry.apiErrorLineFor(a, "UnsupportedParamsError", "HTTP 400: {\"message\": \"a\x1b[2Jb\x07c\x7fd\"}", zai_with_key);
+    for (evil) |ch| try testing.expect(ch >= 0x20 and ch != 0x7f);
+    try testing.expect(has(evil, "a [2Jb c d"));
+}
+
+test "errores-proveedor-mal-atribuidos: las funciones viejas siguen dando lo mismo" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings("el gateway local no tiene credencial viva para este modelo", registry.explainProviderError("HTTP 401: unauthorized").?.note);
+    try testing.expectEqualStrings("el gateway local no tiene credencial viva para este modelo", registry.explainProviderError("HTTP 503: x").?.note);
+    try testing.expect(registry.explainProviderError("HTTP 400: {\"error\":{\"message\":\"bad temperature\"}}") == null);
+    try testing.expectEqualStrings(
+        "API: PermissionDeniedError · el plan de esa cuenta no incluye este modelo (HTTP 426: Upgrade Required) — el turno se cerró; reintenta",
+        try registry.apiErrorLine(a, "PermissionDeniedError", "HTTP 426: {\"error\":{\"message\":\"Upgrade Required\"}}"),
+    );
+    try testing.expectEqualStrings("API: InternalServerError — el turno se cerró; reintenta", try registry.apiErrorLine(a, "InternalServerError", "HTTP 500: boom"));
+}
+
+test "errores-proveedor-mal-atribuidos: Model.errorContext sigue la ruta y la clave de cada modelo" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const empty: std.json.Value = .{ .object = std.json.ObjectMap.empty };
+
+    // z.ai sin clave / con clave.
+    var no_keys = try helpers.makeEnv(a, &.{});
+    const zai = try models.getModel(a, "zai/glm-5.3-flash", &empty, &no_keys, .{});
+    const zctx = zai.errorContext();
+    try testing.expect(!zctx.gateway);
+    try testing.expectEqualStrings("GLM_API_KEY", zctx.key_env);
+    try testing.expectEqualStrings("z.ai", zctx.provider_label);
+    try testing.expect(!zctx.key_present);
+    var glm = try helpers.makeEnv(a, &.{.{ "GLM_API_KEY", "k" }});
+    try testing.expect((try models.getModel(a, "zai/glm-5.3-flash", &empty, &glm, .{})).errorContext().key_present);
+    // Una clave vacía cuenta como ausente (el request sale con "Bearer ").
+    var glm_empty = try helpers.makeEnv(a, &.{.{ "GLM_API_KEY", "" }});
+    try testing.expect(!(try models.getModel(a, "zai/glm-5.3-flash", &empty, &glm_empty, .{})).errorContext().key_present);
+
+    // cliproxy: el gateway de siempre.
+    const opus = try models.getModel(a, "claude-opus-5-5", &empty, &no_keys, .{});
+    try testing.expect(opus.errorContext().gateway);
+
+    // OpenAI genérico, y Kimi con la clave que authHeaders manda de verdad.
+    var oai = try helpers.makeEnv(a, &.{.{ "OPENAI_API_KEY", "k" }});
+    const fake = try models.getModel(a, "openai/fake", &empty, &oai, .{});
+    try testing.expectEqualStrings("OPENAI_API_KEY", fake.errorContext().key_env);
+    try testing.expectEqualStrings("OpenAI", fake.errorContext().provider_label);
+    try testing.expect(!fake.errorContext().gateway);
+    const kimi = try models.getModel(a, "kimi-k3", &empty, &oai, .{});
+    try testing.expectEqualStrings("OPENAI_API_KEY", kimi.errorContext().key_env);
+    var kimi_env = try helpers.makeEnv(a, &.{ .{ "OPENAI_API_KEY", "k" }, .{ "KIMI_API_KEY", "k" } });
+    try testing.expectEqualStrings("KIMI_API_KEY", (try models.getModel(a, "kimi-k3", &empty, &kimi_env, .{})).errorContext().key_env);
+
+    // ProviderModel: la clave de su spec.
+    var or_cfg: std.json.ObjectMap = .empty;
+    try or_cfg.put(a, "model_class", .{ .string = "openrouter" });
+    const orm = try models.getModel(a, "fake/model", &.{ .object = or_cfg }, &no_keys, .{});
+    const octx = orm.errorContext();
+    try testing.expect(!octx.gateway);
+    try testing.expectEqualStrings("OPENROUTER_API_KEY", octx.key_env);
+    try testing.expect(!octx.key_present);
+
+    // Sin HTTP: el contexto por defecto (comportamiento de siempre).
+    var det_cfg: std.json.ObjectMap = .empty;
+    try det_cfg.put(a, "model_class", .{ .string = "deterministic" });
+    const det = try models.getModel(a, null, &.{ .object = det_cfg }, null, .{});
+    const dctx = det.errorContext();
+    try testing.expect(dctx.gateway);
+    try testing.expectEqualStrings("", dctx.key_env);
+}

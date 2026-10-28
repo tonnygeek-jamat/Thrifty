@@ -100,6 +100,8 @@ const contracts = [_]Contract{
     .{ .name = "search-records", .path = "tests/unit/search_records_test.zig", .kind = .unit },
     // auditoría terminal-salida: restauración al salir, señales, crash y arranque
     .{ .name = "fix-terminal-salida", .path = "tests/unit/fix_terminal_salida_test.zig", .kind = .unit },
+    // auditoría modelos-http: 200 que no es objeto, plazo HTTP, errores por ruta
+    .{ .name = "fix-modelos-http", .path = "tests/unit/fix_modelos_http_test.zig", .kind = .unit },
     // tests in-file del arnés TUI portado (raíz src/miniswe/tui/, PLAN_TUI §4)
     .{ .name = "tui-harness", .path = "src/miniswe/tui/harness_tests.zig", .kind = .unit },
     // suite del TranscriptRuntime en módulo propio (límites de tiempo realistas)
@@ -127,6 +129,8 @@ const contracts = [_]Contract{
     .{ .name = "tui-retoques", .path = "tests/integration/tui_retoques_test.zig", .kind = .integration },
     .{ .name = "fix-utf8-plantillas", .path = "tests/integration/fix_utf8_plantillas_test.zig", .kind = .integration },
     .{ .name = "fix-terminal-salida", .path = "tests/integration/fix_terminal_salida_test.zig", .kind = .integration },
+    // auditoría modelos-http con ThriftyApp y transporte HTTP real
+    .{ .name = "fix-modelos-http", .path = "tests/integration/fix_modelos_http_test.zig", .kind = .integration },
     // ---- e2e ----
     .{ .name = "mini-cli", .path = "tests/e2e/mini_cli_test.zig", .kind = .e2e },
     .{ .name = "exit-statuses", .path = "tests/e2e/exit_statuses_test.zig", .kind = .e2e },
@@ -147,6 +151,8 @@ const contracts = [_]Contract{
     .{ .name = "tui-retoques", .path = "tests/e2e/tui_retoques_test.zig", .kind = .e2e },
     .{ .name = "fix-utf8-plantillas", .path = "tests/e2e/fix_utf8_plantillas_test.zig", .kind = .e2e },
     .{ .name = "fix-terminal-salida", .path = "tests/e2e/fix_terminal_salida_test.zig", .kind = .e2e },
+    // auditoría modelos-http en el binario real (PTY + servidor falso)
+    .{ .name = "fix-modelos-http", .path = "tests/e2e/fix_modelos_http_test.zig", .kind = .e2e },
 };
 
 const ExeSpec = struct {

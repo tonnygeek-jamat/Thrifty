@@ -12,6 +12,7 @@ pub const cache_control = @import("models/cache_control.zig");
 pub const usage_tokens = @import("models/usage_tokens.zig");
 pub const context_windows = @import("models/context_windows.zig");
 pub const model_registry = @import("models/model_registry.zig");
+pub const response_guard = @import("models/response_guard.zig");
 pub const anthropic_utils = @import("models/anthropic_utils.zig");
 pub const retry = @import("models/retry.zig");
 pub const test_models = @import("models/test_models.zig");
@@ -236,6 +237,24 @@ pub const Model = union(enum) {
             .litellm_response => |m| m.lastProviderErrorText(),
             .provider => |m| m.lastProviderErrorText(),
             else => "",
+        };
+    }
+
+    /// Por dónde viajan los requests de este modelo (gateway local o ruta
+    /// directa) y con qué clave: el TUI lo usa para no culpar al gateway de
+    /// un 401 de z.ai. Sin HTTP, el contexto por defecto (el de siempre).
+    pub fn errorContext(self: Model) model_registry.ErrorContext {
+        return switch (self) {
+            .litellm => |m| litellm.errorContextFor(m.opts.model_name, &m.env),
+            .litellm_textbased => |m| litellm.errorContextFor(m.inner.opts.model_name, &m.inner.env),
+            .litellm_response => |m| litellm.errorContextFor(m.opts.model_name, &m.env),
+            .provider => |m| .{
+                .gateway = false,
+                .provider_label = m.opts.spec_name,
+                .key_env = m.spec.auth_env,
+                .key_present = litellm.envNonEmpty(&m.env, m.spec.auth_env),
+            },
+            else => .{},
         };
     }
 

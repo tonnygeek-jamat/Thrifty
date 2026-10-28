@@ -83,6 +83,9 @@ Solo hacen falta las de los proveedores que vayas a usar. Otras variables útile
 | `MSWEA_SEARCH_TOOL=bash` | apaga Grepy (no hacen falta `rg`, `zg` ni `codegraph`) |
 | `THRIFTY_SESSIONS_DIR` | dónde se guardan las sesiones (default `~/.thrifty/sessions`) |
 | `ZAI_API_BASE`, `KIMI_API_BASE`, `CLIPROXY_API_BASE`, `OPENAI_API_BASE` | redirigen cada proveedor a otra URL |
+| `THRIFTY_HTTP_TIMEOUT` | plazo total de cada request al modelo, en segundos (default `600`; `0` = sin plazo). Vencido, se reintenta una vez y el turno se cierra con `TimeoutError` |
+
+El plazo también se fija por modelo en `mini.yaml` con `model.model_kwargs.timeout` (segundos, como en litellm), que gana a `THRIFTY_HTTP_TIMEOUT`.
 
 ## Primer arranque
 
