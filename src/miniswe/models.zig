@@ -216,6 +216,17 @@ pub const Model = union(enum) {
         };
     }
 
+    /// Fija la clave de prompt cache (afinidad de credencial en el gateway).
+    /// La TUI la ata al id de la sesión: restaurar una sesión vuelve a la
+    /// credencial donde su prefijo ya está cacheado. Sin HTTP, no hace nada.
+    pub fn setPromptCacheKey(self: Model, alloc: std.mem.Allocator, key: []const u8) !void {
+        switch (self) {
+            .litellm => |m| m.opts.prompt_cache_key = try alloc.dupe(u8, key),
+            .litellm_textbased => |m| m.inner.opts.prompt_cache_key = try alloc.dupe(u8, key),
+            else => {},
+        }
+    }
+
     /// Texto del último error del proveedor ("HTTP 426: {...}"), o "" si el
     /// modelo no habla HTTP. El TUI lo usa para explicar un fallo REAL.
     pub fn lastProviderErrorText(self: Model) []const u8 {

@@ -9,13 +9,81 @@ const litellm = miniswe.models.litellm;
 
 const HELP =
     "Usage: thrifty [OPTIONS]   (binario: mini-tui)\n" ++
+    "       thrifty sessions [--all] [-n N]\n" ++
     "\n" ++
     "  Thrifty: cascarón TUI (fx) con el agente de mini-swe-agent.\n" ++
     "  Requiere un TTY real en stdin.\n" ++
     "\n" ++
     "Options:\n" ++
-    "  -m, --model TEXT  Modelo (default: MSWEA_MODEL_NAME)\n" ++
-    "  --help\n";
+    "  -m, --model TEXT     Modelo (default: MSWEA_MODEL_NAME)\n" ++
+    "  -c, --continue       Restaura la sesión más reciente de este directorio\n" ++
+    "  -r, --resume [ID]    Restaura la sesión ID (o un prefijo único);\n" ++
+    "                       sin ID abre la lista para elegir\n" ++
+    "  --help\n" ++
+    "\n" ++
+    "Sessions:\n" ++
+    "  sessions             Lista las sesiones de este directorio (id, edad, turnos, título)\n" ++
+    "    --all, -a          ...de todos los directorios\n" ++
+    "    -n, --limit N      Cuántas mostrar (default 20)\n" ++
+    "\n" ++
+    "  Cada sesión se guarda paso a paso en ~/.thrifty/sessions/sessions.db\n" ++
+    "  (THRIFTY_SESSIONS_DIR la cambia de lugar).\n";
+
+/// Directorio del historial: THRIFTY_SESSIONS_DIR, o ~/.thrifty/sessions.
+/// Sin HOME no hay historial: nunca se escribe en el directorio de trabajo.
+fn sessionsDir(a: std.mem.Allocator, env: anytype) !?[]const u8 {
+    if (env.get("THRIFTY_SESSIONS_DIR")) |dir| {
+        if (dir.len > 0) return dir;
+    }
+    const home = env.get("HOME") orelse return null;
+    if (home.len == 0) return null;
+    return try std.fmt.allocPrint(a, "{s}/.thrifty/sessions", .{home});
+}
+
+/// `thrifty sessions [--all] [-n N]`: imprime las sesiones guardadas y sale.
+fn runSessionsCommand(a: std.mem.Allocator, io: *cli.CliIo, env: anytype, args: []const []const u8) !u8 {
+    var all = false;
+    var limit: usize = 20;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--all") or std.mem.eql(u8, arg, "-a")) {
+            all = true;
+        } else if (std.mem.eql(u8, arg, "-n") or std.mem.eql(u8, arg, "--limit")) {
+            if (i + 1 >= args.len) return 2;
+            i += 1;
+            limit = std.fmt.parseInt(usize, args[i], 10) catch {
+                std.debug.print("Error: -n espera un número: {s}\n", .{args[i]});
+                return 2;
+            };
+        } else {
+            std.debug.print("Error: No such option: {s}\n", .{arg});
+            return 2;
+        }
+    }
+    const dir = (try sessionsDir(a, env)) orelse {
+        std.debug.print("Error: sin HOME ni THRIFTY_SESSIONS_DIR no hay historial de sesiones\n", .{});
+        return 1;
+    };
+    var store = tui.session_history.Store.open(a, dir) catch |err| {
+        std.debug.print("Error: no se pudo abrir el historial de sesiones ({s})\n", .{@errorName(err)});
+        return 1;
+    };
+    defer store.close(a);
+    _ = store.importLegacyJson(a) catch 0;
+    const cwd = try miniswe.fsutil.getCwd(a);
+    const scope: ?[]const u8 = if (all) null else cwd;
+    const metas = try store.listRecent(a, .{ .cwd = scope, .limit = limit });
+    const text = try tui.session_list.render(a, metas, .{
+        .cwd = cwd,
+        .all = all,
+        .total = try store.count(scope),
+        .now_ms = tui.app.ThriftyApp.nowMillisForTesting(),
+        .home = env.get("HOME"),
+    });
+    io.write(text);
+    return 0;
+}
 
 /// Señales fatales (fx app_lifecycle abnormalExitHandlerWithRestore): el
 /// handler restaura el terminal con write(2) async-signal-safe, repone la
@@ -126,6 +194,9 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     // Identidad estable de la sesión para el gateway local (cliproxy): ata la
     // afinidad de credencial y la clave de prompt cache entre turnos. Una por
     // proceso; `THRIFTY_CACHE_SESSION` en el entorno tiene prioridad.
+    // La clave por proceso es el respaldo: la TUI la reemplaza por la de la
+    // sesión (thrifty-<id>) salvo que el usuario haya fijado la suya.
+    const user_cache_key = env.get("THRIFTY_CACHE_SESSION") != null;
     if (env.get("THRIFTY_CACHE_SESSION") == null) {
         var seed: [8]u8 = undefined;
         std.c.arc4random_buf(&seed, seed.len);
@@ -135,6 +206,11 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
 
     const gcf = try miniswe.globalConfigFile(a, &env);
     if (std.fs.path.dirname(gcf)) |gd| miniswe.fsutil.makeDirPath(a, gd) catch {};
+    // `thrifty sessions`: listado y salida, sin banner, TTY ni preflight.
+    if (argv.len > 1 and std.mem.eql(u8, argv[1], "sessions")) {
+        try miniswe.loadGlobalDotenv(a, gcf, &env, false);
+        return runSessionsCommand(a, io, &env, argv[2..]);
+    }
     if (!miniswe.silentStartup(&env)) {
         io.print("This is mini-swe-agent version {s}.\n", .{miniswe.version});
         io.print("Loading global config from '{s}'\n", .{gcf});
@@ -145,6 +221,7 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     if (env.get("THRIFTY_DESCRIBE_COMMANDS") == null) env.put("THRIFTY_DESCRIBE_COMMANDS", "1") catch {};
 
     var model_name: ?[]const u8 = null;
+    var resume_request: ?tui.app.ResumeRequest = null;
     var i: usize = 1;
     while (i < argv.len) : (i += 1) {
         const s = argv[i];
@@ -154,8 +231,51 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
             model_name = argv[i];
             continue;
         }
+        if (std.mem.eql(u8, s, "-c") or std.mem.eql(u8, s, "--continue")) {
+            resume_request = .latest;
+            continue;
+        }
+        if (std.mem.eql(u8, s, "-r") or std.mem.eql(u8, s, "--resume")) {
+            // El id es opcional: sin él se abre la lista para elegir.
+            if (i + 1 < argv.len and argv[i + 1].len > 0 and argv[i + 1][0] != '-') {
+                i += 1;
+                resume_request = if (std.mem.eql(u8, argv[i], "last")) .latest else .{ .id = argv[i] };
+            } else {
+                resume_request = .picker;
+            }
+            continue;
+        }
         std.debug.print("Error: No such option: {s}\n", .{s});
         return 2;
+    }
+
+    // Historial de sesiones: se abre una vez antes de la TUI para importar
+    // el formato anterior y para que un `-r <id>` mal escrito falle aquí,
+    // con el terminal intacto, en vez de dentro de la sesión.
+    const sessions_dir = try sessionsDir(a, &env);
+    if (sessions_dir) |dir| {
+        if (tui.session_history.Store.open(a, dir)) |opened| {
+            var store = opened;
+            defer store.close(a);
+            _ = store.importLegacyJson(a) catch 0;
+            if (resume_request) |request| switch (request) {
+                .id => |query| switch (try store.resolve(a, query)) {
+                    .found => {},
+                    .none => {
+                        std.debug.print("Error: no hay ninguna sesión «{s}». `thrifty sessions` lista las guardadas.\n", .{query});
+                        return 1;
+                    },
+                    .ambiguous => |n| {
+                        std.debug.print("Error: «{s}» coincide con {d} sesiones; escribe más caracteres del id.\n", .{ query, n });
+                        return 1;
+                    },
+                },
+                else => {},
+            };
+        } else |_| {}
+    } else if (resume_request != null) {
+        std.debug.print("Error: sin HOME ni THRIFTY_SESSIONS_DIR no hay historial de sesiones que restaurar\n", .{});
+        return 1;
     }
 
     // Gate de Grepy (MSWEA_SEARCH_TOOL): o el buscador puede trabajar en
@@ -383,6 +503,10 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         .context_window = context_window,
         .size_probe = .{ .ctx = &size_probe, .read = SizeProbe.read },
         .frame_sink = .{ .ctx = &frame_writer, .write = FrameWriter.write },
+        // Historial de sesiones con candado entre terminales.
+        .sessions_dir = sessions_dir orelse "",
+        .lock_sessions = true,
+        .session_cache_key = !user_cache_key,
     });
 
     // Pintado inicial: el welcome header ("𝒕hrifty vX · Run /help...") y el
@@ -400,6 +524,14 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         app.ingestByte(b) catch {};
     }
 
+    // -c / -r: la sesión elegida se restaura bajo el welcome. Con -m el
+    // modelo lo fija el usuario; si no, vuelve el de la sesión.
+    if (resume_request) |request| {
+        app.resumeAtStartup(request, model_name == null) catch |err| {
+            std.debug.print("Error: resume: {s}\n", .{@errorName(err)});
+        };
+    }
+
     var should_exit = false;
     _ = tui.event_loop.run(&state, &should_exit, 100, app.callbacks(&should_exit)) catch |err| {
         std.debug.print("Error: event loop: {s}\n", .{@errorName(err)});
@@ -413,6 +545,10 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     // Teclas que llegaron durante el probe de arranque: nada se descarta.
     io.write(tui.terminal.inline_exit_restore_sequence);
     io.write("\n");
+    // Cómo volver: el id queda a la vista en el scrollback del shell.
+    if (app.savedSessionId()) |id| {
+        io.print("\x1b[2msesión {s} guardada · para seguir: thrifty -r {s}\x1b[0m\n", .{ id, id });
+    }
     return 0;
 }
 

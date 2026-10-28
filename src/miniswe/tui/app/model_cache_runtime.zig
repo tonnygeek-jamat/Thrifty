@@ -224,9 +224,40 @@ fn modelMenuItemMatches(
 ) bool {
     if (!providerMatchesFilter(item.provider, provider_filter)) return false;
     const query_text = std.mem.trim(u8, query, " \t\r\n");
-    return query_text.len == 0 or
+    if (query_text.len == 0 or
         text_utils.containsIgnoreCase(item.id, query_text) or
-        text_utils.containsIgnoreCase(item.provider, query_text);
+        text_utils.containsIgnoreCase(item.provider, query_text)) return true;
+    // Thrifty (edición sobre fx): el catálogo es largo y se filtra tecleando.
+    // Cada palabra debe aparecer en el proveedor o el id, sin distinguir
+    // mayúsculas ni separadores: "opus 5.5" encuentra claude-opus-5-5 y
+    // "glm flash" encuentra zai/glm-5.3-flash.
+    var words = std.mem.tokenizeAny(u8, query_text, " \t");
+    while (words.next()) |word| {
+        if (!wordMatches(item.id, word) and !wordMatches(item.provider, word)) return false;
+    }
+    return true;
+}
+
+/// `word` está en `text` ignorando mayúsculas y todo lo que no sea letra o
+/// dígito (guiones, puntos, barras, espacios).
+fn wordMatches(text: []const u8, word: []const u8) bool {
+    var squeezed_word: [128]u8 = undefined;
+    const needle = squeezeAlnum(&squeezed_word, word);
+    if (needle.len == 0) return true;
+    var squeezed_text: [256]u8 = undefined;
+    const haystack = squeezeAlnum(&squeezed_text, text);
+    return std.mem.find(u8, haystack, needle) != null;
+}
+
+fn squeezeAlnum(buf: []u8, text: []const u8) []const u8 {
+    var len: usize = 0;
+    for (text) |ch| {
+        if (!std.ascii.isAlphanumeric(ch)) continue;
+        if (len == buf.len) break;
+        buf[len] = std.ascii.toLower(ch);
+        len += 1;
+    }
+    return buf[0..len];
 }
 
 fn providerMatchesFilter(provider: []const u8, filter: ModelProviderFilter) bool {

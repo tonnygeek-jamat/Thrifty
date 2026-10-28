@@ -288,7 +288,8 @@ que publica el footer es real y no un artefacto de los dobles de test.
   demasiado para lo que aporta; el contrato útil cabía en dos funciones.
 - **`call-config` congelado**: Thrifty ya no cambia provider/model a media
   conversación sin que el usuario lo pida (`/model`, `/effort`), así que no había
-  nada que congelar.
+  nada que congelar. **Corregido en §11:** sí había uno, el resumen de
+  compactación se pedía con effort `"low"`, y medido en GLM eso tira el cache.
 - **El cinturón de observación (el tope al estilo `grep` de DSH)**: medido y
   descartado. El template de `default.yaml` ya acota a 10 000 caracteres con
   cabeza + cola + `elided_chars` y una instrucción de cómo acotar el comando; en
@@ -345,3 +346,75 @@ que publica el footer es real y no un artefacto de los dobles de test.
   por llamada (`cache hit ▁▆▇ 0%→80%`), además de la banda de sesión y la
   última llamada. Contratos: `unit:usage-series` (la serie pura) y dos casos
   nuevos en `unit:usage-cache` (la tarjeta real).
+
+## 11. Segunda revisión contra DSH (2026-10-28)
+
+Se repasó DSH completo (19 mecanismos de cache, con un agente de exploración
+y lectura de código) contra lo portado, y se midió en GLM real
+(`glm-5.3-flash`, ruta z.ai) lo que no estaba claro. Script de la medición:
+tres conversaciones idénticas de 3 requests (petición → paso con herramienta
+→ turno siguiente) con el prefijo real de Thrifty (system + tools + un
+archivo de 9 KB); se lee `usage.prompt_tokens_details.cached_tokens`.
+
+### 11.1 Medido
+
+| tercer request | cacheado / prompt |
+|---|---|
+| igual que los anteriores | **3 392 / 3 468** (98%) |
+| `reasoning_effort: "low"` sólo en ese request | **0 / 3 466** |
+| `"low"` desde el primer request | **3 392 / 3 456** |
+
+Repetido dos veces, mismo resultado. Usar `low` no rompe nada: lo que tira
+el cache es **cambiar** la config de la llamada a media conversación.
+
+Además: GLM cachea el *prompt* del request anterior en bloques de 64 tokens
+(3 392 = 53 × 64, menor que los 3 438 del prompt previo); lo generado no
+entra al cache del siguiente.
+
+### 11.2 Qué se cambió
+
+| cambio | por qué (DSH) | contrato |
+|---|---|---|
+| El resumen de compactación va con la MISMA config que la conversación (antes se reconstruía el modelo con effort `"low"`) | §2.4 call-config congelado; compaction-basic resume con el modelo de la conversación. Medido: el cambio dejaba el request más grande de la sesión en 0% de cache | `integration:cache-call-config` (verificado al revés: con el `"low"` de vuelta falla con `expected high, found low`) |
+| `prompt_cache_key` = `thrifty-<id de sesión>` (antes, una por proceso): `thrifty -c`/`-r` vuelve a la credencial del gateway donde el prefijo puede seguir cacheado; también el resumen y los modelos reconstruidos (/model, /effort) la llevan. `THRIFTY_CACHE_SESSION` del usuario sigue mandando | DSH ata la sesión a su identidad; en cliproxy la afinidad es por esta clave | `integration:cache-call-config`, `unit:cache-hit-review`, `e2e:tui-sessions` |
+| `/effort` a media conversación avisa: `effort low · el próximo request se cobra sin cache (cambió la config de la llamada)` | DSH "logs changed snapshots instead of allowing silent per-call drift" | `unit:cache-hit-review` |
+| El medidor también lee `usage.cached_tokens` (Moonshot/Kimi), después de los campos de siempre | DSH mapea el uso de cada proveedor al mismo medidor (token-meter) | `unit:cache-hit-review` |
+
+### 11.3 Ya estaba bien (verificado)
+
+- **Prefijo estable request a request**: capturados 5 requests reales del
+  binario (pasos con herramienta y tres turnos): cada uno es prefijo exacto
+  del siguiente y `tools` es byte-idéntico (orden de tools y de llaves fijo;
+  DSH #4).
+- Las salidas de comandos se acotan al crearse (16 KB) y nunca se reescriben
+  (DSH #12); los resultados entran en el orden de las llamadas (#15); un
+  reintento reusa el mismo cuerpo (#16); Esc cierra el paso con resultados
+  sintéticos en orden.
+- El set de tools es fijo por proceso (bash [+ Grepy]): no hay churn (#3, #18).
+- El medidor ya leía los campos de DeepSeek (`prompt_cache_hit_tokens` /
+  `prompt_cache_miss_tokens`, #11).
+
+### 11.4 Lo que NO se portó, y por qué
+
+- **Reenviar `reasoning_content`** (DSH #6): en GLM el cache cubre el prompt
+  anterior, no lo generado (§11.1), así que reenviarlo no sube el hit y sí
+  suma tokens de entrada. En DSH es obligatorio por los adaptadores
+  (firmas de Anthropic, modo thinking + tools de DeepSeek), rutas que el
+  catálogo de Thrifty no tiene hoy.
+- **Datos de la máquina fuera del system prompt** (DSH #5: `cwd` va en un
+  mensaje de contexto, no en el prompt): el prompt de la TUI lleva `cwd`,
+  sistema, locale y timeout. Es estable dentro de la sesión (el cache por
+  sesión no se pierde); lo que se pierde es compartir system + tools entre
+  proyectos distintos (~1.5 K tokens del primer request de cada sesión
+  nueva). Moverlo cambia contratos firmados (`tui-system-prompt`, que fija
+  "working in <cwd>"): queda como pendiente que requiere autorización en
+  `contratos_violados_autorizados.md`.
+- **Prompt nuevo como mensaje anexado** (DSH #1/#2): el system prompt de
+  Thrifty no cambia dentro de un proceso. Al restaurar una sesión se usa el
+  vigente; si el texto es el mismo, el mensaje sale idéntico byte a byte.
+- **Imágenes por escalones** (DSH #13): Thrifty quita las imágenes de los
+  turnos viejos en cuanto llega el siguiente (un miss por turno con imagen,
+  después estable). Mantenerlas hasta un umbral cambia costo de imagen
+  por request contra un miss; sin medición que lo decida, se deja.
+- Deltas de tools, subagentes, headers propios de DeepSeek, campos extra del
+  cuerpo (#3, #10, #17, #19): no aplican a Thrifty.

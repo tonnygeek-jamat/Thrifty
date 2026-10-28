@@ -83,6 +83,9 @@ const contracts = [_]Contract{
     .{ .name = "grepy-graph", .path = "tests/unit/grepy_graph_test.zig", .kind = .unit },
     // radio obligatorio (codegraph impact) tras editar una definición
     .{ .name = "edit-radius", .path = "tests/unit/edit_radius_test.zig", .kind = .unit },
+    .{ .name = "session-history", .path = "tests/unit/session_history_test.zig", .kind = .unit },
+    .{ .name = "tui-model-filter", .path = "tests/unit/tui_model_filter_test.zig", .kind = .unit },
+    .{ .name = "cache-hit-review", .path = "tests/unit/cache_hit_review_test.zig", .kind = .unit },
     .{ .name = "tui-geometry", .path = "tests/unit/tui_geometry_test.zig", .kind = .unit },
     // compactación de contexto: /compact + auto-compact por presupuesto
     .{ .name = "compaction", .path = "tests/unit/compaction_test.zig", .kind = .unit },
@@ -108,6 +111,9 @@ const contracts = [_]Contract{
     .{ .name = "tui-system-prompt", .path = "tests/integration/tui_system_prompt_test.zig", .kind = .integration },
     // radio obligatorio tras editar una firma, con transporte y shell reales
     .{ .name = "edit-radius", .path = "tests/integration/edit_radius_test.zig", .kind = .integration },
+    .{ .name = "session-resume", .path = "tests/integration/session_resume_test.zig", .kind = .integration },
+    .{ .name = "tui-model-filter", .path = "tests/integration/tui_model_filter_test.zig", .kind = .integration },
+    .{ .name = "cache-call-config", .path = "tests/integration/cache_call_config_test.zig", .kind = .integration },
     // ---- e2e ----
     .{ .name = "mini-cli", .path = "tests/e2e/mini_cli_test.zig", .kind = .e2e },
     .{ .name = "exit-statuses", .path = "tests/e2e/exit_statuses_test.zig", .kind = .e2e },
@@ -122,6 +128,8 @@ const contracts = [_]Contract{
     .{ .name = "tui-system-prompt", .path = "tests/e2e/tui_system_prompt_test.zig", .kind = .e2e },
     // radio obligatorio con el binario y el codegraph reales (PTY)
     .{ .name = "edit-radius", .path = "tests/e2e/edit_radius_test.zig", .kind = .e2e },
+    .{ .name = "tui-sessions", .path = "tests/e2e/tui_sessions_test.zig", .kind = .e2e },
+    .{ .name = "tui-model-filter", .path = "tests/e2e/tui_model_filter_test.zig", .kind = .e2e },
 
 };
 
@@ -184,6 +192,10 @@ pub fn build(b: *std.Build) void {
         });
         exe_mod.addImport("miniswe", miniswe_mod);
         exe_mod.link_libc = true;
+        // Historial de sesiones (/resume, -r, -c): la libsqlite3 del sistema
+        // (macOS la trae; en Linux es libsqlite3-dev). Va en cada artefacto
+        // porque el módulo miniswe no fija target.
+        exe_mod.linkSystemLibrary("sqlite3", .{});
         const exe = b.addExecutable(.{
             .name = spec.name,
             .root_module = exe_mod,
@@ -203,6 +215,7 @@ pub fn build(b: *std.Build) void {
         t_mod.addImport("miniswe", miniswe_mod);
         t_mod.addImport("test_helpers", helpers_mod);
         t_mod.link_libc = true;
+        t_mod.linkSystemLibrary("sqlite3", .{});
 
         // La suite del TranscriptRuntime (fx) trae un test de poda de 50k
         // detalles con límite de tiempo (<1s) pensado para código optimizado;

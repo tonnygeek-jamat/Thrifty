@@ -65,6 +65,10 @@ const file_index = @import("workspace/file_index.zig");
 const file_search = @import("workspace/file_search.zig");
 const session_store = @import("session/session_store.zig");
 const session_catalog = @import("session/session_catalog.zig");
+const session_history = @import("session/session_history.zig");
+const session_list = @import("session/session_list.zig");
+const session_display_metadata = @import("session/session_display_metadata.zig");
+const list_window = @import("shared/list_window.zig");
 const compaction = @import("compaction/root.zig");
 const resume_menu_presentation = @import("footer/resume_menu_presentation.zig");
 const activity_status = @import("output/activity_status.zig");
@@ -111,8 +115,19 @@ pub const Options = struct {
     model_factory: ?ModelFactory = null,
     /// Nombre canónico del modelo inicial (para reconstruirlo al cambiar effort).
     model_name: []const u8 = "",
-    /// Directorio de sesiones (/resume). Vacío = `$HOME/.thrifty/sessions`.
+    /// Directorio del historial de sesiones (`sessions.db`, /resume). Vacío =
+    /// sin historial: los contratos no escriben en el $HOME del usuario; el
+    /// binario pasa `~/.thrifty/sessions` (o THRIFTY_SESSIONS_DIR).
     sessions_dir: []const u8 = "",
+    /// Candado por sesión entre terminales (flock): una sesión abierta en
+    /// otra terminal se restaura como copia nueva en vez de escribirse a dos
+    /// manos. El binario lo enciende.
+    lock_sessions: bool = false,
+    /// La clave de prompt cache sigue al id de la sesión (`thrifty-<id>`):
+    /// `thrifty -c` tras cerrar la terminal vuelve a la misma credencial del
+    /// gateway, donde el prefijo de la sesión puede seguir cacheado. El
+    /// binario lo enciende salvo que el usuario fije THRIFTY_CACHE_SESSION.
+    session_cache_key: bool = false,
     /// Sondeo del tamaño real del terminal en cada commit de frame: si
     /// cambió (SIGWINCH/TIOCGWINSZ), la geometría se re-resuelve (fx:
     /// resize_runtime). El binario real inyecta el probe; los contratos
@@ -516,6 +531,8 @@ const ModelPicker = struct {
     stage: Stage = .models,
     index: usize = 0,
     window_start: usize = 0,
+    /// Pestaña de proveedor ([All] Z.AI Others…): Tab la recorre.
+    provider_index: usize = 0,
     /// Filas de la etapa de effort (se arman al elegir el modelo).
     effort_items: std.ArrayList(model_cache_runtime.ModelMenuItem) = .empty,
 };
@@ -528,11 +545,23 @@ const FilePicker = struct {
     dismissed: bool = false,
 };
 
-/// Picker de sesiones (/resume) — fx resume menu.
+/// Picker de sesiones (/resume) — fx resume menu. El texto del composer
+/// filtra la lista (título, id, directorio) y Tab alterna el alcance.
 const SessionPicker = struct {
     open: bool = false,
     index: usize = 0,
     window_start: usize = 0,
+    scope: session_catalog.Scope = .current_workspace,
+};
+
+/// Qué restaurar al arrancar (`thrifty -c`, `-r`, `-r <id>`).
+pub const ResumeRequest = union(enum) {
+    /// Abre el picker de sesiones.
+    picker,
+    /// La sesión más reciente de este directorio.
+    latest,
+    /// Un id o un prefijo único.
+    id: []const u8,
 };
 
 pub const ThriftyApp = struct {
@@ -686,6 +715,19 @@ pub const ThriftyApp = struct {
     session_title: ?[]u8 = null,
     session_summaries: std.ArrayList(session_store.SessionSummary) = .empty,
     session_picker: SessionPicker = .{},
+    /// Historial en SQLite (null = apagado o no se pudo abrir).
+    history: ?session_history.Store = null,
+    /// Por qué no hay historial, para decirlo una vez en vez de callarlo.
+    history_error: ?anyerror = null,
+    /// La fila de esta sesión ya existe en la base.
+    session_created: bool = false,
+    /// Mensajes de `messages` que ya están en la base (los siguientes son
+    /// los que el próximo guardado agrega).
+    session_persisted: usize = 0,
+    session_created_at_ms: i64 = 0,
+    session_lock: ?session_history.Lock = null,
+    /// Repintando una sesión restaurada: sin pacer ni frames intermedios.
+    replaying: bool = false,
 
     pub fn init(alloc: std.mem.Allocator, opts: Options) !*ThriftyApp {
         const self = try alloc.create(ThriftyApp);
@@ -772,15 +814,27 @@ pub const ThriftyApp = struct {
         try self.buildModelCatalog();
         // Índice del workspace para el picker @ (sin red; walk del cwd).
         self.rebuildFileIndex() catch {};
-        // Sesiones (/resume): directorio persistente e id de esta sesión.
-        const home = if (std.c.getenv("HOME")) |home_z| std.mem.span(home_z) else ".";
-        const sessions_dir = if (opts.sessions_dir.len > 0)
-            try alloc.dupe(u8, opts.sessions_dir)
-        else
-            try std.fmt.allocPrint(alloc, "{s}/.thrifty/sessions", .{home});
-        self.sessions_dir = sessions_dir;
-        fsutil.makeDirPath(alloc, sessions_dir) catch {};
-        self.session_id = try std.fmt.allocPrint(alloc, "{d}", .{io_mod.milliTimestamp()});
+        // Sesiones (/resume): historial en SQLite e id corto de esta sesión.
+        // La fila se crea con la primera petición del usuario (abrir y
+        // cerrar sin escribir no deja sesiones vacías).
+        if (opts.sessions_dir.len > 0) {
+            self.sessions_dir = try alloc.dupe(u8, opts.sessions_dir);
+            if (session_history.Store.open(alloc, self.sessions_dir)) |store| {
+                self.history = store;
+            } else |err| {
+                self.history_error = err;
+            }
+        }
+        var id_buf: [session_history.id_len]u8 = undefined;
+        session_history.newId(&id_buf);
+        self.session_id = try alloc.dupe(u8, &id_buf);
+        self.session_created_at_ms = io_mod.milliTimestamp();
+        try self.applySessionCacheKey(self.model);
+        if (self.history_error) |err| {
+            const notice = try std.fmt.allocPrint(alloc, "historial de sesiones no disponible ({s}): esta sesión no se guardará", .{@errorName(err)});
+            defer alloc.free(notice);
+            try self.writeNotice(notice);
+        }
         return self;
     }
 
@@ -819,10 +873,12 @@ pub const ThriftyApp = struct {
         if (self.model_label_owned) |label| self.alloc.free(label);
         self.file_index.deinit(self.alloc);
         self.file_picker.results.deinit(self.alloc);
+        if (self.session_lock) |*lock| lock.release();
+        if (self.history) |*store| store.close(self.alloc);
         if (self.sessions_dir.len > 0) self.alloc.free(self.sessions_dir);
         if (self.session_id.len > 0) self.alloc.free(self.session_id);
         if (self.session_title) |title| self.alloc.free(title);
-        for (self.session_summaries.items) |summary| self.alloc.free(summary.id);
+        self.clearSessionSummaries();
         self.session_summaries.deinit(self.alloc);
         self.alloc.destroy(self);
     }
@@ -978,19 +1034,27 @@ pub const ThriftyApp = struct {
             0x03 => self.requestExit(),
             // Tab: completa el archivo del picker @ o el comando del slash (fx).
             '\t' => {
-                if (self.filePickerActive()) {
+                if (self.session_picker.open) {
+                    try self.toggleSessionScope();
+                } else if (self.model_picker.open) {
+                    self.cycleModelProvider();
+                } else if (self.filePickerActive()) {
                     try self.insertFileSelection();
                 } else {
                     try self.completeSlashSelection();
                 }
             },
             0x7f => {
+                self.resetSessionSelection();
+                self.resetModelSelection();
                 _ = self.composer.deletionState(null).delete(self.alloc, .character_left, .clear);
                 self.composer.picker.reconcileInlinePickerAfterEdit(&self.composer.edit_state);
                 self.file_picker.dismissed = false;
                 self.refreshFileResults();
             },
             else => if (byte >= 0x20) {
+                self.resetSessionSelection();
+                self.resetModelSelection();
                 var buf: [1]u8 = .{byte};
                 try self.composer.insertionState().insertSlice(self.alloc, &buf, .clear);
                 self.composer.picker.reconcileInlinePickerAfterEdit(&self.composer.edit_state);
@@ -1059,7 +1123,7 @@ pub const ThriftyApp = struct {
             // fx: esc cierra el menú slash antes de armar cancelación.
             .escape => {
                 if (self.session_picker.open) {
-                    self.session_picker = .{};
+                    try self.closeSessionPicker();
                 } else if (self.filePickerActive()) {
                     self.file_picker.dismissed = true;
                     self.file_picker.results.clearRetainingCapacity();
@@ -1225,7 +1289,9 @@ pub const ThriftyApp = struct {
         const is_exit = std.mem.eql(u8, text, "/exit");
         const is_help = std.mem.eql(u8, text, "/help");
         const is_usage = std.mem.eql(u8, text, "/usage");
-        const is_clear = std.mem.eql(u8, text, "/clear");
+        // /new es /clear con su nombre de sesión: conversación nueva, id
+        // nuevo; la anterior queda en /resume.
+        const is_clear = std.mem.eql(u8, text, "/clear") or std.mem.eql(u8, text, "/new");
         const is_theme = std.mem.startsWith(u8, text, "/theme");
         const is_command = is_exit or is_help or is_usage or is_clear or is_theme;
 
@@ -1234,6 +1300,7 @@ pub const ThriftyApp = struct {
         if (std.mem.eql(u8, text, "/compact") or std.mem.startsWith(u8, text, "/compact ")) {
             const arg = std.mem.trim(u8, text["/compact".len..], " \t");
             _ = try self.runCompaction(self.model, if (arg.len > 0) arg else null);
+            self.syncSessionForced();
             try self.paintFrame();
             return;
         }
@@ -1280,20 +1347,40 @@ pub const ThriftyApp = struct {
             try self.paintFrame();
             return;
         }
-        // /resume: abre el menú de sesiones (fx) o carga /resume <n>.
+        // /resume: abre el menú de sesiones (fx); /resume <id> restaura por
+        // id o prefijo único; /resume <n>, la n-ésima de la lista (los ids
+        // nunca empiezan con dígito).
         if (std.mem.eql(u8, text, "/resume") or std.mem.startsWith(u8, text, "/resume ")) {
             const arg = std.mem.trim(u8, text["/resume".len..], " ");
             if (arg.len == 0) {
                 try self.openSessionPicker();
-            } else {
-                const index = std.fmt.parseInt(usize, arg, 10) catch 0;
+            } else if (std.fmt.parseInt(usize, arg, 10)) |index| {
                 if (index == 0) {
-                    try self.writeNotice("usa /resume [n]");
+                    try self.writeNotice("usa /resume [id|n]");
                 } else {
                     try self.loadSessionSummaries();
                     try self.loadSessionAt(index - 1);
                 }
+            } else |_| {
+                _ = try self.resumeSession(arg, true);
             }
+            try self.paintFrame();
+            return;
+        }
+        // /rename <título>: el nombre con el que la sesión sale en /resume.
+        if (std.mem.eql(u8, text, "/rename") or std.mem.startsWith(u8, text, "/rename ")) {
+            const arg = std.mem.trim(u8, text["/rename".len..], " \t");
+            if (arg.len == 0) {
+                try self.writeNotice("usa /rename <título>");
+            } else {
+                if (self.session_title) |old| self.alloc.free(old);
+                self.session_title = try self.alloc.dupe(u8, arg[0..@min(arg.len, 120)]);
+                self.syncSessionForced();
+                const msg = try std.fmt.allocPrint(self.alloc, "sesión {s} · {s}", .{ self.session_id, self.session_title.? });
+                defer self.alloc.free(msg);
+                try self.writeInfo(msg);
+            }
+            try self.paintFrame();
             return;
         }
         // /tools: muestra u oculta la actividad de herramientas.
@@ -1394,6 +1481,9 @@ pub const ThriftyApp = struct {
             try user_msg.put(self.alloc, "role", .{ .string = "user" });
             try user_msg.put(self.alloc, "content", try self.buildUserContent(text, send_images));
             try self.messages.append(self.alloc, .{ .object = user_msg });
+            // La petición se guarda ANTES de consultar al modelo: si la
+            // terminal se cierra a media respuesta, la sesión ya existe.
+            self.syncSession();
         }
         // Historial del composer (fx composer_history): todo submit no
         // vacío queda grabado para recall con ↑/↓.
@@ -1420,11 +1510,20 @@ pub const ThriftyApp = struct {
                     "  {s}/exit{s} — end the session\n" ++
                     "  {s}/usage{s} — session cost and tokens\n" ++
                     "  {s}/clear{s} — clear conversation and transcript\n" ++
+                    "  {s}/resume [id]{s} — restore a saved session (Tab: every directory)\n" ++
+                    "  {s}/rename <título>{s} — name this session for /resume\n" ++
+                    "  {s}/new{s} — start a new session (the current one stays saved)\n" ++
                     "  {s}/compact [guía]{s} — summarize old turns into a fresh window\n" ++
                     "  {s}/records [texto]{s} — search what the last compaction summarized\n" ++
                     "  {s}/theme light|dark{s} — switch color theme\n\n",
                 .{
                     ui_render.subtitle_style,
+                    ui_render.reset_style,
+                    ui_render.dim_style,
+                    ui_render.reset_style,
+                    ui_render.dim_style,
+                    ui_render.reset_style,
+                    ui_render.dim_style,
                     ui_render.reset_style,
                     ui_render.dim_style,
                     ui_render.reset_style,
@@ -1551,6 +1650,9 @@ pub const ThriftyApp = struct {
             // El resumen de compactación describe una conversación que ya no
             // existe: se reinicia junto con el historial.
             self.compaction_state.reset(self.alloc);
+            // Conversación nueva = sesión nueva: la anterior queda guardada
+            // y se restaura con /resume.
+            self.startNewSession();
             // Inline: /clear reconstruye desde cero — pantalla Y scrollback.
             self.inline_clear_scrollback = true;
             self.inline_pending_reconcile = true;
@@ -1708,11 +1810,15 @@ pub const ThriftyApp = struct {
                             break :agent_loop;
                         }
                         if (try self.runActions(m, msg, actions, content)) break :agent_loop;
+                        // Cada paso queda en disco al cerrarse: un kill o un
+                        // apagón a media tarea pierden como mucho el paso en curso.
+                        self.syncSession();
                         try self.paintFrame();
                     },
                 }
             }
-            self.saveSession() catch {};
+            // Cierre del turno: también la compactación y el modelo vigentes.
+            self.syncSessionForced();
             self.thinking = false;
             try self.paintFrame();
         }
@@ -1761,6 +1867,7 @@ pub const ThriftyApp = struct {
             try self.messages.append(self.alloc, .{ .object = user_msg });
             self.composer.composer_history.record(self.alloc, 100, text, &.{}, &.{}, &.{}, &.{}) catch {};
         }
+        self.syncSession();
         try self.paintFrame();
     }
 
@@ -2463,10 +2570,43 @@ pub const ThriftyApp = struct {
             .active = self.model_picker.open,
             .load_state = .ready,
             .items = items,
+            // Los niveles de effort no tienen proveedor: sin pestaña.
+            .provider_index = if (self.model_picker.stage == .models) self.model_picker.provider_index else 0,
             .selected_index = self.model_picker.index,
             .window_start = self.model_picker.window_start,
-            .query = "",
+            .query = self.modelPickerQuery(),
         };
+    }
+
+    /// Tab en el picker de modelos: siguiente pestaña de proveedor con
+    /// modelos (la misma vuelta que fx ModelMenu.moveProvider).
+    fn cycleModelProvider(self: *ThriftyApp) void {
+        if (self.model_picker.stage != .models) return;
+        const count: usize = model_cache_runtime.model_provider_filter_count;
+        var next: usize = @min(self.model_picker.provider_index, count - 1);
+        for (0..count) |_| {
+            next = (next + 1) % count;
+            const filter: model_cache_runtime.ModelProviderFilter = @fromBackingInt(@intCast(next));
+            if (!model_cache_runtime.modelProviderFilterAvailable(self.model_items.items, filter)) continue;
+            self.model_picker.provider_index = next;
+            self.model_picker.index = 0;
+            self.model_picker.window_start = 0;
+            return;
+        }
+    }
+
+    /// Con el picker de modelos abierto, lo que se teclea filtra la lista
+    /// (el catálogo es largo: escribir es más rápido que bajar con flechas).
+    fn modelPickerQuery(self: *const ThriftyApp) []const u8 {
+        if (!self.model_picker.open) return "";
+        return self.composer.edit_state.input.items;
+    }
+
+    /// Lo tecleado cambió el filtro: la selección vuelve al primero.
+    fn resetModelSelection(self: *ThriftyApp) void {
+        if (!self.model_picker.open) return;
+        self.model_picker.index = 0;
+        self.model_picker.window_start = 0;
     }
 
     fn openModelPicker(self: *ThriftyApp) !void {
@@ -2487,12 +2627,15 @@ pub const ThriftyApp = struct {
 
     /// Cierra el picker de modelos y libera las filas de effort.
     fn closeModelPicker(self: *ThriftyApp) void {
+        // El filtro tecleado era del picker: no se queda en el composer.
+        if (self.model_picker.open) self.composer.edit_state.setText(self.alloc, "") catch {};
         for (self.model_picker.effort_items.items) |item| self.alloc.free(item.id);
         self.model_picker.effort_items.clearRetainingCapacity();
         self.model_picker.open = false;
         self.model_picker.stage = .models;
         self.model_picker.index = 0;
         self.model_picker.window_start = 0;
+        self.model_picker.provider_index = 0;
     }
 
     /// Cuántos niveles declara el modelo vigente (0 = no expone esfuerzos).
@@ -2574,6 +2717,7 @@ pub const ThriftyApp = struct {
             try self.writeNotice(@errorName(err));
             return;
         };
+        try self.applySessionCacheKey(model);
         self.model = model;
         const owned = try self.alloc.dupe(u8, name);
         if (self.model_label_owned) |old| self.alloc.free(old);
@@ -2610,12 +2754,21 @@ pub const ThriftyApp = struct {
             try self.paintFrame();
             return;
         };
+        const changed = !std.mem.eql(u8, self.effort.label(), effort.label());
         self.effort = effort;
         // Reconstruye el modelo para que la próxima petición lleve el effort.
         const name = try self.alloc.dupe(u8, self.current_model_name);
         defer self.alloc.free(name);
         if (name.len > 0 and self.opts.model_factory != null) try self.applyModel(name);
-        // El effort también vive en el footer (fx); sin línea en el transcript.
+        // El effort vive en el footer (fx). Sólo a media conversación se
+        // avisa lo que cuesta: cambiar la config de la llamada tira el cache
+        // del proveedor (medido en GLM: 0 tokens cacheados en el request
+        // siguiente). DSH registra el cambio en vez de dejarlo pasar callado.
+        if (changed and self.countUserTurns() > 0) {
+            const msg = try std.fmt.allocPrint(self.alloc, "effort {s} · el próximo request se cobra sin cache (cambió la config de la llamada)", .{effort.label()});
+            defer self.alloc.free(msg);
+            try self.writeInfo(msg);
+        }
         try self.paintFrame();
     }
 
@@ -2653,141 +2806,629 @@ pub const ThriftyApp = struct {
             .active = self.session_picker.open,
             .load_state = .ready,
             .summaries = self.session_summaries.items,
+            .scope = self.session_picker.scope,
             .selected_index = self.session_picker.index,
             .window_start = self.session_picker.window_start,
+            .query = self.sessionPickerQuery(),
             .now_ms = io_mod.milliTimestamp(),
         };
     }
 
-    /// Carga el catálogo de sesiones desde el disco (más recientes primero).
-    fn loadSessionSummaries(self: *ThriftyApp) !void {
-        for (self.session_summaries.items) |summary| self.alloc.free(summary.id);
+    /// Con el picker abierto, lo que se teclea filtra la lista (título con
+    /// id, directorio).
+    fn sessionPickerQuery(self: *const ThriftyApp) []const u8 {
+        if (!self.session_picker.open) return "";
+        return self.composer.edit_state.input.items;
+    }
+
+    fn clearSessionSummaries(self: *ThriftyApp) void {
+        for (self.session_summaries.items) |summary| {
+            self.alloc.free(summary.id);
+            if (summary.title) |t| self.alloc.free(t);
+            if (summary.workspace_root) |w| self.alloc.free(w);
+        }
         self.session_summaries.clearRetainingCapacity();
-        const io = io_mod.getIo();
-        var dir = std.Io.Dir.cwd().openDir(io, self.sessions_dir, .{ .iterate = true }) catch return;
-        defer dir.close(io);
-        var iterator = dir.iterate();
-        while (true) {
-            const entry = (iterator.next(io) catch break) orelse break;
-            if (entry.kind != .file) continue;
-            if (!std.mem.endsWith(u8, entry.name, ".json")) continue;
-            const path = try std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ self.sessions_dir, entry.name });
-            defer self.alloc.free(path);
-            const bytes = fsutil.readFileAlloc(self.alloc, path) catch continue;
-            const parsed = std.json.parseFromSlice(std.json.Value, self.alloc, bytes, .{}) catch continue;
-            if (parsed.value != .object) continue;
-            const obj = parsed.value.object;
-            const id = if (obj.get("id")) |v| (if (v == .string) v.string else "") else "";
-            if (id.len == 0) continue;
-            const title = if (obj.get("title")) |v| (if (v == .string) v.string else null) else null;
-            const updated = if (obj.get("updated_at_ms")) |v| (if (v == .integer) v.integer else 0) else 0;
-            const history_len = if (obj.get("messages")) |v| (if (v == .array) v.array.items.len else 0) else 0;
+    }
+
+    /// Directorio con el que se guardan y filtran las sesiones.
+    fn sessionCwd(self: *const ThriftyApp) []const u8 {
+        return self.opts.cwd;
+    }
+
+    /// Carga el catálogo del historial (más recientes primero) en el alcance
+    /// del picker. La sesión viva no se ofrece a sí misma.
+    fn loadSessionSummaries(self: *ThriftyApp) !void {
+        self.clearSessionSummaries();
+        const store = if (self.history) |*s| s else return;
+        const metas = try store.listRecent(self.alloc, .{
+            .cwd = if (self.session_picker.scope == .current_workspace) self.sessionCwd() else null,
+            .exclude_id = self.session_id,
+            .limit = 200,
+        });
+        defer session_history.freeMetas(self.alloc, metas);
+        for (metas) |meta| {
+            // El id va delante del título: se ve en la lista (para `thrifty
+            // -r <id>`) y el filtro del picker lo encuentra.
+            const title = try std.fmt.allocPrint(self.alloc, "{s}  {s}", .{ meta.id, meta.title orelse session_display_metadata.fallback_title });
+            errdefer self.alloc.free(title);
+            const id = try self.alloc.dupe(u8, meta.id);
+            errdefer self.alloc.free(id);
+            const workspace: ?[]u8 = if (meta.cwd.len > 0) try self.alloc.dupe(u8, meta.cwd) else null;
             try self.session_summaries.append(self.alloc, .{
-                .id = try self.alloc.dupe(u8, id),
+                .id = id,
                 .title = title,
-                .updated_at_ms = updated,
-                .history_len = history_len,
+                .workspace_root = workspace,
+                .created_at_ms = meta.created_at_ms,
+                .updated_at_ms = meta.updated_at_ms,
+                .history_len = meta.user_turns,
             });
         }
-        std.mem.sort(session_store.SessionSummary, self.session_summaries.items, {}, struct {
-            fn less(_: void, a: session_store.SessionSummary, b: session_store.SessionSummary) bool {
-                return a.updated_at_ms > b.updated_at_ms;
-            }
-        }.less);
         if (self.session_picker.index >= self.session_summaries.items.len) self.session_picker.index = 0;
     }
 
     fn openSessionPicker(self: *ThriftyApp) !void {
+        if (self.history == null) {
+            try self.writeNotice("el historial de sesiones está apagado");
+            return;
+        }
+        self.session_picker = .{ .scope = .current_workspace };
         try self.loadSessionSummaries();
+        // Nada en este directorio pero sí en otros: se abre en "todos".
         if (self.session_summaries.items.len == 0) {
+            self.session_picker.scope = .all_workspaces;
+            try self.loadSessionSummaries();
+        }
+        if (self.session_summaries.items.len == 0) {
+            self.session_picker = .{};
             try self.writeNotice("no hay sesiones guardadas");
             return;
         }
-        self.session_picker = .{ .open = true, .index = 0, .window_start = 0 };
+        self.session_picker.open = true;
         try self.paintFrame();
     }
 
+    fn closeSessionPicker(self: *ThriftyApp) !void {
+        self.session_picker = .{};
+        try self.composer.edit_state.setText(self.alloc, "");
+    }
+
+    /// Tab en el picker: este directorio ↔ todos.
+    fn toggleSessionScope(self: *ThriftyApp) !void {
+        self.session_picker.scope = switch (self.session_picker.scope) {
+            .current_workspace => .all_workspaces,
+            .all_workspaces => .current_workspace,
+        };
+        self.session_picker.index = 0;
+        self.session_picker.window_start = 0;
+        try self.loadSessionSummaries();
+    }
+
+    /// Lo tecleado cambió el filtro: la selección vuelve al primero.
+    fn resetSessionSelection(self: *ThriftyApp) void {
+        if (!self.session_picker.open) return;
+        self.session_picker.index = 0;
+        self.session_picker.window_start = 0;
+    }
+
     fn moveSessionSelection(self: *ThriftyApp, delta: i32) void {
-        const count = self.session_summaries.items.len;
-        if (count == 0) return;
-        const count_i: i32 = @intCast(count);
-        var index: i32 = @intCast(self.session_picker.index % count);
-        index += delta;
-        if (index < 0) index = count_i - 1;
-        if (index >= count_i) index = 0;
-        self.session_picker.index = @intCast(index);
+        const count = self.sessionMenuProjection().filteredItemCount();
+        list_window.advanceSelectionWithin(
+            &self.session_picker.index,
+            &self.session_picker.window_start,
+            count,
+            delta,
+            resume_menu_presentation.max_visible_items,
+        );
     }
 
-    /// Guarda la conversación de esta sesión (best-effort, al cerrar el turno).
-    fn saveSession(self: *ThriftyApp) !void {
-        if (self.messages.items.len == 0 or self.sessions_dir.len == 0 or self.session_id.len == 0) return;
-        var obj: std.json.ObjectMap = .empty;
-        try obj.put(self.alloc, "id", .{ .string = self.session_id });
-        try obj.put(self.alloc, "model", .{ .string = self.opts.model_label });
-        try obj.put(self.alloc, "effort", .{ .string = self.effort.label() });
-        try obj.put(self.alloc, "updated_at_ms", .{ .integer = io_mod.milliTimestamp() });
-        if (self.session_title) |title| try obj.put(self.alloc, "title", .{ .string = title });
-        var messages = std.json.Array.init(self.alloc);
-        for (self.messages.items) |message| try messages.append(message);
-        try obj.put(self.alloc, "messages", .{ .array = messages });
-        const bytes = try root.template.tojson(self.alloc, .{ .object = obj });
-        const path = try std.fmt.allocPrint(self.alloc, "{s}/{s}.json", .{ self.sessions_dir, self.session_id });
-        defer self.alloc.free(path);
-        try fsutil.writeFile(self.alloc, path, bytes);
+    /// Los mensajes del usuario que son peticiones de verdad (ni salidas de
+    /// comandos ni realimentación de formato).
+    fn countUserTurns(self: *const ThriftyApp) usize {
+        var turns: usize = 0;
+        for (self.messages.items) |msg| {
+            if (session_history.isUserTurn(msg)) turns += 1;
+        }
+        return turns;
     }
 
-    /// Carga una sesión del catálogo en la conversación viva.
-    fn loadSessionAt(self: *ThriftyApp, index: usize) !void {
-        if (index >= self.session_summaries.items.len) return;
-        const summary = self.session_summaries.items[index];
-        const path = try std.fmt.allocPrint(self.alloc, "{s}/{s}.json", .{ self.sessions_dir, summary.id });
-        defer self.alloc.free(path);
-        const bytes = fsutil.readFileAlloc(self.alloc, path) catch {
-            try self.writeNotice("no se pudo leer la sesión");
+    /// Guarda lo nuevo de la sesión. Nunca tumba el turno: un fallo del
+    /// disco se avisa una vez y la conversación sigue.
+    fn syncSession(self: *ThriftyApp) void {
+        self.persistSession(false) catch |err| self.noteHistoryFailure(err);
+    }
+
+    /// Como syncSession, pero reescribe los metadatos aunque no haya
+    /// mensajes nuevos (título, modelo, effort, compactación).
+    fn syncSessionForced(self: *ThriftyApp) void {
+        self.persistSession(true) catch |err| self.noteHistoryFailure(err);
+    }
+
+    fn noteHistoryFailure(self: *ThriftyApp, err: anyerror) void {
+        if (self.history_error != null) return;
+        self.history_error = err;
+        const notice = std.fmt.allocPrint(self.alloc, "no se pudo guardar la sesión ({s})", .{@errorName(err)}) catch return;
+        defer self.alloc.free(notice);
+        self.writeNotice(notice) catch {};
+    }
+
+    fn persistSession(self: *ThriftyApp, force: bool) !void {
+        const store = if (self.history) |*s| s else return;
+        const items = self.messages.items;
+        // Sin una sola petición del usuario no hay sesión que guardar.
+        const turns = self.countUserTurns();
+        if (turns == 0) return;
+        if (!force and self.session_created and items.len == self.session_persisted) return;
+
+        var arena_state = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const from = @min(self.session_persisted, items.len);
+        const bodies = try arena.alloc([]const u8, items.len - from);
+        const roles = try arena.alloc([]const u8, items.len - from);
+        for (items[from..], bodies, roles) |msg, *body, *role| {
+            body.* = try std.json.Stringify.valueAlloc(arena, msg, .{});
+            role.* = messageRole(msg);
+        }
+        const compaction_json: ?[]const u8 = if (self.compaction_state.active())
+            try std.json.Stringify.valueAlloc(arena, .{
+                .summary = self.compaction_state.summary,
+                .first_kept = self.compaction_state.first_kept,
+                .messages_at_compaction = self.compaction_state.messages_at_compaction,
+                .generations = self.compaction_state.generations,
+                .tokens_before = self.compaction_state.tokens_before,
+                .tokens_after = self.compaction_state.tokens_after,
+                .records = self.compaction_state.records,
+            }, .{})
+        else
+            null;
+        var write: session_history.Write = .{
+            .meta = .{
+                .id = self.session_id,
+                .cwd = self.sessionCwd(),
+                .title = self.session_title,
+                .model = self.opts.model_label,
+                .effort = self.effort.label(),
+                .created_at_ms = self.session_created_at_ms,
+                .updated_at_ms = io_mod.milliTimestamp(),
+                .message_count = items.len,
+                .user_turns = turns,
+            },
+            .create = !self.session_created,
+            .from = from,
+            .roles = roles,
+            .bodies = bodies,
+            .compaction = compaction_json,
+        };
+        if (!self.session_created) {
+            store.write(write) catch |err| {
+                if (err != error.SessionIdTaken) return err;
+                // Choque de id (1 en ~10^12): otro id y otra vez.
+                const fresh = try store.freshId(self.alloc);
+                self.alloc.free(self.session_id);
+                self.session_id = fresh;
+                write.meta.id = fresh;
+                try store.write(write);
+            };
+            self.session_created = true;
+            if (self.opts.lock_sessions and self.session_lock == null) {
+                self.session_lock = session_history.tryLock(self.alloc, self.sessions_dir, self.session_id) catch null;
+            }
+        } else {
+            try store.write(write);
+        }
+        self.session_persisted = items.len;
+    }
+
+    fn messageRole(msg: std.json.Value) []const u8 {
+        if (msg != .object) return "";
+        const role = msg.object.get("role") orelse return "";
+        return if (role == .string) role.string else "";
+    }
+
+    /// Conversación nueva (/clear, /new): id nuevo y la anterior queda en el
+    /// historial tal como estaba.
+    fn startNewSession(self: *ThriftyApp) void {
+        if (self.session_lock) |*lock| lock.release();
+        self.session_lock = null;
+        var id_buf: [session_history.id_len]u8 = undefined;
+        session_history.newId(&id_buf);
+        if (self.alloc.dupe(u8, &id_buf)) |fresh| {
+            self.alloc.free(self.session_id);
+            self.session_id = fresh;
+        } else |_| {}
+        self.session_created = false;
+        self.session_persisted = 0;
+        self.session_created_at_ms = io_mod.milliTimestamp();
+        if (self.session_title) |title| self.alloc.free(title);
+        self.session_title = null;
+        self.applySessionCacheKey(self.model) catch {};
+    }
+
+    /// `thrifty-<id de sesión>` como clave de prompt cache del modelo.
+    fn applySessionCacheKey(self: *ThriftyApp, model: ?root.Model) !void {
+        if (!self.opts.session_cache_key) return;
+        const m = model orelse return;
+        var buf: [64]u8 = undefined;
+        const key = std.fmt.bufPrint(&buf, "thrifty-{s}", .{self.session_id}) catch return;
+        try m.setPromptCacheKey(self.alloc, key);
+    }
+
+    /// Id de la sesión si quedó guardada (para el aviso de salida del binario).
+    pub fn savedSessionId(self: *const ThriftyApp) ?[]const u8 {
+        return if (self.session_created) self.session_id else null;
+    }
+
+    pub fn sessionIdForTesting(self: *const ThriftyApp) []const u8 {
+        return self.session_id;
+    }
+
+    /// Restauración pedida al arrancar (`thrifty -c`, `-r`, `-r <id>`).
+    /// `restore_model` = false cuando el usuario fijó el modelo con -m.
+    pub fn resumeAtStartup(self: *ThriftyApp, request: ResumeRequest, restore_model: bool) !void {
+        switch (request) {
+            .picker => try self.openSessionPicker(),
+            .latest => {
+                const store = if (self.history) |*s| s else {
+                    try self.writeNotice("el historial de sesiones está apagado");
+                    return;
+                };
+                const id = (try store.latest(self.alloc, self.sessionCwd(), self.session_id)) orelse {
+                    try self.writeInfo("no hay sesiones anteriores en este directorio: empieza una nueva");
+                    try self.paintFrame();
+                    return;
+                };
+                defer self.alloc.free(id);
+                _ = try self.resumeSession(id, restore_model);
+            },
+            .id => |query| _ = try self.resumeSession(query, restore_model),
+        }
+        try self.paintFrame();
+    }
+
+    /// Carga la sesión `index` del catálogo (filtrado por lo tecleado).
+    fn loadSessionAt(self: *ThriftyApp, requested: usize) !void {
+        const query = self.sessionPickerQuery();
+        const count = session_catalog.filteredCount(self.session_summaries.items, query);
+        // En el picker la selección navega en círculo; con /resume <n> el
+        // número tiene que existir.
+        const index = if (self.session_picker.open and count > 0) requested % count else requested;
+        const summary = session_catalog.summaryAt(self.session_summaries.items, query, index) orelse {
+            if (!self.session_picker.open) try self.writeNotice("no hay una sesión con ese número en /resume");
             return;
         };
-        const parsed = std.json.parseFromSlice(std.json.Value, self.alloc, bytes, .{}) catch {
-            try self.writeNotice("sesión inválida");
-            return;
+        const id = try self.alloc.dupe(u8, summary.id);
+        defer self.alloc.free(id);
+        try self.closeSessionPicker();
+        _ = try self.resumeSession(id, true);
+        try self.paintFrame();
+    }
+
+    /// Restaura una sesión por id o prefijo único: conversación, compactación,
+    /// modelo y effort; la transcripción se repinta desde los mensajes y los
+    /// pasos siguientes se guardan en la MISMA sesión. Si otra terminal la
+    /// tiene abierta, se continúa en una copia con id nuevo.
+    pub fn resumeSession(self: *ThriftyApp, query: []const u8, restore_model: bool) !bool {
+        const store = if (self.history) |*s| s else {
+            try self.writeNotice("el historial de sesiones está apagado");
+            return false;
         };
-        if (parsed.value != .object) return;
-        const obj = parsed.value.object;
-        if (obj.get("messages")) |value| {
-            if (value == .array) {
-                self.messages.clearRetainingCapacity();
-                for (value.array.items) |message| try self.messages.append(self.alloc, message);
-            }
+        const id = switch (try store.resolve(self.alloc, query)) {
+            .found => |found| found,
+            .none => {
+                const msg = try std.fmt.allocPrint(self.alloc, "no hay ninguna sesión «{s}» (/resume lista las guardadas)", .{query});
+                defer self.alloc.free(msg);
+                try self.writeNotice(msg);
+                return false;
+            },
+            .ambiguous => |n| {
+                const msg = try std.fmt.allocPrint(self.alloc, "«{s}» coincide con {d} sesiones: escribe más caracteres del id", .{ query, n });
+                defer self.alloc.free(msg);
+                try self.writeNotice(msg);
+                return false;
+            },
+        };
+        defer self.alloc.free(id);
+        if (self.session_created and std.mem.eql(u8, id, self.session_id)) {
+            try self.writeInfo("ya estás en esa sesión");
+            return false;
         }
-        if (obj.get("effort")) |value| {
-            if (value == .string) {
-                if (effortFromLabel(value.string)) |effort| self.effort = effort;
+        var loaded = (try store.load(self.alloc, id)) orelse {
+            try self.writeNotice("la sesión desapareció del historial");
+            return false;
+        };
+        defer loaded.deinit(self.alloc);
+
+        // Mensajes: el system prompt es el de ESTE proceso (directorio,
+        // entorno y reglas vigentes); el resto, tal cual se guardó.
+        var restored: std.ArrayList(std.json.Value) = .empty;
+        defer restored.deinit(self.alloc);
+        const own_system: ?std.json.Value = if (self.messages.items.len > 0 and
+            std.mem.eql(u8, messageRole(self.messages.items[0]), "system")) self.messages.items[0] else null;
+        if (own_system) |sys| try restored.append(self.alloc, sys);
+        var stored_system: usize = 0;
+        for (loaded.bodies) |body| {
+            // alloc_always: los strings del mensaje no pueden apuntar a
+            // `body`, que se libera al salir de aquí.
+            const value = std.json.parseFromSliceLeaky(std.json.Value, self.alloc, body, .{ .allocate = .alloc_always }) catch continue;
+            if (std.mem.eql(u8, messageRole(value), "system")) {
+                stored_system += 1;
+                continue;
             }
+            try restored.append(self.alloc, value);
         }
-        if (obj.get("model")) |value| {
-            if (value == .string and value.string.len > 0) {
-                const owned = try self.alloc.dupe(u8, value.string);
+
+        // Candado: si la tiene otra terminal, se sigue en una copia.
+        var lock: ?session_history.Lock = null;
+        var forked = false;
+        if (self.opts.lock_sessions) {
+            lock = session_history.tryLock(self.alloc, self.sessions_dir, id) catch null;
+            forked = lock == null;
+        }
+
+        if (self.session_lock) |*old| old.release();
+        self.session_lock = lock;
+        self.messages.clearRetainingCapacity();
+        try self.messages.appendSlice(self.alloc, restored.items);
+        // Los índices de la compactación se corren si cambió la cabeza.
+        self.compaction_state.reset(self.alloc);
+        if (loaded.compaction) |cj| {
+            const shift: isize = @as(isize, @intFromBool(own_system != null)) - @as(isize, @intCast(stored_system));
+            self.restoreCompaction(cj, shift) catch {};
+        }
+        if (self.session_title) |title| self.alloc.free(title);
+        self.session_title = if (loaded.meta.title) |t| try self.alloc.dupe(u8, t) else null;
+        if (forked) {
+            var id_buf: [session_history.id_len]u8 = undefined;
+            session_history.newId(&id_buf);
+            self.alloc.free(self.session_id);
+            self.session_id = try self.alloc.dupe(u8, &id_buf);
+            self.session_created = false;
+            self.session_created_at_ms = io_mod.milliTimestamp();
+        } else {
+            self.alloc.free(self.session_id);
+            self.session_id = try self.alloc.dupe(u8, id);
+            self.session_created = true;
+            self.session_created_at_ms = loaded.meta.created_at_ms;
+        }
+        // El próximo guardado reescribe la sesión entera (el system prompt
+        // vigente reemplaza al guardado).
+        self.session_persisted = 0;
+        try self.applySessionCacheKey(self.model);
+
+        if (effortFromLabel(loaded.meta.effort)) |effort| self.effort = effort;
+        if (restore_model and loaded.meta.model.len > 0 and !std.mem.eql(u8, loaded.meta.model, self.opts.model_label)) {
+            const owned = try self.alloc.dupe(u8, loaded.meta.model);
+            if (self.opts.model_factory) |factory| {
+                if (factory.make(factory.ctx, self.alloc, owned, self.effort.label())) |model| {
+                    self.model = model;
+                    try self.applySessionCacheKey(model);
+                    if (self.model_label_owned) |old| self.alloc.free(old);
+                    self.model_label_owned = owned;
+                    self.opts.model_label = owned;
+                    self.current_model_name = owned;
+                    self.opts.model_name = owned;
+                } else |_| {
+                    self.alloc.free(owned);
+                }
+            } else {
                 if (self.model_label_owned) |old| self.alloc.free(old);
                 self.model_label_owned = owned;
                 self.opts.model_label = owned;
                 self.current_model_name = owned;
                 self.opts.model_name = owned;
-                if (self.opts.model_factory) |factory| {
-                    if (factory.make(factory.ctx, self.alloc, owned, self.effort.label())) |model| {
-                        self.model = model;
-                    } else |_| {}
-                }
             }
         }
         self.session_picker = .{};
-        const notice = try std.fmt.allocPrint(self.alloc, "{s}sesión {s} cargada · {d} mensajes{s}\n", .{
-            ui_render.dim_style,
-            summary.id,
-            self.messages.items.len,
-            ui_render.reset_style,
+
+        try self.replayConversation();
+        var age_buf: [32]u8 = undefined;
+        const age = session_list.agePhrase(&age_buf, loaded.meta.updated_at_ms, io_mod.milliTimestamp());
+        const info = try std.fmt.allocPrint(self.alloc, "sesión {s} restaurada · {d} {s} · {s}", .{
+            id,
+            loaded.meta.user_turns,
+            if (loaded.meta.user_turns == 1) "turno" else "turnos",
+            age,
         });
-        defer self.alloc.free(notice);
-        try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, notice, true, .welcome);
+        defer self.alloc.free(info);
+        try self.writeInfo(info);
+        if (forked) {
+            const msg = try std.fmt.allocPrint(self.alloc, "la sesión {s} está abierta en otra terminal: sigues en una copia nueva, {s}", .{ id, self.session_id });
+            defer self.alloc.free(msg);
+            try self.writeNotice(msg);
+        }
+        if (loaded.meta.cwd.len > 0 and self.sessionCwd().len > 0 and !std.mem.eql(u8, loaded.meta.cwd, self.sessionCwd())) {
+            const msg = try std.fmt.allocPrint(self.alloc, "esta sesión era de {s}; los comandos corren en {s}", .{ loaded.meta.cwd, self.sessionCwd() });
+            defer self.alloc.free(msg);
+            try self.writeNotice(msg);
+        }
         try self.paintFrame();
+        return true;
+    }
+
+    fn restoreCompaction(self: *ThriftyApp, json_text: []const u8, shift: isize) !void {
+        const Saved = struct {
+            summary: []const u8 = "",
+            first_kept: usize = 0,
+            messages_at_compaction: usize = 0,
+            generations: u32 = 0,
+            tokens_before: u64 = 0,
+            tokens_after: u64 = 0,
+            records: []const u8 = "",
+        };
+        const parsed = try std.json.parseFromSlice(Saved, self.alloc, json_text, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        const saved = parsed.value;
+        const moved = struct {
+            fn apply(index: usize, delta: isize, len: usize) usize {
+                const value: isize = @as(isize, @intCast(index)) + delta;
+                return @min(@as(usize, @intCast(@max(value, 0))), len);
+            }
+        }.apply;
+        const len = self.messages.items.len;
+        const first_kept = moved(saved.first_kept, shift, len);
+        if (saved.summary.len == 0 or first_kept == 0) return;
+        try self.compaction_state.set(
+            self.alloc,
+            saved.summary,
+            first_kept,
+            saved.tokens_before,
+            saved.tokens_after,
+            moved(saved.messages_at_compaction, shift, len),
+        );
+        self.compaction_state.generations = saved.generations;
+        if (saved.records.len > 0) try self.compaction_state.setRecords(self.alloc, saved.records);
+    }
+
+    /// Línea informativa atenuada en el transcript (los avisos de error van
+    /// por writeNotice).
+    fn writeInfo(self: *ThriftyApp, text: []const u8) !void {
+        try self.ensureBlankLineBefore();
+        const row = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}\n", .{ ui_render.dim_style, text, ui_render.reset_style });
+        defer self.alloc.free(row);
+        try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, row, true, .welcome);
+    }
+
+    /// Repinta la conversación restaurada con los mismos renderers del turno
+    /// en vivo: tarjeta de cada petición, filas de los pasos con la salida
+    /// guardada y la respuesta final en markdown. No se re-ejecuta nada.
+    fn replayConversation(self: *ThriftyApp) !void {
+        self.replaying = true;
+        defer self.replaying = false;
+        var arena_state = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const items = self.messages.items;
+        var i: usize = 0;
+        while (i < items.len) : (i += 1) {
+            const msg = items[i];
+            const role = messageRole(msg);
+            if (std.mem.eql(u8, role, "system") or isObservation(msg)) continue;
+            if (std.mem.eql(u8, role, "user")) {
+                if (!session_history.isUserTurn(msg)) continue;
+                const text = try replayUserText(arena, msg);
+                if (text.len == 0) continue;
+                const owned = try self.alloc.dupe(u8, text);
+                try self.ensureBlankLineBefore();
+                self.last_user_entry = self.shell.writeUserPromptCard(
+                    self.alloc,
+                    &self.metrics,
+                    .{ .text = owned, .images = &.{} },
+                    i > 0,
+                    &.{},
+                ) catch |err| {
+                    self.alloc.free(owned);
+                    return err;
+                };
+                continue;
+            }
+            if (!std.mem.eql(u8, role, "assistant")) continue;
+            const content = self.assistantContentOf(msg);
+            const actions = root.models.litellm.actionsOf(msg);
+            if (actions.len == 0) {
+                if (content.len > 0) try self.renderAssistantMarkdown(content);
+                continue;
+            }
+            var results: std.ArrayList(StepCommandResult) = .empty;
+            var submits = false;
+            var next = i + 1;
+            for (actions) |action| {
+                const cmd = self.commandOf(action);
+                if (isSubmitCommand(cmd)) submits = true;
+                var out: std.json.Value = .null;
+                if (next < items.len and isObservation(items[next])) {
+                    out = try observationAsOutput(arena, items[next]);
+                    next += 1;
+                }
+                const split = try splitRadius(arena, out);
+                try results.append(arena, .{
+                    .cmd = cmd,
+                    .out = split.out,
+                    .label = self.grepyLabelOf(action),
+                    .title = if (self.opts.tool_rows == .detailed) descriptionOf(action) else null,
+                    .radius = split.radius,
+                });
+            }
+            if (self.verbose and content.len > 0 and !submits) try self.renderPreambleDim(content);
+            try self.flushCommandStep(results.items);
+            // La entrega del protocolo viejo (COMPLETE_TASK) no deja
+            // observación: su texto es la respuesta del turno.
+            if (submits and content.len > 0) try self.renderAssistantMarkdown(content);
+            i = next - 1;
+        }
+        try self.paintFrame();
+    }
+
+    /// Salida de un comando guardada en el historial (rol tool, o user en los
+    /// modelos de texto): la trae `extra.raw_output`.
+    fn isObservation(msg: std.json.Value) bool {
+        if (msg != .object) return false;
+        const extra = msg.object.get("extra") orelse return false;
+        return extra == .object and extra.object.get("raw_output") != null;
+    }
+
+    /// La salida del comando tal como la pintan las filas del paso.
+    fn observationAsOutput(arena: std.mem.Allocator, msg: std.json.Value) !std.json.Value {
+        const extra = msg.object.get("extra").?.object;
+        var out: std.json.ObjectMap = .empty;
+        const raw = extra.get("raw_output").?;
+        try out.put(arena, "output", if (raw == .string) raw else .{ .string = "" });
+        try out.put(arena, "returncode", extra.get("returncode") orelse .{ .integer = 0 });
+        if (extra.get("exception_info")) |info| {
+            if (info == .string and info.string.len > 0) try out.put(arena, "exception_info", info);
+        }
+        return .{ .object = out };
+    }
+
+    const SplitRadius = struct { out: std.json.Value, radius: []RadiusNote };
+
+    /// El radio post-edición viaja anexado a la salida del comando; al
+    /// repintar se separa para mostrarlo como la llamada Grepy que fue.
+    fn splitRadius(arena: std.mem.Allocator, out: std.json.Value) !SplitRadius {
+        const open_tag = "\n\n<edit_radius>\n";
+        const close_tag = "\n</edit_radius>";
+        if (out != .object) return .{ .out = out, .radius = &.{} };
+        const text = outputTextOf(out);
+        const start = std.mem.find(u8, text, open_tag) orelse return .{ .out = out, .radius = &.{} };
+        const body_start = start + open_tag.len;
+        const end = std.mem.findPos(u8, text, body_start, close_tag) orelse return .{ .out = out, .radius = &.{} };
+        const note_text = text[body_start..end];
+        const marker = "changed the definition of ";
+        const label = if (std.mem.find(u8, note_text, marker)) |at| blk: {
+            const name_start = at + marker.len;
+            const name_end = std.mem.findScalarPos(u8, note_text, name_start, ' ') orelse note_text.len;
+            break :blk try std.fmt.allocPrint(arena, "graph impact '{s}'", .{note_text[name_start..name_end]});
+        } else try arena.dupe(u8, "graph impact");
+        var obj = try out.object.clone(arena);
+        try obj.put(arena, "output", .{ .string = text[0..start] });
+        const notes = try arena.alloc(RadiusNote, 1);
+        notes[0] = .{ .label = label, .text = try arena.dupe(u8, note_text) };
+        return .{ .out = .{ .object = obj }, .radius = notes };
+    }
+
+    /// El texto que el usuario escribió: sin el envoltorio del steering y,
+    /// si trae imágenes, sólo sus partes de texto.
+    fn replayUserText(arena: std.mem.Allocator, msg: std.json.Value) ![]const u8 {
+        const content = msg.object.get("content") orelse return "";
+        var text: []const u8 = switch (content) {
+            .string => |s| s,
+            .array => |parts| blk: {
+                var joined: std.ArrayList(u8) = .empty;
+                for (parts.items) |part| {
+                    if (part != .object) continue;
+                    const t = part.object.get("text") orelse continue;
+                    if (t != .string) continue;
+                    try joined.appendSlice(arena, t.string);
+                }
+                break :blk joined.items;
+            },
+            else => "",
+        };
+        const open_tag = "<user_steering>\n" ++ steering_preamble ++ "\n\n";
+        const close_tag = "\n</user_steering>";
+        if (std.mem.startsWith(u8, text, open_tag) and std.mem.endsWith(u8, text, close_tag)) {
+            text = text[open_tag.len .. text.len - close_tag.len];
+        }
+        return std.mem.trim(u8, text, " \t\r\n");
     }
 
     const max_indexed_files: usize = 4000;
@@ -4104,16 +4745,15 @@ pub const ThriftyApp = struct {
             request = try compaction.summary.transcriptRequest(alloc, directive, handled.text);
         }
 
-        var model = model_in;
-        // El resumen es trabajo mecánico: se pide al nivel más bajo de
-        // razonamiento del catálogo cuando la fábrica está disponible.
-        if (self.opts.model_factory) |factory| {
-            if (self.current_model_name.len > 0) {
-                if (factory.make(factory.ctx, alloc, self.current_model_name, "low")) |low| {
-                    model = low;
-                } else |_| {}
-            }
-        }
+        // El resumen va con la MISMA config de llamada que la conversación
+        // (DSH call-config congelado; compaction-basic resume con el modelo
+        // de la conversación): cambiar el effort a media conversación tira
+        // el cache entero. Medido en GLM real: el mismo request con
+        // reasoning_effort "low" sólo en esa llamada cacheó 0 de 3 466
+        // tokens; sin el cambio, 3 392 (y con "low" desde el inicio, 3 392).
+        // El resumen es el request más grande de la sesión: pagarlo a
+        // precio de cache vale más que el razonamiento que se ahorraba.
+        const model = model_in;
 
         const reply = model.query(alloc, request, &self.ib) catch |err| {
             if (err == error.FormatError) {
@@ -4390,6 +5030,8 @@ pub const ThriftyApp = struct {
             const stop = @min(end + 1, body_rows.len);
             try self.shell.writeTranscript(self.alloc, &self.metrics, body_rows[start..stop], true);
             start = stop;
+            // Al repintar una sesión restaurada no hay respuesta que ver llegar.
+            if (self.replaying) continue;
             try self.paintFrame();
             sleepMs(6);
         }
