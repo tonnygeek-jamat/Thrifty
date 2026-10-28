@@ -395,3 +395,201 @@ pub fn ensureIndex(alloc: std.mem.Allocator) !Built {
     std.debug.print("\u{2713} Grepy index ready \u{00b7} {d:.1}s\n", .{secs});
     return .{ .outcome = .ready };
 }
+
+
+// ---------------------------------------------------------------------------
+// Display y veto en bash (solo con Grepy activo).
+// ---------------------------------------------------------------------------
+
+/// Etiqueta corta de una llamada Grepy para el transcript: el modo ya
+/// resuelto (auto se muestra como lo que corrio) y el query citado.
+pub fn displayLabel(alloc: std.mem.Allocator, args: Args) ![]const u8 {
+    const mode = resolveMode(args);
+    const q = try quoted(alloc, args.query);
+    const base = switch (mode) {
+        .graph => try std.fmt.allocPrint(alloc, "graph {s} {s}", .{ opName(args.graph_op), q }),
+        .exact => try std.fmt.allocPrint(alloc, "exact {s}", .{q}),
+        .concept => try std.fmt.allocPrint(alloc, "concept {s}", .{q}),
+        .auto, .unknown => return error.InvalidMode,
+    };
+    if (mode != .graph) {
+        if (args.path) |p| return std.fmt.allocPrint(alloc, "{s} in {s}", .{ base, p });
+    }
+    return base;
+}
+
+const search_bins = [_][]const u8{ "grep", "egrep", "fgrep", "rg", "ag", "ack", "zg", "codegraph" };
+const cmd_prefixes = [_][]const u8{ "sudo", "env", "command", "builtin", "time", "nohup", "exec", "nice", "{", "!" };
+const xargs_opts_with_arg = [_][]const u8{ "-I", "-n", "-P", "-L", "-s", "-E", "-d", "-a" };
+
+fn inList(list: []const []const u8, w: []const u8) bool {
+    for (list) |x| if (std.mem.eql(u8, x, w)) return true;
+    return false;
+}
+
+fn searchBin(word: []const u8) ?[]const u8 {
+    const base = if (std.mem.lastIndexOfScalar(u8, word, '/')) |k| word[k + 1 ..] else word;
+    for (search_bins) |b| if (std.mem.eql(u8, base, b)) return b;
+    return null;
+}
+
+fn isAssignment(w: []const u8) bool {
+    const eq = std.mem.indexOfScalar(u8, w, '=') orelse return false;
+    if (eq == 0) return false;
+    for (w[0..eq]) |ch| {
+        if (!(std.ascii.isAlphanumeric(ch) or ch == '_')) return false;
+    }
+    return true;
+}
+
+/// Si el comando bash BUSCA en archivos con una herramienta de busqueda,
+/// devuelve su nombre. Filtrar la salida de otro comando (`a | grep x`) no
+/// cuenta: eso no es buscar en el repo. Texto citado y heredocs son datos.
+pub fn bashSearchViolation(cmd: []const u8) ?[]const u8 {
+    var i: usize = 0;
+    var expect_cmd = true;
+    var in_filter = false; // el comando actual va despues de un '|'
+    var skip_next = false; // la proxima palabra es destino de redireccion
+    var is_git = false; // no se guarda la palabra: buf se reutiliza
+    var git_sub_seen = false;
+    var xargs_pending = false;
+    var xargs_skip = false;
+    var prev_exec = false;
+    var heredoc_delim_pending = false;
+    var heredoc_delim: [128]u8 = undefined;
+    var heredoc_len: usize = 0;
+    var heredoc_active = false;
+    var buf: [256]u8 = undefined;
+
+    while (i < cmd.len) {
+        const c = cmd[i];
+        if (c == ' ' or c == '\t') {
+            i += 1;
+            continue;
+        }
+        const boundary = c == '\n' or c == ';' or c == '(' or c == ')' or c == '`' or c == '&' or
+            (c == '|' and i + 1 < cmd.len and cmd[i + 1] == '|') or
+            (c == '$' and i + 1 < cmd.len and cmd[i + 1] == '(');
+        if (boundary or c == '|') {
+            // Un heredoc empieza en la linea siguiente: se salta su cuerpo.
+            if (c == '\n' and heredoc_active) {
+                heredoc_active = false;
+                const delim = heredoc_delim[0..heredoc_len];
+                var line_start = i + 1;
+                var found = false;
+                while (line_start <= cmd.len) {
+                    const nl = std.mem.indexOfScalarPos(u8, cmd, line_start, '\n') orelse cmd.len;
+                    const line = std.mem.trim(u8, cmd[line_start..nl], " \t");
+                    if (std.mem.eql(u8, line, delim)) {
+                        i = nl;
+                        found = true;
+                        break;
+                    }
+                    if (nl >= cmd.len) break;
+                    line_start = nl + 1;
+                }
+                if (!found) return null; // heredoc hasta el final: todo es datos
+                continue;
+            }
+            const two = (c == '|' or c == '&' or c == '$') and i + 1 < cmd.len and (cmd[i + 1] == c or cmd[i + 1] == '(');
+            i += if (two) 2 else 1;
+            expect_cmd = true;
+            in_filter = (c == '|' and !two);
+            skip_next = false;
+            is_git = false;
+            git_sub_seen = false;
+            xargs_pending = false;
+            xargs_skip = false;
+            prev_exec = false;
+            continue;
+        }
+        if (c == '<' or c == '>') {
+            var j = i;
+            while (j < cmd.len and (cmd[j] == '<' or cmd[j] == '>' or cmd[j] == '&' or cmd[j] == '-')) : (j += 1) {}
+            const op = cmd[i..j];
+            if (std.mem.startsWith(u8, op, "<<") and !std.mem.startsWith(u8, op, "<<<")) {
+                heredoc_delim_pending = true;
+            } else {
+                skip_next = true;
+            }
+            i = j;
+            continue;
+        }
+        // Una palabra: comillas y escapes se consumen enteros; se guarda la
+        // forma sin comillas para comparar nombres de comando.
+        var n: usize = 0;
+        var overflow = false;
+        while (i < cmd.len) {
+            const ch = cmd[i];
+            if (ch == ' ' or ch == '\t' or ch == '\n' or ch == ';' or ch == '|' or ch == '&' or
+                ch == '(' or ch == ')' or ch == '<' or ch == '>' or ch == '`') break;
+            if (ch == '\'' or ch == '"') {
+                const close = std.mem.indexOfScalarPos(u8, cmd, i + 1, ch) orelse cmd.len;
+                for (cmd[i + 1 .. close]) |q| {
+                    if (n < buf.len) {
+                        buf[n] = q;
+                        n += 1;
+                    } else overflow = true;
+                }
+                i = @min(close + 1, cmd.len);
+                continue;
+            }
+            if (ch == '\\' and i + 1 < cmd.len) i += 1;
+            if (n < buf.len) {
+                buf[n] = cmd[i];
+                n += 1;
+            } else overflow = true;
+            i += 1;
+        }
+        const word = buf[0..n];
+        if (heredoc_delim_pending) {
+            heredoc_delim_pending = false;
+            heredoc_len = @min(word.len, heredoc_delim.len);
+            @memcpy(heredoc_delim[0..heredoc_len], word[0..heredoc_len]);
+            heredoc_active = true;
+            continue;
+        }
+        if (skip_next) {
+            skip_next = false;
+            continue;
+        }
+        if (overflow or word.len == 0) continue;
+        if (expect_cmd) {
+            if (isAssignment(word) or inList(&cmd_prefixes, word)) continue;
+            expect_cmd = false;
+            is_git = std.mem.eql(u8, word, "git");
+            if (!in_filter) {
+                if (searchBin(word)) |b| return b;
+            }
+            if (std.mem.eql(u8, word, "xargs")) xargs_pending = true;
+            continue;
+        }
+        if (prev_exec) {
+            prev_exec = false;
+            if (searchBin(word)) |b| return b;
+        }
+        if (std.mem.eql(u8, word, "-exec") or std.mem.eql(u8, word, "-execdir") or std.mem.eql(u8, word, "-ok")) {
+            prev_exec = true;
+            continue;
+        }
+        if (xargs_pending) {
+            if (xargs_skip) {
+                xargs_skip = false;
+                continue;
+            }
+            if (inList(&xargs_opts_with_arg, word)) {
+                xargs_skip = true;
+                continue;
+            }
+            if (word[0] == '-') continue;
+            xargs_pending = false;
+            if (searchBin(word)) |b| return b;
+            continue;
+        }
+        if (is_git and !git_sub_seen and word[0] != '-') {
+            git_sub_seen = true;
+            if (std.mem.eql(u8, word, "grep")) return "grep";
+        }
+    }
+    return null;
+}

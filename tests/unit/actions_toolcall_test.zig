@@ -325,3 +325,55 @@ test "parse: Grepy con modo desconocido es FormatError, no un comando" {
         .actions => return error.TestUnexpectedResult,
     }
 }
+
+test "parse: Grepy lleva la etiqueta de display para el TUI" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const calls = [_]std.json.Value{try tc(a, "call_1", "Grepy",
+        \\{"query":"toast popup","mode":"concept"}
+    )};
+    const res = try actions_toolcall.parseToolcallActions(a, &calls, "tpl", null);
+    const act = res.actions[0].object;
+    try std.testing.expectEqualStrings("concept 'toast popup'", helpers.str(act.get("grepy").?));
+    // bash no lleva etiqueta: el TUI sigue pintando "Ran <cmd>".
+    const b = [_]std.json.Value{try tc(a, "c2", "bash", "{\"command\":\"ls\"}")};
+    const rb = try actions_toolcall.parseToolcallActions(a, &b, "tpl", null);
+    try std.testing.expect(rb.actions[0].object.get("grepy") == null);
+}
+
+test "parse: con Grepy activo, buscar con bash es FormatError que nombra Grepy" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const calls = [_]std.json.Value{try tc(a, "c1", "bash",
+        \\{"command":"grep -rn \"fade-in-up\" src/"}
+    )};
+    const out = try actions_toolcall.parseToolcallActionsWith(a, &calls, "{{ error }}", null, .{ .forbid_bash_search = true });
+    try std.testing.expect(out == .format_error);
+    const msg = helpers.str(out.format_error.object.get("content").?);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "'grep'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "Grepy") != null);
+}
+
+test "parse: con Grepy activo, filtrar una salida con grep sigue permitido" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const calls = [_]std.json.Value{try tc(a, "c1", "bash",
+        \\{"command":"git log --oneline | grep fix"}
+    )};
+    const out = try actions_toolcall.parseToolcallActionsWith(a, &calls, "{{ error }}", null, .{ .forbid_bash_search = true });
+    try std.testing.expect(out == .actions);
+}
+
+test "parse: sin Grepy, bash puede usar grep (modo bash intacto)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const calls = [_]std.json.Value{try tc(a, "c1", "bash",
+        \\{"command":"grep -rn x src/"}
+    )};
+    const out = try actions_toolcall.parseToolcallActions(a, &calls, "{{ error }}", null);
+    try std.testing.expect(out == .actions);
+}

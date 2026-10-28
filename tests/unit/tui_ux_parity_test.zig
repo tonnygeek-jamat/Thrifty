@@ -1114,3 +1114,25 @@ test "la fila de actividad dice qué comando corre, en qué fase y sin parpadeo"
     const bare = try app.thinkingLabelForTesting(alloc);
     try testing.expect(std.mem.indexOf(u8, bare, "Running") == null);
 }
+
+test "una llamada Grepy se pinta como Grepy, no como el comando traducido" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    // El parser deja el comando real en "command" y la etiqueta en "grepy".
+    var reply = try toolcallReply(alloc, "echo grepy-traducido");
+    const acts = reply.object.get("extra").?.object.get("actions").?.array.items;
+    try acts[0].object.put(alloc, "grepy", .{ .string = "concept 'toast popup'" });
+    var app = try app_mod.ThriftyApp.init(alloc, .{
+        .reply_values = &.{ reply, try finalReply(alloc, "listo") },
+        .env = .{ .local = try root.environments.local.LocalEnvironment.init(alloc, .{}) },
+    });
+    defer app.deinit();
+
+    for ("busca") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+
+    const plain_t = try stripSgr(alloc, try app.transcriptTextForTesting(alloc));
+    try testing.expect(std.mem.indexOf(u8, plain_t, "● Grepy concept 'toast popup'") != null);
+    try testing.expect(std.mem.indexOf(u8, plain_t, "Ran echo grepy-traducido") == null);
+}

@@ -636,7 +636,7 @@ pub const LitellmModel = struct {
                 if (tc == .array) calls = tc.array.items;
             }
         }
-        const parsed_actions = try actions_toolcall.parseToolcallActions(alloc, calls, self.opts.format_error_template, if (kwargs.count() > 0) Value{ .object = kwargs } else null);
+        const parsed_actions = try actions_toolcall.parseToolcallActionsWith(alloc, calls, self.opts.format_error_template, if (kwargs.count() > 0) Value{ .object = kwargs } else null, .{ .forbid_bash_search = self.opts.search_tool == .grepy });
         switch (parsed_actions) {
             .format_error => |fe| {
                 var fe_obj = fe.object;

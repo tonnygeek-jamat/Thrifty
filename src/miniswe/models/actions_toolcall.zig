@@ -69,11 +69,26 @@ pub fn grepyTool(alloc: std.mem.Allocator) !Value {
     try tool.put(alloc, "function", .{ .object = function });
     return .{ .object = tool };
 }
+pub const ParseOptions = struct {
+    /// Con Grepy activo: bash no puede buscar en archivos (grep, rg, ...).
+    forbid_bash_search: bool = false,
+};
+
 pub fn parseToolcallActions(
     alloc: std.mem.Allocator,
     tool_calls: []const Value,
     format_error_template: []const u8,
     template_kwargs: ?Value,
+) !ParseResult {
+    return parseToolcallActionsWith(alloc, tool_calls, format_error_template, template_kwargs, .{});
+}
+
+pub fn parseToolcallActionsWith(
+    alloc: std.mem.Allocator,
+    tool_calls: []const Value,
+    format_error_template: []const u8,
+    template_kwargs: ?Value,
+    opts: ParseOptions,
 ) !ParseResult {
     if (tool_calls.len == 0) {
         return formatError(alloc, format_error_template, template_kwargs, "No tool calls found in the response. Every response MUST include at least one tool call.", false);
@@ -91,8 +106,12 @@ pub fn parseToolcallActions(
         }
         const is_grepy = std.mem.eql(u8, name, "Grepy");
         var grepy_command: ?[]const u8 = null;
+        var grepy_label: ?[]const u8 = null;
         if (is_grepy) {
-            grepy_command = grepyCommandFromArgs(alloc, args) catch null;
+            if (grepyArgsFrom(args)) |ga| {
+                grepy_command = grepy_mod.buildCommand(alloc, ga) catch null;
+                grepy_label = grepy_mod.displayLabel(alloc, ga) catch null;
+            } else |_| {}
             if (grepy_command == null) {
                 try error_msg.appendSlice(alloc, "Invalid Grepy arguments: 'query' is required and 'mode' must be exact, concept, graph or auto. ");
             }
@@ -103,6 +122,11 @@ pub fn parseToolcallActions(
             const has_command = if (args) |v| (v == .object and v.object.get("command") != null) else false;
             if (!has_command) {
                 try error_msg.appendSlice(alloc, "Missing 'command' argument in bash tool call.");
+            } else if (opts.forbid_bash_search) {
+                const bash_cmd = strOf(args.?.object.get("command"));
+                if (grepy_mod.bashSearchViolation(bash_cmd)) |bin| {
+                    try error_msg.appendSlice(alloc, try std.fmt.allocPrint(alloc, "Searching files with '{s}' in bash is disabled: call the Grepy tool instead (mode exact for names or regex, concept for ideas, graph for callers and impact). Piping another command's output into grep is still fine.", .{bin}));
+                }
             }
         }
         if (error_msg.items.len > 0) {
@@ -112,6 +136,8 @@ pub fn parseToolcallActions(
         var o: std.json.ObjectMap = .empty;
         if (grepy_command) |cmd| {
             try o.put(alloc, "command", .{ .string = cmd });
+            // El TUI pinta "Grepy <etiqueta>" en vez del comando traducido.
+            if (grepy_label) |lbl| try o.put(alloc, "grepy", .{ .string = lbl });
         } else {
             try o.put(alloc, "command", args.?.object.get("command").?);
         }
@@ -165,10 +191,9 @@ fn numField(o: std.json.ObjectMap, key: []const u8) ?u32 {
     return @intCast(v.integer);
 }
 
-/// Traduce los argumentos del tool call Grepy al comando que ejecuta el
-/// environment. Cualquier argumento invalido es FormatError: nunca se
-/// inventa un comando a medias.
-fn grepyCommandFromArgs(alloc: std.mem.Allocator, args: ?Value) ![]const u8 {
+/// Lee y valida los argumentos del tool call Grepy. Cualquier argumento
+/// invalido es FormatError: nunca se inventa un comando a medias.
+fn grepyArgsFrom(args: ?Value) !grepy_mod.Args {
     const v = args orelse return error.InvalidArgs;
     if (v != .object) return error.InvalidArgs;
     const o = v.object;
@@ -197,7 +222,8 @@ fn grepyCommandFromArgs(alloc: std.mem.Allocator, args: ?Value) ![]const u8 {
     a.only_match = boolField(o, "only_match");
     a.context = numField(o, "context");
     a.limit = numField(o, "limit");
-    return grepy_mod.buildCommand(alloc, a);
+    if (a.mode == .unknown) return error.InvalidMode;
+    return a;
 }
 fn funcField(tc: Value, key: []const u8) ?Value {
     if (tc != .object) return null;

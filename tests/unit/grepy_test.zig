@@ -144,6 +144,58 @@ test "veredicto: sin inicializar se construye, sin gramatica es definitivo" {
     try std.testing.expect(grepy.verdict(.{ .codegraph = .not_initialized, .files = 0, .nodes = 0, .zg_indexed = false, .rg_present = true, .zg_present = true, .codegraph_present = false }) == .codegraph_missing);
 }
 
+// ---------------------------------------------------------------------------
+// Veto real: con Grepy activo, bash no busca en archivos.
+// ---------------------------------------------------------------------------
+
+test "veto bash: buscar en archivos se detecta, filtrar una salida no" {
+    const v = grepy.bashSearchViolation;
+    // Caso real (sesion de gcloud-tunnel-manager_app).
+    try std.testing.expectEqualStrings("grep", v("grep -rn \"fade-in-up\" src/ --include=*.css | head -30; echo ---; cat -n src/index.css").?);
+    try std.testing.expectEqualStrings("rg", v("cd src && rg foo").?);
+    try std.testing.expectEqualStrings("rg", v("FOO=1 rg x").?);
+    try std.testing.expectEqualStrings("grep", v("/usr/bin/grep x f").?);
+    try std.testing.expectEqualStrings("grep", v("git grep foo").?);
+    try std.testing.expectEqualStrings("grep", v("git ls-files | xargs grep -l foo").?);
+    try std.testing.expectEqualStrings("grep", v("find . -name '*.ts' -exec grep -l x {} +").?);
+    try std.testing.expectEqualStrings("grep", v("(grep x f)").?);
+    try std.testing.expectEqualStrings("rg", v("echo $(rg -l x)").?);
+    try std.testing.expectEqualStrings("zg", v("zg query 'x'").?);
+    try std.testing.expectEqualStrings("codegraph", v("codegraph callers foo").?);
+    try std.testing.expectEqualStrings("ag", v("ls; ag x").?);
+    // Filtrar la salida de otro comando NO es buscar en el repo.
+    try std.testing.expect(v("cat -n src/a.ts | grep -n token") == null);
+    try std.testing.expect(v("ps aux | grep -v grep") == null);
+    try std.testing.expect(v("git log --oneline | grep fix | head") == null);
+    // Texto citado no es un comando.
+    try std.testing.expect(v("echo 'grep x'") == null);
+    try std.testing.expect(v("echo \"a; grep x\"") == null);
+    // Lo normal de bash pasa.
+    try std.testing.expect(v("cat -n src/App.tsx") == null);
+    try std.testing.expect(v("sed -n '1,40p' src/Header.tsx") == null);
+    try std.testing.expect(v("find src -name '*.tsx'") == null);
+    try std.testing.expect(v("ls -la && npm test") == null);
+    // Un heredoc es datos, no comandos (el modelo escribe archivos asi).
+    try std.testing.expect(v("cat > a.sh <<'EOF'\ngrep -rn x src\nEOF\nchmod +x a.sh") == null);
+    // ...pero lo que viene DESPUES del heredoc si se revisa.
+    try std.testing.expectEqualStrings("rg", v("cat > a <<EOF\nhola\nEOF\nrg x").?);
+    // Redirecciones y opciones de xargs con argumento.
+    try std.testing.expectEqualStrings("grep", v("ls 2>/dev/null | xargs -I {} grep x {}").?);
+    try std.testing.expectEqualStrings("grep", v("'grep' -rn x .").?);
+}
+
+test "display: la llamada se muestra como Grepy, con el modo resuelto" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("concept 'toast notification popup'", try grepy.displayLabel(a, .{ .query = "toast notification popup", .mode = .concept }));
+    try std.testing.expectEqualStrings("exact 'TAX_RATE'", try grepy.displayLabel(a, .{ .query = "TAX_RATE", .mode = .exact, .fixed = true }));
+    // auto se muestra ya resuelto: el usuario ve lo que corrio.
+    try std.testing.expectEqualStrings("exact 'usageOf'", try grepy.displayLabel(a, .{ .query = "usageOf" }));
+    try std.testing.expectEqualStrings("graph callers 'parseMode'", try grepy.displayLabel(a, .{ .query = "parseMode", .mode = .graph, .graph_op = .callers }));
+    try std.testing.expectEqualStrings("exact 'x' in src", try grepy.displayLabel(a, .{ .query = "x", .mode = .exact, .path = "src" }));
+}
+
 test "mini.yaml trae el bloque de Grepy, sin variables de plantilla" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

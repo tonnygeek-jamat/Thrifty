@@ -451,6 +451,9 @@ const CommandBlock = struct {
 const StepCommandResult = struct {
     cmd: []const u8,
     out: std.json.Value,
+    /// Etiqueta de una llamada Grepy ("concept 'x'"): la fila dice
+    /// "Grepy <etiqueta>" en vez del comando traducido.
+    label: ?[]const u8 = null,
 };
 
 /// Estado del visor ctrl+o (detalle completo del bloque enfocado).
@@ -1673,9 +1676,11 @@ pub const ThriftyApp = struct {
             }
             // Defensa contra mojibake del proveedor en el comando.
             const cmd = try repairMojibake(self.alloc, self.commandOf(action));
+            const label = self.grepyLabelOf(action);
             self.stream.command_count += 1;
-            // El footer pasa de "Running (2m31s)" a "Running · bash: <cmd>".
-            self.setCurrentActivity(cmd);
+            // El footer pasa de "Running (2m31s)" a "Running · bash: <cmd>"
+            // (o "Running · Grepy: concept 'x'" si vino de Grepy).
+            if (label) |l| self.setCurrentActivityAs("Grepy", l) else self.setCurrentActivity(cmd);
             // CRÍTICO: pintar ANTES de ejecutar. `execute` es bloqueante y en
             // todo ese tiempo no hay otro frame, así que sin este paint el
             // comando se quedaba invisible: se fijaba y se borraba sin que el
@@ -1696,7 +1701,7 @@ pub const ThriftyApp = struct {
             if (self.ib.take()) |interrupt| {
                 // El comando actual SÍ corrió (p. ej. el echo que dispara
                 // COMPLETE_TASK): su bloque se conserva antes de cerrar.
-                try results.append(self.alloc, .{ .cmd = cmd, .out = out });
+                try results.append(self.alloc, .{ .cmd = cmd, .out = out, .label = label });
                 try self.flushCommandStep(results.items);
                 if (interrupt.err == error.Submitted) {
                     // fx: la entrega del arnés ES la respuesta final.
@@ -1748,7 +1753,7 @@ pub const ThriftyApp = struct {
                 }
             }
             try outputs.append(self.alloc, out_v);
-            try results.append(self.alloc, .{ .cmd = cmd, .out = out });
+            try results.append(self.alloc, .{ .cmd = cmd, .out = out, .label = label });
         }
         try self.flushCommandStep(results.items);
         // Vuelta a esperar al modelo: la fase deja de ser "Running" y la fila
@@ -1991,6 +1996,13 @@ pub const ThriftyApp = struct {
         if (action != .object) return "";
         const c = action.object.get("command") orelse return "";
         return if (c == .string) c.string else "";
+    }
+
+    /// Etiqueta que el parser pone a las llamadas Grepy (null para bash).
+    fn grepyLabelOf(_: *ThriftyApp, action: std.json.Value) ?[]const u8 {
+        if (action != .object) return null;
+        const v = action.object.get("grepy") orelse return null;
+        return if (v == .string and v.string.len > 0) v.string else null;
     }
 
     /// Exit code reportado por el arnés (0 cuando no hay campo).
@@ -2652,9 +2664,10 @@ pub const ThriftyApp = struct {
         var index: usize = 0;
         for (results) |result| {
             if (isSubmitCommand(result.cmd)) continue;
-            const cmd = result.cmd;
+            const action_label: []const u8 = if (result.label != null) "Grepy" else "Ran";
+            const cmd = result.label orelse result.cmd;
             const rc = self.returnCodeOf(result.out);
-            const phrase = try std.fmt.allocPrint(scratch, "● Ran {s}\n", .{cmd});
+            const phrase = try std.fmt.allocPrint(scratch, "● {s} {s}\n", .{ action_label, cmd });
             entries[index] = .{ .raw_bytes = .{
                 .id = @intCast(index + 1),
                 .bytes = phrase,
@@ -2666,7 +2679,7 @@ pub const ThriftyApp = struct {
                 .captured_command = true,
                 .activity_kind = .command,
                 .command_display = @constCast(cmd),
-                .command_action_label = @constCast("Ran"),
+                .command_action_label = @constCast(action_label),
                 .outcome = if (rc == 0) .completed else .failed,
                 .command_process_presentation = .{ .exit_code = rc },
                 .presentation_group_id = group_id,
@@ -3592,12 +3605,16 @@ pub const ThriftyApp = struct {
     /// Marca la herramienta en vuelo. El footer es UNA fila: se queda la
     /// primera línea del comando y se recorta.
     fn setCurrentActivity(self: *ThriftyApp, command: []const u8) void {
+        self.setCurrentActivityAs("bash", command);
+    }
+
+    fn setCurrentActivityAs(self: *ThriftyApp, tool: []const u8, command: []const u8) void {
         self.clearCurrentActivity();
         var line = std.mem.trim(u8, command, " \t\r\n");
         if (std.mem.indexOfScalar(u8, line, '\n')) |newline| line = line[0..newline];
         if (line.len == 0) return;
         const clipped = line[0..@min(line.len, 60)];
-        const owned = std.fmt.allocPrint(self.alloc, "bash: {s}", .{clipped}) catch return;
+        const owned = std.fmt.allocPrint(self.alloc, "{s}: {s}", .{ tool, clipped }) catch return;
         self.current_activity = owned;
         self.stream.activity_label = owned;
     }
