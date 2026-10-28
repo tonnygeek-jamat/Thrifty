@@ -197,3 +197,47 @@ test "sonda-cpr-fallback: las teclas que llegan antes de la respuesta se devuelv
     try testing.expect(seed.answered);
     try testing.expectEqualStrings("ab", seed.forwarded[0..seed.forwarded_len]);
 }
+
+// ---------- arranque-borra-scrollback ----------
+
+/// Sink en memoria con la interfaz `write` que esperan las piezas del arranque.
+const MemOut = struct {
+    alloc: std.mem.Allocator,
+    bytes: std.ArrayList(u8) = .empty,
+    pub fn write(self: *MemOut, data: []const u8) void {
+        self.bytes.appendSlice(self.alloc, data) catch {};
+    }
+};
+
+test "arranque-borra-scrollback: cuántas filas se empujan según la sonda" {
+    try testing.expectEqual(@as(u16, 4), startup_probe.launchPushCount(24, 5));
+    try testing.expectEqual(@as(u16, 0), startup_probe.launchPushCount(24, 1));
+    try testing.expectEqual(@as(u16, 23), startup_probe.launchPushCount(24, 30));
+    // Sin respuesta: la pantalla entera, sin perder nada.
+    try testing.expectEqual(@as(u16, 24), startup_probe.launchPushCount(24, null));
+}
+
+test "arranque-borra-scrollback: el arranque empuja al scrollback en vez de borrarlo" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var five = MemOut{ .alloc = alloc };
+    startup_probe.writeLaunchScrollbackPush(&five, 10, 5);
+    try testing.expectEqualStrings("\x1b[10;1H\n\n\n\n\x1b[H\x1b[J", five.bytes.items);
+
+    var top = MemOut{ .alloc = alloc };
+    startup_probe.writeLaunchScrollbackPush(&top, 10, 1);
+    try testing.expectEqualStrings("\x1b[H\x1b[J", top.bytes.items);
+
+    var mute = MemOut{ .alloc = alloc };
+    startup_probe.writeLaunchScrollbackPush(&mute, 200, null);
+    try testing.expectEqual(@as(usize, 200), std.mem.count(u8, mute.bytes.items, "\n"));
+    try testing.expect(std.mem.startsWith(u8, mute.bytes.items, "\x1b[200;1H"));
+    try testing.expect(std.mem.endsWith(u8, mute.bytes.items, "\x1b[H\x1b[J"));
+
+    for ([_][]const u8{ five.bytes.items, top.bytes.items, mute.bytes.items }) |wire| {
+        try testing.expect(std.mem.indexOf(u8, wire, "\x1b[2J") == null);
+        try testing.expect(std.mem.indexOf(u8, wire, "\x1b[3J") == null);
+    }
+}

@@ -369,3 +369,61 @@ test "sonda-cpr-fallback: un terminal mudo arranca en la fila 1 con el header en
     defer old_grid.deinit();
     try testing.expect(!try gridHas(old_grid, "hrifty"));
 }
+
+// ---------- arranque-borra-scrollback ----------
+
+const MemOut = struct {
+    alloc: std.mem.Allocator,
+    bytes: std.ArrayList(u8) = .empty,
+    pub fn write(self: *MemOut, data: []const u8) void {
+        self.bytes.appendSlice(self.alloc, data) catch {};
+    }
+};
+
+test "arranque-borra-scrollback: lo del shell sube al scrollback y el welcome queda arriba" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // Lo que el shell dejó en pantalla; el cursor queda en la fila 4.
+    var grid = try gridOf(alloc, "uno\r\ndos\r\ntres\r\n", 40, 10);
+    defer grid.deinit();
+    try testing.expectEqual(@as(u16, 4), grid.cursor_row);
+
+    var push = MemOut{ .alloc = alloc };
+    tui.startup_probe.writeLaunchScrollbackPush(&push, 10, grid.cursor_row);
+    try testing.expectEqual(@as(usize, 3), std.mem.count(u8, push.bytes.items, "\n"));
+    try testing.expect(std.mem.indexOf(u8, push.bytes.items, "\x1b[2J") == null);
+    try testing.expect(std.mem.indexOf(u8, push.bytes.items, "\x1b[3J") == null);
+    try grid.feed(push.bytes.items);
+
+    // Primer frame del app sembrado en la fila 1, como el binario.
+    var sink = WireSink{ .alloc = alloc };
+    const app = try app_mod.ThriftyApp.init(alloc, .{
+        .rows = 10,
+        .cols = 40,
+        .start_row = tui.startup_probe.fallback_row_after_clear,
+        .welcome_art = true,
+        .model_label = "openai/fake",
+        .model_name = "openai/fake",
+        .cwd = "/tmp/proyecto",
+        .frame_sink = sink.frameSink(),
+    });
+    defer app.deinit();
+    try commitOnce(app);
+    try grid.feed(sink.bytes.items);
+
+    // El header del welcome arriba; lo del shell ya no está en pantalla
+    // (subió al scrollback, que el Grid no modela).
+    var header_row: ?u16 = null;
+    var row: u16 = 1;
+    while (row <= 10) : (row += 1) {
+        const text = try rowText(grid, row);
+        if (header_row == null and std.mem.indexOf(u8, text, "hrifty") != null) header_row = row;
+        for ([_][]const u8{ "uno", "dos", "tres" }) |gone| {
+            try testing.expect(std.mem.indexOf(u8, text, gone) == null);
+        }
+    }
+    try testing.expect(header_row != null and header_row.? <= 4);
+    try testing.expect((try rowText(grid, 1)).len > 0);
+}

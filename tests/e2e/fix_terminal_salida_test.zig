@@ -466,3 +466,79 @@ test "sonda-cpr-fallback: con un terminal que no contesta la sonda el header que
     t.send("\x03");
     _ = try t.waitExit(15_000);
 }
+
+// ---------- arranque-borra-scrollback ----------
+
+/// Bytes entre el CUP a la última fila y el `\x1b[H\x1b[J` del empuje de
+/// arranque (el esclavo traduce cada `\n` a `\r\n`).
+fn launchPush(wire: []const u8, rows: u16, buf: []u8) ![]const u8 {
+    const cup = try std.fmt.bufPrint(buf, "\x1b[{d};1H", .{rows});
+    const at = std.mem.indexOf(u8, wire, cup) orelse return error.NoLaunchPush;
+    const end = std.mem.indexOfPos(u8, wire, at, "\x1b[H\x1b[J") orelse return error.NoLaunchPush;
+    return wire[at + cup.len .. end];
+}
+
+fn startupScrollbackScenario(opts: Opts, expected_push: usize) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const t = try Tui.start(alloc, &threaded, &tmp, opts);
+    defer t.deinit();
+    try t.waitFor("Run /help for commands");
+    try t.pumpFor(200);
+    const wire = t.captured.items;
+    const ready = std.mem.indexOf(u8, wire, "Run /help").?;
+    // Nada del arranque borra pantalla ni scrollback.
+    try std.testing.expect(std.mem.indexOf(u8, wire[0..ready], "\x1b[2J") == null);
+    try std.testing.expect(std.mem.indexOf(u8, wire[0..ready], "\x1b[3J") == null);
+    var buf: [24]u8 = undefined;
+    const push = try launchPush(wire, opts.rows, &buf);
+    try std.testing.expectEqual(expected_push, std.mem.count(u8, push, "\n"));
+    try std.testing.expectEqual(push.len, std.mem.count(u8, push, "\r\n") * 2);
+    // El welcome sigue arriba.
+    var g = try t.grid();
+    defer g.deinit();
+    const title = (try gridRowContaining(g, "hrifty")) orelse return error.NoTitle;
+    try std.testing.expect(title <= 4);
+    t.send("\x03");
+    _ = try t.waitExit(15_000);
+}
+
+test "arranque-borra-scrollback: con sonda contestada se empujan las filas del shell" {
+    if (!supports_pty) return error.SkipZigTest;
+    // El shell dejó el cursor en la fila 7: 6 filas suben al scrollback.
+    try startupScrollbackScenario(.{ .probe_reply = "\x1b[7;1R\x1b[7;2R" }, 6);
+}
+
+test "arranque-borra-scrollback: sin respuesta se empuja la pantalla entera" {
+    if (!supports_pty) return error.SkipZigTest;
+    try startupScrollbackScenario(.{}, 40);
+}
+
+test "arranque-borra-scrollback: el banner del arranque queda en el scrollback" {
+    if (!supports_pty) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const t = try Tui.start(alloc, &threaded, &tmp, .{ .silent = false });
+    defer t.deinit();
+    try t.waitFor("Run /help for commands");
+    const wire = t.captured.items;
+    const banner = std.mem.indexOf(u8, wire, "This is mini-swe-agent version") orelse return error.NoBanner;
+    var buf: [24]u8 = undefined;
+    const push = try launchPush(wire, 40, &buf);
+    try std.testing.expect(banner < @intFromPtr(push.ptr) - @intFromPtr(wire.ptr));
+    try std.testing.expect(std.mem.indexOf(u8, wire, "\x1b[3J") == null);
+    t.send("\x03");
+    _ = try t.waitExit(15_000);
+}

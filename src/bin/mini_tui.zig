@@ -484,18 +484,18 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     // primer frame) sale restaurándolo. Corre antes que el defer de termios
     // (LIFO); después del event loop no quedan returns de error.
     errdefer io.write(tui.exit_guard.startup_abort_restore);
-    // Arranque limpio estilo fx: pantalla y scrollback a cero ANTES de sondear
-    // la fila del cursor, para que el welcome y el composer caigan en la
-    // primera línea del terminal en vez de debajo del prompt del shell.
-    io.write("\x1b[H\x1b[2J\x1b[3J");
     // MODELO INLINE de fx (FIX POST-ENTREGA 25): la sesión vive en el buffer
     // PRIMARIO — sin ?1049h. La conversación se imprime al scrollback nativo
     // del terminal (buscable, copiable, tmux) y la TUI solo posee la franja
-    // inferior. El probe CPR pregunta dónde está el cursor (y rescata las
-    // teclas que lleguen mientras tanto); tras el borrado de arriba la
-    // respuesta es la fila 1, y si el terminal no contesta el respaldo es
-    // esa misma fila, no la última (el header subía fuera de la pantalla).
+    // inferior. El probe CPR pregunta dónde dejó el shell el cursor (y
+    // rescata las teclas que lleguen mientras tanto).
     const probe = tui.startup_probe.probeLiveRow(io, 0, tui.startup_probe.fallback_row_after_clear);
+    // Arranque limpio estilo fx (startup_scrollback): las filas del shell se
+    // EMPUJAN al scrollback con saltos de línea y el welcome cae en la fila
+    // 1. Nada se borra: el historial del shell, el banner y los avisos de
+    // Grepy siguen ahí al hacer scroll. Sin respuesta de la sonda se empuja
+    // la pantalla entera.
+    tui.startup_probe.writeLaunchScrollbackPush(io, layout.rows, if (probe.answered) probe.row else null);
 
     const FrameWriter = struct {
         io: *cli.CliIo,
@@ -580,7 +580,9 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         .cost_limit = agent_conf.cost_limit,
         .rows = layout.rows,
         .cols = layout.cols,
-        .start_row = probe.row,
+        // Tras el empuje el cursor queda en home: la sesión arranca en la
+        // fila 1, contestara o no la sonda.
+        .start_row = tui.startup_probe.fallback_row_after_clear,
         .model_label = model_label,
         .model_name = model_label,
         .model_factory = .{ .ctx = &factory_ctx, .make = ModelFactory.make },
@@ -601,8 +603,8 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     var should_exit = false;
 
     // Pintado inicial: el welcome header (robot + "𝒕hrifty vX", modelo, cwd,
-    // "Run /help...") y el composer aparecen apenas arranca la sesión, justo
-    // bajo el prompt del shell (fila sembrada por el probe), sin esperar teclas.
+    // "Run /help...") y el composer aparecen apenas arranca la sesión, en la
+    // fila 1 tras el empuje al scrollback, sin esperar teclas.
     {
         const cb0 = app.callbacks(&should_exit);
         try cb0.commit_frame(cb0.ctx);

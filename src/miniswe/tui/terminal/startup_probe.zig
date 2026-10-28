@@ -10,11 +10,42 @@ const io_mod = @import("../shared/io.zig");
 /// respaldo (SSH lento, consola sin DSR).
 pub const probe_budget_ms: i64 = 250;
 
-/// Fila de respaldo cuando el terminal no contesta: el arranque deja el
-/// cursor en home (`\x1b[H` + borrado), así que la sesión arranca en la
-/// fila 1. Antes se asumía la última fila y el header de bienvenida
-/// (título, modelo y cwd) subía fuera de la pantalla.
+/// Fila donde arranca la sesión: el empuje al scrollback termina con el
+/// cursor en home (`\x1b[H\x1b[J`), contestara o no la sonda, así que la
+/// sesión arranca en la fila 1. Es también el respaldo de la sonda: antes
+/// se asumía la última fila y el header de bienvenida (título, modelo y
+/// cwd) subía fuera de la pantalla.
 pub const fallback_row_after_clear: u16 = 1;
+
+/// Filas a empujar al scrollback antes del welcome (fx startup_scrollback,
+/// pushLaunchRowsIntoScrollback): las que hay por encima del cursor si la
+/// sonda contestó; sin respuesta la posición es desconocida y se empuja la
+/// pantalla entera, que no pierde nada.
+pub fn launchPushCount(rows: u16, probe_row: ?u16) u16 {
+    const row = probe_row orelse return rows;
+    return @min(row, rows) -| 1;
+}
+
+/// Empuja al scrollback lo que el shell dejó en pantalla (historial, banner,
+/// avisos de Grepy) con saltos de línea desde la última fila, en tandas de
+/// 64 como fx, y deja el cursor en home con la pantalla visible vacía. ED 0
+/// desde home borra sin empujar nada al scrollback; ni ED 2 ni ED 3 (este
+/// último borraba el historial del usuario sin vuelta atrás).
+pub fn writeLaunchScrollbackPush(out: anytype, rows: u16, probe_row: ?u16) void {
+    const count = launchPushCount(rows, probe_row);
+    if (count > 0) {
+        var head: [24]u8 = undefined;
+        out.write(std.fmt.bufPrint(&head, "\x1b[{d};1H", .{rows}) catch return);
+        const batch: [64]u8 = @splat('\n');
+        var left: usize = count;
+        while (left > 0) {
+            const n = @min(left, batch.len);
+            out.write(batch[0..n]);
+            left -= n;
+        }
+    }
+    out.write("\x1b[H\x1b[J");
+}
 
 pub const ProbeSeed = struct {
     row: u16,

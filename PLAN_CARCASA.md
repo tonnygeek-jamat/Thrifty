@@ -31,7 +31,13 @@ v3: contenido del pipeline real). Ver C6 ronda 13 abajo para el cierre.**
     filas propias).
   - **Arranque:** probe CPR (cursor_probe de fx verbatim; teclas capturadas
     se reinyectan) siembra la fila viva — welcome y composer caen bajo el
-    prompt del shell. Verificado en tmux (emulador real que responde DSR):
+    prompt del shell. (Auditoría, arranque-borra-scrollback: ya no se
+    borra pantalla ni scrollback con 2J+3J. Como fx startup_scrollback,
+    las filas del shell por encima del cursor que da la sonda se EMPUJAN
+    al scrollback con saltos de línea desde la última fila — la pantalla
+    entera si no contesta — y `\x1b[H\x1b[J` deja el welcome en la fila
+    1. El historial del shell, el banner y los avisos de Grepy quedan al
+    hacer scroll. /clear conserva su 2J+3J.) Verificado en tmux (emulador real que responde DSR):
     welcome en fila 3, banda en filas 5-8, NO al fondo. Fallback sin
     respuesta: fila 1 (el arranque deja el cursor en home; auditoría,
     sonda-cpr-fallback — antes era el asiento al fondo y el header perdía

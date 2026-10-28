@@ -43,6 +43,8 @@ Se enciende con `MSWEA_SEARCH_TOOL=grepy`, que es el default; con `=bash` se apa
 3. **Índice.** `ensureIndex` construye lo que falte (`codegraph init -y`, `zg index`). Si el grafo sale sin símbolos, deshace el init y el repo queda como estaba.
 4. **Veredicto.** O Grepy funciona o Thrifty no arranca, con el motivo real ("unsupported language: N files, 0 symbols", "needs ripgrep"…). No hay modo degradado.
 
+Los avisos del preflight (instalación, "Building the Grepy index", "✓ Grepy index ready") ya no se borran al abrir la sesión: el arranque los empuja al scrollback en vez de limpiar pantalla y scrollback (auditoría, `arranque-borra-scrollback`).
+
 ### Veto en bash
 
 `grepy.bashSearchViolation` rechaza `grep`, `rg`, `ag`, `ack`, `zg`, `codegraph`, `git grep` y similares cuando se usan como comando. El modelo recibe un FormatError que le indica usar Grepy. Filtrar la salida de otro comando (`cmd | grep x`) sigue permitido. El texto entre comillas y los heredocs cuentan como datos, no como búsquedas.
@@ -198,6 +200,10 @@ Las tres variantes usan el system prompt nuevo de la TUI; solo cambia la descrip
 - En un proyecto Rust desechable, "agrega un parámetro strict: bool a load_config" → el modelo cambió la firma y el arnés mostró `Grepy(graph impact 'load_config')` con `src/lib.rs: start:3, reload:7`. El modelo arregló ambos callers y `cargo build` pasó.
 
 **Mismo día, fuera de Grepy pero relacionado.** Nuevo system prompt de la TUI (`src/miniswe/tui/config/system_prompt.zig`): charla vs trabajo, entorno y cierre del turno. Se midió con el mismo método: la charla sin tools pasó de 5/8 a 8/8, sin que las tareas dejaran de usar herramientas.
+
+### 2026-10-28 — auditoría terminal-salida (lote fix/terminal-salida)
+
+- `arranque-borra-scrollback`: el binario dejaba de borrar con `\x1b[2J\x1b[3J` al arrancar; los avisos del preflight de Grepy (instalación e índice) quedan en el scrollback, visibles al hacer scroll.
 
 ---
 
