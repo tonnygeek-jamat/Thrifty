@@ -1136,3 +1136,64 @@ test "una llamada Grepy se pinta como Grepy, no como el comando traducido" {
     try testing.expect(std.mem.indexOf(u8, plain_t, "● Grepy concept 'toast popup'") != null);
     try testing.expect(std.mem.indexOf(u8, plain_t, "Ran echo grepy-traducido") == null);
 }
+
+// Sesión real (gcloud-tunnel-manager_app, glm-5.3-flash): commit + dmg y
+// el modelo cerró con "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT" sin
+// texto. El turno terminó en silencio: el usuario no supo que el push no
+// se hizo. Una entrega vacía no puede cerrar el turno.
+
+fn toolMessageContaining(app: *app_mod.ThriftyApp, needle: []const u8) bool {
+    for (app.messages.items) |msg| {
+        if (msg != .object) continue;
+        const c = msg.object.get("content") orelse continue;
+        if (c == .string and std.mem.indexOf(u8, c.string, needle) != null) return true;
+    }
+    return false;
+}
+
+test "entrega vacía: se pide el resumen al modelo y se muestra" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var app = try app_mod.ThriftyApp.init(alloc, .{
+        .reply_values = &.{
+            try toolcallReply(alloc, "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"),
+            try finalReply(alloc, "Commit e2bd814 hecho; push NO: no hay remoto."),
+        },
+        .env = .{ .local = try root.environments.local.LocalEnvironment.init(alloc, .{}) },
+    });
+    defer app.deinit();
+
+    for ("commit y dmg") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+
+    const plain_t = try stripSgr(alloc, try app.transcriptTextForTesting(alloc));
+    // El modelo recibió la instrucción (como respuesta del echo)...
+    try testing.expect(toolMessageContaining(app, "final answer is empty"));
+    // ...y su resumen es la respuesta final visible.
+    try testing.expect(std.mem.indexOf(u8, plain_t, "push NO: no hay remoto") != null);
+    try testing.expectEqual(@as(usize, 2), app.stepsUsed());
+}
+
+test "entrega vacía dos veces: el turno cierra con aviso, nunca en silencio" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var app = try app_mod.ThriftyApp.init(alloc, .{
+        .reply_values = &.{
+            try toolcallReply(alloc, "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"),
+            try toolcallReply(alloc, "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"),
+            try finalReply(alloc, "esto NO debe consumirse"),
+        },
+        .env = .{ .local = try root.environments.local.LocalEnvironment.init(alloc, .{}) },
+    });
+    defer app.deinit();
+
+    for ("tarea") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+
+    const plain_t = try stripSgr(alloc, try app.transcriptTextForTesting(alloc));
+    try testing.expect(std.mem.indexOf(u8, plain_t, "sin respuesta final") != null);
+    try testing.expect(std.mem.indexOf(u8, plain_t, "esto NO debe consumirse") == null);
+    try testing.expectEqual(@as(usize, 2), app.stepsUsed());
+}

@@ -448,6 +448,13 @@ const CommandBlock = struct {
 /// Un comando ejecutado dentro del paso, antes de comprometer su bloque:
 /// el grupo se emite al cerrar el paso para que la cabecera lleve los
 /// outcomes reales (fx re-proyecta; aquí el scrollback es append-only).
+/// Respuesta del harness a una entrega vacía (va al modelo como salida del
+/// echo de submit). En inglés, como el resto de los templates del arnés.
+const empty_submit_feedback =
+    "Submission rejected: your final answer is empty. The user only sees your final message, " ++
+    "so reply now with a plain-text summary for them: what you did, the results, and anything " ++
+    "you could not do and why (failed steps, missing remote, skipped checks). Do not run more commands.";
+
 const StepCommandResult = struct {
     cmd: []const u8,
     out: std.json.Value,
@@ -580,6 +587,8 @@ pub const ThriftyApp = struct {
     inline_seated: bool = false,
     inline_ever_painted: bool = false,
     inline_pending_reconcile: bool = false,
+    /// Una entrega vacía ya se devolvió al modelo en este turno.
+    empty_submit_retried: bool = false,
     inline_clear_scrollback: bool = false,
     last_cursor_row: u16 = 0,
     last_cursor_col: u16 = 0,
@@ -1551,6 +1560,7 @@ pub const ThriftyApp = struct {
         };
         self.cancel_armed = false;
         self.format_errors_in_turn = 0;
+        self.empty_submit_retried = false;
         const cum = self.cumulativeTokens();
         self.turn_tokens_in = @intCast(cum.prompt);
         self.turn_tokens_out = @intCast(cum.completion);
@@ -1715,6 +1725,39 @@ pub const ThriftyApp = struct {
                     try synth.put(self.alloc, "content", .{ .string = submission });
                     if (msg == .object) {
                         if (msg.object.get("extra")) |x| try synth.put(self.alloc, "extra", x);
+                    }
+                    // La salida del echo trae su salto de línea: vacío es
+                    // "solo espacios", no len == 0.
+                    const ws = " \t\r\n";
+                    if (std.mem.trim(u8, submission, ws).len == 0 and std.mem.trim(u8, content, ws).len == 0) {
+                        // Entrega VACÍA: ni texto ni nada tras el echo. El
+                        // usuario solo ve el mensaje final; cerrar aquí lo
+                        // dejaba sin saber qué pasó (sesión real: push no
+                        // hecho y nadie lo dijo). Se pide el resumen UNA vez.
+                        if (!self.empty_submit_retried) {
+                            self.empty_submit_retried = true;
+                            // Se parte de la salida REAL del echo: el template
+                            // de observación usa sus campos (exception_info...).
+                            var fb: std.json.ObjectMap = .empty;
+                            if (out == .object) {
+                                var it = out.object.iterator();
+                                while (it.next()) |e| try fb.put(self.alloc, e.key_ptr.*, e.value_ptr.*);
+                            }
+                            try fb.put(self.alloc, "output", .{ .string = empty_submit_feedback });
+                            try outputs.append(self.alloc, .{ .object = fb });
+                            self.clearCurrentActivity();
+                            self.stream.phase = .thinking;
+                            try self.paintFrame();
+                            const obs = m.formatObservationMessages(self.alloc, msg, outputs.items, null) catch |err| {
+                                try self.writeNotice(@errorName(err));
+                                return true;
+                            };
+                            for (obs) |o| try self.messages.append(self.alloc, o);
+                            return false;
+                        }
+                        try self.writeNotice("el modelo terminó sin respuesta final (entregó vacío dos veces)");
+                        try self.writeTurnSummary(.{ .object = synth });
+                        return true;
                     }
                     if (submission.len > 0) {
                         try self.appendAssistant(.{ .object = synth });
