@@ -68,6 +68,10 @@ test "classifyHttpError: mapeo de status a ApiError" {
     try std.testing.expectEqual(litellm.ApiError.timeout_error, litellm.classifyHttpError(408));
     try std.testing.expectEqual(litellm.ApiError.context_window_exceeded_error, litellm.classifyHttpError(413));
     try std.testing.expectEqual(litellm.ApiError.rate_limit_error, litellm.classifyHttpError(429));
+    // 426 Upgrade Required (cliproxy: el plan no incluye el modelo) es
+    // definitivo: antes caía en internal_server_error y se reintentaba 10
+    // veces con espera (~4 min de "Thinking" para un grok sin cuota).
+    try std.testing.expectEqual(litellm.ApiError.permission_denied_error, litellm.classifyHttpError(426));
     try std.testing.expectEqual(litellm.ApiError.internal_server_error, litellm.classifyHttpError(500));
     try std.testing.expectEqual(litellm.ApiError.internal_server_error, litellm.classifyHttpError(503));
 }

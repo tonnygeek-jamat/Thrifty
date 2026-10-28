@@ -216,6 +216,18 @@ pub const Model = union(enum) {
         };
     }
 
+    /// Texto del último error del proveedor ("HTTP 426: {...}"), o "" si el
+    /// modelo no habla HTTP. El TUI lo usa para explicar un fallo REAL.
+    pub fn lastProviderErrorText(self: Model) []const u8 {
+        return switch (self) {
+            .litellm => |m| m.lastProviderErrorText(),
+            .litellm_textbased => |m| m.inner.lastProviderErrorText(),
+            .litellm_response => |m| m.lastProviderErrorText(),
+            .provider => |m| m.lastProviderErrorText(),
+            else => "",
+        };
+    }
+
     pub fn serialize(self: Model, alloc: std.mem.Allocator) anyerror!Value {
         return switch (self) {
             .deterministic => |m| m.serialize(alloc),

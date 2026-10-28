@@ -94,6 +94,9 @@ pub fn classifyHttpError(status: u16) ApiError {
         400 => .unsupported_params_error,
         401 => .authentication_error,
         403 => .permission_denied_error,
+        // 426 Upgrade Required: el plan no incluye el modelo. Definitivo,
+        // como 403; reintentarlo solo retrasa ~4 min el error real.
+        426 => .permission_denied_error,
         404 => .not_found_error,
         408 => .timeout_error,
         413 => .context_window_exceeded_error,

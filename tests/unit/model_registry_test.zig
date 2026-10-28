@@ -257,3 +257,51 @@ test "re-exports de modelos" {
     _ = models.retry;
     _ = miniswe.Model;
 }
+
+
+// ---------- Salud de modelos: solo de fallos REALES ----------
+// El catálogo marcaba la salud con una medición congelada y avisaba al
+// elegir el modelo: claude-opus-5-5 salía "sin credencial viva" respondiendo
+// HTTP 200. Ahora la explicación sale solo de una respuesta que falló.
+
+const registry = miniswe.models.model_registry;
+
+test "catálogo: sin salud congelada (ningún aviso puede salir de una foto vieja)" {
+    try std.testing.expect(!@hasField(registry.Entry, "health"));
+}
+
+test "explicación: cuerpos reales del gateway (2026-10-27)" {
+    // grok-4.5 / composer-2.5: el plan no lo incluye.
+    const quota = registry.explainProviderError("HTTP 426: {\"error\":{\"message\":\"Upgrade Required\",\"type\":\"invalid_request_error\"}}").?;
+    try std.testing.expectEqualStrings("el plan de esa cuenta no incluye este modelo", quota.note);
+    try std.testing.expectEqualStrings("Upgrade Required", quota.message);
+    try std.testing.expectEqual(@as(u16, 426), quota.status);
+    // gpt-6-sol: el upstream no sirve ese id.
+    const nf = registry.explainProviderError("HTTP 400: {\"error\":{\"type\":\"invalid_request_error\",\"code\":\"model_not_found\",\"message\":\"The 'gpt-6-sol' model is not supported when using Codex with a ChatGPT account.\"}}").?;
+    try std.testing.expectEqualStrings("el upstream no sirve ese id", nf.note);
+    try std.testing.expect(std.mem.startsWith(u8, nf.message, "The 'gpt-6-sol' model"));
+    // Credencial caída o rechazada.
+    try std.testing.expectEqualStrings("el gateway local no tiene credencial viva para este modelo", registry.explainProviderError("HTTP 503: {\"error\":{\"message\":\"auth_unavailable: no auth available\"}}").?.note);
+    try std.testing.expectEqualStrings("el gateway local no tiene credencial viva para este modelo", registry.explainProviderError("HTTP 401: unauthorized").?.note);
+    // Límite temporal.
+    try std.testing.expectEqualStrings("límite o cuota temporal del proveedor", registry.explainProviderError("Rate limit exceeded").?.note);
+}
+
+test "explicación: lo que no se reconoce no se inventa" {
+    // Un 400 genérico (p. ej. parámetro inválido) NO es "modelo no servido".
+    try std.testing.expect(registry.explainProviderError("HTTP 400: {\"error\":{\"message\":\"bad temperature\"}}") == null);
+    try std.testing.expect(registry.explainProviderError("HTTP 500: boom") == null);
+    try std.testing.expect(registry.explainProviderError("Request failed: error.ConnectionRefused") == null);
+    try std.testing.expect(registry.explainProviderError("") == null);
+}
+
+test "notice de error: nombra el motivo real y el mensaje del proveedor" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const line = try registry.apiErrorLine(a, "PermissionDeniedError", "HTTP 426: {\"error\":{\"message\":\"Upgrade Required\"}}");
+    try std.testing.expectEqualStrings("API: PermissionDeniedError · el plan de esa cuenta no incluye este modelo (HTTP 426: Upgrade Required) — el turno se cerró; reintenta", line);
+    // Sin texto reconocible: el formato de siempre, sin explicación inventada.
+    const plain = try registry.apiErrorLine(a, "InternalServerError", "HTTP 500: boom");
+    try std.testing.expectEqualStrings("API: InternalServerError — el turno se cerró; reintenta", plain);
+}

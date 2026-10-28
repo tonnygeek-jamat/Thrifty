@@ -4,8 +4,10 @@
 //!
 //! Cada entrada lleva la RUTA con la que se sirve aquí, la ventana de contexto,
 //! la salida máxima, los niveles de esfuerzo de razonamiento, si acepta
-//! imágenes y la SALUD medida con una petición real el 2026-10-27 (todos los
-//! modelos se conservan aunque su cuenta no tenga cuota, como pidió el usuario).
+//! imágenes. NO lleva salud: una medición congelada envejece en cuanto cambia
+//! una credencial y producía avisos falsos (claude-opus-5-5 "sin credencial"
+//! respondiendo HTTP 200). La explicación de un fallo sale SOLO de la respuesta
+//! real del gateway (explainProviderError).
 //!
 //! Rutas:
 //!   .cliproxy → gateway local (127.0.0.1:18317, sin api-key). La afinidad de
@@ -17,7 +19,7 @@ const std = @import("std");
 
 pub const Route = enum { cliproxy, zai, kimi };
 
-/// Resultado de la prueba de respuesta contra la ruta real.
+/// Motivo de un fallo REAL, clasificado desde la respuesta del gateway.
 pub const Health = enum {
     ok,
     /// El plan/la suscripción no incluye este modelo (403/426/1311/1113).
@@ -47,7 +49,6 @@ pub const Entry = struct {
     max_output: u32,
     efforts: []const []const u8,
     vision: bool,
-    health: Health = .ok,
     /// Aclaración opcional para la UI (p. ej. dónde está el mismo modelo por
     /// otra cuenta/upstream).
     note: []const u8 = "",
@@ -58,190 +59,256 @@ pub const zai_default_base = "https://open.bigmodel.cn/api/coding/paas/v4";
 pub const kimi_default_base = "https://api.kimi.com/coding/v1";
 
 pub const entries = [_]Entry{
-    // anthropic — el gateway no tiene credencial viva
-    .{ .id = "claude-fable-5", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .health = .auth, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
-    // anthropic — el gateway no tiene credencial viva
-    .{ .id = "claude-fable-5-1", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .health = .auth, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
-    // inferido — el gateway no tiene credencial viva
-    .{ .id = "claude-fable-5-1-devin", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .health = .auth, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
-    // alias:claude-fable-5-1 — el gateway no tiene credencial viva
-    .{ .id = "claude-fable-5-5", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .health = .auth, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
-    // github-copilot — el gateway no tiene credencial viva
-    .{ .id = "claude-fable-5.1", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .health = .auth, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
-    // alias:claude-fable-5-1 — el gateway no tiene credencial viva
-    .{ .id = "claude-fable-5.5", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .health = .auth, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
-    // anthropic — el gateway no tiene credencial viva
-    .{ .id = "claude-haiku-4-5-20251001", .route = .cliproxy, .context_window = 200000, .max_output = 64000, .vision = true, .health = .auth, .efforts = &.{} },
-    // anthropic — el gateway no tiene credencial viva
-    .{ .id = "claude-opus-4-5-20251101", .route = .cliproxy, .context_window = 200000, .max_output = 64000, .vision = true, .health = .auth, .efforts = &.{ "low", "medium", "high" } },
     // anthropic
-    .{ .id = "claude-opus-4-6", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .health = .ok, .efforts = &.{ "low", "medium", "high", "max" } },
-    // inferido
-    .{ .id = "claude-opus-4-6-thinking", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .health = .ok, .efforts = &.{ "low", "medium", "high", "max" } },
-    // anthropic — el gateway no tiene credencial viva
-    .{ .id = "claude-opus-4-7", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .health = .auth, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
-    // anthropic — el gateway no tiene credencial viva
-    .{ .id = "claude-opus-4-8", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .health = .auth, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
-    // anthropic — el gateway no tiene credencial viva
-    .{ .id = "claude-opus-5", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .health = .auth, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
-    // anthropic — el gateway no tiene credencial viva
-    .{ .id = "claude-opus-5-5", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .health = .auth, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
-    // inferido
-    .{ .id = "claude-opus-5-5-high", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .health = .ok, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
-    // github-copilot — el gateway no tiene credencial viva
-    .{ .id = "claude-opus-5.5", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .health = .auth, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
-    // anthropic — el gateway no tiene credencial viva
-    .{ .id = "claude-sonnet-4-5-20250929", .route = .cliproxy, .context_window = 1000000, .max_output = 64000, .vision = true, .health = .auth, .efforts = &.{} },
+    .{ .id = "claude-fable-5", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
     // anthropic
-    .{ .id = "claude-sonnet-4-6", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .health = .ok, .efforts = &.{ "low", "medium", "high", "max" } },
-    // anthropic — el gateway no tiene credencial viva
-    .{ .id = "claude-sonnet-5", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .health = .auth, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
-    // inferido — el gateway no tiene credencial viva
+    .{ .id = "claude-fable-5-1", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
+    // inferido
+    .{ .id = "claude-fable-5-1-devin", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
+    // alias:claude-fable-5-1
+    .{ .id = "claude-fable-5-5", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
+    // github-copilot
+    .{ .id = "claude-fable-5.1", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
+    // alias:claude-fable-5-1
+    .{ .id = "claude-fable-5.5", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
+    // anthropic
+    .{ .id = "claude-haiku-4-5-20251001", .route = .cliproxy, .context_window = 200000, .max_output = 64000, .vision = true, .efforts = &.{} },
+    // anthropic
+    .{ .id = "claude-opus-4-5-20251101", .route = .cliproxy, .context_window = 200000, .max_output = 64000, .vision = true, .efforts = &.{ "low", "medium", "high" } },
+    // anthropic
+    .{ .id = "claude-opus-4-6", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .efforts = &.{ "low", "medium", "high", "max" } },
+    // inferido
+    .{ .id = "claude-opus-4-6-thinking", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .efforts = &.{ "low", "medium", "high", "max" } },
+    // anthropic
+    .{ .id = "claude-opus-4-7", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
+    // anthropic
+    .{ .id = "claude-opus-4-8", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
+    // anthropic
+    .{ .id = "claude-opus-5", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
+    // anthropic
+    .{ .id = "claude-opus-5-5", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
+    // inferido
+    .{ .id = "claude-opus-5-5-high", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
+    // github-copilot
+    .{ .id = "claude-opus-5.5", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
+    // anthropic
+    .{ .id = "claude-sonnet-4-5-20250929", .route = .cliproxy, .context_window = 1000000, .max_output = 64000, .vision = true, .efforts = &.{} },
+    // anthropic
+    .{ .id = "claude-sonnet-4-6", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .efforts = &.{ "low", "medium", "high", "max" } },
+    // anthropic
+    .{ .id = "claude-sonnet-5", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
+    // inferido
     // La ruta "anthropic" del gateway está caída (token inválido); el mismo
     // Sonnet 5.5 sí se sirve por antigravity como `claude-sonnet-5-5-high`.
-    .{ .id = "claude-sonnet-5-5", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .health = .auth, .note = "por antigravity está como claude-sonnet-5-5-high", .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
+    .{ .id = "claude-sonnet-5-5", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .note = "por antigravity está como claude-sonnet-5-5-high", .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
     // inferido
-    .{ .id = "claude-sonnet-5-5-high", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .health = .ok, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
+    .{ .id = "claude-sonnet-5-5-high", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
     // Sonnet 5.5 servido por antigravity con la cuenta que sí tiene acceso
     // (la variante tonnygeek/... responde 404 en el upstream).
-    .{ .id = "estudiaconmigoelverbo/claude-sonnet-5-5-high", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .health = .ok, .note = "antigravity · Sonnet 5.5", .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
+    .{ .id = "estudiaconmigoelverbo/claude-sonnet-5-5-high", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .note = "antigravity · Sonnet 5.5", .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
     // alias:gpt-5.6-terra
-    .{ .id = "codex-auto-review", .route = .cliproxy, .context_window = 1050000, .max_output = 128000, .vision = true, .health = .ok, .efforts = &.{ "none", "low", "medium", "high", "xhigh", "max" } },
-    // inferido — el plan de esa cuenta no incluye este modelo
-    .{ .id = "composer-2.5", .route = .cliproxy, .context_window = 256000, .max_output = 64000, .vision = false, .health = .quota, .efforts = &.{ "low", "medium", "high" } },
-    // inferido — el plan de esa cuenta no incluye este modelo
-    .{ .id = "composer-2.5-fast", .route = .cliproxy, .context_window = 256000, .max_output = 64000, .vision = false, .health = .quota, .efforts = &.{ "low", "medium", "high" } },
-    // alias:claude-fable-5-1 — el gateway no tiene credencial viva
-    .{ .id = "fable-5-1", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .health = .auth, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
-    // alias:claude-fable-5-1 — el gateway no tiene credencial viva
-    .{ .id = "fable-5.1", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .health = .auth, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
+    .{ .id = "codex-auto-review", .route = .cliproxy, .context_window = 1050000, .max_output = 128000, .vision = true, .efforts = &.{ "none", "low", "medium", "high", "xhigh", "max" } },
+    // inferido
+    .{ .id = "composer-2.5", .route = .cliproxy, .context_window = 256000, .max_output = 64000, .vision = false, .efforts = &.{ "low", "medium", "high" } },
+    // inferido
+    .{ .id = "composer-2.5-fast", .route = .cliproxy, .context_window = 256000, .max_output = 64000, .vision = false, .efforts = &.{ "low", "medium", "high" } },
+    // alias:claude-fable-5-1
+    .{ .id = "fable-5-1", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
+    // alias:claude-fable-5-1
+    .{ .id = "fable-5.1", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
     // opencode
-    .{ .id = "gemini-3-flash", .route = .cliproxy, .context_window = 1048576, .max_output = 65536, .vision = true, .health = .ok, .efforts = &.{ "minimal", "low", "medium", "high" } },
+    .{ .id = "gemini-3-flash", .route = .cliproxy, .context_window = 1048576, .max_output = 65536, .vision = true, .efforts = &.{ "minimal", "low", "medium", "high" } },
     // google
-    .{ .id = "gemini-3.1-flash-lite", .route = .cliproxy, .context_window = 1048576, .max_output = 65536, .vision = true, .health = .ok, .efforts = &.{ "minimal", "low", "medium", "high" } },
+    .{ .id = "gemini-3.1-flash-lite", .route = .cliproxy, .context_window = 1048576, .max_output = 65536, .vision = true, .efforts = &.{ "minimal", "low", "medium", "high" } },
     // google
-    .{ .id = "gemini-3.5-flash-lite", .route = .cliproxy, .context_window = 1048576, .max_output = 65536, .vision = true, .health = .ok, .efforts = &.{ "minimal", "low", "medium", "high" } },
+    .{ .id = "gemini-3.5-flash-lite", .route = .cliproxy, .context_window = 1048576, .max_output = 65536, .vision = true, .efforts = &.{ "minimal", "low", "medium", "high" } },
     // google
-    .{ .id = "gemini-3.8-flash", .route = .cliproxy, .context_window = 1048576, .max_output = 65536, .vision = true, .health = .ok, .efforts = &.{ "low", "medium", "high" } },
+    .{ .id = "gemini-3.8-flash", .route = .cliproxy, .context_window = 1048576, .max_output = 65536, .vision = true, .efforts = &.{ "low", "medium", "high" } },
     // inferido
-    .{ .id = "gemini-3.8-flash-high", .route = .cliproxy, .context_window = 1000000, .max_output = 64000, .vision = true, .health = .ok, .efforts = &.{ "low", "medium", "high" } },
+    .{ .id = "gemini-3.8-flash-high", .route = .cliproxy, .context_window = 1000000, .max_output = 64000, .vision = true, .efforts = &.{ "low", "medium", "high" } },
     // inferido
-    .{ .id = "gemini-3.8-flash-low", .route = .cliproxy, .context_window = 1000000, .max_output = 64000, .vision = true, .health = .ok, .efforts = &.{ "low", "medium", "high" } },
+    .{ .id = "gemini-3.8-flash-low", .route = .cliproxy, .context_window = 1000000, .max_output = 64000, .vision = true, .efforts = &.{ "low", "medium", "high" } },
     // inferido
-    .{ .id = "gemini-3.8-flash-medium", .route = .cliproxy, .context_window = 1000000, .max_output = 64000, .vision = true, .health = .ok, .efforts = &.{ "low", "medium", "high" } },
+    .{ .id = "gemini-3.8-flash-medium", .route = .cliproxy, .context_window = 1000000, .max_output = 64000, .vision = true, .efforts = &.{ "low", "medium", "high" } },
     // inferido
-    .{ .id = "gemini-4-argon", .route = .cliproxy, .context_window = 1000000, .max_output = 64000, .vision = true, .health = .ok, .efforts = &.{ "low", "medium", "high" } },
+    .{ .id = "gemini-4-argon", .route = .cliproxy, .context_window = 1000000, .max_output = 64000, .vision = true, .efforts = &.{ "low", "medium", "high" } },
     // inferido
-    .{ .id = "gemini-4-argon-high", .route = .cliproxy, .context_window = 1000000, .max_output = 64000, .vision = true, .health = .ok, .efforts = &.{ "low", "medium", "high" } },
+    .{ .id = "gemini-4-argon-high", .route = .cliproxy, .context_window = 1000000, .max_output = 64000, .vision = true, .efforts = &.{ "low", "medium", "high" } },
     // inferido
-    .{ .id = "gemini-4-argon-low", .route = .cliproxy, .context_window = 1000000, .max_output = 64000, .vision = true, .health = .ok, .efforts = &.{ "low", "medium", "high" } },
+    .{ .id = "gemini-4-argon-low", .route = .cliproxy, .context_window = 1000000, .max_output = 64000, .vision = true, .efforts = &.{ "low", "medium", "high" } },
     // inferido
-    .{ .id = "gemini-4-argon-medium", .route = .cliproxy, .context_window = 1000000, .max_output = 64000, .vision = true, .health = .ok, .efforts = &.{ "low", "medium", "high" } },
+    .{ .id = "gemini-4-argon-medium", .route = .cliproxy, .context_window = 1000000, .max_output = 64000, .vision = true, .efforts = &.{ "low", "medium", "high" } },
     // zai
-    .{ .id = "glm-4.5", .route = .zai, .context_window = 131072, .max_output = 98304, .vision = false, .health = .ok, .efforts = &.{} },
+    .{ .id = "glm-4.5", .route = .zai, .context_window = 131072, .max_output = 98304, .vision = false, .efforts = &.{} },
     // zai
-    .{ .id = "glm-4.5-air", .route = .zai, .context_window = 131072, .max_output = 98304, .vision = false, .health = .ok, .efforts = &.{} },
+    .{ .id = "glm-4.5-air", .route = .zai, .context_window = 131072, .max_output = 98304, .vision = false, .efforts = &.{} },
     // zai
-    .{ .id = "glm-4.5-flash", .route = .zai, .context_window = 131072, .max_output = 98304, .vision = false, .health = .ok, .efforts = &.{} },
+    .{ .id = "glm-4.5-flash", .route = .zai, .context_window = 131072, .max_output = 98304, .vision = false, .efforts = &.{} },
     // zai
-    .{ .id = "glm-4.5v", .route = .zai, .context_window = 64000, .max_output = 16384, .vision = true, .health = .ok, .efforts = &.{} },
+    .{ .id = "glm-4.5v", .route = .zai, .context_window = 64000, .max_output = 16384, .vision = true, .efforts = &.{} },
     // zai
-    .{ .id = "glm-4.6", .route = .zai, .context_window = 204800, .max_output = 131072, .vision = false, .health = .ok, .efforts = &.{} },
+    .{ .id = "glm-4.6", .route = .zai, .context_window = 204800, .max_output = 131072, .vision = false, .efforts = &.{} },
     // zai
-    .{ .id = "glm-4.6v", .route = .zai, .context_window = 128000, .max_output = 32768, .vision = true, .health = .ok, .efforts = &.{} },
-    // zai — límite/cuota temporal del proveedor
-    .{ .id = "glm-4.6v-flash", .route = .zai, .context_window = 128000, .max_output = 32768, .vision = true, .health = .rate, .efforts = &.{} },
+    .{ .id = "glm-4.6v", .route = .zai, .context_window = 128000, .max_output = 32768, .vision = true, .efforts = &.{} },
     // zai
-    .{ .id = "glm-4.7", .route = .zai, .context_window = 204800, .max_output = 131072, .vision = false, .health = .ok, .efforts = &.{} },
+    .{ .id = "glm-4.6v-flash", .route = .zai, .context_window = 128000, .max_output = 32768, .vision = true, .efforts = &.{} },
     // zai
-    .{ .id = "glm-4.7-flash", .route = .zai, .context_window = 200000, .max_output = 131072, .vision = false, .health = .ok, .efforts = &.{} },
-    // zai — límite/cuota temporal del proveedor
-    .{ .id = "glm-4.7-flashx", .route = .zai, .context_window = 200000, .max_output = 131072, .vision = false, .health = .rate, .efforts = &.{} },
+    .{ .id = "glm-4.7", .route = .zai, .context_window = 204800, .max_output = 131072, .vision = false, .efforts = &.{} },
     // zai
-    .{ .id = "glm-5", .route = .zai, .context_window = 204800, .max_output = 131072, .vision = false, .health = .ok, .efforts = &.{} },
+    .{ .id = "glm-4.7-flash", .route = .zai, .context_window = 200000, .max_output = 131072, .vision = false, .efforts = &.{} },
     // zai
-    .{ .id = "glm-5-turbo", .route = .zai, .context_window = 200000, .max_output = 131072, .vision = false, .health = .ok, .efforts = &.{} },
+    .{ .id = "glm-4.7-flashx", .route = .zai, .context_window = 200000, .max_output = 131072, .vision = false, .efforts = &.{} },
     // zai
-    .{ .id = "glm-5.1", .route = .zai, .context_window = 200000, .max_output = 131072, .vision = false, .health = .ok, .efforts = &.{} },
+    .{ .id = "glm-5", .route = .zai, .context_window = 204800, .max_output = 131072, .vision = false, .efforts = &.{} },
     // zai
-    .{ .id = "glm-5.2", .route = .zai, .context_window = 1000000, .max_output = 131072, .vision = false, .health = .ok, .efforts = &.{ "high", "max" } },
-    // zai-coding-plan — límite/cuota temporal del proveedor
-    .{ .id = "glm-5.2-highspeed", .route = .zai, .context_window = 1000000, .max_output = 131072, .vision = false, .health = .rate, .efforts = &.{ "high", "max" } },
+    .{ .id = "glm-5-turbo", .route = .zai, .context_window = 200000, .max_output = 131072, .vision = false, .efforts = &.{} },
     // zai
-    .{ .id = "glm-5.3", .route = .zai, .context_window = 1000000, .max_output = 131072, .vision = false, .health = .ok, .efforts = &.{ "low", "high", "max" } },
+    .{ .id = "glm-5.1", .route = .zai, .context_window = 200000, .max_output = 131072, .vision = false, .efforts = &.{} },
     // zai
-    .{ .id = "glm-5.3-flash", .route = .zai, .context_window = 1000000, .max_output = 131072, .vision = true, .health = .ok, .efforts = &.{ "low", "high", "max" } },
-    // zai — límite/cuota temporal del proveedor
-    .{ .id = "glm-5.3-flashx", .route = .zai, .context_window = 1000000, .max_output = 131072, .vision = true, .health = .rate, .efforts = &.{ "low", "high", "max" } },
-    // zai-coding-plan — límite/cuota temporal del proveedor
-    .{ .id = "glm-5.3-highspeed", .route = .zai, .context_window = 1000000, .max_output = 131072, .vision = false, .health = .rate, .efforts = &.{ "low", "high", "max" } },
-    // zai — límite/cuota temporal del proveedor
-    .{ .id = "glm-5v-turbo", .route = .zai, .context_window = 200000, .max_output = 131072, .vision = true, .health = .rate, .efforts = &.{} },
+    .{ .id = "glm-5.2", .route = .zai, .context_window = 1000000, .max_output = 131072, .vision = false, .efforts = &.{ "high", "max" } },
+    // zai-coding-plan
+    .{ .id = "glm-5.2-highspeed", .route = .zai, .context_window = 1000000, .max_output = 131072, .vision = false, .efforts = &.{ "high", "max" } },
+    // zai
+    .{ .id = "glm-5.3", .route = .zai, .context_window = 1000000, .max_output = 131072, .vision = false, .efforts = &.{ "low", "high", "max" } },
+    // zai
+    .{ .id = "glm-5.3-flash", .route = .zai, .context_window = 1000000, .max_output = 131072, .vision = true, .efforts = &.{ "low", "high", "max" } },
+    // zai
+    .{ .id = "glm-5.3-flashx", .route = .zai, .context_window = 1000000, .max_output = 131072, .vision = true, .efforts = &.{ "low", "high", "max" } },
+    // zai-coding-plan
+    .{ .id = "glm-5.3-highspeed", .route = .zai, .context_window = 1000000, .max_output = 131072, .vision = false, .efforts = &.{ "low", "high", "max" } },
+    // zai
+    .{ .id = "glm-5v-turbo", .route = .zai, .context_window = 200000, .max_output = 131072, .vision = true, .efforts = &.{} },
     // openai
-    .{ .id = "gpt-5.6-luna", .route = .cliproxy, .context_window = 1050000, .max_output = 128000, .vision = true, .health = .ok, .efforts = &.{ "none", "low", "medium", "high", "xhigh", "max" } },
+    .{ .id = "gpt-5.6-luna", .route = .cliproxy, .context_window = 1050000, .max_output = 128000, .vision = true, .efforts = &.{ "none", "low", "medium", "high", "xhigh", "max" } },
     // openai
-    .{ .id = "gpt-5.6-terra", .route = .cliproxy, .context_window = 1050000, .max_output = 128000, .vision = true, .health = .ok, .efforts = &.{ "none", "low", "medium", "high", "xhigh", "max" } },
-    // inferido — el upstream no sirve ese id
-    .{ .id = "gpt-6-astra", .route = .cliproxy, .context_window = 1050000, .max_output = 128000, .vision = true, .health = .not_served, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
+    .{ .id = "gpt-5.6-terra", .route = .cliproxy, .context_window = 1050000, .max_output = 128000, .vision = true, .efforts = &.{ "none", "low", "medium", "high", "xhigh", "max" } },
+    // inferido
+    .{ .id = "gpt-6-astra", .route = .cliproxy, .context_window = 1050000, .max_output = 128000, .vision = true, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
     // openai
-    .{ .id = "gpt-6-luna", .route = .cliproxy, .context_window = 1050000, .max_output = 128000, .vision = true, .health = .ok, .efforts = &.{ "none", "low", "medium", "high", "xhigh", "max" } },
-    // openai — el upstream no sirve ese id
-    .{ .id = "gpt-6-sol", .route = .cliproxy, .context_window = 1050000, .max_output = 128000, .vision = true, .health = .not_served, .efforts = &.{ "none", "low", "medium", "high", "xhigh", "max" } },
+    .{ .id = "gpt-6-luna", .route = .cliproxy, .context_window = 1050000, .max_output = 128000, .vision = true, .efforts = &.{ "none", "low", "medium", "high", "xhigh", "max" } },
+    // openai
+    .{ .id = "gpt-6-sol", .route = .cliproxy, .context_window = 1050000, .max_output = 128000, .vision = true, .efforts = &.{ "none", "low", "medium", "high", "xhigh", "max" } },
     // alias:gpt-5.6-terra
-    .{ .id = "gpt-6-terra", .route = .cliproxy, .context_window = 1050000, .max_output = 128000, .vision = true, .health = .ok, .efforts = &.{ "none", "low", "medium", "high", "xhigh", "max" } },
-    // alias:gpt-5.6-terra — el upstream no sirve ese id
-    .{ .id = "gpt-6.1-terra", .route = .cliproxy, .context_window = 1050000, .max_output = 128000, .vision = true, .health = .not_served, .efforts = &.{ "none", "low", "medium", "high", "xhigh", "max" } },
-    // xai — el plan de esa cuenta no incluye este modelo
-    .{ .id = "grok-4.20-0309-non-reasoning", .route = .cliproxy, .context_window = 1000000, .max_output = 30000, .vision = true, .health = .quota, .efforts = &.{} },
-    // xai — el plan de esa cuenta no incluye este modelo
-    .{ .id = "grok-4.20-0309-reasoning", .route = .cliproxy, .context_window = 1000000, .max_output = 30000, .vision = true, .health = .quota, .efforts = &.{} },
-    // xai — el plan de esa cuenta no incluye este modelo
-    .{ .id = "grok-4.20-multi-agent-0309", .route = .cliproxy, .context_window = 1000000, .max_output = 30000, .vision = true, .health = .quota, .efforts = &.{ "low", "medium", "high", "xhigh" } },
-    // xai — el plan de esa cuenta no incluye este modelo
-    .{ .id = "grok-4.3", .route = .cliproxy, .context_window = 1000000, .max_output = 30000, .vision = true, .health = .quota, .efforts = &.{ "none", "low", "medium", "high" } },
-    // xai — el plan de esa cuenta no incluye este modelo
-    .{ .id = "grok-4.5", .route = .cliproxy, .context_window = 500000, .max_output = 500000, .vision = true, .health = .quota, .efforts = &.{ "low", "medium", "high" } },
-    // xai — el plan de esa cuenta no incluye este modelo
-    .{ .id = "grok-4.6", .route = .cliproxy, .context_window = 500000, .max_output = 500000, .vision = true, .health = .quota, .efforts = &.{ "low", "medium", "high", "xhigh" } },
-    // xai — el plan de esa cuenta no incluye este modelo
-    .{ .id = "grok-4.7", .route = .cliproxy, .context_window = 500000, .max_output = 500000, .vision = true, .health = .quota, .efforts = &.{ "low", "medium", "high", "xhigh" } },
-    // xai — el plan de esa cuenta no incluye este modelo
-    .{ .id = "grok-build-0.1", .route = .cliproxy, .context_window = 256000, .max_output = 256000, .vision = true, .health = .quota, .efforts = &.{} },
-    // inferido — el gateway no tiene credencial viva
-    .{ .id = "grok-composer-2.5-fast", .route = .cliproxy, .context_window = 256000, .max_output = 64000, .vision = false, .health = .auth, .efforts = &.{ "low", "medium", "high" } },
-    // kimi-coding-plan — la suscripción no incluye Kimi Code
-    .{ .id = "k3", .route = .kimi, .context_window = 1048576, .max_output = 131072, .vision = true, .health = .quota, .efforts = &.{ "low", "high", "max" } },
-    // kimi-coding-plan — la suscripción no incluye Kimi Code
-    .{ .id = "k3-256k", .route = .kimi, .context_window = 262144, .max_output = 131072, .vision = true, .health = .quota, .efforts = &.{ "low", "high", "max" } },
-    // inferido — la suscripción no incluye Kimi Code
-    .{ .id = "k3.1-pro", .route = .kimi, .context_window = 262144, .max_output = 131072, .vision = false, .health = .quota, .efforts = &.{ "low", "high", "max" } },
-    // inferido — la suscripción no incluye Kimi Code
-    .{ .id = "k3.1-pro-highspeed", .route = .kimi, .context_window = 1048576, .max_output = 131072, .vision = false, .health = .quota, .efforts = &.{ "low", "high", "max" } },
-    // kimi-coding-plan — la suscripción no incluye Kimi Code
-    .{ .id = "kimi-for-coding", .route = .kimi, .context_window = 1048576, .max_output = 32768, .vision = true, .health = .quota, .efforts = &.{ "low", "high", "max" } },
-    // kimi-coding-plan — la suscripción no incluye Kimi Code
-    .{ .id = "kimi-for-coding-highspeed", .route = .kimi, .context_window = 262144, .max_output = 32768, .vision = true, .health = .quota, .efforts = &.{} },
-    // moonshot — la suscripción no incluye Kimi Code
-    .{ .id = "kimi-k2.6", .route = .kimi, .context_window = 262144, .max_output = 262144, .vision = true, .health = .quota, .efforts = &.{} },
-    // moonshot — la suscripción no incluye Kimi Code
-    .{ .id = "kimi-k2.7-code", .route = .kimi, .context_window = 262144, .max_output = 262144, .vision = true, .health = .quota, .efforts = &.{} },
-    // moonshot — la suscripción no incluye Kimi Code
-    .{ .id = "kimi-k2.7-code-highspeed", .route = .kimi, .context_window = 262144, .max_output = 262144, .vision = true, .health = .quota, .efforts = &.{} },
-    // moonshot — la suscripción no incluye Kimi Code
-    .{ .id = "kimi-k3", .route = .kimi, .context_window = 1048576, .max_output = 1048576, .vision = true, .health = .quota, .efforts = &.{ "low", "high", "max" } },
+    .{ .id = "gpt-6-terra", .route = .cliproxy, .context_window = 1050000, .max_output = 128000, .vision = true, .efforts = &.{ "none", "low", "medium", "high", "xhigh", "max" } },
+    // alias:gpt-5.6-terra
+    .{ .id = "gpt-6.1-terra", .route = .cliproxy, .context_window = 1050000, .max_output = 128000, .vision = true, .efforts = &.{ "none", "low", "medium", "high", "xhigh", "max" } },
+    // xai
+    .{ .id = "grok-4.20-0309-non-reasoning", .route = .cliproxy, .context_window = 1000000, .max_output = 30000, .vision = true, .efforts = &.{} },
+    // xai
+    .{ .id = "grok-4.20-0309-reasoning", .route = .cliproxy, .context_window = 1000000, .max_output = 30000, .vision = true, .efforts = &.{} },
+    // xai
+    .{ .id = "grok-4.20-multi-agent-0309", .route = .cliproxy, .context_window = 1000000, .max_output = 30000, .vision = true, .efforts = &.{ "low", "medium", "high", "xhigh" } },
+    // xai
+    .{ .id = "grok-4.3", .route = .cliproxy, .context_window = 1000000, .max_output = 30000, .vision = true, .efforts = &.{ "none", "low", "medium", "high" } },
+    // xai
+    .{ .id = "grok-4.5", .route = .cliproxy, .context_window = 500000, .max_output = 500000, .vision = true, .efforts = &.{ "low", "medium", "high" } },
+    // xai
+    .{ .id = "grok-4.6", .route = .cliproxy, .context_window = 500000, .max_output = 500000, .vision = true, .efforts = &.{ "low", "medium", "high", "xhigh" } },
+    // xai
+    .{ .id = "grok-4.7", .route = .cliproxy, .context_window = 500000, .max_output = 500000, .vision = true, .efforts = &.{ "low", "medium", "high", "xhigh" } },
+    // xai
+    .{ .id = "grok-build-0.1", .route = .cliproxy, .context_window = 256000, .max_output = 256000, .vision = true, .efforts = &.{} },
+    // inferido
+    .{ .id = "grok-composer-2.5-fast", .route = .cliproxy, .context_window = 256000, .max_output = 64000, .vision = false, .efforts = &.{ "low", "medium", "high" } },
+    // kimi-coding-plan
+    .{ .id = "k3", .route = .kimi, .context_window = 1048576, .max_output = 131072, .vision = true, .efforts = &.{ "low", "high", "max" } },
+    // kimi-coding-plan
+    .{ .id = "k3-256k", .route = .kimi, .context_window = 262144, .max_output = 131072, .vision = true, .efforts = &.{ "low", "high", "max" } },
+    // inferido
+    .{ .id = "k3.1-pro", .route = .kimi, .context_window = 262144, .max_output = 131072, .vision = false, .efforts = &.{ "low", "high", "max" } },
+    // inferido
+    .{ .id = "k3.1-pro-highspeed", .route = .kimi, .context_window = 1048576, .max_output = 131072, .vision = false, .efforts = &.{ "low", "high", "max" } },
+    // kimi-coding-plan
+    .{ .id = "kimi-for-coding", .route = .kimi, .context_window = 1048576, .max_output = 32768, .vision = true, .efforts = &.{ "low", "high", "max" } },
+    // kimi-coding-plan
+    .{ .id = "kimi-for-coding-highspeed", .route = .kimi, .context_window = 262144, .max_output = 32768, .vision = true, .efforts = &.{} },
+    // moonshot
+    .{ .id = "kimi-k2.6", .route = .kimi, .context_window = 262144, .max_output = 262144, .vision = true, .efforts = &.{} },
+    // moonshot
+    .{ .id = "kimi-k2.7-code", .route = .kimi, .context_window = 262144, .max_output = 262144, .vision = true, .efforts = &.{} },
+    // moonshot
+    .{ .id = "kimi-k2.7-code-highspeed", .route = .kimi, .context_window = 262144, .max_output = 262144, .vision = true, .efforts = &.{} },
+    // moonshot
+    .{ .id = "kimi-k3", .route = .kimi, .context_window = 1048576, .max_output = 1048576, .vision = true, .efforts = &.{ "low", "high", "max" } },
     // opencode
-    .{ .id = "muse-spark-1.2", .route = .cliproxy, .context_window = 1048576, .max_output = 131072, .vision = true, .health = .ok, .efforts = &.{ "minimal", "low", "medium", "high", "xhigh" } },
+    .{ .id = "muse-spark-1.2", .route = .cliproxy, .context_window = 1048576, .max_output = 131072, .vision = true, .efforts = &.{ "minimal", "low", "medium", "high", "xhigh" } },
     // opencode
-    .{ .id = "muse-spark-1.3", .route = .cliproxy, .context_window = 1048576, .max_output = 131072, .vision = true, .health = .ok, .efforts = &.{ "minimal", "low", "medium", "high", "xhigh" } },
+    .{ .id = "muse-spark-1.3", .route = .cliproxy, .context_window = 1048576, .max_output = 131072, .vision = true, .efforts = &.{ "minimal", "low", "medium", "high", "xhigh" } },
     // inferido
-    .{ .id = "muse-wonder-1.0", .route = .cliproxy, .context_window = 1048576, .max_output = 131072, .vision = true, .health = .ok, .efforts = &.{ "minimal", "low", "medium", "high", "xhigh", "max" } },
+    .{ .id = "muse-wonder-1.0", .route = .cliproxy, .context_window = 1048576, .max_output = 131072, .vision = true, .efforts = &.{ "minimal", "low", "medium", "high", "xhigh", "max" } },
     // inferido
-    .{ .id = "muse-wonder-1.0-contributor", .route = .cliproxy, .context_window = 1048576, .max_output = 131072, .vision = true, .health = .ok, .efforts = &.{ "minimal", "low", "medium", "high", "xhigh", "max" } },
+    .{ .id = "muse-wonder-1.0-contributor", .route = .cliproxy, .context_window = 1048576, .max_output = 131072, .vision = true, .efforts = &.{ "minimal", "low", "medium", "high", "xhigh", "max" } },
     // inferido
-    .{ .id = "muse-wonder-full-1.0", .route = .cliproxy, .context_window = 1048576, .max_output = 131072, .vision = true, .health = .ok, .efforts = &.{ "minimal", "low", "medium", "high", "xhigh", "max" } },
+    .{ .id = "muse-wonder-full-1.0", .route = .cliproxy, .context_window = 1048576, .max_output = 131072, .vision = true, .efforts = &.{ "minimal", "low", "medium", "high", "xhigh", "max" } },
     // inferido
-    .{ .id = "muse-wonder-full-1.0-contributor", .route = .cliproxy, .context_window = 1048576, .max_output = 131072, .vision = true, .health = .ok, .efforts = &.{ "minimal", "low", "medium", "high", "xhigh", "max" } },
+    .{ .id = "muse-wonder-full-1.0-contributor", .route = .cliproxy, .context_window = 1048576, .max_output = 131072, .vision = true, .efforts = &.{ "minimal", "low", "medium", "high", "xhigh", "max" } },
 };
+
+// ---------------------------------------------------------------------------
+// Explicación de fallos REALES (nunca por adelantado).
+// ---------------------------------------------------------------------------
+
+pub const Explanation = struct {
+    health: Health,
+    note: []const u8,
+    /// Código HTTP (0 si el texto no lo trae, p. ej. "Rate limit exceeded").
+    status: u16,
+    /// "message" del cuerpo del proveedor (vacío si no hay).
+    message: []const u8,
+};
+
+fn parseStatus(text: []const u8) u16 {
+    if (!std.mem.startsWith(u8, text, "HTTP ")) return 0;
+    var n: u16 = 0;
+    var i: usize = 5;
+    while (i < text.len and i < 8 and text[i] >= '0' and text[i] <= '9') : (i += 1) n = n * 10 + (text[i] - '0');
+    return n;
+}
+
+/// Primer campo "message":"..." del cuerpo, acotado (sin asignar memoria).
+fn bodyMessage(text: []const u8) []const u8 {
+    const key = "\"message\":\"";
+    const at = std.mem.indexOf(u8, text, key) orelse return "";
+    const start = at + key.len;
+    var i = start;
+    while (i < text.len and text[i] != '"') : (i += 1) {
+        if (text[i] == '\\') i += 1;
+    }
+    const end = @min(i, text.len);
+    return text[start..@min(end, start + 140)];
+}
+
+fn contains(hay: []const u8, needle: []const u8) bool {
+    return std.mem.indexOf(u8, hay, needle) != null;
+}
+
+/// Clasifica el texto de error del proveedor ("HTTP 426: {...}"). Devuelve
+/// null si no hay señal clara: un motivo inventado es peor que ninguno.
+pub fn explainProviderError(text: []const u8) ?Explanation {
+    if (text.len == 0) return null;
+    const status = parseStatus(text);
+    const health: Health = blk: {
+        if (std.mem.eql(u8, text, "Rate limit exceeded") or status == 429) break :blk .rate;
+        if (contains(text, "model_not_found") or status == 404) break :blk .not_served;
+        if (status == 403 or status == 426 or contains(text, "\"1311\"") or contains(text, "\"1113\"")) break :blk .quota;
+        if (status == 401 or status == 503 or contains(text, "auth_unavailable")) break :blk .auth;
+        return null;
+    };
+    return .{ .health = health, .note = healthNote(health), .status = status, .message = bodyMessage(text) };
+}
+
+/// Línea del notice de error de API. Con explicación: motivo + HTTP + mensaje
+/// del proveedor; sin ella, el formato de siempre.
+pub fn apiErrorLine(alloc: std.mem.Allocator, err_name: []const u8, provider_text: []const u8) ![]const u8 {
+    const tail = "el turno se cerró; reintenta";
+    const ex = explainProviderError(provider_text) orelse
+        return std.fmt.allocPrint(alloc, "API: {s} — {s}", .{ err_name, tail });
+    if (ex.status != 0 and ex.message.len > 0)
+        return std.fmt.allocPrint(alloc, "API: {s} · {s} (HTTP {d}: {s}) — {s}", .{ err_name, ex.note, ex.status, ex.message, tail });
+    if (ex.status != 0)
+        return std.fmt.allocPrint(alloc, "API: {s} · {s} (HTTP {d}) — {s}", .{ err_name, ex.note, ex.status, tail });
+    return std.fmt.allocPrint(alloc, "API: {s} · {s} — {s}", .{ err_name, ex.note, tail });
+}
 
 /// Busca una entrada por id exacto (acepta prefijo de proveedor y no distingue
 /// mayúsculas). Devuelve `null` si el modelo no está portado.
@@ -282,10 +349,8 @@ test "el catálogo portado conserva contexto, esfuerzos y ruta de Maka" {
     const kimi = find("kimi-k3") orelse return error.TestExpectedEntry;
     try std.testing.expectEqual(Route.kimi, kimi.route);
 
-    // Los modelos con cuota agotada se conservan, marcados.
-    const grok = find("grok-4.7") orelse return error.TestExpectedEntry;
-    try std.testing.expectEqual(Health.quota, grok.health);
-    try std.testing.expect(healthNote(grok.health).len > 0);
+    // Los modelos sin cuota se conservan (el fallo se explica al ocurrir).
+    try std.testing.expect(find("grok-4.7") != null);
 
     // Un id desconocido no se inventa.
     try std.testing.expect(find("modelo-inexistente-xyz") == null);
@@ -295,15 +360,12 @@ test "el Sonnet 5.5 de antigravity está en el catálogo y el id con cuenta no s
     // El 5.5 "de antigravity" es el variante -high: el id pelado cae en la ruta
     // anthropic del gateway, que está caída (auth) y remite a este.
     const plain = find("claude-sonnet-5-5") orelse return error.TestExpectedEntry;
-    try std.testing.expectEqual(Health.auth, plain.health);
     try std.testing.expect(std.mem.indexOf(u8, plain.note, "claude-sonnet-5-5-high") != null);
 
     const antigravity = find("claude-sonnet-5-5-high") orelse return error.TestExpectedEntry;
-    try std.testing.expectEqual(Health.ok, antigravity.health);
     try std.testing.expectEqual(@as(u32, 1_000_000), antigravity.context_window);
 
     // La variante por cuenta conserva su id completo (upstream distinto).
     const account = find("estudiaconmigoelverbo/claude-sonnet-5-5-high") orelse return error.TestExpectedEntry;
     try std.testing.expectEqualStrings("estudiaconmigoelverbo/claude-sonnet-5-5-high", account.id);
-    try std.testing.expectEqual(Health.ok, account.health);
 }

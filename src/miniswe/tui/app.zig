@@ -1561,7 +1561,7 @@ pub const ThriftyApp = struct {
             // loop; cualquier fuga se pinta como notice y el prompt vive.
             self.runAgentTurn(m) catch |err| {
                 if (err == error.OutOfMemory) return err;
-                self.writeApiErrorNotice(err) catch {};
+                self.writeApiErrorNotice(err, m.lastProviderErrorText()) catch {};
             };
             self.thinking = false;
             self.endTurnStream();
@@ -1965,7 +1965,7 @@ pub const ThriftyApp = struct {
             // TUI — se pinta notice (como el blocking status de fx) y el
             // turno cierra limpio; el prompt queda vivo para reintentar.
             if (err == error.OutOfMemory) return err;
-            try self.writeApiErrorNotice(err);
+            try self.writeApiErrorNotice(err, m.lastProviderErrorText());
             try self.paintFrame();
             return .done;
         };
@@ -2265,22 +2265,9 @@ pub const ThriftyApp = struct {
         // fx NO escribe el modelo en el transcript: vive en el footer. Antes
         // esto imprimía "model · X" y, al reconstruir por /effort, salía dos
         // veces seguidas.
-        // El catálogo portado conserva modelos sin cuota: avisar al elegirlos
-        // en vez de dejar que falle la primera petición.
-        if (root.models.model_registry.find(name)) |entry| {
-            if (entry.health != .ok) {
-                const note = try std.fmt.allocPrint(self.alloc, "{s}aviso · {s}: {s}{s}{s}{s}\n", .{
-                    ui_render.warning_style,
-                    name,
-                    root.models.model_registry.healthNote(entry.health),
-                    if (entry.note.len > 0) " · " else "",
-                    entry.note,
-                    ui_render.reset_style,
-                });
-                defer self.alloc.free(note);
-                try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, note, true, .welcome);
-            }
-        }
+        // Tampoco se avisa por adelantado: la salud congelada del catálogo
+        // daba avisos falsos. Si el modelo falla, writeApiErrorNotice explica
+        // el motivo con la respuesta real del gateway.
         try self.paintFrame();
     }
 
@@ -2884,13 +2871,25 @@ pub const ThriftyApp = struct {
         try self.emitFrameRow(band_top - 1, hint.items);
     }
 
-    /// Notice de error de API/transporte: "API: <error>" en rojo. La TUI
-    /// sigue viva (fx pinta status de peligro, no muere).
-    fn writeApiErrorNotice(self: *ThriftyApp, err: anyerror) !void {
+    /// Notice de error de API/transporte en rojo. Con la respuesta real del
+    /// gateway dice el motivo ("el plan no incluye este modelo (HTTP 426:
+    /// Upgrade Required)"); sin señal clara, solo el error. La TUI sigue viva.
+    fn writeApiErrorNotice(self: *ThriftyApp, err: anyerror, provider_text: []const u8) !void {
         try self.ensureBlankLineBefore();
-        const row = try std.fmt.allocPrint(self.alloc, "{s}API: {s} — el turno se cerró; reintenta{s}\n", .{
+        const reg = root.models.model_registry;
+        const base = try reg.apiErrorLine(self.alloc, @errorName(err), provider_text);
+        defer self.alloc.free(base);
+        // Aclaración del catálogo (p. ej. "por antigravity está como X-high"),
+        // solo cuando el fallo es real y explicado.
+        const extra: []const u8 = if (reg.explainProviderError(provider_text) != null)
+            if (reg.find(self.current_model_name)) |e| e.note else ""
+        else
+            "";
+        const row = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}{s}{s}\n", .{
             ui_render.red_style,
-            @errorName(err),
+            base,
+            if (extra.len > 0) " · " else "",
+            extra,
             ui_render.reset_style,
         });
         try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, row, true, .unknown_raw);
