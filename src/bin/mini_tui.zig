@@ -388,35 +388,6 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
             },
         };
     }
-    try state.captureOriginalTermios();
-    global_termios = state.original_termios;
-    try state.enableRawMode();
-    defer state.disableRawMode();
-
-    // Layout del terminal real (mismo tipo types.Layout en ambas ramas).
-    const initial_dims = state.queryDimensions() catch null;
-    const initial_too_small = initial_dims != null and initial_dims.?.rows <= 4;
-    const layout = if (initial_too_small)
-        tui.app.Layout{
-            .rows = initial_dims.?.rows,
-            .cols = initial_dims.?.cols,
-            .content_bottom = 0,
-            .divider_top_row = 0,
-            .input_row = 0,
-            .divider_bottom_row = 0,
-            .hint_row = 0,
-        }
-    else
-        state.queryLayout(4) catch tui.terminal.layoutFromSize(24, 80, 4) catch unreachable;
-    io.write(tui.terminal.interactiveModeEnableSequence(null));
-    errdefer io.write(tui.terminal.inline_exit_restore_sequence);
-    // MODELO INLINE de fx (FIX POST-ENTREGA 25): la sesión vive en el buffer
-    // PRIMARIO — sin ?1049h. La conversación se imprime al scrollback nativo
-    // del terminal (buscable, copiable, tmux) y la TUI solo posee la franja
-    // inferior. El probe CPR pregunta dónde está el cursor para que el
-    // welcome y el composer caigan justo debajo del prompt del shell.
-    const probe = probeLiveRow(io, 1);
-
     // modelo real (litellm con transporte HTTP) desde mini.yaml
     // Precedencia segura: 1) MSWEA_CONFIG_DIR, 2) globalConfigDir/mini.yaml, 3) builtin:mini.yaml.
     // No adopta silenciosamente un ./mini.yaml del cwd (finding #mini-yaml-cwd).
@@ -555,6 +526,30 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
             system_prompt = try std.fmt.allocPrint(a, "{s}\n{s}", .{ system_prompt, rendered });
         }
     }
+
+    try state.captureOriginalTermios();
+    global_termios = state.original_termios;
+    try state.enableRawMode();
+    defer state.disableRawMode();
+
+    // Layout del terminal real (mismo tipo types.Layout en ambas ramas).
+    const layout = state.queryLayout(4) catch tui.terminal.layoutFromSize(24, 80, 4) catch unreachable;
+    io.write(tui.terminal.interactiveModeEnableSequence(null));
+    // Lo que todavía puede fallar con el terminal armado (ThriftyApp.init, el
+    // primer frame) sale restaurándolo. Corre antes que el defer de termios
+    // (LIFO); después del event loop no quedan returns de error.
+    errdefer io.write(tui.exit_guard.startup_abort_restore);
+    // Arranque limpio estilo fx: pantalla y scrollback a cero ANTES de sondear
+    // la fila del cursor, para que el welcome y el composer caigan en la
+    // primera línea del terminal en vez de debajo del prompt del shell.
+    io.write("\x1b[H\x1b[2J\x1b[3J");
+    // MODELO INLINE de fx (FIX POST-ENTREGA 25): la sesión vive en el buffer
+    // PRIMARIO — sin ?1049h. La conversación se imprime al scrollback nativo
+    // del terminal (buscable, copiable, tmux) y la TUI solo posee la franja
+    // inferior. El probe CPR pregunta dónde está el cursor para que el
+    // welcome y el composer caigan justo debajo del prompt del shell.
+    const probe = probeLiveRow(io, layout.rows);
+
     const FrameWriter = struct {
         io: *cli.CliIo,
         fn write(ctx: *anyopaque, bytes: []const u8) void {

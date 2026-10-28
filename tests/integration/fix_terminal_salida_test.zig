@@ -18,6 +18,99 @@ const supports_pty = switch (builtin.target.os.tag) {
     else => false,
 };
 
+const c = struct {
+    extern "c" fn posix_openpt(flags: c_int) c_int;
+    extern "c" fn grantpt(fd: c_int) c_int;
+    extern "c" fn unlockpt(fd: c_int) c_int;
+    extern "c" fn ptsname(fd: c_int) ?[*:0]u8;
+    extern "c" fn tcgetattr(fd: c_int, termios_p: *std.posix.termios) c_int;
+    extern "c" fn write(fd: c_int, buf: [*]const u8, n: usize) isize;
+};
+
+const o_rdwr: c_int = 0x2;
+
+const tiocswinsz: c_int = switch (builtin.target.os.tag) {
+    .macos => @bitCast(@as(u32, 0x80087467)),
+    .linux => @intCast(std.os.linux.T.IOCSWINSZ),
+    else => 0,
+};
+
+fn closeFd(threaded: *std.Io.Threaded, fd: std.posix.fd_t) void {
+    (std.Io.File{ .handle = fd, .flags = .{ .nonblocking = false } }).close(threaded.io());
+}
+
+/// PTY real (master + esclavo sin terminal controladora) de rows x cols.
+const Pty = struct {
+    master: std.posix.fd_t,
+    slave: std.posix.fd_t,
+
+    fn open(rows: u16, cols: u16) !Pty {
+        const master = c.posix_openpt(o_rdwr);
+        if (master < 0) return error.OpenptFailed;
+        if (c.grantpt(master) != 0 or c.unlockpt(master) != 0) return error.GrantptFailed;
+        const slave_name = c.ptsname(master) orelse return error.PtsnameFailed;
+        const slave = try std.posix.openatZ(std.posix.AT.FDCWD, slave_name, .{
+            .ACCMODE = .RDWR,
+            .NOCTTY = true,
+            .CLOEXEC = true,
+        }, 0);
+        var ws: std.posix.winsize = .{ .row = rows, .col = cols, .xpixel = 0, .ypixel = 0 };
+        _ = std.c.ioctl(master, tiocswinsz, &ws);
+        return .{ .master = master, .slave = slave };
+    }
+
+    fn close(self: Pty, threaded: *std.Io.Threaded) void {
+        closeFd(threaded, self.slave);
+        closeFd(threaded, self.master);
+    }
+
+    fn termios(self: Pty) !std.posix.termios {
+        var t: std.posix.termios = undefined;
+        if (c.tcgetattr(self.slave, &t) != 0) return error.TcgetattrFailed;
+        return t;
+    }
+};
+
+/// Lector del master en un hilo: sin alguien que lea, el tcsetattr(FLUSH)
+/// del esclavo espera a que la salida pendiente se drene y no vuelve.
+const MasterReader = struct {
+    master: std.posix.fd_t,
+    buf: [1 << 18]u8 = undefined,
+    len: usize = 0,
+    stop: std.atomic.Value(bool) = .init(false),
+    thread: ?std.Thread = null,
+
+    fn start(self: *MasterReader) !void {
+        self.thread = try std.Thread.spawn(.{}, MasterReader.run, .{self});
+    }
+
+    fn run(self: *MasterReader) void {
+        while (true) {
+            const stopping = self.stop.load(.acquire);
+            var fds = [_]std.posix.pollfd{.{ .fd = self.master, .events = std.posix.POLL.IN, .revents = 0 }};
+            const n = std.posix.poll(&fds, 20) catch return;
+            if (n > 0 and self.len < self.buf.len) {
+                const got = std.posix.read(self.master, self.buf[self.len..]) catch return;
+                self.len += got;
+                continue;
+            }
+            if (stopping) return;
+        }
+    }
+
+    /// Para el hilo (tras drenar lo pendiente) y devuelve todo lo leído.
+    fn finish(self: *MasterReader) []const u8 {
+        self.stop.store(true, .release);
+        if (self.thread) |t| t.join();
+        self.thread = null;
+        return self.buf[0..self.len];
+    }
+};
+
+fn writeFd(fd: std.posix.fd_t, bytes: []const u8) void {
+    _ = c.write(fd, bytes.ptr, bytes.len);
+}
+
 /// Wire acumulado de un ThriftyApp (lo que el binario escribe al terminal).
 const WireSink = struct {
     alloc: std.mem.Allocator,
@@ -134,4 +227,53 @@ test "autowrap-apagado-al-salir: turno real, salida inline y el terminal queda c
     while (row <= 12) : (row += 1) {
         try testing.expectEqualStrings("", try rowText(grid, row));
     }
+}
+
+// ---------- arranque-error-sin-restaurar ----------
+
+/// El patrón del binario: raw mode con su defer, modos armados y un
+/// errdefer con la restauración; luego algo del arranque falla.
+fn armedStartupFails(state: *tui.shell_runtime.TerminalState, out_fd: std.posix.fd_t) !void {
+    try state.enableRawMode();
+    defer state.disableRawMode();
+    writeFd(out_fd, tui.terminal.interactive_mode_enable_sequence);
+    errdefer writeFd(out_fd, exit_guard.startup_abort_restore);
+    return error.Injected;
+}
+
+test "arranque-error-sin-restaurar: un fallo con el terminal armado lo devuelve entero" {
+    if (!supports_pty) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const pty = try Pty.open(10, 40);
+    defer pty.close(&threaded);
+
+    var state: tui.shell_runtime.TerminalState = .{ .stdin_fd = pty.slave };
+    try state.captureOriginalTermios();
+    const original = state.original_termios;
+    const reader = try alloc.create(MasterReader);
+    reader.* = .{ .master = pty.master };
+    try reader.start();
+    try testing.expectError(error.Injected, armedStartupFails(&state, pty.slave));
+    const wire_bytes = reader.finish();
+    var wire: std.ArrayList(u8) = .empty;
+    try wire.appendSlice(alloc, wire_bytes);
+    // Lo último que vio el terminal es la restauración (el esclavo traduce
+    // el \n final a \r\n): ningún modo del arranque queda vivo.
+    try testing.expect(std.mem.indexOf(u8, wire.items, exit_guard.inline_exit_full_restore) != null);
+    try testing.expect(std.mem.lastIndexOf(u8, wire.items, "\x1b[?7h").? >
+        std.mem.lastIndexOf(u8, wire.items, "\x1b[?7l").?);
+    var grid = try gridOf(alloc, wire.items, 40, 10);
+    defer grid.deinit();
+    try testing.expect(grid.autowrap);
+    try testing.expect(grid.cursor_visible);
+    // Y el termios vuelve al original (el defer corre después del errdefer).
+    const after = try pty.termios();
+    try testing.expectEqual(original.lflag.ICANON, after.lflag.ICANON);
+    try testing.expectEqual(original.lflag.ECHO, after.lflag.ECHO);
+    try testing.expectEqual(original.lflag.ISIG, after.lflag.ISIG);
+    try testing.expectEqual(original.iflag.ICRNL, after.iflag.ICRNL);
 }

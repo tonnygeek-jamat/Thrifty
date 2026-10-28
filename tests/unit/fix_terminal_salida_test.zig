@@ -51,3 +51,21 @@ test "autowrap-apagado-al-salir: tras la sesión el terminal vuelve con autowrap
     defer old.deinit();
     try testing.expect(!old.autowrap);
 }
+
+// ---------- arranque-error-sin-restaurar ----------
+
+test "arranque-error-sin-restaurar: la restauración de un arranque fallido revierte todos los modos" {
+    const seq = exit_guard.startup_abort_restore;
+    for ([_][]const u8{ "\x1b[?2004l", "\x1b[<u", "\x1b[>4;0m", "\x1b[?7h", "\x1b[?25h" }) |needle| {
+        try testing.expect(std.mem.indexOf(u8, seq, needle) != null);
+    }
+    // El «Error: …» que sigue cae al principio de su propia fila.
+    try testing.expect(std.mem.endsWith(u8, seq, "\r\n"));
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var grid = try gridOf(arena.allocator(), tui.terminal.interactive_mode_enable_sequence ++ seq, 40, 10);
+    defer grid.deinit();
+    try testing.expect(grid.autowrap);
+    try testing.expect(grid.cursor_visible);
+}

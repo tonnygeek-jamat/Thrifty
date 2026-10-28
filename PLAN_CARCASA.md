@@ -34,6 +34,11 @@ v3: contenido del pipeline real). Ver C6 ronda 13 abajo para el cierre.**
     prompt del shell. Verificado en tmux (emulador real que responde DSR):
     welcome en fila 3, banda en filas 5-8, NO al fondo. Fallback sin
     respuesta: asiento al fondo (comportamiento previo).
+    Orden (auditoría, arranque-error-sin-restaurar): argv → historial/-r →
+    gate de Grepy → ensureInteractive → config, modelo y plantillas →
+    termios raw + modos → sonda. Un error de config sale en modo cocido
+    sin haber tocado la pantalla; lo que falla ya armado (ThriftyApp.init,
+    primer frame) sale por un errdefer con exit_guard.startup_abort_restore.
   - **Resize:** reconcile — limpia la pantalla visible (2J) y replaya la
     cola medida a las nuevas columnas; el scrollback refloweado del
     terminal se conserva. Aproximación documentada de la scroll

@@ -17,3 +17,8 @@ pub const exit_cleanup_sequence = "\x1b[0m\x1b[?7h\x1b[?25h";
 /// (inline_exit_restore_sequence, sin ?1049l) más la limpieza final. El
 /// `?7h` queda siempre después del último `?7l` de la sesión.
 pub const inline_exit_full_restore = terminal.inline_exit_restore_sequence ++ exit_cleanup_sequence;
+
+/// Restauración cuando el arranque falla con el terminal ya armado (modos
+/// del teclado, bracketed paste, ?7l): la misma de la salida normal y un
+/// salto de línea para que el «Error: …» quede al principio de su fila.
+pub const startup_abort_restore = inline_exit_full_restore ++ "\r\n";

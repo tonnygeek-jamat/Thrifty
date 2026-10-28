@@ -387,3 +387,56 @@ test "autowrap-apagado-al-salir: Ctrl+C en reposo también devuelve el autowrap"
     try std.testing.expect(g.autowrap);
     try std.testing.expect(g.cursor_visible);
 }
+
+// ---------- arranque-error-sin-restaurar ----------
+
+/// El binario falla al arrancar: exit 1, «Error» a la vista y ningún modo
+/// del terminal armado (ni borrado de scrollback) antes del error.
+fn expectCleanStartupError(opts: Opts) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const t = try Tui.start(alloc, &threaded, &tmp, opts);
+    defer t.deinit();
+    const status = try t.waitExit(15_000);
+    try std.testing.expectEqual(@as(c_int, 0), termSignal(status));
+    try std.testing.expectEqual(@as(c_int, 1), exitCode(status));
+    const wire = t.captured.items;
+    try std.testing.expect(std.mem.indexOf(u8, wire, "Error") != null);
+    for ([_][]const u8{ "\x1b[>1u", "\x1b[?2004h", "\x1b[?7l", "\x1b[3J" }) |armed| {
+        if (std.mem.indexOf(u8, wire, armed) != null) {
+            std.debug.print("\n--- el arranque fallido armó «{s}»; wire:\n{s}\n", .{ armed[1..], wire });
+            return error.TerminalArmedBeforeError;
+        }
+    }
+    const tty = try t.termios();
+    try std.testing.expect(tty.lflag.ICANON);
+    try std.testing.expect(tty.lflag.ECHO);
+}
+
+test "arranque-error-sin-restaurar: un mini.yaml roto sale sin armar el terminal" {
+    if (!supports_pty) return error.SkipZigTest;
+    try expectCleanStartupError(.{ .config = "agent: [\n" });
+}
+
+test "arranque-error-sin-restaurar: sin modelo resoluble sale sin armar el terminal" {
+    if (!supports_pty) return error.SkipZigTest;
+    // Sin -m, sin model_name en el yaml y sin MSWEA_MODEL_NAME en el entorno.
+    try expectCleanStartupError(.{ .args = &.{} });
+}
+
+test "arranque-error-sin-restaurar: una plantilla rota sale sin armar el terminal" {
+    if (!supports_pty) return error.SkipZigTest;
+    try expectCleanStartupError(.{ .config =
+        \\agent:
+        \\  system_template: "You are a helpful assistant."
+        \\  tui_system_template: "hola {{ cwd "
+        \\model:
+        \\  cost_tracking: ignore_errors
+    });
+}
