@@ -1164,12 +1164,9 @@ pub const ThriftyApp = struct {
     steering_queue: std.ArrayList([]u8) = .empty,
     /// Armado de cancelación (fx "press ctrl+c again to exit").
     cancel_armed: bool = false,
-    /// Decoder mínimo de escapes con el turno en vuelo (Esc vs flechas vs
-    /// bracketed paste). Sobrevive entre lecturas de stdin.
-    turn_esc: enum { none, esc, csi, ss3 } = .none,
-    turn_csi: [8]u8 = undefined,
-    turn_csi_len: usize = 0,
-    turn_paste: bool = false,
+    /// Guarda contra turnos anidados: un Enter perdido por un camino antiguo
+    /// se convierte en steering, nunca en un segundo submit.
+    turn_in_flight: bool = false,
     /// Statusline: workspace del cwd y branch de git (leídos al init).
     workspace_label: []const u8 = "",
     git_branch: ?[]const u8 = null,
@@ -1991,6 +1988,10 @@ pub const ThriftyApp = struct {
     // ---------- submit: un paso del agente por línea ----------
 
     fn submitLine(self: *ThriftyApp) anyerror!void {
+        if (self.turn_in_flight) {
+            self.enqueueSteeringFromComposer() catch {};
+            return;
+        }
         self.submitLineInner() catch |err| {
             if (err == error.OutOfMemory) return err;
             try self.writeNotice(@errorName(err));
@@ -2580,8 +2581,6 @@ pub const ThriftyApp = struct {
         // Un Esc del turno anterior no debe cancelar este.
         self.cancel_requested = false;
         self.ib.abort.store(false, .release);
-        self.turn_esc = .none;
-        self.turn_paste = false;
         self.format_errors_in_turn = 0;
         self.empty_submit_retried = false;
         const cum = self.cumulativeTokens();
@@ -2592,23 +2591,17 @@ pub const ThriftyApp = struct {
         if (self.model) |m| {
             // Thrifty UX (post-entrega 9): el turno NUNCA tumba el event
             // loop; cualquier fuga se pinta como notice y el prompt vive.
+            self.turn_in_flight = true;
+            defer self.turn_in_flight = false;
             self.runAgentTurn(m) catch |err| {
                 if (err == error.OutOfMemory) return err;
                 self.writeApiErrorNotice(err, m.lastProviderErrorText(), m.errorContext()) catch {};
             };
             self.thinking = false;
-            if (self.turn_paste) {
-                self.paste.begin(.composer, paste_framing.default_input_limits.forOwner(.composer));
-                self.turn_paste = false;
-            }
             self.endTurnStream();
             try self.paintFrame();
         } else {
             self.thinking = false;
-            if (self.turn_paste) {
-                self.paste.begin(.composer, paste_framing.default_input_limits.forOwner(.composer));
-                self.turn_paste = false;
-            }
             self.endTurnStream();
         }
     }
@@ -5531,143 +5524,128 @@ pub const ThriftyApp = struct {
     /// al composer (el usuario los ve en vivo como fx), 0x03 cancela el
     /// turno y el enter queda diferido para ejecutarse al terminar.
     pub fn handleTurnInput(self: *ThriftyApp, bytes: []const u8) void {
-        for (bytes) |b| {
-            // Secuencias de escape: flechas/función (CSI, SS3) se descartan;
-            // el bracketed paste se inserta literal (sus saltos de línea NO
-            // encolan steering); un ESC desnudo al final del bloque es la
-            // tecla Esc (pollCancelled ya esperó el timeout por si venía
-            // partida).
-            switch (self.turn_esc) {
-                .none => {},
-                .esc => {
-                    if (b == '[') {
-                        self.turn_esc = .csi;
-                        self.turn_csi_len = 0;
-                        continue;
-                    }
-                    if (b == 'O') {
-                        self.turn_esc = .ss3;
-                        continue;
-                    }
-                    if (b == 0x1b) {
-                        // ESC ESC: el primero era la tecla.
+        for (bytes) |byte| self.feedTurnByte(byte);
+        self.resolveTurnBareEscape();
+    }
+
+    fn feedTurnByte(self: *ThriftyApp, byte: u8) void {
+        const ingress = self.decoder.feed(byte, .{
+            .now_ms = io_mod.milliTimestamp(),
+            .paste_active = self.paste.active(),
+            .cancel_pending = false,
+        });
+        if (ingress.interrupts_pending_text) self.text_scalar_state = .{};
+        if (ingress.event) |event| self.routeTurnEvent(event) catch {};
+        if (ingress.replay_byte_after_routing) |replay| self.feedTurnByte(replay);
+    }
+
+    fn routeTurnEvent(self: *ThriftyApp, event: input_action.TerminalInputEvent) anyerror!void {
+        switch (event) {
+            .paste_byte => |byte| try self.ingestPasteByte(byte),
+            .raw => |raw| {
+                if (raw.byte == 0x03) return self.turnCtrlC();
+                if (raw.byte == '\r' or raw.byte == '\n') return self.enqueueSteeringFromComposer();
+                return self.routeEvent(event);
+            },
+            .action => |decoded| switch (decoded.action) {
+                .escape => {
+                    if (self.detail.open) {
+                        self.detail.open = false;
+                        self.detail.scroll = 0;
+                        self.detail_just_closed = true;
+                    } else if (self.session_picker.open) {
+                        try self.closeSessionPicker();
+                    } else if (self.filePickerActive()) {
+                        self.file_picker.dismissed = true;
+                        self.file_picker.results.clearRetainingCapacity();
+                    } else if (self.model_picker.open) {
+                        self.closeModelPicker();
+                    } else if (self.slashMenuActive()) {
+                        self.composer.picker.dismissInlinePicker(.slash);
+                    } else {
                         self.requestAbort();
-                        continue;
                     }
-                    // Alt+tecla (Alt+Enter incluido): se trata como la tecla.
-                    self.turn_esc = .none;
                 },
-                .ss3 => {
-                    self.turn_esc = .none;
-                    continue;
+                .remapped_byte => |byte| {
+                    if (byte == 0x03) return self.turnCtrlC();
+                    if (byte == '\r' or byte == '\n') return self.enqueueSteeringFromComposer();
+                    if (escape_parser.controlByteFeatureAction(byte) != null) return;
+                    return self.routeEvent(.{
+                        .raw = .{ .byte = byte, .composer_shortcut = shortcuts.fromControlByte(byte) },
+                    });
                 },
-                .csi => {
-                    if (b >= 0x40 and b <= 0x7e) {
-                        self.turn_esc = .none;
-                        const params = self.turn_csi[0..self.turn_csi_len];
-                        if (b == '~' and std.mem.eql(u8, params, "200")) self.turn_paste = true;
-                        if (b == '~' and std.mem.eql(u8, params, "201")) self.turn_paste = false;
-                        if (b == 'u' and std.mem.eql(u8, params, "27")) {
-                            self.requestAbort();
-                        } else if ((b == 'u' and (std.mem.eql(u8, params, "99;5") or std.mem.eql(u8, params, "3;5"))) or
-                            (b == '~' and (std.mem.eql(u8, params, "27;5;99") or std.mem.eql(u8, params, "99;5"))))
-                        {
-                            if (!self.cancel_armed) {
-                                self.cancel_armed = true;
-                                const row = std.fmt.allocPrint(
-                                    self.alloc,
-                                    "{s}press ctrl+c again to exit{s}\n",
-                                    .{ ui_render.dim_style, ui_render.reset_style },
-                                ) catch return;
-                                self.shell.writeTranscriptClassified(self.alloc, &self.metrics, row, true, .turn_cancellation) catch {};
-                            } else {
-                                self.requestAbort();
-                            }
-                        }
-                    } else if (self.turn_csi_len < self.turn_csi.len) {
-                        self.turn_csi[self.turn_csi_len] = b;
-                        self.turn_csi_len += 1;
-                    }
-                    continue;
-                },
-            }
-            if (b == 0x1b) {
-                self.turn_esc = .esc;
-                continue;
-            }
-            if (self.turn_paste) {
-                if (b == '\r' or b == '\n' or b == '\t' or b >= 0x20) {
-                    var one: [1]u8 = .{if (b == '\r') '\n' else b};
-                    self.composer.insertionState().insertSlice(self.alloc, &one, .clear) catch {};
-                }
-                continue;
-            }
-            if (b == 0x03) {
-                // fx: la primera pulsación arma ("press ctrl+c again to
-                // exit"); la segunda confirma la cancelación del turno.
-                if (!self.cancel_armed) {
-                    self.cancel_armed = true;
-                    const row = std.fmt.allocPrint(
-                        self.alloc,
-                        "{s}press ctrl+c again to exit{s}\n",
-                        .{ ui_render.dim_style, ui_render.reset_style },
-                    ) catch return;
-                    self.shell.writeTranscriptClassified(self.alloc, &self.metrics, row, true, .turn_cancellation) catch {};
-                } else {
-                    self.requestAbort();
-                }
-                continue;
-            }
-            if (b == '\r' or b == '\n') {
-                // fx steering: el mensaje pasa a la cola con preview en el
-                // footer y el composer queda libre para seguir escribiendo.
-                const text = self.composer.edit_state.input.items;
-                if (text.len > 0) {
-                    const trimmed = std.mem.trim(u8, text, " \t\r\n");
-                    if (std.mem.eql(u8, trimmed, "/quit") or std.mem.eql(u8, trimmed, "/exit")) {
-                        self.composer.edit_state.setText(self.alloc, "") catch {};
-                        self.requestAbort();
-                        self.requestExit();
-                        continue;
-                    }
-                    var resolved = text;
-                    var allocated = false;
-                    defer if (allocated) self.alloc.free(resolved);
-                    if (trimmed.len > 1 and trimmed[0] == '/') {
-                        if (command_specs.nthSlashCompletion(self.slash_registry, trimmed, 0)) |compl| {
-                            resolved = self.alloc.dupe(u8, compl) catch text;
-                            if (resolved.ptr != text.ptr) allocated = true;
-                        }
-                    }
-                    if (self.alloc.dupe(u8, resolved)) |owned| {
-                        self.steering_queue.append(self.alloc, owned) catch {
-                            self.alloc.free(owned);
-                            return;
-                        };
-                        self.composer.edit_state.setText(self.alloc, "") catch {};
-                    } else |_| return;
-                }
-                continue;
-            }
-            if (b == 0x7f) {
-                _ = self.composer.deletionState(null).delete(self.alloc, .character_left, .clear);
-                continue;
-            }
-            if (b >= 0x20) {
-                const trans = text_scalar.advance(self.text_scalar_state, .composer, b);
-                self.text_scalar_state = trans.next;
-                if (trans.step.scalar) |s| {
-                    self.composer.insertionState().insertSlice(self.alloc, s.slice(), .clear) catch {};
-                }
+                .paste_start => self.paste.begin(
+                    .composer,
+                    paste_framing.default_input_limits.forOwner(.composer),
+                ),
+                .toggle_full_transcript,
+                .toggle_permission_mode,
+                .open_all_sessions,
+                .open_model_catalog,
+                .mouse_wheel,
+                .mouse_pointer,
+                .ignore,
+                => {},
+                else => try self.applyAction(decoded.action),
+            },
+        }
+    }
+
+    fn turnCtrlC(self: *ThriftyApp) void {
+        if (!self.cancel_armed) {
+            self.cancel_armed = true;
+            const row = std.fmt.allocPrint(
+                self.alloc,
+                "{s}press ctrl+c again to exit{s}\n",
+                .{ ui_render.dim_style, ui_render.reset_style },
+            ) catch return;
+            self.shell.writeTranscriptClassified(self.alloc, &self.metrics, row, true, .turn_cancellation) catch {};
+        } else {
+            self.requestAbort();
+        }
+    }
+
+    fn enqueueSteeringFromComposer(self: *ThriftyApp) anyerror!void {
+        if (self.filePickerActive()) return self.insertFileSelection();
+        if (self.slashMenuActive()) return self.completeSlashSelection();
+        if (self.composer.lineContinuationState().replaceBackslashBeforeCursorWithNewline(self.alloc)) return;
+
+        const text = self.composer.edit_state.input.items;
+        const trimmed = std.mem.trim(u8, text, " \t\r\n");
+        if (trimmed.len == 0) {
+            try self.composer.edit_state.setText(self.alloc, "");
+            return;
+        }
+        if (std.mem.eql(u8, trimmed, "/quit") or std.mem.eql(u8, trimmed, "/exit")) {
+            try self.composer.edit_state.setText(self.alloc, "");
+            self.requestAbort();
+            self.requestExit();
+            return;
+        }
+
+        var resolved = text;
+        var allocated = false;
+        defer if (allocated) self.alloc.free(resolved);
+        if (trimmed.len > 1 and trimmed[0] == '/') {
+            if (command_specs.nthSlashCompletion(self.slash_registry, trimmed, 0)) |completion| {
+                resolved = self.alloc.dupe(u8, completion) catch text;
+                if (resolved.ptr != text.ptr) allocated = true;
             }
         }
-        // ESC desnudo al final del bloque: la tecla Esc.
-        if (self.turn_esc == .esc) {
-            if (!self.turn_paste) {
-                self.turn_esc = .none;
-                self.requestAbort();
-            }
-        }
+        const owned = try self.alloc.dupe(u8, resolved);
+        self.steering_queue.append(self.alloc, owned) catch |err| {
+            self.alloc.free(owned);
+            return err;
+        };
+        try self.composer.edit_state.setText(self.alloc, "");
+        self.composer.composer_history.resetNavigation(self.alloc);
+    }
+
+    fn resolveTurnBareEscape(self: *ThriftyApp) void {
+        if (self.paste.active() or !escape_parser.isBareEscapeStage(self.decoder.stage)) return;
+        const ingress = self.decoder.flush(io_mod.milliTimestamp(), 0, false);
+        if (ingress.event) |event| self.routeTurnEvent(event) catch {};
+        if (ingress.replay_byte_after_routing) |replay| self.feedTurnByte(replay);
     }
 
     /// Esc (o Ctrl+C confirmado) con el turno en vuelo: corta YA. La bandera
@@ -5714,13 +5692,13 @@ pub const ThriftyApp = struct {
         var fds = [_]std.posix.pollfd{.{ .fd = 0, .events = std.posix.POLL.IN, .revents = 0 }};
         const n = std.posix.poll(&fds, 0) catch return false;
         if (n == 0) return false;
-        var buf: [512]u8 = undefined;
+        var buf: [64 * 1024]u8 = undefined;
         while (true) {
             var got = std.posix.read(0, &buf) catch return false;
             if (got == 0) return false;
             // Un ESC al final puede ser el inicio de una flecha partida entre
             // lecturas: se espera un instante (fx 30 ms) antes de llamarlo Esc.
-            while (got < buf.len and buf[got - 1] == 0x1b and !self.turn_paste) {
+            while (got < buf.len and buf[got - 1] == 0x1b and !self.paste.active()) {
                 const more = std.posix.poll(&fds, 30) catch break;
                 if (more == 0) break;
                 const extra = std.posix.read(0, buf[got..]) catch break;

@@ -285,7 +285,7 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 - [pendiente] `paste-esc-borde-512` — Un paste durante el turno con el ESC de cierre en el byte 512 de la lectura cancela el turno · bajo, bug, esfuerzo S
 - [pendiente] `composer-byte-a-byte` — El composer inserta byte a byte: Ctrl+_ tras «á» deja un byte UTF-8 suelto que viaja al request · bajo, bug, esfuerzo S
-- [pendiente] `composer-durante-turno` — Durante el turno el composer solo admite texto, Backspace y Enter; Alt+Enter envía el steering · bajo, gap, esfuerzo L
+- [hecho] `composer-durante-turno` — Durante el turno el composer solo admite texto, Backspace y Enter; Alt+Enter envía el steering · bajo, gap, esfuerzo L
 - [pendiente] `sin-salto-linea-terminal-app` — En Terminal.app no hay forma de escribir un salto de línea: la continuación con «\» + Enter no está cableada · bajo, gap, esfuerzo S
 - [pendiente] `prompt-solo-espacios` — Un prompt de solo espacios o saltos de línea se envía al modelo · bajo, issue, esfuerzo S
 
@@ -564,12 +564,11 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 ## 6. Estado al escribir este documento
 
-- **Hechos (76):** integrados en `fix/auditoria-integracion`, con contrato
+- **Hechos (77):** integrados en `fix/auditoria-integracion`, con contrato
   propio o regresión existente; la suite completa y los cruces a Linux
   x86_64/aarch64 (musl, compilación) pasaron el 28-oct.
-- **En curso (0):** terminados parcialmente o esperando la revisión
-  adversarial del lote correspondiente (por ejemplo, política de reintentos).
-- **Pendientes (117):** oleadas 2 a 7.
+- **En curso (0):** nada abierto ahora mismo.
+- **Pendientes (116):** oleadas 2 a 7.
 - La rama de integración todavía no se mezcla a `main` ni se sube.
 
 ## 7. Dónde viven los datos completos

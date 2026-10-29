@@ -63,6 +63,7 @@ const contracts = [_]Contract{
     .{ .name = "inspector-cli", .path = "tests/unit/inspector_cli_test.zig", .kind = .unit },
     .{ .name = "bubblewrap-env", .path = "tests/unit/bubblewrap_env_test.zig", .kind = .unit },
     .{ .name = "tui-shell", .path = "tests/unit/tui_shell_test.zig", .kind = .unit },
+    .{ .name = "tui-composer-turno", .path = "tests/unit/tui_composer_turno_test.zig", .kind = .unit },
     .{ .name = "tui-job-control-tmux", .path = "tests/unit/tui_job_control_tmux_test.zig", .kind = .unit },
     .{ .name = "tui-input", .path = "tests/unit/tui_input_test.zig", .kind = .unit },
     .{ .name = "tui-render", .path = "tests/unit/tui_render_test.zig", .kind = .unit },
@@ -134,6 +135,7 @@ const contracts = [_]Contract{
     .{ .name = "compaction-app", .path = "tests/integration/compaction_app_test.zig", .kind = .integration },
     // Esc, steering y pasos detallados con transporte HTTP y bash reales
     .{ .name = "tui-live-steps", .path = "tests/integration/tui_live_steps_test.zig", .kind = .integration },
+    .{ .name = "tui-composer-turno", .path = "tests/integration/tui_composer_turno_test.zig", .kind = .integration },
     // prompt de la TUI y grafo de Grepy con transporte HTTP y shell reales
     .{ .name = "tui-system-prompt", .path = "tests/integration/tui_system_prompt_test.zig", .kind = .integration },
     // radio obligatorio tras editar una firma, con transporte y shell reales
@@ -164,6 +166,7 @@ const contracts = [_]Contract{
     .{ .name = "compact", .path = "tests/e2e/tui_compact_test.zig", .kind = .e2e },
     // pasos detallados y Esc en el binario real (PTY)
     .{ .name = "tui-live-steps", .path = "tests/e2e/tui_live_steps_test.zig", .kind = .e2e },
+    .{ .name = "tui-composer-turno", .path = "tests/e2e/tui_composer_turno_test.zig", .kind = .e2e },
     // el system prompt que manda el binario con un mini.yaml propio
     .{ .name = "tui-system-prompt", .path = "tests/e2e/tui_system_prompt_test.zig", .kind = .e2e },
     // radio obligatorio con el binario y el codegraph reales (PTY)
