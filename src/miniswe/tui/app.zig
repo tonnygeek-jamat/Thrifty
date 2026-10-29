@@ -50,6 +50,7 @@ const footer_paint_plan = @import("footer/paint_plan.zig");
 const footer_viewport = @import("footer/viewport.zig");
 const assistant_presentation = @import("agent/assistant_presentation.zig");
 const block_spacing = @import("assistant/block_spacing.zig");
+const answer_reflow = @import("assistant/answer_reflow.zig");
 const compaction_activity = @import("output/compaction_activity.zig");
 const transcript_blocks = @import("render_engine/transcript_blocks.zig");
 const assistant_wrap = @import("render_engine/assistant_wrap.zig");
@@ -1156,6 +1157,8 @@ pub const ThriftyApp = struct {
     pending_harness_note: ?[]u8 = null,
     /// Escrituras grabadas de la última respuesta del modelo (contrato de costo).
     last_answer_writes: usize = 0,
+    /// Respuesta final viva para volver a envolver al ancho vigente.
+    answer_reflow_state: answer_reflow.State = .{},
     inline_clear_scrollback: bool = false,
     last_cursor_row: u16 = 0,
     last_cursor_col: u16 = 0,
@@ -1432,6 +1435,7 @@ pub const ThriftyApp = struct {
         self.attached_images.deinit(self.alloc);
         self.compaction_state.deinit(self.alloc);
         if (self.pending_harness_note) |note| self.alloc.free(note);
+        self.answer_reflow_state.clear(self.alloc);
         self.undo.deinit(self.alloc);
         self.clearCurrentActivity();
         for (self.model_picker.effort_items.items) |item| self.alloc.free(item.id);
@@ -6638,37 +6642,24 @@ pub const ThriftyApp = struct {
         // Defensa contra mojibake del proveedor (doble codificación UTF-8).
         const body = try repairMojibake(self.alloc, content);
         defer if (body.ptr != content.ptr) self.alloc.free(body);
-        // Separación entre bloques: los modelos emiten títulos, listas y
-        // párrafos pegados, y sin esto la respuesta se ve amontonada.
-        const spaced = try block_spacing.normalize(self.alloc, body);
-        defer if (spaced.ptr != body.ptr) self.alloc.free(spaced);
-        var md: assistant_presentation.MarkdownProcessor = .{
-            .terminal_width = self.shell.layout.cols,
-        };
-        defer md.deinit(self.alloc);
-        var styled: std.ArrayList(u8) = .empty;
-        defer styled.deinit(self.alloc);
-        try md.push(self.alloc, spaced, &styled);
-        try md.flush(self.alloc, &styled);
-        if (styled.items.len == 0) return;
-
-        const cols = self.shell.layout.cols;
-        const wrapped = try assistant_wrap.wrapTranscriptAssistantTextInterruptible(
+        try self.answer_reflow_state.begin(
             self.alloc,
-            styled.items,
-            cols,
-            null,
+            body,
+            self.shell.transcript.items,
+            self.shell.layout.cols,
+            self.opts.tool_rows == .detailed,
         );
-        defer self.alloc.free(wrapped);
-        if (wrapped.len == 0) return;
-        // Modo detallado: la respuesta abre con la misma viñeta de trabajo
-        // terminado que los pasos, en el gutter de dos columnas del wrap.
-        const marked = if (self.opts.tool_rows == .detailed) try markAnswerLead(self.alloc, wrapped) else null;
-        defer if (marked) |m| self.alloc.free(m);
-        const body_rows = marked orelse wrapped;
-
+        const body_rows = try answer_reflow.renderAnswerRows(
+            self.alloc,
+            body,
+            self.shell.layout.cols,
+            self.opts.tool_rows == .detailed,
+        );
+        defer self.alloc.free(body_rows);
+        if (body_rows.len == 0) return;
         // fx separa la respuesta del bloque anterior con una línea en blanco.
         try self.ensureBlankLineBefore();
+        self.refreshAnswerSpan();
         self.last_answer_writes = 0;
         // Pacer de fx: la respuesta se ve llegar, pero SIEMPRE por líneas
         // completas ya envueltas (nunca se parte una secuencia SGR ni una
@@ -6683,11 +6674,13 @@ pub const ThriftyApp = struct {
                 try self.shell.writeTranscript(self.alloc, &self.metrics, joined, true);
             }
             self.last_answer_writes = 1;
+            self.refreshAnswerSpan();
         } else {
             var start: usize = 0;
             while (start < body_rows.len) {
                 if (self.pollCancelled()) {
                     try self.shell.writeTranscript(self.alloc, &self.metrics, body_rows[start..], true);
+                    self.refreshAnswerSpan();
                     break;
                 }
                 // El pacer es visual, no un mocked sleep obligatorio: con
@@ -6703,6 +6696,7 @@ pub const ThriftyApp = struct {
                 }
                 if (stop <= start) stop = body_rows.len;
                 try self.shell.writeTranscript(self.alloc, &self.metrics, body_rows[start..stop], true);
+                self.refreshAnswerSpan();
                 self.last_answer_writes += 1;
                 start = stop;
                 try self.paintFrame();
@@ -6714,6 +6708,49 @@ pub const ThriftyApp = struct {
         if (body_rows.len > 0 and body_rows[body_rows.len - 1] != '\n') {
             try self.shell.writeTranscript(self.alloc, &self.metrics, "\n", true);
             self.last_answer_writes += 1;
+        }
+        self.refreshAnswerSpan();
+    }
+
+    fn refreshAnswerSpan(self: *ThriftyApp) void {
+        const start = self.answer_reflow_state.start(self.shell.transcript.items) orelse return;
+        self.answer_reflow_state.span_len = self.shell.transcript.items.len - start;
+    }
+
+    /// Reemplaza, en el caché inline, la respuesta envuelta al ancho viejo por
+    /// el mismo markdown envuelto al ancho nuevo. El scrollback ya refloweado
+    /// pertenece al terminal; esto arregla la cola que Thrifty repinta.
+    fn reflowAnswer(self: *ThriftyApp) !void {
+        if (!self.answer_reflow_state.active() or
+            self.answer_reflow_state.cols == self.shell.layout.cols) return;
+        const raw = self.answer_reflow_state.raw orelse return;
+        const doc = self.shell.transcript.items;
+        const start = self.answer_reflow_state.start(doc) orelse {
+            self.answer_reflow_state.clear(self.alloc);
+            return;
+        };
+        const old_end = @min(start + self.answer_reflow_state.span_len, doc.len);
+        const suffix = try self.alloc.dupe(u8, doc[old_end..]);
+        defer self.alloc.free(suffix);
+        const replacement = try answer_reflow.renderAnswerRows(
+            self.alloc,
+            raw,
+            self.shell.layout.cols,
+            self.answer_reflow_state.detailed,
+        );
+        defer self.alloc.free(replacement);
+
+        self.shell.transcript.shrinkRetainingCapacity(start);
+        try self.shell.transcript.appendSlice(self.alloc, replacement);
+        try self.shell.transcript.appendSlice(self.alloc, suffix);
+        self.shell.replaceable_last_line = false;
+        self.shell.transcript_cache_origin_untrimmed = false;
+        self.answer_reflow_state.cols = self.shell.layout.cols;
+        self.refreshAnswerSpan();
+
+        if (self.inline_doc_emitted > start) {
+            self.markDocEmitted(@min(start, self.shell.transcript.items.len));
+            self.inline_pending_reconcile = true;
         }
     }
 
@@ -7453,6 +7490,7 @@ pub const ThriftyApp = struct {
         self.shell.layout = try terminal_mod.layoutFromSize(rows, cols, 4);
         self.opts.rows = rows;
         self.opts.cols = cols;
+        try self.reflowAnswer();
         self.inline_pending_reconcile = true;
     }
 

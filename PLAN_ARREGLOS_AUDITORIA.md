@@ -424,7 +424,7 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 *Parte 1*
 
 - [pendiente] `tablas-anchas` — Las tablas más anchas que la terminal se rompen: se pintan a su ancho natural y el wrap genérico las parte · medio, bug, esfuerzo M
-- [pendiente] `reconcile-respuesta-ancho-viejo` — Al redimensionar, la respuesta se repinta ya envuelta al ancho anterior (cortes a media palabra y sin sangría) · medio, bug, esfuerzo L
+- [hecho] `reconcile-respuesta-ancho-viejo` — Al redimensionar, la respuesta se repinta ya envuelta al ancho anterior (cortes a media palabra y sin sangría) · medio, bug, esfuerzo L
 
 *Parte 2*
 
@@ -564,11 +564,11 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 ## 6. Estado al escribir este documento
 
-- **Hechos (81):** integrados en `fix/auditoria-integracion`, con contrato
+- **Hechos (82):** integrados en `fix/auditoria-integracion`, con contrato
   propio o regresión existente; la suite completa y los cruces a Linux
   x86_64/aarch64 (musl, compilación) pasaron el 28-oct.
 - **En curso (0):** nada abierto ahora mismo.
-- **Pendientes (112):** oleadas 2 a 7.
+- **Pendientes (111):** oleadas 2 a 7.
 - La rama de integración todavía no se mezcla a `main` ni se sube.
 
 ## 7. Dónde viven los datos completos
