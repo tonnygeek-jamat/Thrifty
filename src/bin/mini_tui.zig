@@ -247,7 +247,7 @@ fn validateTemplate(
     samples: []const []const u8,
 ) !void {
     if (try miniswe.template.check(alloc, src)) |problem| {
-        std.debug.print("Thrifty: {s}: {s}: line {d}: {s}\n", .{ config_path, key, problem.line, problem.reason });
+        std.debug.print("Error: Thrifty: {s}: {s}: line {d}: {s}\n", .{ config_path, key, problem.line, problem.reason });
         std.debug.print("  {s}\n", .{problem.near});
         return error.InvalidTemplate;
     }
@@ -255,7 +255,7 @@ fn validateTemplate(
         const vars = std.json.parseFromSliceLeaky(std.json.Value, alloc, sample, .{}) catch return error.InvalidTemplate;
         _ = miniswe.template.render(alloc, src, vars) catch |err| {
             if (err == error.OutOfMemory) return err;
-            std.debug.print("Thrifty: {s}: {s}: test render failed: {s}\n", .{ config_path, key, @errorName(err) });
+            std.debug.print("Error: Thrifty: {s}: {s}: test render failed: {s}\n", .{ config_path, key, @errorName(err) });
             return error.InvalidTemplate;
         };
     }
