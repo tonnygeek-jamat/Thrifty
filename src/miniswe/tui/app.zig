@@ -59,6 +59,7 @@ const tool_group_projection = @import("transcript/tool_group_projection.zig");
 const tool_rows = @import("output/tool_rows.zig");
 const edit_watch = @import("execution/edit_watch.zig");
 const edit_radius = @import("execution/edit_radius.zig");
+const undo_journal = @import("execution/undo_journal.zig");
 const user_message_card = @import("assistant/user_message_card.zig");
 const thrifty_commands = @import("slash_commands/thrifty_commands.zig");
 const command_specs = @import("slash_commands/command_specs.zig");
@@ -1151,6 +1152,10 @@ pub const ThriftyApp = struct {
     empty_submit_retried: bool = false,
     /// La plantilla de observación ya avisó su fallo en esta sesión.
     observation_template_failure_noticed: bool = false,
+    /// Ediciones netas por turno, para `/revert`.
+    undo: undo_journal.Journal = .{},
+    /// Aviso al modelo que viaja con el siguiente prompt tras `/revert`.
+    pending_harness_note: ?[]u8 = null,
     /// Escrituras grabadas de la última respuesta del modelo (contrato de costo).
     last_answer_writes: usize = 0,
     inline_clear_scrollback: bool = false,
@@ -1428,6 +1433,8 @@ pub const ThriftyApp = struct {
         for (self.attached_images.items) |image| types.freeImageAttachment(self.alloc, image);
         self.attached_images.deinit(self.alloc);
         self.compaction_state.deinit(self.alloc);
+        if (self.pending_harness_note) |note| self.alloc.free(note);
+        self.undo.deinit(self.alloc);
         self.clearCurrentActivity();
         for (self.model_picker.effort_items.items) |item| self.alloc.free(item.id);
         self.model_picker.effort_items.deinit(self.alloc);
@@ -2062,6 +2069,7 @@ pub const ThriftyApp = struct {
         const is_yolo = is_slash and std.mem.eql(u8, cmd, "/yolo");
         const is_compact = is_slash and std.mem.eql(u8, cmd, "/compact");
         const is_records = is_slash and std.mem.eql(u8, cmd, "/records");
+        const is_revert = is_slash and std.mem.eql(u8, cmd, "/revert");
         const is_model = is_slash and std.mem.eql(u8, cmd, "/model");
         const is_effort = is_slash and std.mem.eql(u8, cmd, "/effort");
         const is_verbose = is_slash and std.mem.eql(u8, cmd, "/verbose");
@@ -2072,7 +2080,7 @@ pub const ThriftyApp = struct {
         const is_image = is_slash and (std.mem.eql(u8, cmd, "/image") or std.mem.eql(u8, cmd, "/img"));
         const is_command = is_exit or is_help or is_usage or is_clear or is_theme or is_yolo or
             is_compact or is_records or is_model or is_effort or is_verbose or is_resume or
-            is_rename or is_tools or is_paste or is_image;
+            is_rename or is_tools or is_paste or is_image or is_revert;
 
         // /compact [instrucción]: resume los turnos viejos y libera la ventana.
         // Entra por el MISMO camino que la compactación automática.
@@ -2308,6 +2316,13 @@ pub const ThriftyApp = struct {
                 }
             }
             const owned = try self.alloc.dupe(u8, text);
+            const harness_note = if (self.pending_harness_note) |note| note else null;
+            self.pending_harness_note = null;
+            defer if (harness_note) |note| self.alloc.free(note);
+            const model_text = if (harness_note) |note|
+                try std.fmt.allocPrint(self.alloc, "<harness_note>\n{s}\n</harness_note>\n\n{s}", .{ note, text })
+            else
+                text;
             const turn: types.UserTurn = .{ .text = @constCast(owned), .images = @constCast(images) };
             // fx (BlockGapPolicy): el turno del usuario es un bloque más: una
             // fila en blanco lo separa de lo anterior.
@@ -2324,7 +2339,7 @@ pub const ThriftyApp = struct {
             };
             var user_msg: std.json.ObjectMap = .empty;
             try user_msg.put(self.alloc, "role", .{ .string = "user" });
-            try user_msg.put(self.alloc, "content", try self.buildUserContent(text, send_images));
+            try user_msg.put(self.alloc, "content", try self.buildUserContent(model_text, send_images));
             try self.messages.append(self.alloc, .{ .object = user_msg });
             // finding `limite-imagenes-sesion`:
             // Sacar de attached_images las imágenes referenciadas (sin reiniciar image_counter)
@@ -2490,7 +2505,15 @@ pub const ThriftyApp = struct {
             try self.paintFrame();
             return;
         }
+        if (is_revert) {
+            try self.revertLastTurn();
+            try self.paintFrame();
+            return;
+        }
         if (is_clear) {
+            if (self.pending_harness_note) |note| self.alloc.free(note);
+            self.pending_harness_note = null;
+            self.undo.clear(self.alloc);
             self.usage_turns = 0;
             self.total_cost = 0;
             self.steps_used = 0;
@@ -2594,6 +2617,8 @@ pub const ThriftyApp = struct {
             // loop; cualquier fuga se pinta como notice y el prompt vive.
             self.turn_in_flight = true;
             defer self.turn_in_flight = false;
+            self.undo.beginTurn();
+            defer self.undo.endTurn(self.alloc) catch {};
             self.runAgentTurn(m) catch |err| {
                 if (err == error.OutOfMemory) return err;
                 self.writeApiErrorNotice(err, m.lastProviderErrorText(), m.errorContext()) catch {};
@@ -2977,6 +3002,7 @@ pub const ThriftyApp = struct {
             }
             const out = executed.out.?;
             const changes: []edit_watch.Change = if (watch) |*w| edit_watch.changes(self.alloc, w) catch &.{} else &.{};
+            self.undo.record(self.alloc, changes) catch {};
             if (self.ib.take()) |interrupt| {
                 // El comando actual SÍ corrió (p. ej. el echo que dispara
                 // COMPLETE_TASK): su bloque se conserva antes de cerrar.
@@ -4190,9 +4216,68 @@ pub const ThriftyApp = struct {
         return if (role == .string) role.string else "";
     }
 
+    fn revertLastTurn(self: *ThriftyApp) !void {
+        var result = (try self.undo.revert(self.alloc, self.opts.cwd)) orelse {
+            try self.writeNotice("no hay edits que revertir");
+            return;
+        };
+        defer undo_journal.freeRevertResult(self.alloc, &result);
+
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(self.alloc);
+        var reverted: std.ArrayList(u8) = .empty;
+        defer reverted.deinit(self.alloc);
+        var skipped: std.ArrayList(u8) = .empty;
+        defer skipped.deinit(self.alloc);
+        for (result.reports) |report| {
+            const line = switch (report.action) {
+                .restored => "restaurado",
+                .deleted => "borrado",
+                .recreated => "recreado",
+                .skipped => "sin tocar: cambió después del turno",
+            };
+            try text.print(self.alloc, "  {s} {s}\n", .{ report.path, line });
+            if (report.action == .skipped) {
+                if (skipped.items.len > 0) try skipped.appendSlice(self.alloc, ", ");
+                try skipped.appendSlice(self.alloc, report.path);
+            } else {
+                if (reverted.items.len > 0) try reverted.appendSlice(self.alloc, ", ");
+                try reverted.appendSlice(self.alloc, report.path);
+            }
+        }
+        if (text.items.len > 0) {
+            const card = try std.fmt.allocPrint(self.alloc, "{s}revert{s}\n{s}", .{
+                ui_render.subtitle_style,
+                ui_render.reset_style,
+                text.items,
+            });
+            defer self.alloc.free(card);
+            try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, card, true, .welcome);
+        }
+
+        if (reverted.items.len > 0) {
+            if (self.pending_harness_note) |old| self.alloc.free(old);
+            self.pending_harness_note = if (skipped.items.len > 0)
+                try std.fmt.allocPrint(
+                    self.alloc,
+                    "The user ran /revert and restored these files to their state before your previous turn: {s}; not reverted (changed afterwards): {s}. Re-read them before relying on their content.",
+                    .{ reverted.items, skipped.items },
+                )
+            else
+                try std.fmt.allocPrint(
+                    self.alloc,
+                    "The user ran /revert and restored these files to their state before your previous turn: {s}. Re-read them before relying on their content.",
+                    .{reverted.items},
+                );
+        }
+    }
+
     /// Conversación nueva (/clear, /new): id nuevo y la anterior queda en el
     /// historial tal como estaba.
     fn startNewSession(self: *ThriftyApp) void {
+        if (self.pending_harness_note) |note| self.alloc.free(note);
+        self.pending_harness_note = null;
+        self.undo.clear(self.alloc);
         if (self.session_lock) |*lock| lock.release();
         self.session_lock = null;
         var id_buf: [session_history.id_len]u8 = undefined;
@@ -4355,6 +4440,9 @@ pub const ThriftyApp = struct {
         };
         defer loaded.deinit(self.alloc);
         self.releaseQueryArenas();
+        if (self.pending_harness_note) |note| self.alloc.free(note);
+        self.pending_harness_note = null;
+        self.undo.clear(self.alloc);
 
         // Mensajes: el system prompt es el de ESTE proceso (directorio,
         // entorno y reglas vigentes); el resto, tal cual se guardó.
@@ -4708,6 +4796,11 @@ pub const ThriftyApp = struct {
         const close_tag = "\n</user_steering>";
         if (std.mem.startsWith(u8, text, open_tag) and std.mem.endsWith(u8, text, close_tag)) {
             text = text[open_tag.len .. text.len - close_tag.len];
+        }
+        if (std.mem.startsWith(u8, text, "<harness_note>\n")) {
+            if (std.mem.indexOf(u8, text, "\n</harness_note>\n\n")) |end| {
+                text = text[end + "\n</harness_note>\n\n".len ..];
+            }
         }
         return std.mem.trim(u8, text, " \t\r\n");
     }

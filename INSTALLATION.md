@@ -143,7 +143,13 @@ thrifty sessions prune --days 30 --keep 20
                                    # poda las viejas conservando las 20 más recientes
 thrifty sessions prune --days 30 --dry-run
                                    # muestra lo que borraría, sin tocar la base
+thrifty /revert                  # dentro de la TUI, deshace los archivos editados en el último turno
 ```
+
+`/revert` sólo cubre archivos de texto que los comandos del agente nombraron
+(máximo 24 por comando y 1 MiB por archivo), conserva hasta 10 turnos y no
+revierte un archivo que tú hayas cambiado después del turno. No ve cambios de
+generadores ni formatters que el comando no nombró.
 
 ## Tests
 

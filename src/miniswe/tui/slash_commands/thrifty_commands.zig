@@ -21,6 +21,7 @@ pub const slash_specs = [_]SlashSpec{
     .{ .kind = .rename_session, .command = "/rename", .help_entry = "/rename <título>", .completion_description = "name this session for /resume", .presentation_category = .session, .has_args = true, .accepts_payload = true },
     .{ .kind = .compact, .command = "/compact", .help_entry = "/compact [guía]", .completion_description = "summarize old turns into a fresh window", .presentation_category = .session, .has_args = true, .accepts_payload = true },
     .{ .kind = .compact, .command = "/records", .help_entry = "/records [texto]", .completion_description = "search what the last compaction summarized", .presentation_category = .session, .has_args = true, .accepts_payload = true },
+    .{ .kind = .undo, .command = "/revert", .help_entry = "/revert", .completion_description = "undo the file edits of the last turn", .presentation_category = .session },
     .{ .kind = .usage, .command = "/usage", .help_entry = "/usage", .completion_description = "session cost, tokens and cache hit", .presentation_category = .account },
     .{ .kind = .model, .command = "/model", .help_entry = "/model <id-or-query>", .completion_description = "choose what model to use", .presentation_category = .model, .has_args = true, .accepts_payload = true },
     .{ .kind = .effort, .command = "/effort", .help_entry = "/effort [auto|low|medium|high]", .completion_description = "choose how hard the model reasons", .presentation_category = .model, .has_args = true, .accepts_payload = true },

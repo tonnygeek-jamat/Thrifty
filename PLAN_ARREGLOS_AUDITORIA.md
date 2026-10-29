@@ -548,7 +548,7 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 *Parte 2*
 
-- [pendiente] `undo` — /undo de la última edición del agente reutilizando las fotos de edit_watch · bajo, improvement, esfuerzo L
+- [hecho] `undo` — /undo de la última edición del agente reutilizando las fotos de edit_watch · bajo, improvement, esfuerzo L
 - [pendiente] `notificacion-fin-turno` — Notificación al terminar un turno largo (BEL, OSC 9 o el estado 7501 de fx) · bajo, improvement, esfuerzo S
 - [pendiente] `exportar-sesion` — Exportar una sesión (markdown o JSON) desde sessions.db · bajo, improvement, esfuerzo M
 
@@ -564,11 +564,11 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 ## 6. Estado al escribir este documento
 
-- **Hechos (79):** integrados en `fix/auditoria-integracion`, con contrato
+- **Hechos (80):** integrados en `fix/auditoria-integracion`, con contrato
   propio o regresión existente; la suite completa y los cruces a Linux
   x86_64/aarch64 (musl, compilación) pasaron el 28-oct.
 - **En curso (0):** nada abierto ahora mismo.
-- **Pendientes (114):** oleadas 2 a 7.
+- **Pendientes (113):** oleadas 2 a 7.
 - La rama de integración todavía no se mezcla a `main` ni se sube.
 
 ## 7. Dónde viven los datos completos

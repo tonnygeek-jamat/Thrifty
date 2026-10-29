@@ -39,6 +39,8 @@ pub const wildmatch = @import("workspace/wildmatch.zig");
 pub const tool_rows = @import("output/tool_rows.zig");
 /// Qué archivos cambió un comando de bash (foto antes/después).
 pub const edit_watch = @import("execution/edit_watch.zig");
+/// Diario de ediciones por turno para `/revert`.
+pub const undo_journal = @import("execution/undo_journal.zig");
 /// Radio obligatorio (codegraph impact) tras editar una definición.
 pub const edit_radius = @import("execution/edit_radius.zig");
 /// System prompt de la TUI (charla vs trabajo, entorno, cierre del turno).
