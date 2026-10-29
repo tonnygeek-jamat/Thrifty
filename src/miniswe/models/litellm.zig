@@ -360,6 +360,15 @@ fn isLitellmInternalParam(name: []const u8) bool {
     return false;
 }
 
+fn modelKwargsString(kwargs: Value, keys: []const []const u8) ?[]const u8 {
+    if (kwargs != .object) return null;
+    for (keys) |key| {
+        const value = kwargs.object.get(key) orelse continue;
+        if (value == .string and value.string.len > 0) return value.string;
+    }
+    return null;
+}
+
 pub fn apiModelName(model_name: []const u8) []const u8 {
     const known = [_][]const u8{ "zai/", "anthropic/", "openrouter/", "openai/", "openai-", "azure/", "gemini/", "google/", "mistral/", "groq/", "deepseek/", "moonshotai/", "xai/", "portkey/", "requesty/" };
     for (known) |prefix| {
@@ -389,7 +398,8 @@ pub fn providerBaseUrl(model_name: []const u8, env: *EnvMap) []const u8 {
 }
 
 pub fn chatCompletionsUrl(alloc: std.mem.Allocator, base: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(alloc, "{s}/chat/completions", .{base});
+    const trimmed = std.mem.trim(u8, base, "/");
+    return std.fmt.allocPrint(alloc, "{s}/chat/completions", .{trimmed});
 }
 
 pub fn authHeaders(alloc: std.mem.Allocator, model_name: []const u8, env: *EnvMap) ![]const Header {
@@ -730,6 +740,15 @@ pub const LitellmModel = struct {
         self.auth_error.clear();
         defer if (req.retry) |r| r.clear();
         var state = retry_mod.RetryState{ .policy = retry_mod.policyFromEnv(&self.env) };
+        if (self.opts.model_kwargs == .object) {
+            const retries = self.opts.model_kwargs.object.get("num_retries") orelse
+                self.opts.model_kwargs.object.get("max_retries");
+            if (retries) |value| {
+                if (value == .integer and value.integer >= 0) {
+                    state.policy.stop_after_attempt = @intCast(value.integer);
+                }
+            }
+        }
         var timeouts: u32 = 0;
         var connection_failures: u32 = 0;
         while (true) {
@@ -838,9 +857,13 @@ pub const LitellmModel = struct {
 
     pub fn query(self: *LitellmModel, alloc: std.mem.Allocator, messages: []const Value, ib: *const exceptions.InterruptBuffer) anyerror!Value {
         self.clearErrors();
+        const custom_base = modelKwargsString(self.opts.model_kwargs, &.{ "api_base", "base_url" });
+        const custom_key = modelKwargsString(self.opts.model_kwargs, &.{"api_key"});
         // Corte antes de enviar: prefijo sin ruta en esta clase o clave que
         // falta (ruteo-proveedor-y-clave). Sin transporte.
-        if (routeCutError(&self.provider_error, self.opts.model_name, &self.env)) |e| return e;
+        if (custom_base == null and custom_key == null) {
+            if (routeCutError(&self.provider_error, self.opts.model_name, &self.env)) |e| return e;
+        }
         const prepared = try self.prepareMessagesForApi(alloc, messages);
         var body: std.json.ObjectMap = .empty;
         try body.put(alloc, "model", .{ .string = apiModelName(self.opts.model_name) });
@@ -878,9 +901,15 @@ pub const LitellmModel = struct {
             }
         }
         const body_str = try template.tojson(alloc, .{ .object = body });
-        const base = providerBaseUrl(self.opts.model_name, &self.env);
+        const base = custom_base orelse providerBaseUrl(self.opts.model_name, &self.env);
         const url = try chatCompletionsUrl(alloc, base);
-        const auth = try authHeaders(alloc, self.opts.model_name, &self.env);
+        var auth = try authHeaders(alloc, self.opts.model_name, &self.env);
+        if (custom_key) |key| {
+            var custom_auth: std.ArrayList(Header) = .empty;
+            const bearer = try std.fmt.allocPrint(alloc, "Bearer {s}", .{key});
+            try custom_auth.append(alloc, .{ .name = "authorization", .value = bearer });
+            auth = custom_auth.items;
+        }
         const req = Request{ .url = url, .headers = auth, .body = body_str, .cancel = &ib.abort, .timeout_s = self.timeout_s, .retry = @constCast(&ib.retry) };
 
         const response = try self.runTransport(alloc, req);
@@ -956,6 +985,7 @@ pub const LitellmModel = struct {
                 if (message == .object) {
                     if (message.object.get("content")) |c| try out.put(alloc, "content", c);
                     if (message.object.get("tool_calls")) |tc| try out.put(alloc, "tool_calls", tc);
+                    if (message.object.get("reasoning_content")) |rc| try out.put(alloc, "reasoning_content", rc);
                 }
                 try out.put(alloc, "extra", .{ .object = extra });
                 return .{ .object = out };

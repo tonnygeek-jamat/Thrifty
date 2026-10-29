@@ -111,6 +111,10 @@ test "chatCompletionsUrl y authHeaders" {
         "https://api.openai.com/v1/chat/completions",
         try litellm.chatCompletionsUrl(a, "https://api.openai.com/v1"),
     );
+    try std.testing.expectEqualStrings(
+        "http://localhost:1234/v1/chat/completions",
+        try litellm.chatCompletionsUrl(a, "http://localhost:1234/v1/"),
+    );
     var env = try helpers.makeEnv(a, &[_][2][]const u8{.{ "OPENAI_API_KEY", "sk-test-123" }});
     const h1 = try litellm.authHeaders(a, "openai/gpt-5", &env);
     var found_auth = false;
@@ -546,6 +550,68 @@ test "effort: el request al gateway lleva reasoning_effort" {
     _ = try model.query(a, &messages, &ib);
     const body = try helpers.parseJson(a, fr.bodies.items[0]);
     try std.testing.expectEqualStrings("xhigh", helpers.str(body.object.get("reasoning_effort").?));
+}
+
+test "model_kwargs: api_base/api_key/num_retries viajan y reasoning_content se conserva" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const response =
+        \\{"id":"x","object":"chat.completion","created":0,"model":"fake",
+        \\ "choices":[{"index":0,"message":{"role":"assistant","content":"visible","reasoning_content":"privado","tool_calls":[{"id":"c1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"echo hi\"}"}}]},"finish_reason":"tool_calls"}],
+        \\ "usage":{"prompt_tokens":10,"completion_tokens":5}}
+    ;
+    var fr = FakeTransport{
+        .bodies = .empty,
+        .statuses = &.{200},
+        .responses = &.{response},
+    };
+    const m = try litellm.LitellmModel.init(a, .{
+        .model_name = "gemini/fake",
+        .cost_tracking = "ignore_errors",
+        .model_kwargs = try helpers.parseJson(
+            a,
+            "{\"api_base\":\"http://127.0.0.1:20162/v1/\",\"api_key\":\"custom-key\",\"num_retries\":2,\"temperature\":0.2}",
+        ),
+    }, null, .{ .transport = fr.transport(), .sleep_fn = noopSleep });
+    var ib = exceptions.InterruptBuffer{};
+    const msg = try m.query(a, &[_]std.json.Value{}, &ib);
+
+    try std.testing.expectEqualStrings(
+        "http://127.0.0.1:20162/v1/chat/completions",
+        fr.requests.items[0].url,
+    );
+    try std.testing.expectEqualStrings("Bearer custom-key", fr.requests.items[0].headers[0].value);
+    try std.testing.expect(std.mem.indexOf(u8, fr.bodies.items[0], "\"api_base\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, fr.bodies.items[0], "\"api_key\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, fr.bodies.items[0], "\"num_retries\"") == null);
+    const sent_body = try helpers.parseJson(a, fr.bodies.items[0]);
+    try std.testing.expectApproxEqAbs(
+        @as(f64, 0.2),
+        helpers.f64v(sent_body.object.get("temperature").?),
+        1e-9,
+    );
+    try std.testing.expectEqualStrings("privado", helpers.str(msg.object.get("reasoning_content").?));
+    try std.testing.expectEqualStrings("visible", helpers.str(msg.object.get("content").?));
+}
+
+test "model_kwargs: num_retries limita los intentos de reintentos" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fr = FakeTransport{
+        .bodies = .empty,
+        .statuses = &.{ 500, 200 },
+        .responses = &.{ RESP_WITH_TOOLCALL, RESP_WITH_TOOLCALL },
+    };
+    const m = try litellm.LitellmModel.init(a, .{
+        .model_name = "openai/fake",
+        .cost_tracking = "ignore_errors",
+        .model_kwargs = try helpers.parseJson(a, "{\"num_retries\":1}"),
+    }, null, .{ .transport = fr.transport(), .sleep_fn = noopSleep });
+    var ib = exceptions.InterruptBuffer{};
+    try std.testing.expectError(error.InternalServerError, m.query(a, &[_]std.json.Value{}, &ib));
+    try std.testing.expectEqual(@as(usize, 1), fr.calls);
 }
 
 test "quota 429: solo los codigos de cuota abortan, no cualquier 1113 en el body" {

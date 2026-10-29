@@ -190,10 +190,10 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 *Parte 3*
 
-- [en curso] `effort-sin-validar` — El reasoning effort no se valida contra el catálogo y se arrastra al cambiar de modelo · medio, bug, esfuerzo M
-- [en curso] `model-kwargs-descartados` — api_base, base_url, api_key, timeout y num_retries de model_kwargs se descartan sin aviso · medio, gap, esfuerzo S
-- [en curso] `reasoning-content-descartado` — Se descarta reasoning_content del historial (riesgo con los modelos thinking de Kimi y GLM) · medio, gap, esfuerzo M
-- [en curso] `base-url-barra-final` — Una base URL con '/' final genera '//chat/completions' · bajo, bug, esfuerzo S
+- [hecho] `effort-sin-validar` — El reasoning effort no se valida contra el catálogo y se arrastra al cambiar de modelo · medio, bug, esfuerzo M
+- [hecho] `model-kwargs-descartados` — api_base, base_url, api_key, timeout y num_retries de model_kwargs se descartan sin aviso · medio, gap, esfuerzo S
+- [hecho] `reasoning-content-descartado` — Se descarta reasoning_content del historial (riesgo con los modelos thinking de Kimi y GLM) · medio, gap, esfuerzo M
+- [hecho] `base-url-barra-final` — Una base URL con '/' final genera '//chat/completions' · bajo, bug, esfuerzo S
 - [en curso] `sin-proxy-ni-keepalive` — Se ignora HTTPS_PROXY y cada request abre una conexión TLS nueva · bajo, gap, esfuerzo S
 - [en curso] `usage-fuera-de-rango-panic` — Números de usage fuera de rango (float enorme o entero > i64) tumban el proceso, incluso al repintar el footer · bajo, bug, esfuerzo S
 
@@ -564,12 +564,12 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 ## 6. Estado al escribir este documento
 
-- **Hechos (65):** integrados en `fix/auditoria-integracion`, con contrato
+- **Hechos (69):** integrados en `fix/auditoria-integracion`, con contrato
   propio o regresión existente; la suite completa y los cruces a Linux
   x86_64/aarch64 (musl, compilación) pasaron el 28-oct.
-- **En curso (11):** terminados parcialmente o esperando la revisión
+- **En curso (6):** terminados parcialmente o esperando la revisión
   adversarial del lote correspondiente (por ejemplo, política de reintentos).
-- **Pendientes (118):** oleadas 2 a 7.
+- **Pendientes (119):** oleadas 2 a 7.
 - La rama de integración todavía no se mezcla a `main` ni se sube.
 
 ## 7. Dónde viven los datos completos
