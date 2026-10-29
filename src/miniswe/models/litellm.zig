@@ -925,7 +925,7 @@ pub const LitellmModel = struct {
         // Un 200 cuyo JSON no es objeto ([], null, "x") es un error del
         // proveedor, no un panic: se cierra el turno con el cuerpo a la vista.
         const parsed = response_guard.parseObject(alloc, response.body) catch |e| {
-            if (e == error.InvalidProviderResponse) self.provider_error.set(try response_guard.invalidBodyText(alloc, response.body));
+            if (try response_guard.parseErrorText(alloc, response.body, e)) |text| self.provider_error.set(text);
             return e;
         };
         const cost = try self.calculateCost(alloc, parsed);
@@ -1112,7 +1112,7 @@ pub const LitellmTextbasedModel = struct {
         const response = try self.inner.runTransport(alloc, req);
 
         const parsed = response_guard.parseObject(alloc, response.body) catch |e| {
-            if (e == error.InvalidProviderResponse) self.inner.provider_error.set(try response_guard.invalidBodyText(alloc, response.body));
+            if (try response_guard.parseErrorText(alloc, response.body, e)) |text| self.inner.provider_error.set(text);
             return e;
         };
         const cost = try self.inner.calculateCost(alloc, parsed);

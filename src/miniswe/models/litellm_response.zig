@@ -262,7 +262,7 @@ pub const LitellmResponseModel = struct {
 
         // Un 200 cuyo JSON no es objeto es un error del proveedor, no un panic.
         const parsed = response_guard.parseObject(alloc, response.body) catch |e| {
-            if (e == error.InvalidProviderResponse) self.provider_error.set(try response_guard.invalidBodyText(alloc, response.body));
+            if (try response_guard.parseErrorText(alloc, response.body, e)) |text| self.provider_error.set(text);
             return e;
         };
         const cost = try self.calculateCost(alloc, parsed);

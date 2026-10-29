@@ -76,9 +76,11 @@ pub fn parseToolcallActionsResponse(
         if (!std.mem.eql(u8, name, "bash")) {
             try error_msg.appendSlice(alloc, try std.fmt.allocPrint(alloc, "Unknown tool '{s}'.", .{name}));
         }
-        const has_command = if (args) |v| (v == .object and v.object.get("command") != null) else false;
-        if (!has_command) {
+        const command = if (args) |v| (if (v == .object) v.object.get("command") else null) else null;
+        if (command == null) {
             try error_msg.appendSlice(alloc, "Missing 'command' argument in bash tool call.");
+        } else if (command.? != .string) {
+            try error_msg.appendSlice(alloc, "The 'command' argument in bash tool call must be a string.");
         }
         if (error_msg.items.len > 0) {
             const msg = std.mem.trim(u8, error_msg.items, " \t\n\r");
@@ -86,7 +88,7 @@ pub fn parseToolcallActionsResponse(
         }
         const call_id = if (tc.object.get("call_id")) |c| (if (c == .string and c.string.len > 0) c.string else strOf(tc.object.get("id"))) else strOf(tc.object.get("id"));
         var o: std.json.ObjectMap = .empty;
-        try o.put(alloc, "command", args.?.object.get("command").?);
+        try o.put(alloc, "command", command.?);
         try o.put(alloc, "tool_call_id", .{ .string = try alloc.dupe(u8, call_id) });
         try actions.append(alloc, .{ .object = o });
     }

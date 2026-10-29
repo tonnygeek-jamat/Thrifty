@@ -146,11 +146,13 @@ pub fn parseToolcallActionsWith(
             try error_msg.appendSlice(alloc, try std.fmt.allocPrint(alloc, "Unknown tool '{s}'.", .{name}));
         }
         if (!is_grepy) {
-            const has_command = if (args) |v| (v == .object and v.object.get("command") != null and v.object.get("command").? == .string) else false;
-            if (!has_command) {
+            const command = if (args) |v| (if (v == .object) v.object.get("command") else null) else null;
+            if (command == null) {
                 try error_msg.appendSlice(alloc, "Missing 'command' argument in bash tool call.");
+            } else if (command.? != .string) {
+                try error_msg.appendSlice(alloc, "The 'command' argument in bash tool call must be a string.");
             } else if (opts.forbid_bash_search) {
-                const bash_cmd = strOf(args.?.object.get("command"));
+                const bash_cmd = strOf(command);
                 if (grepy_mod.bashSearchViolation(bash_cmd)) |bin| {
                     try error_msg.appendSlice(alloc, try std.fmt.allocPrint(alloc, "Searching files with '{s}' in bash is disabled: call the Grepy tool instead (exact for strings or regex, graph node/impact for a known symbol, concept for ideas). Piping another command's output into grep is still fine.", .{bin}));
                 }
