@@ -210,7 +210,7 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 *Parte 1*
 
-- [pendiente] `e2e-cache-sin-binario` — Los e2e no incluyen en su caché el binario que prueban: tocar solo src/bin/*.zig da un verde falso · medio, bug, esfuerzo S
+- [hecho] `e2e-cache-sin-binario` — Los e2e no incluyen en su caché el binario que prueban: tocar solo src/bin/*.zig da un verde falso · medio, bug, esfuerzo S
 - [pendiente] `puerto-fijo` — unit:dataset y unit:turn-abort comparten el puerto fijo 18772 y chocan de forma intermitente · bajo, bug, esfuerzo S
 - [pendiente] `sigterm-wait4-cuelgue` — Siete e2e terminan con SIGTERM + wait4 sin vaciar la PTY: cuelgue latente de `zig build test` · bajo, issue, esfuerzo M
 - [pendiente] `e2e-reinstala-binario` — Cualquier corrida e2e reinstala los binarios en zig-out/bin y reemplaza el `thrifty` vivo · medio, issue, esfuerzo M
@@ -564,12 +564,12 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 ## 6. Estado al escribir este documento
 
-- **Hechos (57):** integrados en `fix/auditoria-integracion`, con contrato
+- **Hechos (58):** integrados en `fix/auditoria-integracion`, con contrato
   propio o regresión existente; la suite completa y los cruces a Linux
   x86_64/aarch64 (musl, compilación) pasaron el 28-oct.
 - **En curso (11):** terminados parcialmente o esperando la revisión
   adversarial del lote correspondiente (por ejemplo, política de reintentos).
-- **Pendientes (126):** oleadas 2 a 7.
+- **Pendientes (125):** oleadas 2 a 7.
 - La rama de integración todavía no se mezcla a `main` ni se sube.
 
 ## 7. Dónde viven los datos completos

@@ -94,6 +94,7 @@ const contracts = [_]Contract{
     // UTF-8: tojson sin bytes inválidos ni panic, salida saneada, plantillas
     // en code points y repairMojibake con texto truncado (lote utf8-plantillas)
     .{ .name = "fix-utf8-plantillas", .path = "tests/unit/fix_utf8_plantillas_test.zig", .kind = .unit },
+    .{ .name = "build-e2e-inputs", .path = "tests/unit/build_e2e_inputs_test.zig", .kind = .unit },
     // compactación de contexto: /compact + auto-compact por presupuesto
     .{ .name = "compaction", .path = "tests/unit/compaction_test.zig", .kind = .unit },
     // búsqueda: picker @ (índice de archivos) y /records (evidencia M/T)
@@ -268,12 +269,12 @@ pub fn build(b: *std.Build) void {
             .unit => unit_step.dependOn(&run.step),
             .integration => integration_step.dependOn(&run.step),
             .e2e => {
-                // Los contratos e2e ejecutan los binarios instalados por ruta
-                // fija relativa ("zig-out/bin/mini", "zig-out/bin/mini-extra",
-                // "zig-out/bin/mini-swe-agent", "zig-out/bin/mini-e",
-                // "zig-out/bin/mini-hello-world"); el cwd del test es la raíz
-                // del build, igual que el del hijo.
+                // Los e2e ejecutan los binarios instalados por ruta fija.
+                // dependOn sólo ordena la instalación; addFileInput mete cada
+                // binario en el hash del run, para que tocar src/bin/*.zig
+                // invalide la caché aunque el archivo de test no cambie.
                 for (install_steps) |step| run.step.dependOn(step);
+                for (artifacts) |exe| run.addFileInput(exe.getEmittedBin());
                 e2e_step.dependOn(&run.step);
             },
         }

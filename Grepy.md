@@ -264,6 +264,6 @@ Así se toman las decisiones sobre Grepy.
    - Escenarios de control: "kiovole", "¿qué diferencia hay entre un mutex y un semáforo?", "¿qué hace este proyecto?", "agrega un flag --version al CLI…".
    - Cuenta como uso del grafo un `Grepy` con `mode: graph`, o con `graph_op` sin `mode` o con `auto`.
 3. **Verificación de punta a punta** con el `thrifty` real y GLM real. Las ediciones van en un proyecto desechable; en los repos del usuario solo se hacen preguntas de lectura.
-4. **Pruebas en los tres niveles** (unit, integration, e2e) y la suite completa con caché nueva (`--cache-dir` vacío), porque los pasos de test se cachean aunque cambie el binario.
+4. **Pruebas en los tres niveles** (unit, integration, e2e) y la suite completa con caché nueva (`--cache-dir` vacío). Los binarios del repo ya entran al hash de cada e2e (`build.addFileInput`); sólo las herramientas externas reales (codegraph, zg, rg) pueden quedar detrás de una caché del sistema.
 
 Nota: pyte (el emulador de terminal que se usa en las capturas) dibuja la secuencia de salida `\x1b[<u` de la TUI como una `u` suelta. No es un bug de la TUI.
