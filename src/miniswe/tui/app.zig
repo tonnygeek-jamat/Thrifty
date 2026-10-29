@@ -40,6 +40,7 @@ const paste_framing = @import("input/paste_framing.zig");
 const text_scalar = @import("input/text_scalar.zig");
 const text_boundaries = @import("input/text_boundaries.zig");
 const shortcuts = @import("input/shortcuts.zig");
+const escape_parser = @import("input/escape_parser.zig");
 const composer_runtime = @import("input/runtime.zig");
 const transcript_runtime = @import("transcript/runtime.zig");
 const transcript_store = @import("transcript/store.zig");
@@ -1588,6 +1589,15 @@ pub const ThriftyApp = struct {
         }
     }
 
+    fn routeRemappedByte(self: *ThriftyApp, byte: u8) anyerror!void {
+        if (escape_parser.controlByteFeatureAction(byte)) |action| {
+            return self.applyAction(action);
+        }
+        return self.routeEvent(.{
+            .raw = .{ .byte = byte, .composer_shortcut = shortcuts.fromControlByte(byte) },
+        });
+    }
+
     fn postEditReconcile(self: *ThriftyApp) void {
         self.composer.picker.reconcileInlinePickerAfterEdit(&self.composer.edit_state);
         self.file_picker.dismissed = false;
@@ -1775,15 +1785,7 @@ pub const ThriftyApp = struct {
                 .composer,
                 paste_framing.default_input_limits.forOwner(.composer),
             ),
-            .remapped_byte => |byte| {
-                if (byte == 3) {
-                    self.handleCtrlC();
-                } else if (shortcuts.fromControlByte(byte)) |sc| {
-                    if (byte != 0x0a) try self.applyShortcut(sc) else try self.submitLine();
-                } else {
-                    try self.applyRawByte(byte);
-                }
-            },
+            .remapped_byte => |byte| try self.routeRemappedByte(byte),
             // Con el menú slash abierto, ↑/↓ mueven la selección (fx); si no,
             // recorren filas visuales / historial del composer.
             .history_up, .cursor_up => {

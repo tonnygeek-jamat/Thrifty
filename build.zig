@@ -97,6 +97,7 @@ const contracts = [_]Contract{
     .{ .name = "build-e2e-inputs", .path = "tests/unit/build_e2e_inputs_test.zig", .kind = .unit },
     .{ .name = "src-inline", .path = "src/miniswe/inline_tests_root.zig", .kind = .unit },
     .{ .name = "src-inline-roots", .path = "tests/unit/src_inline_roots_test.zig", .kind = .unit },
+    .{ .name = "tui-teclas-kitty", .path = "tests/unit/tui_teclas_kitty_test.zig", .kind = .unit },
     // compactación de contexto: /compact + auto-compact por presupuesto
     .{ .name = "compaction", .path = "tests/unit/compaction_test.zig", .kind = .unit },
     // búsqueda: picker @ (índice de archivos) y /records (evidencia M/T)
@@ -131,6 +132,7 @@ const contracts = [_]Contract{
     .{ .name = "tui-doc-cap", .path = "tests/integration/tui_doc_cap_test.zig", .kind = .integration },
     .{ .name = "tui-retoques", .path = "tests/integration/tui_retoques_test.zig", .kind = .integration },
     .{ .name = "fix-utf8-plantillas", .path = "tests/integration/fix_utf8_plantillas_test.zig", .kind = .integration },
+    .{ .name = "tui-teclas-kitty", .path = "tests/integration/tui_teclas_kitty_test.zig", .kind = .integration },
     .{ .name = "fix-terminal-salida", .path = "tests/integration/fix_terminal_salida_test.zig", .kind = .integration },
     // auditoría modelos-http con ThriftyApp y transporte HTTP real
     .{ .name = "fix-modelos-http", .path = "tests/integration/fix_modelos_http_test.zig", .kind = .integration },
@@ -153,6 +155,7 @@ const contracts = [_]Contract{
     .{ .name = "tui-doc-cap", .path = "tests/e2e/tui_doc_cap_test.zig", .kind = .e2e },
     .{ .name = "tui-retoques", .path = "tests/e2e/tui_retoques_test.zig", .kind = .e2e },
     .{ .name = "fix-utf8-plantillas", .path = "tests/e2e/fix_utf8_plantillas_test.zig", .kind = .e2e },
+    .{ .name = "tui-teclas-kitty", .path = "tests/e2e/tui_teclas_kitty_test.zig", .kind = .e2e },
     .{ .name = "fix-terminal-salida", .path = "tests/e2e/fix_terminal_salida_test.zig", .kind = .e2e },
     // auditoría modelos-http en el binario real (PTY + servidor falso)
     .{ .name = "fix-modelos-http", .path = "tests/e2e/fix_modelos_http_test.zig", .kind = .e2e },

@@ -128,8 +128,9 @@ Export en `src/miniswe.zig`: `pub const tui = @import("miniswe/tui/mod.zig");`
    `question_prompt` como vocabulario inerte.
    Semántica de entrada fijada por los hallazgos de fase A: el host trata
    `\r` Y `\n` crudos como submit (fx mapea `\n` al atajo `insert_newline`
-   — el host no lo sigue); `remapped_byte = 3` (kitty ctrl+c, `CSI 99;5u`)
-   se trata igual que 0x03; con `paste_active=true` el decoder verbatim
+   — el host no lo sigue); todo `remapped_byte` de kitty/modifyOtherKeys se
+   enruta igual que su byte C0 crudo (incluidos Ctrl+A/W/U, Backspace,
+   Enter y Ctrl+C); con `paste_active=true` el decoder verbatim
    entrega TODO byte como `paste_byte` (incluido el ESC del marcador de
    cierre), así que el host detecta el fin de paste con el matcher tallado
    de `paste_framing` (`advanceEndMatcher`, `paste_end_marker`), filtra
