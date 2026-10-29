@@ -3,6 +3,7 @@ const std = @import("std");
 const Value = std.json.Value;
 const EnvMap = std.process.Environ.Map;
 const litellm = @import("litellm.zig");
+const usage_tokens = @import("usage_tokens.zig");
 const actions_toolcall_response = @import("actions_toolcall_response.zig");
 const template = @import("../template.zig");
 const fsutil = @import("../fsutil.zig");
@@ -123,8 +124,6 @@ pub const LitellmResponseModel = struct {
     fn calculateCost(self: *const LitellmResponseModel, alloc: std.mem.Allocator, response: Value) !f64 {
         _ = alloc;
         const usage = if (response == .object) response.object.get("usage") else null;
-        const input_tok: f64 = @floatFromInt(litellm.intOf(if (usage) |u| (if (u == .object) u.object.get("input_tokens") else null) else null) orelse 0);
-        const output_tok: f64 = @floatFromInt(litellm.intOf(if (usage) |u| (if (u == .object) u.object.get("output_tokens") else null) else null) orelse 0);
         const entry = litellm.registeredCostFor(self.opts.model_name) orelse {
             @constCast(self).cost_error.print(
                 "Error calculating cost for model {s}: model not in cost registry, perhaps it's not registered?",
@@ -133,7 +132,7 @@ pub const LitellmResponseModel = struct {
             if (self.costTrackingStrict()) return error.CostCalculationError;
             return 0;
         };
-        return input_tok * entry.input_cost_per_token + output_tok * entry.output_cost_per_token;
+        return litellm.tokenCost(entry, usage_tokens.normalize(usage));
     }
 
     pub fn query(self: *LitellmResponseModel, alloc: std.mem.Allocator, messages: []const Value, ib: *const exceptions.InterruptBuffer) anyerror!Value {

@@ -85,6 +85,14 @@ test "la base y su directorio quedan privados (0600/0700)" {
     defer dir_obj.close(io);
     const dir_stat = try dir_obj.stat(io);
     try testing.expectEqual(@as(std.posix.mode_t, 0o700), dir_stat.permissions.toMode() & 0o777);
+    // SQLite puede borrar WAL/SHM al cerrar; mientras existen deben ser
+    // privados exactamente igual que la base.
+    for ([_][]const u8{ "sessions.db-wal", "sessions.db-shm" }) |name| {
+        const side_path = try std.fs.path.join(alloc, &.{ dir, name });
+        defer alloc.free(side_path);
+        const side_stat = cwd.statFile(io, side_path, .{}) catch continue;
+        try testing.expectEqual(@as(std.posix.mode_t, 0o600), side_stat.permissions.toMode() & 0o777);
+    }
 }
 
 test "escritura incremental: agrega sólo lo nuevo y un recorte reemplaza la cola" {

@@ -157,6 +157,18 @@ fn dupeOpts(alloc: std.mem.Allocator, opts: Options) std.mem.Allocator.Error!Opt
     };
 }
 
+/// Claves sensibles que el modelo NO hereda del host. Una explicita en
+/// `environment.env` o `extra_env` (por ejemplo un test/fake) sí pasa: aquí
+/// sólo se filtra la herencia implícita.
+pub fn isSensitiveHostEnvKey(key: []const u8) bool {
+    if (std.mem.startsWith(u8, key, "AWS_") and std.mem.indexOf(u8, key, "KEY") != null) return true;
+    const sensitive_words = [_][]const u8{ "TOKEN", "SECRET", "PASSWORD", "API_KEY", "PRIVATE_KEY" };
+    for (sensitive_words) |word| {
+        if (std.mem.indexOf(u8, key, word) != null) return true;
+    }
+    return std.mem.endsWith(u8, key, "_KEY") and !std.mem.eql(u8, key, "SSH_AUTH_SOCK");
+}
+
 /// envp: config primero (pisa), luego extra, luego el host sin duplicados.
 pub fn buildEnvp(alloc: std.mem.Allocator, config_env: Value, extra: ?*std.process.Environ.Map) std.mem.Allocator.Error![]const ?[*:0]const u8 {
     var list: std.ArrayList(?[*:0]const u8) = .empty;
@@ -185,6 +197,7 @@ pub fn buildEnvp(alloc: std.mem.Allocator, config_env: Value, extra: ?*std.proce
         const s = std.mem.span(entry_ptr);
         const eq = std.mem.indexOfScalar(u8, s, '=') orelse continue;
         if (containsKey(seen.items, s[0..eq])) continue;
+        if (isSensitiveHostEnvKey(s[0..eq])) continue;
         try list.append(alloc, entry_ptr);
     }
     try list.append(alloc, null);

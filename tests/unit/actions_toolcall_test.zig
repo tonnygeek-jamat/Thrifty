@@ -310,7 +310,7 @@ test "parse: Grepy se traduce al comando del buscador" {
     try std.testing.expectEqual(@as(usize, 1), res.actions.len);
     const act = res.actions[0].object;
     try std.testing.expectEqualStrings(
-        "rg -n --hidden --max-columns=4096 --glob='!node_modules/**' -- 'usageOf' 'src'",
+        "rg -n --hidden --max-columns=4096 --glob='!node_modules/**' --glob='!.git/**' -- 'usageOf' 'src'",
         helpers.str(act.get("command").?),
     );
     try std.testing.expectEqualStrings("call_1", helpers.str(act.get("tool_call_id").?));

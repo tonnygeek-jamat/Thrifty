@@ -194,7 +194,7 @@ test "e2e: sin MSWEA_SEARCH_TOOL el binario arranca en Grepy y ejecuta el tool" 
     const slave_file = std.Io.File{ .handle = slave_fd, .flags = .{ .nonblocking = false } };
     const bin = try std.fmt.allocPrint(alloc, "{s}/zig-out/bin/mini-tui", .{repo});
     var child = try std.process.spawn(io, .{
-        .argv = &.{ bin, "--model", "openai/fake-grepy-default" },
+        .argv = &.{ bin, "--model", "openai/fake-grepy-default", "busca needle" },
         .environ_map = &env,
         .cwd = .{ .path = proj },
         .stdin = .{ .file = slave_file },
@@ -210,8 +210,8 @@ test "e2e: sin MSWEA_SEARCH_TOOL el binario arranca en Grepy y ejecuta el tool" 
     try std.testing.expect(std.mem.indexOf(u8, captured.items, "\x1b[6n") != null);
     const cpr = "\x1b[1;1R";
     _ = c.write(master_fd, cpr.ptr, cpr.len);
-    const prompt = "busca needle\r";
-    _ = c.write(master_fd, prompt.ptr, prompt.len);
+    // El prompt ya llegó como argumento posicional: el binario debe enviarlo
+    // justo después de que el CPR y la restauración de sesión quedan listos.
     if (!try readUntil(alloc, io, master_fd, &captured, "FIN-GREPY-DEFAULT")) {
         std.debug.print("\n--- capturado:\n{s}\n", .{captured.items});
         return error.ReplyNotShown;

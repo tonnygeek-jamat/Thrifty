@@ -16,6 +16,23 @@ test "renderAnswerRows cambia el corte con el ancho y conserva el gutter" {
     try testing.expect(std.mem.indexOf(u8, wide, "palabra-larga-uno palabra-larga-dos palabra-larga-tres\n") != null);
 }
 
+test "los bloques de código llevan etiqueta y resaltado" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const rendered = try tui.answer_reflow.renderAnswerRows(
+        alloc,
+        "```zig\nconst answer = 42;\n```\n",
+        80,
+        false,
+    );
+    try testing.expect(std.mem.indexOf(u8, rendered, "zig") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "│") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "const") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "42") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "\x1b[38;5;") != null);
+}
+
 test "resize reemplaza la respuesta del transcript por el envoltorio nuevo" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

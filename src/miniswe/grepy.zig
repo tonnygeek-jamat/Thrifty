@@ -131,6 +131,7 @@ pub fn buildCommand(alloc: std.mem.Allocator, args: Args) ![]const u8 {
             try out.appendSlice(alloc, " --hidden --max-columns=4096");
             const explicit_vendor = if (args.path) |p| std.mem.startsWith(u8, p, "node_modules/") else false;
             if (!explicit_vendor) try out.appendSlice(alloc, " --glob='!node_modules/**'");
+            try out.appendSlice(alloc, " --glob='!.git/**'");
             if (args.count) try out.appendSlice(alloc, " -c");
             if (args.files) try out.appendSlice(alloc, " -l");
             if (args.only_match) try out.appendSlice(alloc, " -o");
@@ -149,15 +150,19 @@ pub fn buildCommand(alloc: std.mem.Allocator, args: Args) ![]const u8 {
                 try out.appendSlice(alloc, " --glob=");
                 try out.appendSlice(alloc, try quoted(alloc, g));
             }
-            if (args.limit) |n| {
-                const b = try std.fmt.allocPrint(alloc, " --max-count={d}", .{n});
-                try out.appendSlice(alloc, b);
-            }
             try out.appendSlice(alloc, " -- ");
             try out.appendSlice(alloc, try quoted(alloc, args.query));
             if (args.path) |p| {
                 try out.append(alloc, ' ');
                 try out.appendSlice(alloc, try quoted(alloc, p));
+            }
+            // `--max-count` de rg es POR ARCHIVO; el contrato del tool es un
+            // tope global. `head` corta la corrida completa y pipefail
+            // conserva el exit 1 de "sin coincidencias".
+            if (args.limit) |n| {
+                try out.insertSlice(alloc, 0, "set -o pipefail; ");
+                const head = try std.fmt.allocPrint(alloc, " | head -n {d}", .{n});
+                try out.appendSlice(alloc, head);
             }
         },
         .filename => {
@@ -178,6 +183,7 @@ pub fn buildCommand(alloc: std.mem.Allocator, args: Args) ![]const u8 {
                 try out.appendSlice(alloc, try quoted(alloc, p));
             }
             if (args.limit) |n| {
+                try out.insertSlice(alloc, 0, "set -o pipefail; ");
                 const head = try std.fmt.allocPrint(alloc, " | head -n {d}", .{n});
                 try out.appendSlice(alloc, head);
             }
@@ -315,7 +321,14 @@ fn shellEnv(alloc: std.mem.Allocator) ![]const ?[*:0]const u8 {
     // hasta el centinela, con indice acotado por el.
     var list: std.ArrayList(?[*:0]const u8) = .empty;
     var i: usize = 0;
-    while (std.c.environ[i]) |e| : (i += 1) try list.append(alloc, e);
+    while (std.c.environ[i]) |e| : (i += 1) {
+        const entry = std.mem.span(e);
+        const eq = std.mem.indexOfScalar(u8, entry, '=') orelse entry.len;
+        // Reemplaza, no duplique: con dos DO_NOT_TRACK en environ la elección
+        // depende del runtime hijo y no es contrato.
+        if (std.mem.eql(u8, entry[0..eq], "DO_NOT_TRACK")) continue;
+        try list.append(alloc, e);
+    }
     // Codegraph honra DO_NOT_TRACK. Thrifty no reenvía telemetría por default;
     // si el usuario quiere telemetry, puede usar codegraph fuera de Thrifty.
     try list.append(alloc, "DO_NOT_TRACK=1");

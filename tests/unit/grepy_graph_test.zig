@@ -64,7 +64,7 @@ test "un modo explícito manda sobre graph_op" {
     const a = arena.allocator();
     const exact: grepy.Args = .{ .query = "load_unified", .mode = .exact, .graph_op = .impact };
     try testing.expectEqualStrings(
-        "rg -n --hidden --max-columns=4096 --glob='!node_modules/**' -- 'load_unified'",
+        "rg -n --hidden --max-columns=4096 --glob='!node_modules/**' --glob='!.git/**' -- 'load_unified'",
         try grepy.buildCommand(a, exact),
     );
     const concept: grepy.Args = .{ .query = "secret storage", .mode = .concept, .graph_op = .callers };
@@ -100,7 +100,7 @@ test "parse: graph con op desconocida cae al radio; sin modo, una op desconocida
         \\{"query":"load_unified","graph_op":"blast"}
     );
     try testing.expectEqualStrings(
-        "rg -n --hidden --max-columns=4096 --glob='!node_modules/**' -- 'load_unified'",
+        "rg -n --hidden --max-columns=4096 --glob='!node_modules/**' --glob='!.git/**' -- 'load_unified'",
         helpers.str(plain.get("command").?),
     );
 }

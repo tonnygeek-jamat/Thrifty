@@ -640,7 +640,8 @@ pub fn nthSlashCompletion(registry: SlashRegistry, prefix: []const u8, n: usize)
         return nthWorkspaceArgCompletion(query, n);
     }
     if (prefix.len == 0 or prefix[0] != '/') return null;
-    return (nthSlashCommandCompletionMatch(registry, prefix, n) orelse return null).command;
+    const match = nthSlashCommandCompletionMatch(registry, prefix, n) orelse return null;
+    return match.command;
 }
 
 /// Returns the byte offset where the argument portion begins for
@@ -2163,8 +2164,11 @@ test "slash completion descriptions follow completion matches" {
 test "slash completion aliases participate in ranked order" {
     try std.testing.expectEqualStrings("/balance", firstSlashCompletion(testSlashRegistry(), "/ba").?);
     try std.testing.expectEqual(@as(usize, 2), slashCompletionCount(testSlashRegistry(), "/ba"));
-    try std.testing.expectEqualStrings("/balance", nthSlashCompletion(testSlashRegistry(), "/ba", 0).?);
     try std.testing.expectEqualStrings("/feedback", nthSlashCompletion(testSlashRegistry(), "/ba", 1).?);
+    // El guard vive en ThriftyApp: la lista sigue mostrando los aciertos.
+    try std.testing.expect(slashCompletionCount(testSlashRegistry(), "/a") > 1);
+    try std.testing.expect(slashCompletionCount(testSlashRegistry(), "/c") > 1);
+    try std.testing.expectEqual(@as(usize, 0), slashCompletionCount(testSlashRegistry(), "/le"));
     try std.testing.expectEqualStrings("/balance", firstSlashCompletion(testSlashRegistry(), "/bal").?);
 }
 

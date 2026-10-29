@@ -1796,7 +1796,17 @@ pub const ThriftyApp = struct {
         const count = self.slashCompletionCount();
         const selected = self.composer.picker.slash_completion_index % count;
         const completion = command_specs.nthSlashCompletion(self.slash_registry, prefix, selected) orelse return;
-        try self.composer.edit_state.setText(self.alloc, completion);
+        // Varios aciertos por subcadena siguen LISTÁNDOSE (fx), pero enter
+        // no elige uno por nós: sólo completa un prefijo real o un acierto único.
+        if (count > 1 and !std.mem.startsWith(u8, completion, prefix)) return;
+        const spec = self.slash_registry.lookup(completion);
+        if (spec != null and spec.?.has_args) {
+            const completed = try std.fmt.allocPrint(self.alloc, "{s} ", .{completion});
+            defer self.alloc.free(completed);
+            try self.composer.edit_state.setText(self.alloc, completed);
+        } else {
+            try self.composer.edit_state.setText(self.alloc, completion);
+        }
         self.composer.picker.slash_completion_index = 0;
         self.composer.picker.slash_completion_window_start = 0;
         self.composer.picker.reconcileInlinePickerAfterEdit(&self.composer.edit_state);
@@ -2044,6 +2054,20 @@ pub const ThriftyApp = struct {
             self.detail.open = false;
             self.detail.scroll = 0;
             self.detail_just_closed = true;
+        }
+        // Continución de shell para Terminal.app: `\` + Enter inserta un
+        // salto real en vez de depender de Esc+Enter (kitty).
+        const current = self.composer.edit_state.input.items;
+        if (std.mem.endsWith(u8, current, "\\")) {
+            const continued = try self.alloc.alloc(u8, current.len + 1);
+            defer self.alloc.free(continued);
+            @memcpy(continued[0 .. current.len - 1], current[0 .. current.len - 1]);
+            continued[current.len - 1] = '\n';
+            continued[current.len] = 0;
+            try self.composer.edit_state.setText(self.alloc, continued[0..current.len]);
+            _ = self.composer.edit_state.setCursor(current.len);
+            try self.paintFrame();
+            return;
         }
         const text = try self.alloc.dupe(u8, self.composer.edit_state.input.items);
         defer self.alloc.free(text);
@@ -5549,14 +5573,7 @@ pub const ThriftyApp = struct {
     /// `/paste`: captura la imagen del portapapeles (macOS) y la adjunta.
     fn pasteImageFromClipboard(self: *ThriftyApp) !void {
         var captured = clipboard_image.captureFromClipboard(self.alloc) catch |err| {
-            const msg = switch (err) {
-                error.ClipboardUnavailable => "portapapeles no soportado en esta plataforma: usa /image <ruta>",
-                error.NoImageInClipboard => "no hay una imagen en el portapapeles: cópiala o usa /image <ruta>",
-                error.ImageTooLarge => image_attachments.image_too_large_notice,
-                error.UnsupportedImage => "formato no soportado (png, jpeg, gif, webp)",
-                else => image_attachments.image_preparation_failed_notice,
-            };
-            try self.writeNotice(msg);
+            try self.writeNotice(clipboard_image.clipboardErrorNotice(err));
             try self.paintFrame();
             return;
         };
@@ -5830,11 +5847,11 @@ pub const ThriftyApp = struct {
     }
 
     /// Notice de cancelación con la gramática exacta de fx
-    /// (lifecycleTerminalLine .cancelled): "■ Cancelled · What can tx do
+    /// (lifecycleTerminalLine .cancelled): "■ Cancelled · What should Thrifty do
     /// differently?" en warning_style, class turn_cancellation.
     fn writeCancellationNotice(self: *ThriftyApp) !void {
         try self.ensureBlankLineBefore();
-        const row = try std.fmt.allocPrint(self.alloc, "{s}■ Cancelled · What can tx do differently?{s}\n", .{
+        const row = try std.fmt.allocPrint(self.alloc, "{s}■ Cancelled · What should Thrifty do differently?{s}\n", .{
             ui_render.warning_style,
             ui_render.reset_style,
         });

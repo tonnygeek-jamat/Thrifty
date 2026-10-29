@@ -159,6 +159,37 @@ test "registerCosts / registeredCostFor / clear" {
     try std.testing.expect(litellm.registeredCostFor("otro/modelo") == null);
 }
 
+test "el costo usa el precio de lectura de cache, no el input fresco" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    litellm.clearRegisteredCostsForTests();
+    defer litellm.clearRegisteredCostsForTests();
+    try litellm.registerCosts(a,
+        \\[{"model_name":"cache-test","input_cost_per_token":0.001,
+        \\  "output_cost_per_token":0.002,"cache_input_cost_per_token":0.0001}]
+    );
+    const entry = litellm.registeredCostFor("cache-test").?;
+    const cost = litellm.tokenCost(entry, .{
+        .prompt = 10_000,
+        .cached = 8_000,
+        .completion = 100,
+    });
+    // 2k frescos + 8k cache + 100 salida.
+    try std.testing.expectApproxEqAbs(@as(f64, 3.0), cost, 0.000001);
+    const no_cache_price = litellm.CostEntry{
+        .input_cost_per_token = 0.001,
+        .output_cost_per_token = 0.002,
+    };
+    const conservative = litellm.tokenCost(no_cache_price, .{
+        .prompt = 10_000,
+        .cached = 8_000,
+        .completion = 100,
+    });
+    // Sin descuento declarado se cobra cache como input: nunca subreportar.
+    try std.testing.expectApproxEqAbs(@as(f64, 10.2), conservative, 0.000001);
+}
+
 test "litellm_model_registry: carga la tabla desde archivo en el init (litellm_model.py:61-62)" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

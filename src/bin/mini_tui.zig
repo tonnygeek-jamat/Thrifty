@@ -9,6 +9,7 @@ const litellm = miniswe.models.litellm;
 
 const HELP =
     "Usage: thrifty [OPTIONS]   (binario: mini-tui)\n" ++
+    "       thrifty [OPTIONS] [PROMPT]\n" ++
     "       thrifty sessions [--all] [-n N]\n" ++
     "       thrifty sessions rm <id|prefijo>\n" ++
     "       thrifty sessions prune [--all] [--days N] [--keep N] [--dry-run]\n" ++
@@ -17,11 +18,13 @@ const HELP =
     "  Requiere un TTY real en stdin.\n" ++
     "\n" ++
     "Options:\n" ++
+    "  --version            Muestra la versión y sale\n" ++
     "  -m, --model TEXT     Modelo (default: MSWEA_MODEL_NAME)\n" ++
     "  -c, --continue       Restaura la sesión más reciente de este directorio\n" ++
     "  -r, --resume [ID]    Restaura la sesión ID (o un prefijo único);\n" ++
     "                       sin ID abre la lista para elegir\n" ++
     "  --help\n" ++
+    "\n  PROMPT               Pregunta inicial: se envía cuando la TUI queda lista\n" ++
     "\n" ++
     "Sessions:\n" ++
     "  sessions             Lista las sesiones de este directorio (id, edad, turnos, título)\n" ++
@@ -80,10 +83,19 @@ fn runSessionsList(a: std.mem.Allocator, io: *cli.CliIo, env: anytype, args: []c
         if (std.mem.eql(u8, arg, "--all") or std.mem.eql(u8, arg, "-a")) {
             all = true;
         } else if (std.mem.eql(u8, arg, "-n") or std.mem.eql(u8, arg, "--limit")) {
-            if (i + 1 >= args.len) return 2;
+            if (i + 1 >= args.len) {
+                std.debug.print("Error: {s} espera un número (por ejemplo: {s} 50)\n", .{ arg, arg });
+                return 2;
+            }
             i += 1;
             limit = std.fmt.parseInt(usize, args[i], 10) catch {
                 std.debug.print("Error: -n espera un número: {s}\n", .{args[i]});
+                return 2;
+            };
+        } else if (std.mem.startsWith(u8, arg, "--limit=") or std.mem.startsWith(u8, arg, "-n=")) {
+            const value = arg[std.mem.indexOfScalar(u8, arg, '=').? + 1 ..];
+            limit = std.fmt.parseInt(usize, value, 10) catch {
+                std.debug.print("Error: {s} espera un número: {s}\n", .{ arg, value });
                 return 2;
             };
         } else {
@@ -280,6 +292,11 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
             io.write(HELP);
             return 0;
         }
+        if (std.mem.eql(u8, s, "--version") or std.mem.eql(u8, s, "-v")) {
+            const io = try cli.CliIo.init(a);
+            io.print("thrifty {s}\n", .{miniswe.version});
+            return 0;
+        }
     }
     // Señales fatales (TERM, HUP, INT, QUIT) desde el principio: cerrar la
     // pestaña o un Ctrl-C durante el preflight de Grepy también termina los
@@ -320,6 +337,7 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     var model_name: ?[]const u8 = null;
     var resume_request: ?tui.app.ResumeRequest = null;
     var yolo_override = false;
+    var initial_prompt: ?[]const u8 = null;
     var i: usize = 1;
     while (i < argv.len) : (i += 1) {
         const s = argv[i];
@@ -327,10 +345,26 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
             yolo_override = true;
             continue;
         }
+        if (std.mem.eql(u8, s, "--version") or std.mem.eql(u8, s, "-v")) {
+            io.print("thrifty {s}\n", .{miniswe.version});
+            return 0;
+        }
         if (std.mem.eql(u8, s, "-m") or std.mem.eql(u8, s, "--model")) {
-            if (i + 1 >= argv.len) return 2;
+            if (i + 1 >= argv.len) {
+                io.print("Error: {s} necesita el nombre del modelo (por ejemplo: {s} zai/glm-5.3-flash)\n", .{ s, s });
+                return 2;
+            }
             i += 1;
             model_name = argv[i];
+            continue;
+        }
+        if (std.mem.startsWith(u8, s, "--model=")) {
+            const value = s["--model=".len..];
+            if (value.len == 0) {
+                io.print("Error: --model= necesita el nombre del modelo (por ejemplo: --model=zai/glm-5.3-flash)\n", .{});
+                return 2;
+            }
+            model_name = value;
             continue;
         }
         if (std.mem.eql(u8, s, "-c") or std.mem.eql(u8, s, "--continue")) {
@@ -347,7 +381,15 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
             }
             continue;
         }
-        std.debug.print("Error: No such option: {s}\n", .{s});
+        if (s.len > 0 and s[0] != '-') {
+            if (initial_prompt != null) {
+                io.print("Error: sólo puede haber un PROMPT posicional; usa comillas si contiene espacios\n", .{});
+                return 2;
+            }
+            initial_prompt = s;
+            continue;
+        }
+        io.print("Error: opción desconocida: {s} · usa --help\n", .{s});
         return 2;
     }
 
@@ -856,6 +898,14 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         app.resumeAtStartup(request, model_name == null) catch |err| {
             std.debug.print("Error: resume: {s}\n", .{@errorName(err)});
         };
+    }
+    if (initial_prompt != null and !should_exit and !app.exitRequested()) {
+        const prompt = initial_prompt.?;
+        for (prompt) |b| app.ingestByte(b) catch |err| {
+            std.debug.print("Error: prompt inicial: {s}\n", .{@errorName(err)});
+            break;
+        };
+        app.ingestByte('\r') catch {};
     }
 
     var loop_err: ?anyerror = null;

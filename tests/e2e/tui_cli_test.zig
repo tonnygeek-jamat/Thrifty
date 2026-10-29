@@ -13,9 +13,14 @@ test "mini-tui --help imprime uso y sale 0" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
 
     var env = try helpers.processEnv(a);
-    try env.put("MSWEA_GLOBAL_CONFIG_DIR", "/tmp/mswea-e2e-tui-help");
+    try env.put("HOME", dir);
+    try env.put("MSWEA_GLOBAL_CONFIG_DIR", dir);
+    try env.put("MSWEA_CONFIG_DIR", dir);
     try env.put("MSWEA_SILENT_STARTUP", "1");
     try env.put("MSWEA_CONFIGURED", "true");
 
@@ -29,9 +34,14 @@ test "mini-tui sin TTY muere con NotATerminal y exit 1" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
 
     var env = try helpers.processEnv(a);
-    try env.put("MSWEA_GLOBAL_CONFIG_DIR", "/tmp/mswea-e2e-tui-notty");
+    try env.put("HOME", dir);
+    try env.put("MSWEA_GLOBAL_CONFIG_DIR", dir);
+    try env.put("MSWEA_CONFIG_DIR", dir);
     try env.put("MSWEA_SILENT_STARTUP", "1");
     try env.put("MSWEA_CONFIGURED", "true");
 
@@ -46,9 +56,14 @@ test "regresión \\n literal: --help imprime saltos de línea reales" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
 
     var env = try helpers.processEnv(a);
-    try env.put("MSWEA_GLOBAL_CONFIG_DIR", "/tmp/mswea-e2e-tui-help");
+    try env.put("HOME", dir);
+    try env.put("MSWEA_GLOBAL_CONFIG_DIR", dir);
+    try env.put("MSWEA_CONFIG_DIR", dir);
     try env.put("MSWEA_SILENT_STARTUP", "1");
     try env.put("MSWEA_CONFIGURED", "true");
 
@@ -62,4 +77,48 @@ test "regresión \\n literal: --help imprime saltos de línea reales" {
     // literal backslash-n.
     try std.testing.expect(std.mem.count(u8, res.stdout, "\n") >= 3);
     try std.testing.expect(std.mem.indexOf(u8, res.stdout, "\\n") == null);
+}
+
+test "--version y los flags incompletos explican el error" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = try helpers.processEnv(a);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    try env.put("HOME", dir);
+    try env.put("MSWEA_GLOBAL_CONFIG_DIR", dir);
+    try env.put("MSWEA_CONFIG_DIR", dir);
+    try env.put("MSWEA_SILENT_STARTUP", "1");
+    try env.put("MSWEA_CONFIGURED", "true");
+
+    const version = try helpers.runChild(a, &.{ "zig-out/bin/mini-tui", "--version" }, &env);
+    try std.testing.expectEqual(@as(u8, 0), version.code);
+    try std.testing.expect(std.mem.indexOf(u8, version.stdout, "thrifty ") != null);
+
+    const missing = try helpers.runChild(a, &.{ "zig-out/bin/mini-tui", "-m" }, &env);
+    try std.testing.expectEqual(@as(u8, 2), missing.code);
+    try std.testing.expect(
+        std.mem.indexOf(u8, missing.stderr, "necesita el nombre del modelo") != null or
+            std.mem.indexOf(u8, missing.stdout, "necesita el nombre del modelo") != null,
+    );
+
+    const unknown = try helpers.runChild(a, &.{ "zig-out/bin/mini-tui", "--wat" }, &env);
+    try std.testing.expectEqual(@as(u8, 2), unknown.code);
+    try std.testing.expect(
+        std.mem.indexOf(u8, unknown.stderr, "opción desconocida: --wat") != null or
+            std.mem.indexOf(u8, unknown.stdout, "opción desconocida: --wat") != null,
+    );
+
+    // `--opt=valor` llega al arranque del TUI (y ahí muere por falta de TTY,
+    // no por opción desconocida).
+    const inline_model = try helpers.runChildWithStdin(
+        a,
+        &.{ "zig-out/bin/mini-tui", "--model=zai/glm-5.3-flash" },
+        &env,
+        "",
+    );
+    try std.testing.expectEqual(@as(u8, 1), inline_model.code);
+    try std.testing.expect(std.mem.indexOf(u8, inline_model.stderr, "NotATerminal") != null);
 }

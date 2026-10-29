@@ -102,8 +102,10 @@ const FakeServer = struct {
         var port_tries: usize = 0;
         while (port_tries < 200) : (port_tries += 1) {
             if (helpers.readFileAlloc(alloc, port_path)) |text| {
-                port_text = text;
-                break;
+                if (std.mem.trim(u8, text, " \n\r\t").len > 0) {
+                    port_text = text;
+                    break;
+                }
             } else |_| {}
             sleepMs(25);
         }

@@ -120,7 +120,10 @@ test "mini --help lista las opciones" {
     defer arena.deinit();
     const a = arena.allocator();
     const mini_bin = "zig-out/bin/mini";
-    var env = try baseEnv(a, "/tmp/mswea-e2e-help", true);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    var env = try baseEnv(a, tmp_abs, true);
     const argv = [_][]const u8{ mini_bin, "--help" };
     const res = try runChild(a, &argv, &env);
     try std.testing.expectEqual(@as(u8, 0), res.code);
@@ -134,7 +137,10 @@ test "mini: flag desconocido termina con código 2 (UsageError de click/typer)" 
     defer arena.deinit();
     const a = arena.allocator();
     const mini_bin = "zig-out/bin/mini";
-    var env = try baseEnv(a, "/tmp/mswea-e2e-bogus", true);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    var env = try baseEnv(a, tmp_abs, true);
     const argv = [_][]const u8{ mini_bin, "--flag-inexistente" };
     const res = try runChild(a, &argv, &env);
     // click termina con código 2 ante argumentos inválidos
@@ -145,7 +151,10 @@ test "mini --help: primera línea exacta del CLI (pineada por test_cli_integrati
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var env = try baseEnv(a, "/tmp/mswea-e2e-help2", true);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    var env = try baseEnv(a, tmp_abs, true);
     const argv2 = [_][]const u8{ "zig-out/bin/mini", "--help" };
     const res = try runChild(a, &argv2, &env);
     try std.testing.expectEqual(@as(u8, 0), res.code);

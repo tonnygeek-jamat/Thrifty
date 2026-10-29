@@ -1,8 +1,11 @@
 //! Re-flow de la respuesta del asistente al ancho vigente.
 const std = @import("std");
 const assistant_presentation = @import("../agent/assistant_presentation.zig");
+const code_highlight = @import("../agent/presentation/code_highlight.zig");
+const languages = @import("../agent/presentation/code_highlight_languages.zig");
 const assistant_wrap = @import("../render_engine/assistant_wrap.zig");
 const block_spacing = @import("block_spacing.zig");
+const shared_theme = @import("../shared/theme.zig");
 
 pub const anchor_len = 64;
 
@@ -66,12 +69,17 @@ pub fn renderAnswerRows(
 ) ![]u8 {
     var md: assistant_presentation.MarkdownProcessor = .{ .terminal_width = cols };
     defer md.deinit(alloc);
+    var code_sink = CodeSink{ .alloc = alloc, .light = shared_theme.current().light };
     const spaced = try block_spacing.normalize(alloc, content);
     defer alloc.free(spaced);
     var styled: std.ArrayList(u8) = .empty;
     defer styled.deinit(alloc);
-    try md.push(alloc, spaced, &styled);
-    try md.flush(alloc, &styled);
+    try md.pushWithCompletions(alloc, spaced, &styled, .{
+        .code = &.{ .ctx = &code_sink, .deliver = CodeSink.deliver },
+    });
+    try md.flushWithCompletions(alloc, &styled, .{
+        .code = &.{ .ctx = &code_sink, .deliver = CodeSink.deliver },
+    });
     if (styled.items.len == 0) return alloc.dupe(u8, "");
 
     const wrapped = try assistant_wrap.wrapTranscriptAssistantTextInterruptible(
@@ -85,6 +93,57 @@ pub fn renderAnswerRows(
     const marked = try markAnswerLead(alloc, wrapped);
     return marked orelse alloc.dupe(u8, wrapped);
 }
+
+const CodeSink = struct {
+    alloc: std.mem.Allocator,
+    light: bool,
+
+    fn deliver(
+        ctx: *anyopaque,
+        block: assistant_presentation.CodeBlockPayload,
+        out: *std.ArrayList(u8),
+    ) anyerror!void {
+        const self: *CodeSink = @ptrCast(@alignCast(ctx));
+        const profile = languages.resolve(block.language) orelse languages.infer(self.alloc, block.code);
+        const label = if (block.language.len > 0)
+            block.language
+        else if (profile) |p| p.label else "text";
+        try out.appendSlice(self.alloc, "\x1b[2m");
+        try out.appendSlice(self.alloc, label);
+        try out.appendSlice(self.alloc, "\x1b[22m\n");
+
+        const source = std.mem.trim(u8, block.code, "\n");
+        if (source.len == 0) {
+            try out.appendSlice(self.alloc, "\x1b[2m│ \x1b[22m\n");
+            var owned = block;
+            owned.deinit(self.alloc);
+            return;
+        }
+        const theme: code_highlight.Theme = if (self.light) .light else .dark;
+        const highlighted = if (profile) |p|
+            try code_highlight.highlight(self.alloc, source, p, theme, "\x1b[22m")
+        else
+            try self.alloc.dupe(u8, source);
+        defer self.alloc.free(highlighted);
+        var in_style = false;
+        try out.appendSlice(self.alloc, "\x1b[2m│ \x1b[22m");
+        for (highlighted) |byte| {
+            if (byte == '\n') {
+                if (in_style) try out.appendSlice(self.alloc, "\x1b[0m");
+                try out.append(self.alloc, '\n');
+                try out.appendSlice(self.alloc, "\x1b[2m│ \x1b[22m");
+                in_style = false;
+            } else {
+                if (byte == 0x1b) in_style = true;
+                try out.append(self.alloc, byte);
+            }
+        }
+        if (in_style) try out.appendSlice(self.alloc, "\x1b[0m");
+        try out.append(self.alloc, '\n');
+        var owned = block;
+        owned.deinit(self.alloc);
+    }
+};
 
 fn markAnswerLead(alloc: std.mem.Allocator, wrapped: []const u8) !?[]u8 {
     var i: usize = 0;

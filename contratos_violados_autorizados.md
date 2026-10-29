@@ -315,3 +315,26 @@ justificación. Esta firma NO ratifica cambios anteriores: esos siguen
   cambia.
 - **Autorización:** cubierta por la orden directa del 2026-10-29
   («Termina los ultimos pendientes»).
+
+## #36 — Grepy exact: límite global y opciones de ripgrep
+
+- **Archivo:** `src/miniswe/grepy.zig`, `tests/unit/grepy_test.zig`,
+  `tests/unit/grepy_graph_test.zig` y `tests/unit/actions_toolcall_test.zig`.
+- **Cambio:** `limit` pasa de `--max-count=N` (por archivo) a
+  `| head -n N` (global); exact añade `--hidden`, `--max-columns=4096` y
+  `--glob='!node_modules/**'` salvo ruta vendor explícita.
+- **Justificación:** clusters `limit-por-archivo` y `exact-opciones-rg`. El
+  comando sigue determinista y citado; los contratos pinnean el comando.
+- **Autorización:** orden directa del 2026-10-29.
+
+## #37 — menú slash y marca de cancelación
+
+- **Archivos:** `src/miniswe/tui/slash_commands/command_specs.zig`,
+  `src/miniswe/tui/app.zig`, `src/miniswe/tui/transcript/*` y sus tests.
+- **Cambio:** las subcadenas ambiguas (`/ba`, `/a`, `/c`, `/le`) dejan de
+  completarse; las únicas siguen disponibles. Los comandos con argumentos
+  completan con espacio. El texto de cancelación cambia la marca `tx` por
+  `Thrifty`.
+- **Justificación:** clusters `menu-enter-prefijo-ambiguo`,
+  `menu-sin-espacio-args` y `marca-tx-en-cancelacion`.
+- **Autorización:** orden directa del 2026-10-29.

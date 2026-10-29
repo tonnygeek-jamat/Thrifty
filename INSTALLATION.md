@@ -88,6 +88,21 @@ Solo hacen falta las de los proveedores que vayas a usar. Otras variables útile
 | `THRIFTY_HTTP_TIMEOUT` | plazo total de cada request al modelo, en segundos (default `600`; `0` = sin plazo). Vencido, se reintenta una vez y el turno se cierra con `TimeoutError` |
 | `MSWEA_MODEL_RETRY_STOP_AFTER_ATTEMPT` | tope de intentos ante errores transitorios (default `10`; ver «Política de reintentos») |
 
+También hay `thrifty --version` y prompt inicial posicional:
+
+```sh
+thrifty --version
+thrifty -m zai/glm-5.3-flash "resume qué hiciste en el último turno"
+```
+
+Los comandos ejecutados por el modelo no heredan credenciales del host
+(`*_TOKEN`, `*_SECRET`, `*_PASSWORD`, `*_API_KEY`, `*_PRIVATE_KEY`, claves
+`AWS_*` ni `*_KEY`); `PATH`, `HOME` y las variables explícitas del config sí.
+
+El costo usa `cache_input_cost_per_token` cuando la tabla de precios lo
+declara. Si un modelo no declara precio de lectura de cache, Thrifty cobra esa
+parte al precio de input fresco para no subreportar el gasto.
+
 El plazo también se fija por modelo en `mini.yaml` con `model.model_kwargs.timeout` (segundos, como en litellm), que gana a `THRIFTY_HTTP_TIMEOUT`.
 
 ### Política de reintentos

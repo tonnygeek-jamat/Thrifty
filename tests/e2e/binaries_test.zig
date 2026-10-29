@@ -8,8 +8,11 @@ test "mini-swe-agent es un alias del CLI mini (--help idéntico)" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     var env = try helpers.processEnv(a);
-    try env.put("MSWEA_GLOBAL_CONFIG_DIR", "/tmp/mswea-e2e-alias-mini");
+    try env.put("MSWEA_GLOBAL_CONFIG_DIR", dir);
     try env.put("MSWEA_SILENT_STARTUP", "1");
     try env.put("MSWEA_CONFIGURED", "true");
     const argv = [_][]const u8{ "zig-out/bin/mini-swe-agent", "--help" };
@@ -22,8 +25,11 @@ test "mini-e es un alias de mini-extra (lista los subcomandos)" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     var env = try helpers.processEnv(a);
-    try env.put("MSWEA_GLOBAL_CONFIG_DIR", "/tmp/mswea-e2e-alias-extra");
+    try env.put("MSWEA_GLOBAL_CONFIG_DIR", dir);
     try env.put("MSWEA_SILENT_STARTUP", "1");
     const argv = [_][]const u8{"zig-out/bin/mini-e"};
     const res = try helpers.runChild(a, &argv, &env);
@@ -38,8 +44,11 @@ test "mini-hello-world --help expone -t/--task y -m/--model (run/hello_world.py)
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     var env = try helpers.processEnv(a);
-    try env.put("MSWEA_GLOBAL_CONFIG_DIR", "/tmp/mswea-e2e-hw");
+    try env.put("MSWEA_GLOBAL_CONFIG_DIR", dir);
     try env.put("MSWEA_SILENT_STARTUP", "1");
     const argv = [_][]const u8{ "zig-out/bin/mini-hello-world", "--help" };
     const res = try helpers.runChild(a, &argv, &env);

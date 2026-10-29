@@ -80,3 +80,32 @@ test "composer en turno: paste partido no encola steering" {
     try testing.expectEqualStrings("uno\ndos", app.composer.edit_state.input.items);
     try testing.expectEqual(@as(usize, 0), app.steeringCountForTesting());
 }
+
+test "composer en turno: ESC del paste en el borde 512 no cancela" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const app = try newApp(alloc);
+    defer app.deinit();
+
+    const payload = try alloc.alloc(u8, 506);
+    @memset(payload, 'x');
+    app.handleTurnInput("\x1b[200~");
+    app.handleTurnInput(payload);
+    app.handleTurnInput("\x1b[201~");
+    try testing.expectEqual(@as(usize, 506), app.composer.edit_state.input.items.len);
+    try testing.expect(!app.cancel_requested);
+    try testing.expectEqual(@as(usize, 0), app.steeringCountForTesting());
+}
+
+test "composer en turno: Ctrl+_ borra el carácter Unicode completo" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const app = try newApp(alloc);
+    defer app.deinit();
+
+    app.handleTurnInput("á");
+    app.handleTurnInput("\x1f");
+    try testing.expectEqualStrings("", app.composer.edit_state.input.items);
+}

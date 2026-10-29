@@ -16,7 +16,7 @@
 const std = @import("std");
 const bp = @import("../agent/presentation/block_parse.zig");
 
-pub const LineKind = enum { blank, fence, heading, list_item, other };
+pub const LineKind = enum { blank, fence, heading, list_item, table, other };
 
 fn trimLeft(line: []const u8) []const u8 {
     var index: usize = 0;
@@ -35,6 +35,7 @@ pub fn classify(line: []const u8) LineKind {
         if (hashes <= 6 and (hashes == left.len or left[hashes] == ' ')) return .heading;
     }
     if (left.len >= 2 and (left[0] == '-' or left[0] == '*' or left[0] == '+') and left[1] == ' ') return .list_item;
+    if (left.len >= 2 and left[0] == '|' and left[left.len - 1] == '|') return .table;
     // Lista ordenada: "1. texto".
     var digits: usize = 0;
     while (digits < left.len and left[digits] >= '0' and left[digits] <= '9') digits += 1;
@@ -55,6 +56,7 @@ fn needsBlankBetween(previous: LineKind, current: LineKind, current_line: []cons
         return true;
     }
     if (previous == .other and current == .list_item) return true;
+    if ((previous == .table) != (current == .table)) return true;
     if (previous == .fence) return true;
     // Un bloque de código SIEMPRE va separado del texto que lo precede:
     // pegado se lee como parte del párrafo.
@@ -195,5 +197,17 @@ test "espaciado: lista ordenada cuenta como lista" {
     try std.testing.expectEqual(LineKind.list_item, classify("- guion"));
     try std.testing.expectEqual(LineKind.heading, classify("### Datos"));
     try std.testing.expectEqual(LineKind.other, classify("texto normal"));
+    try std.testing.expectEqual(LineKind.table, classify("| a | b |"));
     try std.testing.expectEqual(LineKind.fence, classify("```zig"));
+}
+
+test "espaciado: las tablas son un bloque continuo, separado del texto" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const out = try normalize(a, "Texto previo\n| a | b |\n| 1 | 2 |\nTexto siguiente\n");
+    try std.testing.expectEqualStrings(
+        "Texto previo\n\n| a | b |\n| 1 | 2 |\n\nTexto siguiente\n",
+        out,
+    );
 }

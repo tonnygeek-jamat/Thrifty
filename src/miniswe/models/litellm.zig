@@ -485,6 +485,9 @@ pub fn errorContextFor(model_name: []const u8, env: *const EnvMap) model_registr
 pub const CostEntry = struct {
     input_cost_per_token: f64,
     output_cost_per_token: f64,
+    /// Precio de una lectura de cache; null usa el precio de input fresco.
+    /// Nunca subestimamos el costo cuando la tabla no declara el descuento.
+    cache_input_cost_per_token: ?f64 = null,
 };
 
 const CostRow = struct { name: []const u8, entry: CostEntry };
@@ -506,9 +509,20 @@ pub fn registerCosts(alloc: std.mem.Allocator, src: []const u8) !void {
             .entry = .{
                 .input_cost_per_token = num(in_tok),
                 .output_cost_per_token = num(out_tok),
+                .cache_input_cost_per_token = if (item.object.get("cache_input_cost_per_token")) |cached| num(cached) else null,
             },
         });
     }
+}
+
+pub fn tokenCost(entry: CostEntry, tokens: usage_tokens.Tokens) f64 {
+    const uncached: f64 = @floatFromInt(tokens.uncached());
+    const cached: f64 = @floatFromInt(tokens.cached);
+    const completion: f64 = @floatFromInt(tokens.completion);
+    const cached_price = entry.cache_input_cost_per_token orelse entry.input_cost_per_token;
+    return uncached * entry.input_cost_per_token +
+        cached * cached_price +
+        completion * entry.output_cost_per_token;
 }
 
 fn num(v: Value) f64 {
@@ -718,8 +732,6 @@ pub const LitellmModel = struct {
     pub fn calculateCost(self: *const LitellmModel, alloc: std.mem.Allocator, response: Value) !f64 {
         _ = alloc;
         const usage = if (response == .object) response.object.get("usage") else null;
-        const prompt: f64 = @floatFromInt(intOf(if (usage) |u| (if (u == .object) u.object.get("prompt_tokens") else null) else null) orelse 0);
-        const completion: f64 = @floatFromInt(intOf(if (usage) |u| (if (u == .object) u.object.get("completion_tokens") else null) else null) orelse 0);
         const entry = registeredCostFor(self.opts.model_name) orelse {
             @constCast(self).cost_error.print(
                 "Error calculating cost for model {s}: model not in cost registry, perhaps it's not registered?",
@@ -728,7 +740,7 @@ pub const LitellmModel = struct {
             if (self.costTrackingStrict()) return error.CostCalculationError;
             return 0;
         };
-        return prompt * entry.input_cost_per_token + completion * entry.output_cost_per_token;
+        return tokenCost(entry, usage_tokens.normalize(usage));
     }
 
     fn waitRetry(self: *LitellmModel, seconds: f64, cancel: ?*const std.atomic.Value(bool)) void {

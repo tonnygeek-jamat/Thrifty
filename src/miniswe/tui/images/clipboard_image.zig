@@ -14,6 +14,7 @@ const builtin = @import("builtin");
 const procrun = @import("../../procrun.zig");
 const fsutil = @import("../../fsutil.zig");
 const image_data = @import("image_data.zig");
+const image_attachments = @import("image_attachments.zig");
 
 /// Tope por imagen (fx `max_image_bytes`).
 pub const max_bytes: usize = 20 * 1024 * 1024;
@@ -46,6 +47,18 @@ pub const Captured = struct {
         self.* = undefined;
     }
 };
+
+/// Texto de usuario para cada fallo de `/paste`. Puro y sin tocar el
+/// portapapeles: el contrato puede ejercer todos los errores.
+pub fn clipboardErrorNotice(err: anyerror) []const u8 {
+    return switch (err) {
+        error.ClipboardUnavailable => "portapapeles no soportado en esta plataforma: usa /image <ruta>",
+        error.NoImageInClipboard => "no hay una imagen en el portapapeles: cópiala o usa /image <ruta>",
+        error.ImageTooLarge => image_attachments.image_too_large_notice,
+        error.UnsupportedImage => "formato no soportado (png, jpeg, gif, webp)",
+        else => image_attachments.image_preparation_failed_notice,
+    };
+}
 
 fn isConvertibleFormat(path: []const u8) bool {
     const exts = [_][]const u8{ ".heic", ".HEIC", ".heif", ".HEIF", ".tiff", ".TIFF", ".tif", ".TIF", ".bmp", ".BMP" };
@@ -291,19 +304,26 @@ test "loadImageFile rechaza archivos que no son imágenes" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    const path = "/tmp/thrifty-not-an-image.txt";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/not-an-image.txt", .{tmp.sub_path[0..]});
     try fsutil.writeFile(alloc, path, "esto no es una imagen");
     defer fsutil.deleteFile(alloc, path) catch {};
 
     try std.testing.expectError(error.UnsupportedImage, loadImageFile(alloc, path));
-    try std.testing.expectError(error.ImageUnreadable, loadImageFile(alloc, "/tmp/thrifty-missing.png"));
+    try std.testing.expectError(
+        error.ImageUnreadable,
+        loadImageFile(alloc, try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/missing.png", .{tmp.sub_path[0..]})),
+    );
 }
 
 test "loadImageFile lee un PNG y detecta su media type" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    const path = "/tmp/thrifty-test-image.png";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/image.png", .{tmp.sub_path[0..]});
     const png_magic = "\x89PNG\r\n\x1a\n";
     try fsutil.writeFile(alloc, path, png_magic ++ "resto");
     defer fsutil.deleteFile(alloc, path) catch {};

@@ -280,7 +280,7 @@ test "Ctrl+C en vuelo cancela el turno con notice de fx" {
     const t = try app.transcriptTextForTesting(alloc);
     // Gramática exacta de fx (lifecycleTerminalLine .cancelled): marker ■ +
     // "Cancelled" + follow-up, en la clase turn_cancellation.
-    try testing.expect(std.mem.indexOf(u8, t, "■ Cancelled · What can tx do differently?") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "■ Cancelled · What should Thrifty do differently?") != null);
     // El turno se cerró en el primer punto de cancelación (en vuelo o antes
     // del comando): el segundo reply NUNCA se consume y steps queda <= 1.
     try testing.expect(app.stepsUsed() <= 1);
@@ -548,7 +548,9 @@ test "/resume lista y carga una sesión guardada" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    const dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/thrifty-resume-{d}", .{app_mod.ThriftyApp.nowMillisForTesting()});
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
 
     // Sesión 1: un turno que se guarda al cerrar.
     var app = try app_mod.ThriftyApp.init(alloc, .{
@@ -977,6 +979,49 @@ test "errores de /theme y /image son comandos, no prompts al modelo" {
     try testing.expect(std.mem.indexOf(u8, transcript, "NO-DEBE-IR-AL-MODELO") == null);
 }
 
+test "mensajes de error de /paste sin tocar el portapapeles" {
+    const clipboard = tui.clipboard_image;
+    try testing.expectEqualStrings(
+        "portapapeles no soportado en esta plataforma: usa /image <ruta>",
+        clipboard.clipboardErrorNotice(error.ClipboardUnavailable),
+    );
+    try testing.expectEqualStrings(
+        "no hay una imagen en el portapapeles: cópiala o usa /image <ruta>",
+        clipboard.clipboardErrorNotice(error.NoImageInClipboard),
+    );
+    try testing.expectEqualStrings(
+        "formato no soportado (png, jpeg, gif, webp)",
+        clipboard.clipboardErrorNotice(error.UnsupportedImage),
+    );
+    try testing.expectEqualStrings(
+        tui.image_attachments.image_preparation_failed_notice,
+        clipboard.clipboardErrorNotice(error.Unexpected),
+    );
+}
+
+test "el menú slash no adivina prefijos ambiguos y deja espacio para args" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var app = try app_mod.ThriftyApp.init(alloc, .{ .replies = &.{"NO"} });
+    defer app.deinit();
+
+    for ("/ren") |b| try app.ingestByte(b);
+    try app.ingestByte('\t');
+    try testing.expectEqualStrings("/rename ", app.composerTextForTesting());
+
+    try app.ingestByte('\r');
+    const transcript = try app.transcriptTextForTesting(alloc);
+    try testing.expect(std.mem.indexOf(u8, transcript, "NO") == null);
+
+    for ("/a") |b| try app.ingestByte(b);
+    try app.ingestByte('\t');
+    try testing.expectEqualStrings("/a", app.composerTextForTesting());
+    try app.ingestByte('\r');
+    const denied = try app.transcriptTextForTesting(alloc);
+    try testing.expect(std.mem.indexOf(u8, denied, "todavía no está cableado") != null);
+}
+
 test "un prompt de solo espacios no consume un reply ni llama al modelo" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -989,6 +1034,41 @@ test "un prompt de solo espacios no consume un reply ni llama al modelo" {
 
     const transcript = try app.transcriptTextForTesting(alloc);
     try testing.expect(std.mem.indexOf(u8, transcript, "NO-DEBE-IR-AL-MODELO") == null);
+    try testing.expectEqual(@as(usize, 0), app.stepsUsed());
+}
+
+test "barra invertida + Enter inserta salto de línea sin enviar el turno" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var app = try app_mod.ThriftyApp.init(alloc, .{ .replies = &.{"NO"} });
+    defer app.deinit();
+
+    for ("línea uno\\") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+    try testing.expectEqualStrings("línea uno\n", app.composerTextForTesting());
+
+    for ("línea dos") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+    const sent = try app.lastUserContentJsonForTesting(alloc);
+    try testing.expect(std.mem.indexOf(u8, sent, "línea uno\\nlínea dos") != null);
+    try testing.expectEqual(@as(usize, 1), app.stepsUsed());
+}
+
+test "detección de comandos tolera espacios, tabs y mayúsculas" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var app = try app_mod.ThriftyApp.init(alloc, .{ .replies = &.{"NO"} });
+    defer app.deinit();
+
+    for (" /NEW \t") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+
+    const transcript = try app.transcriptTextForTesting(alloc);
+    try testing.expect(std.mem.indexOf(u8, transcript, "NO") == null);
+    // Es un comando real, no el aviso de slash desconocido.
+    try testing.expect(std.mem.indexOf(u8, transcript, "todavía no está cableado") == null);
     try testing.expectEqual(@as(usize, 0), app.stepsUsed());
 }
 

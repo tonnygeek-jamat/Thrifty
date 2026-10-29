@@ -13,7 +13,7 @@ más, junto a `bash`, y el arnés traduce cada llamada a un comando de shell:
 
 | modo      | qué trae el modelo                     | motor       | comando                                   |
 |-----------|----------------------------------------|-------------|-------------------------------------------|
-| `exact`   | texto o regex dentro de los archivos   | ripgrep     | `rg -n --hidden --max-columns=4096 -- '<query>' [path]` |
+| `exact`   | texto o regex dentro de los archivos   | ripgrep     | `rg -n --hidden --max-columns=4096 -- '<query>' [path] | head -n limit` |
 | `filename`| parte de un nombre o ruta             | ripgrep     | `rg --files --iglob '*<query>*' [path]`   |
 | `concept` | una idea, sin el nombre                | zg (zvec)   | `zg query '<query>'`                      |
 | `graph`   | un símbolo: su código o sus relaciones | codegraph   | `codegraph <op> '<query>'`                |
@@ -51,9 +51,11 @@ Privacidad y ruido:
 - Thrifty lanza codegraph con `DO_NOT_TRACK=1`; el buscador no reenvía
   telemetría aunque la configuración global del usuario la tenga activada.
 - `exact` incluye dotfiles útiles, corta líneas minificadas en 4096 columnas y
-  omite `node_modules/**` salvo que ése sea el path solicitado.
+  omite `node_modules/**` (salvo que ése sea el path solicitado) y `.git/**`.
 - `filename` usa `rg --files`, no `find -name`: respeta `.gitignore` y los
   filtros `path`, `file_type`, `include`, `ignore_case` y `limit`.
+- Con `limit`, exact/filename usan `set -o pipefail; ... | head -n N`: el tope
+  es global y un "sin coincidencias" sigue llegando con exit 1.
 
 ### Veto en bash
 

@@ -6,6 +6,7 @@ const std = @import("std");
 const Value = std.json.Value;
 const EnvMap = std.process.Environ.Map;
 const litellm = @import("litellm.zig");
+const usage_tokens = @import("usage_tokens.zig");
 const actions_toolcall = @import("actions_toolcall.zig");
 const actions_toolcall_response = @import("actions_toolcall_response.zig");
 const actions_text = @import("actions_text.zig");
@@ -384,13 +385,14 @@ pub const ProviderModel = struct {
                 return error.CostCalculationError;
             },
             .token_table_reconciled => {
-                var prompt: i64 = litellm.intOf(if (usage) |u| (if (u == .object) u.object.get("prompt_tokens") else null) else null) orelse 0;
-                const completion: i64 = litellm.intOf(if (usage) |u| (if (u == .object) u.object.get("completion_tokens") else null) else null) orelse 0;
+                var tokens = usage_tokens.normalize(usage);
                 const total: ?i64 = litellm.intOf(if (usage) |u| (if (u == .object) u.object.get("total_tokens") else null) else null);
                 if (total) |t| {
+                    const completion: i64 = @intCast(tokens.completion);
+                    const prompt: i64 = @intCast(tokens.prompt);
                     const reconciled = t -| prompt -| completion;
                     if (reconciled != 0) {
-                        prompt = t -| completion;
+                        tokens.prompt = @intCast(@max(0, t -| completion));
                     }
                 }
                 const cost_model = self.opts.litellm_model_name_override orelse self.opts.model_name;
@@ -399,19 +401,16 @@ pub const ProviderModel = struct {
                     if (self.ignoresCostErrors()) return 0;
                     return error.CostCalculationError;
                 };
-                const pf: f64 = @floatFromInt(prompt);
-                const cf: f64 = @floatFromInt(completion);
-                return pf * entry.input_cost_per_token + cf * entry.output_cost_per_token;
+                return litellm.tokenCost(entry, tokens);
             },
             .token_table_strict_positive => {
-                const input_tok: i64 = litellm.intOf(if (usage) |u| (if (u == .object) u.object.get("input_tokens") else null) else null) orelse 0;
-                const output_tok: i64 = litellm.intOf(if (usage) |u| (if (u == .object) u.object.get("output_tokens") else null) else null) orelse 0;
+                const tokens = usage_tokens.normalize(usage);
                 const entry = litellm.registeredCostFor(self.opts.model_name) orelse {
                     @constCast(self).cost_error.print("Error calculating cost for model {s}: model not in cost registry, perhaps it's not registered?", .{self.opts.model_name});
                     if (self.ignoresCostErrors()) return 0;
                     return error.CostCalculationError;
                 };
-                const cost = @as(f64, @floatFromInt(input_tok)) * entry.input_cost_per_token + @as(f64, @floatFromInt(output_tok)) * entry.output_cost_per_token;
+                const cost = litellm.tokenCost(entry, tokens);
                 if (cost <= 0 and !self.ignoresCostErrors()) {
                     @constCast(self).cost_error.print("Error calculating cost for model {s}: cost must be positive.", .{self.opts.model_name});
                     return error.CostCalculationError;

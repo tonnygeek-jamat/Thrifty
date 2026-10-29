@@ -240,6 +240,18 @@ test "getTemplateVars: config dump + uname (system/node/release/version/machine)
     try std.testing.expect(vars.object.get("HOME") != null);
 }
 
+test "la herencia del host no expone credenciales del usuario" {
+    const env = @import("miniswe").environments.local;
+    try std.testing.expect(env.isSensitiveHostEnvKey("GITHUB_TOKEN"));
+    try std.testing.expect(env.isSensitiveHostEnvKey("OPENAI_API_KEY"));
+    try std.testing.expect(env.isSensitiveHostEnvKey("AWS_ACCESS_KEY_ID"));
+    try std.testing.expect(env.isSensitiveHostEnvKey("AWS_SESSION_TOKEN"));
+    try std.testing.expect(env.isSensitiveHostEnvKey("KIMI_API_KEY"));
+    try std.testing.expect(!env.isSensitiveHostEnvKey("PATH"));
+    try std.testing.expect(!env.isSensitiveHostEnvKey("HOME"));
+    try std.testing.expect(!env.isSensitiveHostEnvKey("SSH_AUTH_SOCK"));
+}
+
 test "serialize: environment_type completo estilo Python y config dump" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

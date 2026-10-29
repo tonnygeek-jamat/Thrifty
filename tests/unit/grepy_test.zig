@@ -40,9 +40,33 @@ test "exact incluye dotfiles, corta líneas minificadas y evita node_modules" {
     try std.testing.expect(std.mem.indexOf(u8, normal, "--hidden") != null);
     try std.testing.expect(std.mem.indexOf(u8, normal, "--max-columns=4096") != null);
     try std.testing.expect(std.mem.indexOf(u8, normal, "--glob='!node_modules/**'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, normal, "--glob='!.git/**'") != null);
 
     const explicit = try grepy.buildCommand(a, .{ .query = "x", .mode = .exact, .path = "node_modules/pkg" });
     try std.testing.expect(std.mem.indexOf(u8, explicit, "!node_modules/**") == null);
+}
+
+test "el limit de exact es global, no por archivo" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const command = try grepy.buildCommand(a, .{ .query = "x", .mode = .exact, .limit = 7 });
+    try std.testing.expect(std.mem.startsWith(u8, command, "set -o pipefail; rg "));
+    try std.testing.expect(std.mem.indexOf(u8, command, "--max-count=") == null);
+    try std.testing.expect(std.mem.endsWith(u8, command, " | head -n 7"));
+}
+
+test "filename con limit también conserva el exit de rg" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const command = try grepy.buildCommand(a, .{
+        .query = "config",
+        .mode = .filename,
+        .limit = 3,
+    });
+    try std.testing.expect(std.mem.startsWith(u8, command, "set -o pipefail; rg --files"));
+    try std.testing.expect(std.mem.endsWith(u8, command, " | head -n 3"));
 }
 
 test "exact: cada flag mapea a su bandera de rg" {
@@ -232,7 +256,7 @@ test "filename busca por nombre de archivo sin find -name" {
         .ignore_case = true,
         .limit = 10,
     });
-    try std.testing.expect(std.mem.startsWith(u8, command, "rg --files -t 'zig' --iglob="));
+    try std.testing.expect(std.mem.startsWith(u8, command, "set -o pipefail; rg --files -t 'zig' --iglob="));
     try std.testing.expect(std.mem.indexOf(u8, command, "*audit; rm -rf /*") != null);
     try std.testing.expect(std.mem.indexOf(u8, command, " 'src/tui'") != null);
     try std.testing.expect(std.mem.endsWith(u8, command, " | head -n 10"));
