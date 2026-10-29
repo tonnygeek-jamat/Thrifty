@@ -397,7 +397,7 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 *Parte 4*
 
-- [pendiente] `no-utf8-como-arreglo` — Textos no UTF-8 se guardan en sessions.db como arreglo de números y la sesión restaurada queda inservible · alto, bug, esfuerzo M
+- [hecho] `no-utf8-como-arreglo` — Textos no UTF-8 se guardan en sessions.db como arreglo de números y la sesión restaurada queda inservible · alto, bug, esfuerzo M
 
 ---
 
@@ -564,12 +564,12 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 ## 6. Estado al escribir este documento
 
-- **Hechos (55):** integrados en `fix/auditoria-integracion`, con contrato
+- **Hechos (56):** integrados en `fix/auditoria-integracion`, con contrato
   propio o regresión existente; la suite completa y los cruces a Linux
   x86_64/aarch64 (musl, compilación) pasaron el 28-oct.
 - **En curso (11):** terminados parcialmente o esperando la revisión
   adversarial del lote correspondiente (por ejemplo, política de reintentos).
-- **Pendientes (128):** oleadas 2 a 7.
+- **Pendientes (127):** oleadas 2 a 7.
 - La rama de integración todavía no se mezcla a `main` ni se sube.
 
 ## 7. Dónde viven los datos completos

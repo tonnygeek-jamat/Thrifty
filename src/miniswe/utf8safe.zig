@@ -11,6 +11,7 @@
 //! mini-swe-agent con la salida de los comandos. Cada «subparte máxima»
 //! inválida (Unicode §3.9) cuenta como UN carácter y se sustituye por U+FFFD.
 const std = @import("std");
+const Value = std.json.Value;
 
 /// U+FFFD (REPLACEMENT CHARACTER) codificado.
 pub const replacement = "\xEF\xBF\xBD";
@@ -126,4 +127,62 @@ pub fn backwardBoundary(s: []const u8, idx: usize) usize {
     var i = @min(idx, s.len);
     while (i > 0 and i < s.len and (s[i] & 0xC0) == 0x80) i -= 1;
     return i;
+}
+
+pub fn sanitizeValue(alloc: std.mem.Allocator, value: *Value) anyerror!void {
+    switch (value.*) {
+        .string => |text| {
+            const fixed = try sanitizeDupe(alloc, text);
+            value.* = .{ .string = fixed };
+        },
+        .array => |*array| {
+            for (array.items) |*item| try sanitizeValue(alloc, item);
+        },
+        .object => |*object| {
+            var it = object.iterator();
+            while (it.next()) |entry| try sanitizeValue(alloc, entry.value_ptr);
+        },
+        else => {},
+    }
+}
+
+fn byteArrayText(alloc: std.mem.Allocator, value: *Value) ?[]u8 {
+    if (value.* != .array or value.array.items.len == 0) return null;
+    const bytes = alloc.alloc(u8, value.array.items.len) catch return null;
+    for (value.array.items, 0..) |item, index| {
+        if (item != .integer or item.integer < 0 or item.integer > 255) {
+            alloc.free(bytes);
+            return null;
+        }
+        bytes[index] = @intCast(item.integer);
+    }
+    const text = sanitizeDupe(alloc, bytes) catch {
+        alloc.free(bytes);
+        return null;
+    };
+    alloc.free(bytes);
+    return text;
+}
+
+fn reviveField(alloc: std.mem.Allocator, object: *std.json.ObjectMap, key: []const u8) void {
+    const value = object.getPtr(key) orelse return;
+    if (byteArrayText(alloc, value)) |text| value.* = .{ .string = text };
+}
+
+/// Sesiones legacy: JSON.stringify de JavaScript convirtió textos UTF-8
+/// inválidos en arreglos de bytes. Reviva sólo los campos que el protocolo
+/// espera como texto; los usage/response numéricos quedan intactos.
+pub fn reviveByteArrays(alloc: std.mem.Allocator, message: *Value) void {
+    if (message.* != .object) return;
+    reviveField(alloc, &message.object, "content");
+    const content = message.object.getPtr("content") orelse return;
+    if (content.* != .array) return;
+    for (content.array.items) |*part| {
+        if (part.* != .object) continue;
+        reviveField(alloc, &part.object, "text");
+    }
+    const extra = message.object.getPtr("extra") orelse return;
+    if (extra.* != .object) return;
+    reviveField(alloc, &extra.object, "raw_output");
+    reviveField(alloc, &extra.object, "raw_content");
 }

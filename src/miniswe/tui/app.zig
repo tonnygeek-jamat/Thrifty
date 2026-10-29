@@ -80,6 +80,7 @@ const activity_status = @import("output/activity_status.zig");
 const input_presentation = @import("footer/input_presentation.zig");
 const fsutil = @import("../fsutil.zig");
 const utf8safe = @import("../utf8safe.zig");
+const serialize_mod = @import("../serialize.zig");
 const ui_render = @import("render.zig");
 const image_attachments = @import("images/image_attachments.zig");
 const clipboard_image = @import("images/clipboard_image.zig");
@@ -4048,7 +4049,9 @@ pub const ThriftyApp = struct {
         const bodies = try arena.alloc([]const u8, items.len - from);
         const roles = try arena.alloc([]const u8, items.len - from);
         for (items[from..], bodies, roles) |msg, *body, *role| {
-            body.* = try std.json.Stringify.valueAlloc(arena, msg, .{});
+            var persistable = try serialize_mod.deepCopy(arena, msg);
+            try utf8safe.sanitizeValue(arena, &persistable);
+            body.* = try std.json.Stringify.valueAlloc(arena, persistable, .{});
             role.* = messageRole(msg);
         }
         const compaction_json: ?[]const u8 = if (self.compaction_state.active())
@@ -4285,22 +4288,7 @@ pub const ThriftyApp = struct {
             // alloc_always: los strings del mensaje no pueden apuntar a
             // `body`, que se libera al salir de aquí.
             var value = std.json.parseFromSliceLeaky(std.json.Value, self.alloc, body, .{ .allocate = .alloc_always }) catch continue;
-            if (value == .object) {
-                if (value.object.get("content")) |cv| {
-                    if (cv == .array) {
-                        var byte_list: std.ArrayList(u8) = .empty;
-                        defer byte_list.deinit(self.alloc);
-                        for (cv.array.items) |elem| {
-                            if (elem == .integer) {
-                                const b: u8 = @truncate(@as(u64, @bitCast(elem.integer)));
-                                byte_list.append(self.alloc, b) catch break;
-                            }
-                        }
-                        const recovered = sanitizeToValidUtf8(self.alloc, byte_list.items) catch "";
-                        value.object.put(self.alloc, "content", .{ .string = recovered }) catch {};
-                    }
-                }
-            }
+            utf8safe.reviveByteArrays(self.alloc, &value);
             if (std.mem.eql(u8, messageRole(value), "system")) {
                 stored_system += 1;
                 continue;

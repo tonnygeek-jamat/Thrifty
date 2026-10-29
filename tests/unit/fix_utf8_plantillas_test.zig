@@ -446,3 +446,24 @@ test "textos-espanol-al-modelo: la transcripción de compactación recortada lle
     try testing.expect(std.mem.indexOf(u8, text, summary.earlier_omitted_marker) != null);
     try testing.expect(std.mem.indexOf(u8, text, "tramo anterior") == null);
 }
+
+test "no-utf8-como-arreglo: request y sesiones reviven texto sin bytes crudos" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var invalid = try helpers.parseJson(a, "{\"role\":\"user\",\"content\":\"abc\\u0000def\"}");
+    try invalid.object.put(a, "content", .{ .string = "abc\xffdef\xc3" });
+    try miniswe.utf8safe.sanitizeValue(a, &invalid);
+    try testing.expect(std.unicode.utf8ValidateSlice(invalid.object.get("content").?.string));
+    try testing.expectEqualStrings("abc\u{FFFD}def\u{FFFD}", invalid.object.get("content").?.string);
+
+    var bytes: std.json.Array = .init(a);
+    for ("abc\xff") |byte| try bytes.append(.{ .integer = byte });
+    var legacy: std.json.ObjectMap = .empty;
+    try legacy.put(a, "role", .{ .string = "user" });
+    try legacy.put(a, "content", .{ .array = bytes });
+    var message: std.json.Value = .{ .object = legacy };
+    miniswe.utf8safe.reviveByteArrays(a, &message);
+    try testing.expectEqualStrings("abc\u{FFFD}", message.object.get("content").?.string);
+}

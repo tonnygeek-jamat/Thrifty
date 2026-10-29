@@ -17,6 +17,7 @@ const usage_tokens = @import("usage_tokens.zig");
 const retry_mod = @import("retry.zig");
 const response_guard = @import("response_guard.zig");
 const error_text = @import("error_text.zig");
+const utf8safe = @import("../utf8safe.zig");
 const models_mod = @import("../models.zig");
 
 pub const DEFAULT_FORMAT_ERROR_TEMPLATE = "{{ error }}";
@@ -612,13 +613,9 @@ pub const LitellmModel = struct {
         var cleaned: std.ArrayList(Value) = .empty;
         for (messages) |m| {
             if (m != .object) continue;
-            var copy: std.json.ObjectMap = .empty;
-            var it = m.object.iterator();
-            while (it.next()) |e| {
-                if (std.mem.eql(u8, e.key_ptr.*, "extra")) continue;
-                try copy.put(alloc, e.key_ptr.*, e.value_ptr.*);
-            }
-            try cleaned.append(alloc, .{ .object = copy });
+            var copy = try serialize_mod.deepCopy(alloc, m);
+            if (copy.object.getPtr("extra") != null) _ = copy.object.orderedRemove("extra");
+            try cleaned.append(alloc, copy);
         }
         var out: []Value = cleaned.items;
         out = try anthropic_utils.reorderAnthropicThinkingBlocks(alloc, out);
@@ -628,6 +625,7 @@ pub const LitellmModel = struct {
                 out = try cache_control.setCacheControl(alloc, out, m, 0);
             }
         }
+        for (out) |*message| try utf8safe.sanitizeValue(alloc, message);
         return out;
     }
 
