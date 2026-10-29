@@ -275,7 +275,7 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 *Parte 1*
 
 - [pendiente] `remapped-byte-kitty-en-reposo` — Con kitty o modifyOtherKeys, los atajos Ctrl+letra que llegan como remapped_byte se pierden (salvo Ctrl+C) · medio, bug, esfuerzo S
-- [pendiente] `paste-con-cr-crudo` — Un paste multilínea en reposo conserva los '\r': el composer se sobrescribe y el modelo recibe CR · alto, bug, esfuerzo S
+- [hecho] `paste-con-cr-crudo` — Un paste multilínea en reposo conserva los '\r': el composer se sobrescribe y el modelo recibe CR · alto, bug, esfuerzo S
 - [pendiente] `backspace-no-refresca-picker` — Backspace/Ctrl+H nunca llega a la rama 0x7f: los resultados del picker @ quedan viejos · medio, bug, esfuerzo S
 - [pendiente] `flechas-composer-multilinea` — ↑/↓ en un composer multilínea reemplazan el borrador por el historial en vez de mover el cursor · medio, bug, esfuerzo S
 - [pendiente] `ctrl-c-semantica` — Ctrl+C: en reposo sale al primer toque y pierde el borrador; en turno deja un «again to exit» falso y fijo · medio, bug, esfuerzo M
@@ -298,7 +298,7 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 *Parte 1*
 
-- [pendiente] `kitty-esc-ctrlc-turno` — Con el protocolo kitty que la TUI activa, Esc y Ctrl+C no cancelan el turno en vuelo · alto, bug, esfuerzo M
+- [hecho] `kitty-esc-ctrlc-turno` — Con el protocolo kitty que la TUI activa, Esc y Ctrl+C no cancelan el turno en vuelo · alto, bug, esfuerzo M
 - [pendiente] `respuesta-final-sin-finish-reason` — Se aceptan como respuesta final textos cortados (length), preámbulos (tool_calls sin llamadas) o en blanco · medio, bug, esfuerzo M
 - [pendiente] `formaterror-pintado-como-respuesta` — Tras 3 respuestas vacías se pinta el template interno de FormatError como si fuera la respuesta del modelo · medio, bug, esfuerzo M
 
@@ -314,7 +314,7 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 *Parte 1*
 
-- [pendiente] `ruta-absoluta-como-comando` — Un prompt que empieza con una ruta absoluta (/Users/…, /tmp/…) se rechaza como comando «no cableado» · alto, bug, esfuerzo S
+- [hecho] `ruta-absoluta-como-comando` — Un prompt que empieza con una ruta absoluta (/Users/…, /tmp/…) se rechaza como comando «no cableado» · alto, bug, esfuerzo S
 - [pendiente] `deteccion-comandos-fragil` — Detección de comandos frágil: «/new » con espacio final, tabs, mayúsculas o espacio inicial no se reconocen · bajo, bug, esfuerzo M
 - [pendiente] `menu-enter-prefijo-ambiguo` — Enter en el menú slash ejecuta /clear con prefijos ambiguos o coincidencias por subcadena («/a», «/c», «/le») · bajo, issue, esfuerzo S
 - [pendiente] `slash-durante-turno` — Un slash tecleado durante el turno se encola crudo: «/mo»+Enter no usa el menú y /quit espera al final · medio, bug, esfuerzo M
@@ -334,7 +334,7 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 *Parte 1*
 
-- [pendiente] `cost-tracking-sin-registro` — Sin cost_tracking: ignore_errors, toda respuesta 200 falla con CostCalculationError (no hay tabla de costos) · alto, bug, esfuerzo S
+- [hecho] `cost-tracking-sin-registro` — Sin cost_tracking: ignore_errors, toda respuesta 200 falla con CostCalculationError (no hay tabla de costos) · alto, bug, esfuerzo S
 - [pendiente] `limites-por-proceso` — cost_limit y step_limit cuentan para todo el proceso: al agotarse bloquean cada turno, incluso tras /new · medio, bug, esfuerzo M
 - [pendiente] `usage-descuadrado` — /usage cuenta solo llamadas con costo > 0, muestra $0.00 si el costo es desconocido y mezcla proceso y sesión · medio, bug, esfuerzo M
 - [pendiente] `costo-ignora-cache` — El costo ignora los tokens servidos por cache · bajo, improvement, esfuerzo S
@@ -347,8 +347,8 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 *Parte 1*
 
-- [pendiente] `compactacion-hilo-ui` — La compactación (/compact, automática y por overflow) consulta al modelo en el hilo de UI y congela la TUI · alto, issue, esfuerzo M
-- [pendiente] `turno-largo-no-compacta` — Un turno largo (muchos pasos tras un solo user) nunca se compacta y el overflow reenvía el mismo request · alto, bug, esfuerzo L
+- [hecho] `compactacion-hilo-ui` — La compactación (/compact, automática y por overflow) consulta al modelo en el hilo de UI y congela la TUI · alto, issue, esfuerzo M
+- [hecho] `turno-largo-no-compacta` — Un turno largo (muchos pasos tras un solo user) nunca se compacta y el overflow reenvía el mismo request · alto, bug, esfuerzo L
 - [pendiente] `resumen-con-tool-call` — Si el modelo responde al pedido de resumen con texto + tool call, ese texto se guarda como resumen · medio, bug, esfuerzo S
 
 *Parte 2*
@@ -476,7 +476,7 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 *Parte 1*
 
-- [pendiente] `modo-confirm-ignorado` — La TUI ignora `agent.mode: confirm` y corre cualquier comando (rm -rf, git push --force) sin aprobación · alto, gap, esfuerzo L
+- [hecho] `modo-confirm-ignorado` — La TUI ignora `agent.mode: confirm` y corre cualquier comando (rm -rf, git push --force) sin aprobación · alto, gap, esfuerzo L
 - [pendiente] `secuencias-escape-sin-sanear` — Las secuencias de escape del modelo y de las salidas llegan crudas al terminal (OSC 52, título, CSI 2J) · medio, issue, esfuerzo M
 - [pendiente] `permisos-sessions-db` — sessions.db, -wal y -shm quedan 0644 y ~/.thrifty 0755: otros usuarios locales pueden leer las conversaciones · medio, issue, esfuerzo S
 
@@ -491,7 +491,7 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 - [hecho] `subdirectorio-reindexa` — Thrifty no arranca desde un subdirectorio de un proyecto ya indexado: reindexa la raíz y sale con exit 1 · alto, bug, esfuerzo M
 - [pendiente] `zvec-sin-gitignore` — El índice .zvec-grep/ (varios MB) queda sin ignorar en git y aparece en el picker @ · medio, issue, esfuerzo S
-- [pendiente] `grepy-default-otros-binarios` — mini, swebench y programbench activan Grepy y el veto de grep por defecto, sin preflight ni prompt de Grepy · alto, bug, esfuerzo S
+- [hecho] `grepy-default-otros-binarios` — mini, swebench y programbench activan Grepy y el veto de grep por defecto, sin preflight ni prompt de Grepy · alto, bug, esfuerzo S
 - [pendiente] `radio-homonimos` — El radio de edición reporta callers de otra función homónima (ignora filteredOut de codegraph) · medio, bug, esfuerzo S
 - [pendiente] `radio-rename-callers` — Renombrar y actualizar los callers en el mismo comando produce un radio falso · medio, bug, esfuerzo M
 - [pendiente] `exact-sin-coincidencias-rojo` — Grepy exact sin coincidencias se pinta en rojo como «Exited 1» en vez de «No matches» · medio, bug, esfuerzo S
@@ -564,12 +564,12 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 ## 6. Estado al escribir este documento
 
-- **Hechos (46):** integrados en `fix/auditoria-integracion`, con contrato
+- **Hechos (54):** integrados en `fix/auditoria-integracion`, con contrato
   propio o regresión existente; la suite completa y los cruces a Linux
   x86_64/aarch64 (musl, compilación) pasaron el 28-oct.
 - **En curso (11):** terminados parcialmente o esperando la revisión
   adversarial del lote correspondiente (por ejemplo, política de reintentos).
-- **Pendientes (137):** oleadas 2 a 7.
+- **Pendientes (129):** oleadas 2 a 7.
 - La rama de integración todavía no se mezcla a `main` ni se sube.
 
 ## 7. Dónde viven los datos completos

@@ -5963,7 +5963,12 @@ pub const ThriftyApp = struct {
             try self.writeCompactionNotice("compactar: no queda historial por delante para resumir");
             return false;
         }
-        const plan = compaction.slice.plan(self.messages.items[base..], keep) orelse {
+        const maybe_plan = switch (mode) {
+            .normal => compaction.slice.plan(self.messages.items[base..], keep),
+            .overflow => compaction.slice.plan(self.messages.items[base..], keep) orelse
+                compaction.slice.planLatestBoundary(self.messages.items[base..]),
+        };
+        const plan = maybe_plan orelse {
             var total_tokens: usize = 0;
             for (self.messages.items[base..]) |m| total_tokens += compaction.budget.estimateMessageTokens(m);
             if (total_tokens <= keep) {

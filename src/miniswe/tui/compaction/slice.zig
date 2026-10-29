@@ -102,6 +102,32 @@ pub fn plan(messages: []const std.json.Value, keep_budget: usize) ?Plan {
     };
 }
 
+/// Recuperación de overflow: si ningún corte cabe en el presupuesto, conserva
+/// el ÚLTIMO paso completo (assistant + sus tool results). Un turno largo ya
+/// no queda irrecuperable por no haber otra frontera de usuario dentro del
+/// 10% de la ventana.
+pub fn planLatestBoundary(messages: []const std.json.Value) ?Plan {
+    if (messages.len < 2) return null;
+    var boundary: ?usize = null;
+    for (messages, 0..) |msg, index| {
+        if (index == 0) continue;
+        const role = roleOf(msg);
+        if ((role == .user and isRealUserTurn(msg)) or role == .assistant) boundary = index;
+    }
+    const first_kept = boundary orelse return null;
+    var dropped_tokens: usize = 0;
+    for (messages[0..first_kept]) |msg| dropped_tokens += budget.estimateMessageTokens(msg);
+    var kept_tokens: usize = 0;
+    for (messages[first_kept..]) |msg| kept_tokens += budget.estimateMessageTokens(msg);
+    if (dropped_tokens == 0) return null;
+    return .{
+        .first_kept = first_kept,
+        .dropped_messages = first_kept,
+        .dropped_tokens = dropped_tokens,
+        .kept_tokens = kept_tokens,
+    };
+}
+
 /// Cortes por debajo de esta reducción no compensan la llamada de resumen ni
 /// el rompimiento del prefijo de cache del proveedor.
 pub const min_reduction_percent: u8 = 20;
@@ -177,6 +203,23 @@ test "corte: un solo mensaje no es compactable" {
     var items: std.ArrayList(std.json.Value) = .empty;
     try items.append(a, try message(a, "user", try filler(a, 100, 'x')));
     try std.testing.expectEqual(@as(?Plan, null), plan(items.items, 1));
+}
+
+test "corte de overflow: conserva el último paso aunque no quepa en el presupuesto" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var items: std.ArrayList(std.json.Value) = .empty;
+    try items.append(a, try message(a, "user", try filler(a, 4000, 'u')));
+    try items.append(a, try message(a, "assistant", try filler(a, 4000, 'a')));
+    try items.append(a, try message(a, "tool", try filler(a, 4000, 't')));
+    try items.append(a, try message(a, "assistant", try filler(a, 4000, 'b')));
+
+    const result = planLatestBoundary(items.items) orelse return error.ExpectedOverflowPlan;
+    try std.testing.expectEqual(@as(usize, 3), result.first_kept);
+    try std.testing.expectEqual(Role.assistant, roleOf(items.items[result.first_kept]));
+    try std.testing.expect(result.kept_tokens > 0);
 }
 
 test "reducción mínima: por debajo del 20% no compensa" {
