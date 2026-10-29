@@ -203,12 +203,11 @@ test "tojson-utf8-invalido + plantillas-bytes-vs-chars: bodies UTF-8 válidos co
     const obs1 = try lastToolContent(alloc, try body.read(alloc, dir, 2));
     try expectContains(obs1, "A\u{FFFD}B\u{FFFD}C");
 
-    // Paso 2: 40001 B recortados a la cola de 16 KB; la cola empieza en una
-    // 'é' completa (antes, en el segundo byte de una) y, con el largo en code
-    // points, va entera por la rama corta.
+    // Paso 2: el template ve los 40001 B reales. Su head/tail de 5000 code
+    // points corta en 'é' completas y reporta los bytes medios elided.
     const obs2 = try lastToolContent(alloc, try body.read(alloc, dir, 3));
-    try expectContains(obs2, "[output truncated: the first 24002 bytes were omitted] ...\\né");
-    try testing.expect(std.mem.indexOf(u8, obs2, "output_head") == null);
+    try expectContains(obs2, "\"elided_chars\": 10001");
+    try expectContains(obs2, "é");
 
     // Paso 3: 10501 caracteres (10503 B): rama larga; el head son 5000
     // caracteres y termina en el '─' completo, como en Python.
@@ -629,9 +628,8 @@ test "textos-espanol-al-modelo: el recorte de 16 KB llega al modelo en inglés" 
     const io = threaded.io();
     const dir = try tmpScenarioDir(alloc, io, &tmp);
 
-    // 20001 B de salida: capModelOutput recorta la cola a 16 KB y el
-    // marcador del recorte viaja dentro de la observación (antes:
-    // «[salida recortada: N B]» junto a templates que están en inglés).
+    // 20001 B de salida: el template los ve completos y reporta su recorte
+    // en inglés. El tope defensivo de 16 KB sólo entra tras renderizar.
     var srv = try Scripted.start(alloc, io, dir, "20045",
         \\[{"kind": "bash", "command": "python3 -c \"print('x' * 20000)\""}, {"kind": "text", "text": "listo-final"}]
     );
@@ -647,6 +645,6 @@ test "textos-espanol-al-modelo: el recorte de 16 KB llega al modelo en inglés" 
     try testing.expect(std.mem.indexOf(u8, app.frameBytes(), "listo-final") != null);
 
     const obs = try lastToolContent(alloc, try srv.body(2));
-    try expectContains(obs, "[output truncated: the first 4001 bytes were omitted]");
+    try expectContains(obs, "\"elided_chars\": 10001");
     try testing.expect(std.mem.indexOf(u8, obs, "salida recortada") == null);
 }

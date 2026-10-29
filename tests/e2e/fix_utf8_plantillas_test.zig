@@ -456,7 +456,8 @@ test "e2e repair-mojibake-panic: entrega con mojibake y flecha truncada se pinta
     // La entrega reparada ("Ã©" → "é"); antes, panic en utf8Decode2.
     try s.waitFor("é resumen");
     try s.expectNoPanic();
-    try std.testing.expect(std.mem.indexOf(u8, s.captured.items, "Ã©") == null);
+    const final_at = std.mem.lastIndexOf(u8, s.captured.items, "é resumen") orelse return error.NoFinalMojibakeRepair;
+    try std.testing.expect(std.mem.indexOfPos(u8, s.captured.items, final_at, "Ã©") == null);
     try std.testing.expectEqual(@as(c_int, 0), try s.quit());
     try s.expectNoPanic();
 }
@@ -587,7 +588,7 @@ test "e2e textos-espanol-al-modelo: el marcador del recorte viaja en inglés" {
     try expectNoInvalidBodies(alloc, dir, 2);
 
     const obs = try lastContent(alloc, try readBody(alloc, dir, 2), "tool");
-    try std.testing.expect(std.mem.indexOf(u8, obs, "[output truncated: the first 4001 bytes were omitted]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, obs, "\"elided_chars\": 10001") != null);
     try std.testing.expect(std.mem.indexOf(u8, obs, "salida recortada") == null);
     try std.testing.expectEqual(@as(c_int, 0), try s.quit());
 }

@@ -1019,6 +1019,9 @@ const SessionPicker = struct {
     scope: session_catalog.Scope = .current_workspace,
 };
 
+/// Tope del log de wire acumulado (`ThriftyApp.frame`).
+const frame_log_cap: usize = 1 << 20;
+
 /// Qué restaurar al arrancar (`thrifty -c`, `-r`, `-r <id>`).
 pub const ResumeRequest = union(enum) {
     /// Abre el picker de sesiones.
@@ -1040,9 +1043,9 @@ pub const ThriftyApp = struct {
     compaction_state: compaction.State = .{},
     shell: transcript_runtime.TranscriptRuntime,
     composer: composer_runtime.Runtime = .{},
-    /// Último frame completo emitido (modelo inline). Conservar la historia
-    /// entera duplicaba el wire por tick; los contratos que necesitan la
-    /// secuencia completa inyectan un `frame_sink`.
+    /// Wire acumulado de la sesión (modelo inline), con tope de 1 MiB. Los
+    /// contratos leen la secuencia completa sin que una sesión larga crezca
+    /// sin límite.
     frame: std.ArrayList(u8) = .empty,
     /// Wire incremental del tick actual (lo que recibe el sink/terminal).
     frame_delta: std.ArrayList(u8) = .empty,
@@ -1492,6 +1495,11 @@ pub const ThriftyApp = struct {
     /// como respuesta final (sin tool calls) y cuál debe reintentarse.
     pub fn conversationalAnswerForTesting(msg: std.json.Value) ?[]const u8 {
         return conversationalAnswerOf(msg);
+    }
+
+    /// Contrato de la reparación de mojibake (texto truncado sin panic).
+    pub fn repairMojibakeForTesting(alloc: std.mem.Allocator, text: []const u8) ![]const u8 {
+        return repairMojibake(alloc, text);
     }
 
     /// Contrato del recorte de la observación que va al modelo.
@@ -2761,7 +2769,7 @@ pub const ThriftyApp = struct {
         while (outputs.items.len < actions.len) try outputs.append(self.alloc, try self.notRunOutput());
         try self.flushCommandStep(results);
         self.clearCurrentActivity();
-        if (m.formatObservationMessages(self.alloc, msg, outputs.items, null)) |obs| {
+        if (self.formatObservations(m, msg, outputs.items)) |obs| {
             for (obs) |o| try self.messages.append(self.alloc, o);
         } else |_| {}
         try self.writeCancellationNotice();
@@ -2773,6 +2781,20 @@ pub const ThriftyApp = struct {
     /// cierra el turno renderizando la entrega como respuesta final.
     /// Devuelve true cuando el turno debe cerrarse (entrega Submitted,
     /// interrupción o error de ejecución); false para continuar el bucle.
+    /// Formatea las observaciones y recorta el TEXTO YA RENDERIZADO. Así el
+    /// template del usuario ve la salida real (head/tail y elided exactos) y
+    /// el fallback sin template sigue protegido por el tope de 16 KiB.
+    fn formatObservations(
+        self: *ThriftyApp,
+        m: root.Model,
+        msg: std.json.Value,
+        outputs: []const std.json.Value,
+    ) ![]const std.json.Value {
+        const obs = try m.formatObservationMessages(self.alloc, msg, outputs, null);
+        try root.text_cap.capObservationMessages(self.alloc, obs);
+        return obs;
+    }
+
     fn runActions(
         self: *ThriftyApp,
         m: root.Model,
@@ -2848,7 +2870,7 @@ pub const ThriftyApp = struct {
                     try err_map.put(self.alloc, "exception_info", .{ .string = @errorName(err) });
                     try outputs.append(self.alloc, .{ .object = err_map });
                 }
-                const obs = m.formatObservationMessages(self.alloc, msg, outputs.items, null) catch null;
+                const obs = self.formatObservations(m, msg, outputs.items) catch null;
                 if (obs) |o_list| {
                     for (o_list) |o| try self.messages.append(self.alloc, o);
                 }
@@ -2896,7 +2918,7 @@ pub const ThriftyApp = struct {
                             self.clearCurrentActivity();
                             self.stream.phase = .thinking;
                             try self.paintFrame();
-                            const obs = m.formatObservationMessages(self.alloc, msg, outputs.items, null) catch |err| {
+                            const obs = self.formatObservations(m, msg, outputs.items) catch |err| {
                                 try self.writeNotice(@errorName(err));
                                 return true;
                             };
@@ -2909,7 +2931,7 @@ pub const ThriftyApp = struct {
                     }
                     if (submission.len > 0) {
                         try outputs.append(self.alloc, out);
-                        const obs = m.formatObservationMessages(self.alloc, msg, outputs.items, null) catch null;
+                        const obs = self.formatObservations(m, msg, outputs.items) catch null;
                         if (obs) |o_list| {
                             for (o_list) |o| try self.messages.append(self.alloc, o);
                         }
@@ -2917,7 +2939,7 @@ pub const ThriftyApp = struct {
                         try self.appendAssistant(.{ .object = synth });
                     } else if (content.len > 0) {
                         try outputs.append(self.alloc, out);
-                        const obs = m.formatObservationMessages(self.alloc, msg, outputs.items, null) catch null;
+                        const obs = self.formatObservations(m, msg, outputs.items) catch null;
                         if (obs) |o_list| {
                             for (o_list) |o| try self.messages.append(self.alloc, o);
                         }
@@ -2926,7 +2948,7 @@ pub const ThriftyApp = struct {
                         try self.writeTurnSummary(.{ .object = synth });
                     } else {
                         try outputs.append(self.alloc, out);
-                        const obs = m.formatObservationMessages(self.alloc, msg, outputs.items, null) catch null;
+                        const obs = self.formatObservations(m, msg, outputs.items) catch null;
                         if (obs) |o_list| {
                             for (o_list) |o| try self.messages.append(self.alloc, o);
                         }
@@ -2938,62 +2960,10 @@ pub const ThriftyApp = struct {
                 if (interrupt.messages.len > 0) try self.appendAssistant(interrupt.messages[0]);
                 return true;
             }
-            // Protección de contexto: la observación que va al modelo se
-            // recorta (cola de 16 KB con aviso); el display conserva su
-            // propio recorte visual.
-            var out_v = out;
-            if (out_v == .object) {
-                if (out_v.object.get("output")) |ov| {
-                    if (ov == .string) {
-                        const sanitized_out = try sanitizeToValidUtf8(self.alloc, ov.string);
-                        if (sanitized_out.len > 16_000) {
-                            if (label != null) {
-                                // Grepy: conservar la CABEZA (primeros resultados) en lugar de la cola
-                                var cut_idx: usize = 16_000;
-                                while (cut_idx > 0 and (sanitized_out[cut_idx] & 0xC0) == 0x80) {
-                                    cut_idx -= 1;
-                                }
-                                const head = sanitized_out[0..cut_idx];
-                                const dropped = sanitized_out.len - cut_idx;
-                                const capped_out = try std.fmt.allocPrint(
-                                    self.alloc,
-                                    "{s}\n... [output truncated: {d} B] ...",
-                                    .{ head, dropped },
-                                );
-                                var obj = try out_v.object.clone(self.alloc);
-                                try obj.put(self.alloc, "output", .{ .string = capped_out });
-                                out_v = .{ .object = obj };
-                            } else {
-                                const keep_half: usize = 8_000;
-                                var head_end: usize = keep_half;
-                                while (head_end > 0 and (sanitized_out[head_end] & 0xC0) == 0x80) head_end -= 1;
-                                if (std.mem.lastIndexOfScalar(u8, sanitized_out[0..head_end], '\n')) |nl| head_end = nl + 1;
-
-                                var tail_start = sanitized_out.len - keep_half;
-                                while (tail_start < sanitized_out.len and (sanitized_out[tail_start] & 0xC0) == 0x80) tail_start += 1;
-                                if (std.mem.indexOfScalarPos(u8, sanitized_out, tail_start, '\n')) |nl| tail_start = nl + 1;
-
-                                const elided = if (tail_start > head_end) tail_start - head_end else 0;
-                                const capped_out = try std.fmt.allocPrint(
-                                    self.alloc,
-                                    "{s}\n... [output truncated: {d} bytes elided, total {d} bytes] ...\n{s}",
-                                    .{ sanitized_out[0..head_end], elided, sanitized_out.len, sanitized_out[tail_start..] },
-                                );
-                                var obj = try out_v.object.clone(self.alloc);
-                                try obj.put(self.alloc, "output", .{ .string = capped_out });
-                                out_v = .{ .object = obj };
-                            }
-                        } else if (!std.mem.eql(u8, sanitized_out, ov.string)) {
-                            var obj = try out_v.object.clone(self.alloc);
-                            try obj.put(self.alloc, "output", .{ .string = sanitized_out });
-                            out_v = .{ .object = obj };
-                        }
-                    }
-                }
-            }
             // Radio obligatorio: si el comando cambió una firma, sus callers
             // viajan en la misma observación (el modelo no tiene que acordarse
             // de pedirlo).
+            var out_v = out;
             const radius: []RadiusNote = if (self.opts.edit_radius and changes.len > 0 and !self.cancel_requested)
                 try self.runEditRadius(changes)
             else
@@ -3027,7 +2997,7 @@ pub const ThriftyApp = struct {
         self.clearCurrentActivity();
         self.stream.phase = .thinking;
         try self.paintFrame();
-        const obs = m.formatObservationMessages(self.alloc, msg, outputs.items, null) catch |err| {
+        const obs = self.formatObservations(m, msg, outputs.items) catch |err| {
             try self.writeNotice(@errorName(err));
             return true;
         };
@@ -6737,7 +6707,6 @@ pub const ThriftyApp = struct {
         // reloj avanza pero "(up ... down ...)" se queda en cero.
         self.syncStreamProgress();
         self.frame_delta.clearRetainingCapacity();
-        self.frame.clearRetainingCapacity();
         self.frame_seq += 1;
         // Visor de detalle: entra/sale de la pantalla alterna (fx full
         // transcript). Al salir, ?1049l restaura el scrollback y el
@@ -6894,6 +6863,11 @@ pub const ThriftyApp = struct {
         // Borde de la franja para el handler de señales fatales: una muerte
         // externa la borra como prepareInlineExit.
         exit_guard.noteBandTop(self.inline_owned_top);
+        if (self.frame.items.len > frame_log_cap) {
+            const excess = self.frame.items.len - frame_log_cap;
+            std.mem.copyForwards(u8, self.frame.items[0..frame_log_cap], self.frame.items[excess..]);
+            self.frame.shrinkAndFree(self.alloc, frame_log_cap);
+        }
         if (self.opts.frame_sink) |sink| sink.write(sink.ctx, self.frame_delta.items);
     }
 
