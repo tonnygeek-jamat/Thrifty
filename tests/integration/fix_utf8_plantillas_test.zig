@@ -207,7 +207,7 @@ test "tojson-utf8-invalido + plantillas-bytes-vs-chars: bodies UTF-8 válidos co
     // 'é' completa (antes, en el segundo byte de una) y, con el largo en code
     // points, va entera por la rama corta.
     const obs2 = try lastToolContent(alloc, try body.read(alloc, dir, 3));
-    try expectContains(obs2, "[salida recortada: 24002 B] ...\\né");
+    try expectContains(obs2, "[output truncated: the first 24002 bytes were omitted] ...\\né");
     try testing.expect(std.mem.indexOf(u8, obs2, "output_head") == null);
 
     // Paso 3: 10501 caracteres (10503 B): rama larga; el head son 5000
@@ -613,4 +613,40 @@ test "formaterror-contradice-prompt: una tool call malformada recibe el error re
     try expectContains(fe, "<error>\nError parsing tool call arguments");
     try expectContains(fe, "Fix the call");
     try expectNoBatchGuidance(body2);
+}
+
+// ---------- textos-espanol-al-modelo ----------
+
+test "textos-espanol-al-modelo: el recorte de 16 KB llega al modelo en inglés" {
+    if (!supports_shell) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var threaded = std.Io.Threaded.init(alloc, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const dir = try tmpScenarioDir(alloc, io, &tmp);
+
+    // 20001 B de salida: capModelOutput recorta la cola a 16 KB y el
+    // marcador del recorte viaja dentro de la observación (antes:
+    // «[salida recortada: N B]» junto a templates que están en inglés).
+    var srv = try Scripted.start(alloc, io, dir, "20045",
+        \\[{"kind": "bash", "command": "python3 -c \"print('x' * 20000)\""}, {"kind": "text", "text": "listo-final"}]
+    );
+    defer srv.stop();
+    var base_cfg: std.json.ObjectMap = .empty;
+    try base_cfg.put(alloc, "cost_tracking", .{ .string = "ignore_errors" });
+    try base_cfg.put(alloc, "observation_template", .{ .string = try builtinObservationTemplate(alloc, "mini.yaml") });
+    const cfg: std.json.Value = .{ .object = base_cfg };
+    const app = try appWith(alloc, dir, try httpModel(alloc, "20045", &cfg));
+    defer app.deinit();
+
+    try submit(app, "muestra");
+    try testing.expect(std.mem.indexOf(u8, app.frameBytes(), "listo-final") != null);
+
+    const obs = try lastToolContent(alloc, try srv.body(2));
+    try expectContains(obs, "[output truncated: the first 4001 bytes were omitted]");
+    try testing.expect(std.mem.indexOf(u8, obs, "salida recortada") == null);
 }

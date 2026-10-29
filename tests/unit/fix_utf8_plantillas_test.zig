@@ -169,7 +169,7 @@ test "tojson-utf8-invalido: el recorte de 16 KB corta en frontera de carácter" 
     const text = try repeat(a, "─", 6000);
     const capped = try app_mod.ThriftyApp.capModelOutputForTesting(a, text, 16_000);
     try testing.expect(std.unicode.utf8ValidateSlice(capped));
-    const marker = "... [salida recortada: 2001 B] ...\n";
+    const marker = "... [output truncated: the first 2001 bytes were omitted] ...\n";
     try testing.expect(std.mem.startsWith(u8, capped, marker));
     try testing.expect(std.mem.startsWith(u8, capped[marker.len..], "─"));
     try testing.expectEqual(@as(usize, 15_999), capped.len - marker.len);
@@ -399,4 +399,50 @@ test "formaterror-contradice-prompt: tui_format_error_template del YAML y apply 
     // Deterministas: sin format error template; apply no hace nada.
     const det = try miniswe.models.test_models.DeterministicModel.init(a, .{});
     format_error.apply(.{ .deterministic = det }, format_error.default_template);
+}
+
+// ---------- textos-espanol-al-modelo ----------
+
+test "textos-espanol-al-modelo: los marcadores que van al modelo están en inglés" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const summary = miniswe.tui.compaction.summary;
+
+    // Opción B del dueño: sólo los marcadores sin contrato. El del recorte
+    // de salida (antes «[salida recortada: N B]») y los dos de la
+    // transcripción de compactación; la directiva y el digest siguen en
+    // español hasta el rediseño de handles-no-pedidos.
+    try testing.expectEqualStrings("[output omitted to fit the compaction budget]", summary.truncated_marker);
+    try testing.expectEqualStrings("[…earlier part omitted…]\n", summary.earlier_omitted_marker);
+    for ([_][]const u8{ summary.truncated_marker, summary.earlier_omitted_marker }) |marker| {
+        for ([_][]const u8{ "salida", "omitida", "recortada", "tramo" }) |es| {
+            try testing.expect(std.mem.indexOf(u8, marker, es) == null);
+        }
+    }
+
+    // El marcador del recorte de 16 KB, dentro de capModelOutput.
+    const capped = try app_mod.ThriftyApp.capModelOutputForTesting(a, try repeat(a, "x", 20_000), 16_000);
+    try testing.expect(std.mem.startsWith(u8, capped, "... [output truncated: the first 4000 bytes were omitted] ...\n"));
+    try testing.expect(std.mem.indexOf(u8, capped, "salida recortada") == null);
+}
+
+test "textos-espanol-al-modelo: la transcripción de compactación recortada lleva el marcador en inglés" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const summary = miniswe.tui.compaction.summary;
+
+    var items: std.ArrayList(std.json.Value) = .empty;
+    var user: std.json.ObjectMap = .empty;
+    try user.put(a, "role", .{ .string = "user" });
+    const long = try repeat(a, "tarea ", 50); // 300 B: > max_chars del presupuesto
+    try user.put(a, "content", .{ .string = long });
+    try items.append(a, .{ .object = user });
+
+    // Presupuesto mínimo: ni la transcripción completa ni la recortada
+    // caben, así que se queda la cola con el encabezado «earlier part».
+    const text = try summary.buildBoundedTranscript(a, items.items, .{ .max_input_tokens = 10 });
+    try testing.expect(std.mem.indexOf(u8, text, summary.earlier_omitted_marker) != null);
+    try testing.expect(std.mem.indexOf(u8, text, "tramo anterior") == null);
 }

@@ -32,7 +32,14 @@ pub const update_prefix =
     "Actualiza el resumen existente con lo ocurrido después. Conserva lo que sigue vigente, " ++
     "corrige lo que cambió y añade lo nuevo. Responde sólo con el resumen completo.\n";
 
-pub const truncated_marker = "[salida omitida por presupuesto de compactación]";
+/// En inglés, como el resto de los marcadores que viajan al modelo: con un
+/// usuario que escribe en inglés, un marcador en español lo arrastraba de
+/// idioma contra la regla «in the user's language» del system prompt.
+pub const truncated_marker = "[output omitted to fit the compaction budget]";
+
+/// Encabezado de la cola cuando ni la transcripción recortada cabe: lo que
+/// viaja al modelo, igual que `truncated_marker`.
+pub const earlier_omitted_marker = "[…earlier part omitted…]\n";
 
 /// Separador entre la directiva y la transcripción del camino de respaldo.
 pub const transcript_marker = "\n--- TRANSCRIPCIÓN ---\n";
@@ -227,7 +234,7 @@ pub fn buildBoundedTranscript(
     // Nada más que recortar sin perder cronología: se queda la cola, que es la
     // evidencia más reciente.
     const max_chars = options.max_input_tokens * 4;
-    const head = "[…tramo anterior omitido…]\n";
+    const head = earlier_omitted_marker;
     if (trimmed.len <= max_chars) return trimmed;
     const keep_from = trimmed.len - max_chars + head.len;
     var out: std.ArrayList(u8) = .empty;
@@ -297,7 +304,7 @@ pub fn buildBoundedHandledTranscript(
         return .{ .text = trimmed, .ledger = ledger };
     }
     const max_chars = options.max_input_tokens * 4;
-    const head = "[…tramo anterior omitido…]\n";
+    const head = earlier_omitted_marker;
     if (trimmed.len <= max_chars) return .{ .text = trimmed, .ledger = ledger };
     const keep_from = trimmed.len - max_chars + head.len;
     var out: std.ArrayList(u8) = .empty;

@@ -557,3 +557,37 @@ test "e2e formaterror-contradice-prompt: agent.tui_format_error_template del YAM
     try std.testing.expect(std.mem.startsWith(u8, fe, "FE-PROPIO Error parsing tool call arguments"));
     try std.testing.expectEqual(@as(c_int, 0), try s.quit());
 }
+
+// ---------- textos-espanol-al-modelo ----------
+
+test "e2e textos-espanol-al-modelo: el marcador del recorte viaja en inglés" {
+    if (!supports_pty) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try scenarioDir(alloc, io, &tmp);
+
+    // 20001 B de salida contra el observation_template de la builtin: el
+    // marcador del recorte de 16 KB llega en inglés; el transcript visible
+    // sigue con sus textos de UI.
+    const config = try std.mem.concat(alloc, u8, &.{ CONFIG_HEAD, try builtinTemplateBlock(alloc) });
+    var s: Session = undefined;
+    try s.start(alloc, &threaded, dir, "20056", "big", config);
+    defer s.deinit();
+
+    try s.waitFor("Run /help for commands");
+    s.send("muestra\r");
+    try s.waitFor("listo-final");
+    try s.expectNoPanic();
+    try expectNoInvalidBodies(alloc, dir, 2);
+
+    const obs = try lastContent(alloc, try readBody(alloc, dir, 2), "tool");
+    try std.testing.expect(std.mem.indexOf(u8, obs, "[output truncated: the first 4001 bytes were omitted]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, obs, "salida recortada") == null);
+    try std.testing.expectEqual(@as(c_int, 0), try s.quit());
+}

@@ -751,7 +751,7 @@ fn capModelOutput(alloc: std.mem.Allocator, text: []const u8, limit: usize) ![]c
     const start = utf8safe.forwardBoundary(text, text.len - limit);
     return try std.fmt.allocPrint(
         alloc,
-        "... [salida recortada: {d} B] ...\n{s}",
+        "... [output truncated: the first {d} bytes were omitted] ...\n{s}",
         .{ start, text[start..] },
     );
 }
