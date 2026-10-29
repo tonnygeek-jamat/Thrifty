@@ -3221,6 +3221,9 @@ pub const ThriftyApp = struct {
         done: void,
     };
 
+    pub const turn_aborted_context =
+        "<turn_aborted>\nThe previous turn ended before completion. Any tools or commands may have partially executed. Do not continue this request unless the user explicitly asks to continue.\n</turn_aborted>";
+
     /// Un query con parpadeo "• Thinking" (hilo + repaint).
     fn fetchReply(self: *ThriftyApp, m: root.Model) anyerror!FetchOutcome {
         // Compactación automática: si el próximo request se acerca al
@@ -3272,6 +3275,7 @@ pub const ThriftyApp = struct {
             try cancel_msg.put(self.alloc, "role", .{ .string = "assistant" });
             try cancel_msg.put(self.alloc, "content", .{ .string = "[The user interrupted the previous request before a reply was received.]" });
             try self.messages.append(self.alloc, .{ .object = cancel_msg });
+            try self.appendTurnAbortedMarker();
             try self.writeCancellationNotice();
             try self.paintFrame();
             return .done;
@@ -5657,6 +5661,26 @@ pub const ThriftyApp = struct {
             ui_render.reset_style,
         });
         try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, row, true, .turn_cancellation);
+    }
+
+    fn appendTurnAbortedMarker(self: *ThriftyApp) !void {
+        if (self.messages.items.len > 0) {
+            const last = self.messages.items[self.messages.items.len - 1];
+            if (session_history.isUserTurn(last) == false) {
+                if (last == .object) {
+                    if (last.object.get("extra")) |extra| {
+                        if (extra == .object and extra.object.get("interrupt_type") != null) return;
+                    }
+                }
+            }
+        }
+        var extra: std.json.ObjectMap = .empty;
+        try extra.put(self.alloc, "interrupt_type", .{ .string = "UserInterruption" });
+        var marker: std.json.ObjectMap = .empty;
+        try marker.put(self.alloc, "role", .{ .string = "user" });
+        try marker.put(self.alloc, "content", .{ .string = turn_aborted_context });
+        try marker.put(self.alloc, "extra", .{ .object = extra });
+        try self.messages.append(self.alloc, .{ .object = marker });
     }
 
     /// Tokens acumulados (in, out) de toda la conversación: suma de

@@ -305,7 +305,7 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 *Parte 2*
 
 - [pendiente] `complete-task-tool-call-huerfano` — Tras COMPLETE_TASK (Submitted) o un error de ejecución, el historial queda con un tool_call sin respuesta · medio, bug, esfuerzo M
-- [pendiente] `esc-durante-http-sin-registro` — Esc durante el request HTTP no queda en el historial: la orden cancelada sigue pendiente para el modelo · medio, bug, esfuerzo S
+- [hecho] `esc-durante-http-sin-registro` — Esc durante el request HTTP no queda en el historial: la orden cancelada sigue pendiente para el modelo · medio, bug, esfuerzo S
 - [pendiente] `pacer-no-lee-teclado` — El pacer de la respuesta final no lee el teclado: Esc no la corta y un Ctrl+C pendiente cierra Thrifty · medio, issue, esfuerzo M
 - [pendiente] `marca-tx-en-cancelacion` — El aviso de cancelación dice «What can tx do differently?» (marca del fork de fx) · bajo, bug, esfuerzo S
 - [pendiente] `observacion-esc-output-above` — La observación de Esc dice «the output above», pero con el template del usuario la salida va debajo · bajo, bug, esfuerzo S
@@ -564,12 +564,12 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 ## 6. Estado al escribir este documento
 
-- **Hechos (62):** integrados en `fix/auditoria-integracion`, con contrato
+- **Hechos (63):** integrados en `fix/auditoria-integracion`, con contrato
   propio o regresión existente; la suite completa y los cruces a Linux
   x86_64/aarch64 (musl, compilación) pasaron el 28-oct.
 - **En curso (11):** terminados parcialmente o esperando la revisión
   adversarial del lote correspondiente (por ejemplo, política de reintentos).
-- **Pendientes (121):** oleadas 2 a 7.
+- **Pendientes (120):** oleadas 2 a 7.
 - La rama de integración todavía no se mezcla a `main` ni se sube.
 
 ## 7. Dónde viven los datos completos

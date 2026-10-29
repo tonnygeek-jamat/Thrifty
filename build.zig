@@ -98,6 +98,7 @@ const contracts = [_]Contract{
     .{ .name = "src-inline", .path = "src/miniswe/inline_tests_root.zig", .kind = .unit },
     .{ .name = "src-inline-roots", .path = "tests/unit/src_inline_roots_test.zig", .kind = .unit },
     .{ .name = "tui-teclas-kitty", .path = "tests/unit/tui_teclas_kitty_test.zig", .kind = .unit },
+    .{ .name = "turn-aborted-marker", .path = "tests/unit/turn_aborted_marker_test.zig", .kind = .unit },
     // compactación de contexto: /compact + auto-compact por presupuesto
     .{ .name = "compaction", .path = "tests/unit/compaction_test.zig", .kind = .unit },
     // búsqueda: picker @ (índice de archivos) y /records (evidencia M/T)
