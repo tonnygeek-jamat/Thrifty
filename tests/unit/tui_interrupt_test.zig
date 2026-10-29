@@ -176,8 +176,7 @@ test "Esc desnudo cancela; flechas y paste no" {
     app.handleTurnInput("\x1b[200~uno\rdos\x1b[201~");
     try testing.expect(!app.cancel_requested);
     try testing.expectEqual(@as(usize, 0), app.steeringCountForTesting());
-    try testing.expect(std.mem.indexOf(u8, app.composer.edit_state.input.items, "uno") != null);
-    try testing.expect(std.mem.indexOf(u8, app.composer.edit_state.input.items, "dos") != null);
+    try testing.expectEqualStrings("uno\ndos", app.composer.edit_state.input.items);
 
     // Esc desnudo: cancela con UN toque.
     app.handleTurnInput("\x1b");

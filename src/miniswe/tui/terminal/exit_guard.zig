@@ -156,7 +156,7 @@ pub fn restoreAbnormal() void {
         writeAllFd(out_fd.load(.acquire), buildAbnormalRestore(&buf, snapshot()));
     }
     if (raw_active.load(.acquire) and termios_saved.load(.acquire)) {
-        _ = std.c.tcsetattr(in_fd.load(.acquire), .FLUSH, &saved_termios);
+        _ = std.c.tcsetattr(in_fd.load(.acquire), .NOW, &saved_termios);
     }
 }
 
