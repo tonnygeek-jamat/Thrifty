@@ -6,10 +6,8 @@ const helpers = @import("test_helpers");
 const miniswe = @import("miniswe");
 const dataset = miniswe.dataset;
 
-const PORT: u16 = 18772;
-
 const SERVER_SCRIPT =
-    \\import http.server, json, urllib.parse
+    \\import http.server, json, sys, urllib.parse
     \\
     \\def splits_payload(q):
     \\    ds = q.get("dataset", [""])[0]
@@ -53,7 +51,10 @@ const SERVER_SCRIPT =
     \\    def log_message(self, *a):
     \\        pass
     \\
-    \\http.server.HTTPServer(("127.0.0.1", PORT), H).serve_forever()
+    \\httpd = http.server.HTTPServer(("127.0.0.1", 0), H)
+    \\with open(sys.argv[1], "w") as f:
+    \\    f.write(str(httpd.server_port))
+    \\httpd.serve_forever()
 ;
 
 fn writeScript(alloc: std.mem.Allocator, path: []const u8) !void {
@@ -69,22 +70,7 @@ fn writeScript(alloc: std.mem.Allocator, path: []const u8) !void {
             try out.appendSlice(alloc, line);
         }
     }
-    // PORT -> 18772
-    var final: std.ArrayList(u8) = .empty;
-    var it2 = std.mem.splitScalar(u8, out.items, '\n');
-    var first2 = true;
-    while (it2.next()) |line| {
-        if (!first2) try final.append(alloc, '\n');
-        first2 = false;
-        if (std.mem.indexOf(u8, line, "PORT")) |idx| {
-            try final.appendSlice(alloc, line[0..idx]);
-            try final.appendSlice(alloc, "18772");
-            try final.appendSlice(alloc, line[idx + 4 ..]);
-        } else {
-            try final.appendSlice(alloc, line);
-        }
-    }
-    try helpers.writeFile(alloc, path, final.items);
+    try helpers.writeFile(alloc, path, out.items);
 }
 
 fn sleepMs(ms: i64) void {
@@ -99,11 +85,12 @@ const FakeServer = struct {
 
     fn start(alloc: std.mem.Allocator, tmp_rel: []const u8) !*FakeServer {
         const script = try std.fmt.allocPrint(alloc, "{s}/srv_dataset.py", .{tmp_rel});
+        const port_path = try std.fmt.allocPrint(alloc, "{s}/srv_dataset.port", .{tmp_rel});
         try writeScript(alloc, script);
         const self = try alloc.create(FakeServer);
         const th = try alloc.create(std.Io.Threaded);
         th.* = std.Io.Threaded.init(alloc, .{});
-        const argv = [_][]const u8{ "python3", script };
+        const argv = [_][]const u8{ "python3", script, port_path };
         self.threaded = th;
         self.child = try std.process.spawn(th.io(), .{
             .argv = &argv,
@@ -111,7 +98,21 @@ const FakeServer = struct {
             .stdout = .ignore,
             .stderr = .ignore,
         });
-        self.base = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}", .{PORT});
+        var port_text: []const u8 = "";
+        var port_tries: usize = 0;
+        while (port_tries < 200) : (port_tries += 1) {
+            if (helpers.readFileAlloc(alloc, port_path)) |text| {
+                port_text = text;
+                break;
+            } else |_| {}
+            sleepMs(25);
+        }
+        const port = std.fmt.parseInt(
+            u16,
+            std.mem.trim(u8, port_text, " \n\r\t"),
+            10,
+        ) catch return error.ServerPortNotReady;
+        self.base = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}", .{port});
         var tries: usize = 0;
         while (tries < 200) : (tries += 1) {
             const url = try std.fmt.allocPrint(alloc, "{s}/healthz", .{self.base});
@@ -207,14 +208,15 @@ test "loadInstancesFrom: HTTP != 200 -> error.DatasetHttpError" {
 }
 
 test "loadInstances usa el datasets-server real de HuggingFace (smoke offline-permiso)" {
-    // Contrato de humo contra la API publica (dataset dummy de klieret).
-    // Si no hay red, el test se salta sin fallar (upstream no garantiza red).
+    // Contrato OPT-IN contra la API pública: la suite normal jamás sale a la
+    // red. Con THRIFTY_TEST_HF_SMOKE=1 no se traga errores: cualquier falla
+    // cuenta como fallo, no como vacío aprobado.
+    const opt_in = std.c.getenv("THRIFTY_TEST_HF_SMOKE") orelse return error.SkipZigTest;
+    if (!std.mem.eql(u8, std.mem.span(opt_in), "1")) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const inst = dataset.loadInstances(a, "klieret/swe-bench-dummy-test-dataset", "test") catch {
-        return error.SkipZigTest;
-    };
+    const inst = try dataset.loadInstances(a, "klieret/swe-bench-dummy-test-dataset", "test");
     try std.testing.expect(inst.len >= 1);
     try std.testing.expect(inst[0].object.get("instance_id") != null);
 }

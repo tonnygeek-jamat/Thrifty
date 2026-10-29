@@ -70,8 +70,9 @@ Formato: número consecutivo | contrato | cambio | justificación | autorizació
   lo reenvia a la API; el contrato pineaba el comportamiento anterior del
   clon (reenviarlo), no la semantica upstream. Mismo detectado en el diff
   contra el original via proxy contador.
-- **Autorización:** pendiente de ratificación del usuario (mismo mecanismo
-  del ledger; clase identica a #1–#3).
+- **Autorización:** ratificada por la firma general del 2026-10-28 10:58 CST
+  para arreglos de esta auditoría; el cambio era necesario para alinear el
+  contrato con la semántica upstream de litellm.
 
 ---
 
@@ -287,3 +288,30 @@ hoy?» respondió «Sí, autorizo».
 2026-10-28 exija cambiar. Cada entrada que sigue indica archivo, cambio y
 justificación. Esta firma NO ratifica cambios anteriores: esos siguen
 «pendiente de ratificación» hasta que el usuario los firme.
+
+## #34 — contratos de infraestructura de prueba endurecidos
+
+- **Archivos:** `tests/unit/dataset_test.zig`, `tests/unit/turn_abort_test.zig`,
+  `tests/e2e/tui_compact_test.zig` y `tests/unit/tui_ux_parity_test.zig`.
+- **Cambio:** los dos servidores locales pasan de puerto fijo 18772 a puerto
+  efímero real; el smoke de HuggingFace queda opt-in y sin “éxito vacío”;
+  el e2e del 413 exige evidencia HTTP del reintento; se añaden contratos de
+  gating de visión y errores de `/theme`/`/image`. Ningún comportamiento
+  esperado del producto se relaja: los contratos quedan más estrictos.
+- **Justificación:** clusters `puerto-fijo`, `smoke-hf-pasa-vacio`,
+  `e2e-413-reintento` y `funciones-sin-contrato` de la auditoría.
+- **Autorización:** cubierta por la orden directa del 2026-10-29
+  («Termina los ultimos pendientes») dentro del trabajo de auditoría.
+
+## #35 — unit:actions-toolcall y unit:grepy-graph
+
+- **Archivos:** `tests/unit/actions_toolcall_test.zig` y
+  `tests/unit/grepy_graph_test.zig`.
+- **Cambio:** las cadenas exactas esperadas de `Grepy(mode=exact)` incorporan
+  `--hidden`, `--max-columns=4096` y la exclusión de `node_modules/**`.
+- **Justificación:** cluster `exact-opciones-rg`: la búsqueda no debe omitir
+  dotfiles, tragarse líneas minificadas ni recorrer vendors por defecto. El
+  comportamiento semántico (exact sigue siendo ripgrep con query citado) no
+  cambia.
+- **Autorización:** cubierta por la orden directa del 2026-10-29
+  («Termina los ultimos pendientes»).

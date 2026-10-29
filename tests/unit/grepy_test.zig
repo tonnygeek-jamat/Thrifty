@@ -12,8 +12,9 @@ fn cmd(alloc: std.mem.Allocator, a: grepy.Args) ![]const u8 {
     return grepy.buildCommand(alloc, a);
 }
 
-test "mode: solo exact, concept, graph y auto" {
+test "mode: exact, filename, concept, graph y auto" {
     try std.testing.expect(grepy.parseMode("exact") != null);
+    try std.testing.expect(grepy.parseMode("filename") != null);
     try std.testing.expect(grepy.parseMode("concept") != null);
     try std.testing.expect(grepy.parseMode("graph") != null);
     try std.testing.expect(grepy.parseMode("auto") != null);
@@ -29,6 +30,19 @@ test "exact usa ripgrep con -n y el patron citado" {
     try std.testing.expect(std.mem.indexOf(u8, out, "rg -n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "'usageOf'") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "'src'") != null);
+}
+
+test "exact incluye dotfiles, corta líneas minificadas y evita node_modules" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const normal = try grepy.buildCommand(a, .{ .query = "x", .mode = .exact });
+    try std.testing.expect(std.mem.indexOf(u8, normal, "--hidden") != null);
+    try std.testing.expect(std.mem.indexOf(u8, normal, "--max-columns=4096") != null);
+    try std.testing.expect(std.mem.indexOf(u8, normal, "--glob='!node_modules/**'") != null);
+
+    const explicit = try grepy.buildCommand(a, .{ .query = "x", .mode = .exact, .path = "node_modules/pkg" });
+    try std.testing.expect(std.mem.indexOf(u8, explicit, "!node_modules/**") == null);
 }
 
 test "exact: cada flag mapea a su bandera de rg" {
@@ -204,6 +218,26 @@ test "concept y graph con filtros y query con guion" {
     try std.testing.expect(std.mem.indexOf(u8, cg_filtered, "--file 'src/main.zig'") != null);
     try std.testing.expect(std.mem.indexOf(u8, cg_filtered, "--limit 10") != null);
     try std.testing.expect(std.mem.indexOf(u8, cg_filtered, "-- '-foo'") != null);
+}
+
+test "filename busca por nombre de archivo sin find -name" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const command = try grepy.buildCommand(a, .{
+        .query = "audit; rm -rf /",
+        .mode = .filename,
+        .path = "src/tui",
+        .file_type = "zig",
+        .ignore_case = true,
+        .limit = 10,
+    });
+    try std.testing.expect(std.mem.startsWith(u8, command, "rg --files -t 'zig' --iglob="));
+    try std.testing.expect(std.mem.indexOf(u8, command, "*audit; rm -rf /*") != null);
+    try std.testing.expect(std.mem.indexOf(u8, command, " 'src/tui'") != null);
+    try std.testing.expect(std.mem.endsWith(u8, command, " | head -n 10"));
+    const label = try grepy.displayLabel(a, .{ .query = "audit", .mode = .filename });
+    try std.testing.expectEqualStrings("filename 'audit'", label);
 }
 
 test "auto: frases de 3+ palabras resuelven a concept aunque tengan puntuacion" {

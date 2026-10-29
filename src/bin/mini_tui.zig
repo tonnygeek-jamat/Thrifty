@@ -803,6 +803,13 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         .system_prompt = system_prompt,
         // Semántica del original: 0 = SIN límite (default.py step_limit=0).
         .step_limit = if (agent_conf.step_limit > 0) @intCast(agent_conf.step_limit) else 0,
+        // max_consecutive_format_errors llega del mini.yaml. Como en el
+        // agente batch, 0 significa SIN límite (aquí representado con el
+        // tope de usize en vez de una segunda bandera).
+        .format_error_limit = if (agent_conf.max_consecutive_format_errors > 0)
+            std.math.cast(usize, agent_conf.max_consecutive_format_errors) orelse std.math.maxInt(usize)
+        else
+            std.math.maxInt(usize),
         .cost_limit = agent_conf.cost_limit,
         .rows = layout.rows,
         .cols = layout.cols,

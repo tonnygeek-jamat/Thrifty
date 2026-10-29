@@ -11,7 +11,7 @@
 //! modo es una pregunta de grafo: nadie pide "callers" de una búsqueda exacta.
 const std = @import("std");
 
-pub const Mode = enum { exact, concept, graph, auto, unknown };
+pub const Mode = enum { exact, filename, concept, graph, auto, unknown };
 pub const GraphOp = enum { callers, callees, impact, explore, node, affected };
 
 /// Op de grafo cuando el modelo no la nombra: el radio de impacto del
@@ -39,6 +39,7 @@ pub const Args = struct {
 
 pub fn parseMode(s: []const u8) ?Mode {
     if (std.mem.eql(u8, s, "exact")) return .exact;
+    if (std.mem.eql(u8, s, "filename")) return .filename;
     if (std.mem.eql(u8, s, "concept")) return .concept;
     if (std.mem.eql(u8, s, "graph")) return .graph;
     if (std.mem.eql(u8, s, "auto")) return .auto;
@@ -124,6 +125,12 @@ pub fn buildCommand(alloc: std.mem.Allocator, args: Args) ![]const u8 {
             try out.appendSlice(alloc, "rg");
             const plain = !(args.count or args.files or args.only_match);
             if (plain) try out.appendSlice(alloc, " -n");
+            // Dotfiles útiles (.github, .zed) cuentan; los vendor y las líneas
+            // minificadas infinitas no. Si el usuario pidió explícitamente
+            // node_modules como ruta, se respeta.
+            try out.appendSlice(alloc, " --hidden --max-columns=4096");
+            const explicit_vendor = if (args.path) |p| std.mem.startsWith(u8, p, "node_modules/") else false;
+            if (!explicit_vendor) try out.appendSlice(alloc, " --glob='!node_modules/**'");
             if (args.count) try out.appendSlice(alloc, " -c");
             if (args.files) try out.appendSlice(alloc, " -l");
             if (args.only_match) try out.appendSlice(alloc, " -o");
@@ -151,6 +158,28 @@ pub fn buildCommand(alloc: std.mem.Allocator, args: Args) ![]const u8 {
             if (args.path) |p| {
                 try out.append(alloc, ' ');
                 try out.appendSlice(alloc, try quoted(alloc, p));
+            }
+        },
+        .filename => {
+            try out.appendSlice(alloc, "rg --files");
+            if (args.file_type) |t| {
+                try out.appendSlice(alloc, " -t ");
+                try out.appendSlice(alloc, try quoted(alloc, t));
+            }
+            const glob = try std.fmt.allocPrint(alloc, "*{s}*", .{args.query});
+            try out.appendSlice(alloc, if (args.ignore_case) " --iglob=" else " -g ");
+            try out.appendSlice(alloc, try quoted(alloc, glob));
+            if (args.include) |g| {
+                try out.appendSlice(alloc, " -g ");
+                try out.appendSlice(alloc, try quoted(alloc, g));
+            }
+            if (args.path) |p| {
+                try out.append(alloc, ' ');
+                try out.appendSlice(alloc, try quoted(alloc, p));
+            }
+            if (args.limit) |n| {
+                const head = try std.fmt.allocPrint(alloc, " | head -n {d}", .{n});
+                try out.appendSlice(alloc, head);
             }
         },
         .concept => {
@@ -287,6 +316,9 @@ fn shellEnv(alloc: std.mem.Allocator) ![]const ?[*:0]const u8 {
     var list: std.ArrayList(?[*:0]const u8) = .empty;
     var i: usize = 0;
     while (std.c.environ[i]) |e| : (i += 1) try list.append(alloc, e);
+    // Codegraph honra DO_NOT_TRACK. Thrifty no reenvía telemetría por default;
+    // si el usuario quiere telemetry, puede usar codegraph fuera de Thrifty.
+    try list.append(alloc, "DO_NOT_TRACK=1");
     // procrun castea el slice a [*:null] para posix_spawn: sin el centinela
     // el kernel lee basura. LocalEnvironment tambien lo añade.
     try list.append(alloc, null);
@@ -525,6 +557,7 @@ pub fn displayLabel(alloc: std.mem.Allocator, args: Args) ![]const u8 {
     const base = switch (mode) {
         .graph => try std.fmt.allocPrint(alloc, "graph {s} {s}", .{ opName(graphOpOf(args)), q }),
         .exact => try std.fmt.allocPrint(alloc, "exact {s}", .{q}),
+        .filename => try std.fmt.allocPrint(alloc, "filename {s}", .{q}),
         .concept => try std.fmt.allocPrint(alloc, "concept {s}", .{q}),
         .auto, .unknown => return error.InvalidMode,
     };

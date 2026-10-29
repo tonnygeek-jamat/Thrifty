@@ -1094,6 +1094,8 @@ pub const ThriftyApp = struct {
     retry_label_buf: [160]u8 = undefined,
     /// Instante en que arrancó el turno (para la línea resumen "Ns (↑a ↓b)").
     turn_started_s: f64 = 0,
+    /// BEL pendiente: se emite en el primer frame tras un turno largo.
+    pending_turn_bell: bool = false,
     /// Fase del parpadeo del bullet "• Thinking" (fx alterna el marcador
     /// visible/invisible con periodo fijo; ver markerBlinkVisible).
     /// Tokens acumulados de la conversación al arrancar el turno, para el
@@ -1535,6 +1537,14 @@ pub const ThriftyApp = struct {
     /// Contrato del recorte de la observación que va al modelo.
     pub fn capModelOutputForTesting(alloc: std.mem.Allocator, text: []const u8, limit: usize) ![]const u8 {
         return capModelOutput(alloc, text, limit);
+    }
+
+    pub fn paintFrameForTesting(self: *ThriftyApp) !void {
+        return self.paintFrame();
+    }
+
+    pub fn endTurnStreamForTesting(self: *ThriftyApp) void {
+        self.endTurnStream();
     }
 
     /// Estado del menú de modelos/effort para contratos.
@@ -2581,6 +2591,11 @@ pub const ThriftyApp = struct {
             try self.paintFrame();
             return;
         }
+        if (trimmed_text.len == 0) {
+            // Enter accidental o espacios/saltos invisibles: no hay turno.
+            // El composer ya quedó limpio y el modelo no se llama.
+            return;
+        }
         if (text.len == 0) return;
         // Semántica mini-swe-agent: step_limit 0 = SIN límite.
         if (self.opts.step_limit > 0 and self.steps_used >= self.opts.step_limit) {
@@ -2660,6 +2675,9 @@ pub const ThriftyApp = struct {
     /// Cierra el turno en el StreamState: el label vivo desaparece y el
     /// resumen del turno queda como la unica huella, igual que fx.
     fn endTurnStream(self: *ThriftyApp) void {
+        if (self.turn_started_s > 0 and fsutil.nowF64() - self.turn_started_s >= 10) {
+            self.pending_turn_bell = true;
+        }
         self.clearCurrentActivity();
         self.stream.active = false;
         self.stream.waiting_since_ms = 0;
@@ -5502,6 +5520,12 @@ pub const ThriftyApp = struct {
             .inline_data = captured.bytes,
         });
         captured.bytes = &.{};
+        // El aviso llega al adjuntar, no después de escribir y enviar el
+        // turno completo. La solicitud sigue mostrando el placeholder y el
+        // texto; sólo se omite la imagen del request.
+        if (!self.modelAcceptsImages()) {
+            try self.writeNotice(image_attachments.model_image_capability_unavailable_notice);
+        }
 
         var placeholder_buf: [32]u8 = undefined;
         const placeholder = image_attachments.formatImagePlaceholder(&placeholder_buf, id) catch "[Image]";
@@ -7166,6 +7190,11 @@ pub const ThriftyApp = struct {
         // Solo el tick de banda (sin documento) necesita limpiar filas que la
         // franja dejó libres (p.ej. al encoger el composer).
         if (!doc_tick) try self.clearStaleFrameRows();
+        if (self.pending_turn_bell) {
+            self.pending_turn_bell = false;
+            try self.frame.appendSlice(self.alloc, "\x07");
+            try self.frame_delta.appendSlice(self.alloc, "\x07");
+        }
         // Cursor del composer en fila/col absolutas, visible (fx termina cada
         // frame posicionando el cursor del composer). Al DELTA solo va el
         // cursor cuando hubo filas o el cursor cambió: un tick en reposo no

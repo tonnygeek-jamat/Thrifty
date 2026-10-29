@@ -63,7 +63,10 @@ test "un modo explícito manda sobre graph_op" {
     defer arena.deinit();
     const a = arena.allocator();
     const exact: grepy.Args = .{ .query = "load_unified", .mode = .exact, .graph_op = .impact };
-    try testing.expectEqualStrings("rg -n -- 'load_unified'", try grepy.buildCommand(a, exact));
+    try testing.expectEqualStrings(
+        "rg -n --hidden --max-columns=4096 --glob='!node_modules/**' -- 'load_unified'",
+        try grepy.buildCommand(a, exact),
+    );
     const concept: grepy.Args = .{ .query = "secret storage", .mode = .concept, .graph_op = .callers };
     try testing.expectEqualStrings("zg query 'secret storage'", try grepy.buildCommand(a, concept));
 }
@@ -96,7 +99,10 @@ test "parse: graph con op desconocida cae al radio; sin modo, una op desconocida
     const plain = try parsedAction(a,
         \\{"query":"load_unified","graph_op":"blast"}
     );
-    try testing.expectEqualStrings("rg -n -- 'load_unified'", helpers.str(plain.get("command").?));
+    try testing.expectEqualStrings(
+        "rg -n --hidden --max-columns=4096 --glob='!node_modules/**' -- 'load_unified'",
+        helpers.str(plain.get("command").?),
+    );
 }
 
 test "schema: cuándo mirar el radio, qué hace cada op, y el veto intacto" {

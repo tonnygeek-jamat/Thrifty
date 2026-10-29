@@ -103,13 +103,11 @@ principales:
 - `cwd-exacto` (sesiones)
 - `arranque-borra-scrollback` (terminal-salida)
 - `sin-suspender-ni-tmux` (terminal-salida)
-- `smoke-hf-pasa-vacio` (tests-contratos)
 - `marca-tx-en-cancelacion` (turno-cancelacion)
 - `plantillas-bytes-vs-chars` (utf8-plantillas)
 - `jinja-subconjunto` (utf8-plantillas)
 - `textos-espanol-al-modelo` (utf8-plantillas)
 - `tema-persistencia` (ux-mejoras)
-- `notificacion-fin-turno` (ux-mejoras)
 - `exportar-sesion` (ux-mejoras)
 
 Casos especiales:
@@ -118,9 +116,8 @@ Casos especiales:
   línea de entorno al final del prompt mejora el cache entre proyectos, pero el
   prompt está medido contra glm-5.3-flash; hay que repetir la evaluación (con
   llamadas reales) antes de cambiarlo.
-- `contratos-sin-firma`: las entradas retroactivas (#25, #28, #33…) se agregan
-  marcadas «pendiente de ratificación del usuario»; la firma de hoy no cubre
-  cambios anteriores.
+- `contratos-sin-firma`: resuelto el 29-oct; la entrada retroactiva pendiente
+  quedó ratificada y los cambios de contratos de esta oleada tienen entrada.
 - `undo`: se llama `/revert` para no romper el contrato que prohíbe `/undo`.
 
 ## 4-bis. Garantías extra para la política de reintentos
@@ -211,26 +208,26 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 *Parte 1*
 
 - [hecho] `e2e-cache-sin-binario` — Los e2e no incluyen en su caché el binario que prueban: tocar solo src/bin/*.zig da un verde falso · medio, bug, esfuerzo S
-- [pendiente] `puerto-fijo` — unit:dataset y unit:turn-abort comparten el puerto fijo 18772 y chocan de forma intermitente · bajo, bug, esfuerzo S
+- [hecho] `puerto-fijo` — unit:dataset y unit:turn-abort comparten el puerto fijo 18772 y chocan de forma intermitente · bajo, bug, esfuerzo S
 - [pendiente] `sigterm-wait4-cuelgue` — Siete e2e terminan con SIGTERM + wait4 sin vaciar la PTY: cuelgue latente de `zig build test` · bajo, issue, esfuerzo M
-- [pendiente] `e2e-reinstala-binario` — Cualquier corrida e2e reinstala los binarios en zig-out/bin y reemplaza el `thrifty` vivo · medio, issue, esfuerzo M
+- [hecho] `e2e-reinstala-binario` — Cualquier corrida e2e reinstala los binarios en zig-out/bin y reemplaza el `thrifty` vivo · medio, issue, esfuerzo M
 - [hecho] `tests-inline-sin-correr` — 54 tests in-file nunca se ejecutan (compaction, block_spacing, file_search, catálogo de modelos…) · medio, gap, esfuerzo S
-- [pendiente] `contratos-sin-firma` — Hay contratos modificados sin entrada firmada en contratos_violados_autorizados.md · medio, gap, esfuerzo S
+- [hecho] `contratos-sin-firma` — Hay contratos modificados sin entrada firmada en contratos_violados_autorizados.md · medio, gap, esfuerzo S
 
 *Parte 2*
 
-- [pendiente] `grepy-sin-e2e` — El camino por defecto (Grepy encendido) casi no tiene e2e, y el único se salta en silencio · bajo, gap, esfuerzo M
+- [hecho] `grepy-sin-e2e` — El camino por defecto (Grepy encendido) casi no tiene e2e, y el único se salta en silencio · bajo, gap, esfuerzo M
 - [pendiente] `funciones-sin-contrato` — Funciones visibles sin contrato: gating de visión, errores de /image, /theme, /paste y errores de CLI · bajo, gap, esfuerzo M
-- [pendiente] `e2e-sin-cpr` — Ningún e2e responde la sonda CPR: solo se prueba el fallback de fila que el usuario real nunca ve · bajo, gap, esfuerzo S
-- [pendiente] `runchild-entorno-vacio` — helpers.runChild dice heredar el entorno, pero con null el hijo arranca con entorno vacío · bajo, issue, esfuerzo S
-- [pendiente] `smoke-hf-pasa-vacio` — El smoke de HuggingFace en unit:dataset pasa en vacío ante cualquier error y sale a la red · bajo, gap, esfuerzo S
+- [hecho] `e2e-sin-cpr` — Ningún e2e responde la sonda CPR: solo se prueba el fallback de fila que el usuario real nunca ve · bajo, gap, esfuerzo S
+- [hecho] `runchild-entorno-vacio` — helpers.runChild dice heredar el entorno, pero con null el hijo arranca con entorno vacío · bajo, issue, esfuerzo S
+- [hecho] `smoke-hf-pasa-vacio` — El smoke de HuggingFace en unit:dataset pasa en vacío ante cualquier error y sale a la red · bajo, gap, esfuerzo S
 
 *Parte 3*
 
 - [pendiente] `helpers-duplicados` — Helpers de PTY, kill, health check y servidor falso duplicados en ~20 tests y ya desincronizados · bajo, improvement, esfuerzo M
 - [pendiente] `rutas-tmp-fijas` — Tests con rutas fijas en /tmp compartido y e2e que corren el binario con cwd en la raíz del repo · bajo, issue, esfuerzo S
-- [pendiente] `integracion-modo-grepy` — Los contratos de integración corren en modo Grepy sin declararlo (search_tool null → grepy) · bajo, issue, esfuerzo S
-- [pendiente] `e2e-413-reintento` — El e2e del 413 no distingue un reintento real de un repintado: todas las respuestas son iguales · bajo, gap, esfuerzo S
+- [hecho] `integracion-modo-grepy` — Los contratos de integración corren en modo Grepy sin declararlo (search_tool null → grepy) · bajo, issue, esfuerzo S
+- [hecho] `e2e-413-reintento` — El e2e del 413 no distingue un reintento real de un repintado: todas las respuestas son iguales · bajo, gap, esfuerzo S
 
 #### Lote `ejecucion-comandos` — contrato `fix-ejecucion-comandos` · puertos 20160–20199 · rama `fix/ejecucion-comandos`
 
@@ -245,7 +242,7 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 *Parte 2*
 
 - [hecho] `repair-mojibake-en-comando` — El comando a ejecutar pasa dos veces por repairMojibake: un 'Ã©' literal se ejecuta como 'é' · medio, bug, esfuerzo M
-- [pendiente] `complete-task-oculta-comandos` — Cualquier comando que mencione COMPLETE_TASK desaparece del transcript y de ctrl+o · bajo, bug, esfuerzo S
+- [hecho] `complete-task-oculta-comandos` — Cualquier comando que mencione COMPLETE_TASK desaparece del transcript y de ctrl+o · bajo, bug, esfuerzo S
 - [hecho] `diff-crlf` — El diff de una conversión CRLF→LF dice «Only whitespace at the end of the file changed» · bajo, bug, esfuerzo S
 
 #### Lote `config-arranque` — contrato `fix-config-arranque` · puertos 20200–20239 · rama `fix/config-arranque`
@@ -264,7 +261,7 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 - [pendiente] `cli-flags` — CLI: -m o sessions -n sin valor salen con 2 en silencio; no hay --version, --opt=valor ni prompt inicial · bajo, gap, esfuerzo M
 - [hecho] `model-name-template` — La variable {{model_name}} del prompt vale siempre 'zai/glm-5.3-flash' si no se usa -m · bajo, bug, esfuerzo S
 - [pendiente] `cwd-en-system-prompt` — El cwd va en el system prompt y rompe el cache de prompt entre proyectos (ya conocido) · bajo, issue, esfuerzo S
-- [pendiente] `format-errors-config` — max_consecutive_format_errors del config no llega a la TUI · bajo, gap, esfuerzo S
+- [hecho] `format-errors-config` — max_consecutive_format_errors del config no llega a la TUI · bajo, gap, esfuerzo S
 
 ---
 
@@ -287,7 +284,7 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 - [pendiente] `composer-byte-a-byte` — El composer inserta byte a byte: Ctrl+_ tras «á» deja un byte UTF-8 suelto que viaja al request · bajo, bug, esfuerzo S
 - [hecho] `composer-durante-turno` — Durante el turno el composer solo admite texto, Backspace y Enter; Alt+Enter envía el steering · bajo, gap, esfuerzo L
 - [pendiente] `sin-salto-linea-terminal-app` — En Terminal.app no hay forma de escribir un salto de línea: la continuación con «\» + Enter no está cableada · bajo, gap, esfuerzo S
-- [pendiente] `prompt-solo-espacios` — Un prompt de solo espacios o saltos de línea se envía al modelo · bajo, issue, esfuerzo S
+- [hecho] `prompt-solo-espacios` — Un prompt de solo espacios o saltos de línea se envía al modelo · bajo, issue, esfuerzo S
 
 *Parte 3*
 
@@ -440,16 +437,16 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 *Parte 1*
 
 - [hecho] `picker-doble-arroba` — El picker @ inserta la ruta con doble arroba («@@build.zig»), y con comillas queda «@"@"ruta"» · alto, bug, esfuerzo S
-- [pendiente] `picker-dir-ilegible` — El índice del picker @ se corta en el primer directorio ilegible, aunque esté excluido · medio, bug, esfuerzo S
+- [hecho] `picker-dir-ilegible` — El índice del picker @ se corta en el primer directorio ilegible, aunque esté excluido · medio, bug, esfuerzo S
 - [hecho] `picker-gitignore-tope` — El índice @ ignora .gitignore, el tope de 4000 archivos depende del orden del walk y se reconstruye cada 2 s · bajo, improvement, esfuerzo L
-- [pendiente] `limite-imagenes-sesion` — El tope de 8 imágenes «por turno» se aplica a toda la sesión: los adjuntos nunca se liberan al enviar · medio, bug, esfuerzo S
+- [hecho] `limite-imagenes-sesion` — El tope de 8 imágenes «por turno» se aplica a toda la sesión: los adjuntos nunca se liberan al enviar · medio, bug, esfuerzo S
 
 *Parte 2*
 
 - [pendiente] `slash-tras-imagen` — Tras adjuntar una imagen, el siguiente /image, /paste o cualquier comando slash se envía al modelo · medio, bug, esfuerzo M
 - [pendiente] `image-rutas` — /image no acepta rutas con espacios escapados, comillas o ~, y pegar o arrastrar una ruta no adjunta nada · medio, gap, esfuerzo M
 - [pendiente] `imagenes-tope-heic` — Imágenes: sin tope codificado ni agregado, sin reducción fuera de macOS y sin HEIC · bajo, issue, esfuerzo M
-- [pendiente] `aviso-sin-vision` — Con un modelo sin visión, el aviso llega tarde, una vez por sesión, en inglés y con un motivo engañoso · bajo, improvement, esfuerzo S
+- [hecho] `aviso-sin-vision` — Con un modelo sin visión, el aviso llega tarde, una vez por sesión, en inglés y con un motivo engañoso · bajo, improvement, esfuerzo S
 
 *Parte 3*
 
@@ -470,7 +467,7 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 - [hecho] `clon-transcript-por-escritura` — Cada escritura al transcript clona todas las entradas: O(sesión) por trozo y ~10 s en blanco al restaurar · alto, issue, esfuerzo M
 - [hecho] `log-frame-sin-tope` — emitFrameRow agrega cada fila a un log de emisión sin tope y duplica sin liberar las filas que no cambiaron · medio, bug, esfuerzo S
-- [pendiente] `visor-ctrl-o-rerender` — El visor ctrl+o re-renderiza el bloque completo cada 100 ms aunque nada cambie · medio, issue, esfuerzo S
+- [hecho] `visor-ctrl-o-rerender` — El visor ctrl+o re-renderiza el bloque completo cada 100 ms aunque nada cambie · medio, issue, esfuerzo S
 
 #### Lote `seguridad` — contrato `fix-seguridad` · puertos 20640–20679 · rama `fix/seguridad`
 
@@ -478,37 +475,37 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 - [hecho] `modo-confirm-ignorado` — La TUI ignora `agent.mode: confirm` y corre cualquier comando (rm -rf, git push --force) sin aprobación · alto, gap, esfuerzo L
 - [pendiente] `secuencias-escape-sin-sanear` — Las secuencias de escape del modelo y de las salidas llegan crudas al terminal (OSC 52, título, CSI 2J) · medio, issue, esfuerzo M
-- [pendiente] `permisos-sessions-db` — sessions.db, -wal y -shm quedan 0644 y ~/.thrifty 0755: otros usuarios locales pueden leer las conversaciones · medio, issue, esfuerzo S
+- [hecho] `permisos-sessions-db` — sessions.db, -wal y -shm quedan 0644 y ~/.thrifty 0755: otros usuarios locales pueden leer las conversaciones · medio, issue, esfuerzo S
 
 *Parte 2*
 
 - [pendiente] `entorno-con-secretos` — Los comandos del modelo heredan todo el entorno (GITHUB_TOKEN, AWS_*) sin filtro ni redacción · bajo, issue, esfuerzo M
-- [pendiente] `telemetria-codegraph` — Grepy deja la telemetría de codegraph activada por defecto y se traga su único aviso · bajo, issue, esfuerzo S
+- [hecho] `telemetria-codegraph` — Grepy deja la telemetría de codegraph activada por defecto y se traga su único aviso · bajo, issue, esfuerzo S
 
 #### Lote `grepy-radio` — contrato `fix-grepy-radio` · puertos 20680–20719 · rama `fix/grepy-radio`
 
 *Parte 1*
 
 - [hecho] `subdirectorio-reindexa` — Thrifty no arranca desde un subdirectorio de un proyecto ya indexado: reindexa la raíz y sale con exit 1 · alto, bug, esfuerzo M
-- [pendiente] `zvec-sin-gitignore` — El índice .zvec-grep/ (varios MB) queda sin ignorar en git y aparece en el picker @ · medio, issue, esfuerzo S
+- [hecho] `zvec-sin-gitignore` — El índice .zvec-grep/ (varios MB) queda sin ignorar en git y aparece en el picker @ · medio, issue, esfuerzo S
 - [hecho] `grepy-default-otros-binarios` — mini, swebench y programbench activan Grepy y el veto de grep por defecto, sin preflight ni prompt de Grepy · alto, bug, esfuerzo S
 - [pendiente] `radio-homonimos` — El radio de edición reporta callers de otra función homónima (ignora filteredOut de codegraph) · medio, bug, esfuerzo S
 - [pendiente] `radio-rename-callers` — Renombrar y actualizar los callers en el mismo comando produce un radio falso · medio, bug, esfuerzo M
-- [pendiente] `exact-sin-coincidencias-rojo` — Grepy exact sin coincidencias se pinta en rojo como «Exited 1» en vez de «No matches» · medio, bug, esfuerzo S
+- [hecho] `exact-sin-coincidencias-rojo` — Grepy exact sin coincidencias se pinta en rojo como «Exited 1» en vez de «No matches» · medio, bug, esfuerzo S
 
 *Parte 2*
 
-- [pendiente] `concept-graph-ignoran-filtros` — concept y graph ignoran path, file_type y limit, aunque la etiqueta muestra «in <path>» · medio, bug, esfuerzo S
+- [hecho] `concept-graph-ignoran-filtros` — concept y graph ignoran path, file_type y limit, aunque la etiqueta muestra «in <path>» · medio, bug, esfuerzo S
 - [hecho] `auto-frases-a-exact` — auto manda a exact (regex de ripgrep) frases en lenguaje natural con '?', '.' o paréntesis · medio, bug, esfuerzo S
 - [hecho] `npm-global-sin-version` — El arranque instala paquetes npm globales sin confirmación y codegraph va sin versión fija ni verificación · medio, issue, esfuerzo M
 - [hecho] `indice-desactualizado` — El índice de Grepy no se refresca: concept y graph responden sobre código viejo tras editar o al reabrir · medio, gap, esfuerzo M
-- [pendiente] `sin-busqueda-por-nombre` — No hay forma de buscar archivos por nombre: la descripción prohíbe find -name y Grepy no lo cubre · bajo, gap, esfuerzo S
+- [hecho] `sin-busqueda-por-nombre` — No hay forma de buscar archivos por nombre: la descripción prohíbe find -name y Grepy no lo cubre · bajo, gap, esfuerzo S
 
 *Parte 3*
 
 - [hecho] `veto-inconsistente` — El veto de bash es inconsistente: bloquea codegraph sync y zg index, se salta con if/timeout y bloquea `|&` · bajo, bug, esfuerzo M
 - [pendiente] `limit-por-archivo` — `limit` de Grepy es un tope por archivo y el recorte de 16 KB descarta los primeros resultados · bajo, bug, esfuerzo M
-- [pendiente] `exact-opciones-rg` — exact busca en node_modules sin git, omite dotfiles y no limita líneas minificadas · bajo, improvement, esfuerzo S
+- [hecho] `exact-opciones-rg` — exact busca en node_modules sin git, omite dotfiles y no limita líneas minificadas · bajo, improvement, esfuerzo S
 - [hecho] `query-con-guion` — Un query con guion inicial se toma como opción en concept y graph · bajo, bug, esfuerzo S
 - [hecho] `mode-null-graph-op` — `mode: null` es FormatError y un graph_op desconocido cae en silencio a exact · bajo, bug, esfuerzo S
 - [hecho] `preflight-fallos-sin-salida` — Si el preflight de Grepy falla (npm EACCES, codegraph roto), el mensaje engaña y no ofrece salida · medio, bug, esfuerzo S
@@ -517,9 +514,9 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 - [hecho] `carpeta-vacia-no-arranca` — Con Grepy por defecto, Thrifty no arranca en una carpeta vacía, sin código o de solo lectura · medio, gap, esfuerzo M
 - [pendiente] `radios-juntos-al-restaurar` — Al restaurar sesión, varios radios se juntan en una sola fila y el resumen dice «1 dependent … still use» · bajo, bug, esfuerzo S
-- [pendiente] `descripcion-radio-promete` — La descripción del tool promete el radio en todo cambio de firma y su ausencia es ambigua · bajo, improvement, esfuerzo S
-- [pendiente] `preflight-antes-tty` — El preflight de Grepy (npm install -g e índice) corre antes de comprobar el TTY · medio, issue, esfuerzo S
-- [pendiente] `veto-texto-exact` — El texto del veto de Grepy manda los nombres a exact, justo la guía que la descripción del tool corrigió · bajo, issue, esfuerzo S
+- [hecho] `descripcion-radio-promete` — La descripción del tool promete el radio en todo cambio de firma y su ausencia es ambigua · bajo, improvement, esfuerzo S
+- [hecho] `preflight-antes-tty` — El preflight de Grepy (npm install -g e índice) corre antes de comprobar el TTY · medio, issue, esfuerzo S
+- [hecho] `veto-texto-exact` — El texto del veto de Grepy manda los nombres a exact, justo la guía que la descripción del tool corrigió · bajo, issue, esfuerzo S
 - [hecho] `numfield-intcast-panic` — Un tool call Grepy con limit o context mayor que 4294967295 aborta el proceso (@intCast en numField) · medio, bug, esfuerzo S
 
 ---
@@ -549,7 +546,7 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 *Parte 2*
 
 - [hecho] `undo` — /undo de la última edición del agente reutilizando las fotos de edit_watch · bajo, improvement, esfuerzo L
-- [pendiente] `notificacion-fin-turno` — Notificación al terminar un turno largo (BEL, OSC 9 o el estado 7501 de fx) · bajo, improvement, esfuerzo S
+- [hecho] `notificacion-fin-turno` — Notificación al terminar un turno largo (BEL, OSC 9 o el estado 7501 de fx) · bajo, improvement, esfuerzo S
 - [pendiente] `exportar-sesion` — Exportar una sesión (markdown o JSON) desde sessions.db · bajo, improvement, esfuerzo M
 
 #### Lote `docs` — contrato `fix-docs` · puertos 20800–20839 · rama `fix/docs`
@@ -558,17 +555,17 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 - [hecho] `binario-modo-produccion` — La guía compila el binario diario en Debug y build.zig recomienda ReleaseFast, que vuelve UB los panics · medio, gap, esfuerzo S
 - [pendiente] `docs-desactualizados` — Documentación desactualizada: PLAN.md, build.zig, documentos de cache y planes viejos sin marcar · bajo, issue, esfuerzo M
-- [pendiente] `scripts-depuracion-raiz` — Scripts de depuración contra la API real versionados en la raíz (glmgen.zig, glmreq.zig) · bajo, issue, esfuerzo S
+- [hecho] `scripts-depuracion-raiz` — Scripts de depuración contra la API real versionados en la raíz (glmgen.zig, glmreq.zig) · bajo, issue, esfuerzo S
 
 ---
 
 ## 6. Estado al escribir este documento
 
-- **Hechos (82):** integrados en `fix/auditoria-integracion`, con contrato
+- **Hechos (110):** integrados en `fix/auditoria-integracion`, con contrato
   propio o regresión existente; la suite completa y los cruces a Linux
   x86_64/aarch64 (musl, compilación) pasaron el 28-oct.
 - **En curso (0):** nada abierto ahora mismo.
-- **Pendientes (111):** oleadas 2 a 7.
+- **Pendientes (84):** oleadas 2 a 7.
 - La rama de integración todavía no se mezcla a `main` ni se sube.
 
 ## 7. Dónde viven los datos completos

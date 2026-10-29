@@ -158,7 +158,19 @@ pub const Store = struct {
 
     pub fn open(alloc: Allocator, dir: []const u8) !Store {
         const io = io_mod.getIo();
-        try std.Io.Dir.cwd().createDirPath(io, dir);
+        // Las conversaciones son datos privados. El directorio se crea 0700
+        // y se corrige también si ya existía con 0755; la base y los archivos
+        // WAL/SHM que SQLite crea después se ajustan a 0600.
+        const private_dir: std.Io.Dir.Permissions = if (builtin.os.tag == .windows)
+            .default_dir
+        else
+            .fromMode(0o700);
+        const private_file: std.Io.File.Permissions = if (builtin.os.tag == .windows)
+            .default_file
+        else
+            .fromMode(0o600);
+        _ = try std.Io.Dir.cwd().createDirPathStatus(io, dir, private_dir);
+        std.Io.Dir.cwd().setFilePermissions(io, dir, private_dir, .{}) catch {};
         const path = try std.fs.path.joinZ(alloc, &.{ dir, db_file_name });
         defer alloc.free(path);
         var db = try sqlite.Db.open(path, 1000);
@@ -173,6 +185,13 @@ pub const Store = struct {
         const version = try db.scalarInt("PRAGMA user_version");
         if (version > schema_version) return error.SessionDbTooNew;
         try db.exec(schema);
+        std.Io.Dir.cwd().setFilePermissions(io, path, private_file, .{}) catch {};
+        const wal = try std.fs.path.joinZ(alloc, &.{ dir, "sessions.db-wal" });
+        defer alloc.free(wal);
+        std.Io.Dir.cwd().setFilePermissions(io, wal, private_file, .{}) catch {};
+        const shm = try std.fs.path.joinZ(alloc, &.{ dir, "sessions.db-shm" });
+        defer alloc.free(shm);
+        std.Io.Dir.cwd().setFilePermissions(io, shm, private_file, .{}) catch {};
         return .{ .db = db, .dir = try alloc.dupe(u8, dir) };
     }
 

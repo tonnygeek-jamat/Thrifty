@@ -14,11 +14,9 @@ const exceptions = miniswe.exceptions;
 const litellm = miniswe.models.litellm;
 const testing = std.testing;
 
-const PORT: u16 = 18772;
-
 /// Servidor que acepta el POST y tarda 30 s en contestar.
 const SLOW_SERVER =
-    \\import http.server, time
+    \\import http.server, sys, time
     \\class H(http.server.BaseHTTPRequestHandler):
     \\    def do_GET(self):
     \\        self.send_response(200); self.send_header("Content-Length", "2"); self.end_headers(); self.wfile.write(b"ok")
@@ -28,7 +26,10 @@ const SLOW_SERVER =
     \\        self.send_response(200); self.send_header("Content-Length", "2"); self.end_headers(); self.wfile.write(b"{}")
     \\    def log_message(self, *a):
     \\        pass
-    \\http.server.ThreadingHTTPServer(("127.0.0.1", 18772), H).serve_forever()
+    \\httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    \\with open(sys.argv[1], "w") as f:
+    \\    f.write(str(httpd.server_port))
+    \\httpd.serve_forever()
 ;
 
 fn sleepMs(ms: i64) void {
@@ -54,19 +55,35 @@ test "httpclient: la bandera de abort corta un POST en vuelo" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const rel = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/slow.py", .{tmp.sub_path[0..]});
+    const port_rel = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/slow.port", .{tmp.sub_path[0..]});
     try helpers.writeFile(a, rel, SLOW_SERVER);
     var th = std.Io.Threaded.init(a, .{});
     var child = try std.process.spawn(th.io(), .{
-        .argv = &[_][]const u8{ "python3", rel },
+        .argv = &[_][]const u8{ "python3", rel, port_rel },
         .stdin = .ignore,
         .stdout = .ignore,
         .stderr = .ignore,
     });
     defer child.kill(th.io());
+    var port_text: []const u8 = "";
+    var port_tries: usize = 0;
+    while (port_tries < 200) : (port_tries += 1) {
+        if (helpers.readFileAlloc(a, port_rel)) |text| {
+            port_text = text;
+            break;
+        } else |_| sleepMs(25);
+    }
+    const port = std.fmt.parseInt(
+        u16,
+        std.mem.trim(u8, port_text, " \n\r\t"),
+        10,
+    ) catch return error.ServerPortNotReady;
+    const base = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{port});
     var ready = false;
     var tries: usize = 0;
     while (tries < 200 and !ready) : (tries += 1) {
-        if (httpclient.get(a, "http://127.0.0.1:18772/", .{})) |r| {
+        const health = try std.fmt.allocPrint(a, "{s}/", .{base});
+        if (httpclient.get(a, health, .{})) |r| {
             ready = r.status == 200;
         } else |_| sleepMs(50);
     }
@@ -76,7 +93,8 @@ test "httpclient: la bandera de abort corta un POST en vuelo" {
     const t = try std.Thread.spawn(.{}, raiseAfter, .{ &flag, 300 });
     defer t.join();
     const start = nowMs();
-    const res = httpclient.post(a, "http://127.0.0.1:18772/v1", "{}", .{ .cancel = &flag });
+    const post_url = try std.fmt.allocPrint(a, "{s}/v1", .{base});
+    const res = httpclient.post(a, post_url, "{}", .{ .cancel = &flag });
     const elapsed = nowMs() - start;
     try testing.expectError(error.Aborted, res);
     // El server tarda 30 s: volver en < 5 s prueba que se cortó en vuelo.

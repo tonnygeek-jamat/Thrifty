@@ -13,7 +13,8 @@ más, junto a `bash`, y el arnés traduce cada llamada a un comando de shell:
 
 | modo      | qué trae el modelo                     | motor       | comando                                   |
 |-----------|----------------------------------------|-------------|-------------------------------------------|
-| `exact`   | una cadena o regex                     | ripgrep     | `rg -n -- '<query>' [path]`               |
+| `exact`   | texto o regex dentro de los archivos   | ripgrep     | `rg -n --hidden --max-columns=4096 -- '<query>' [path]` |
+| `filename`| parte de un nombre o ruta             | ripgrep     | `rg --files --iglob '*<query>*' [path]`   |
 | `concept` | una idea, sin el nombre                | zg (zvec)   | `zg query '<query>'`                      |
 | `graph`   | un símbolo: su código o sus relaciones | codegraph   | `codegraph <op> '<query>'`                |
 | `auto`    | no sabe                                | el arnés    | identificador → exact, frase → concept     |
@@ -29,7 +30,7 @@ Se enciende con `MSWEA_SEARCH_TOOL=grepy`, que es el default; con `=bash` se apa
 
 ---
 
-## Estado actual (2026-10-28)
+## Estado actual (2026-10-29)
 
 ### Arranque (preflight, todo o nada)
 
@@ -45,6 +46,15 @@ Se enciende con `MSWEA_SEARCH_TOOL=grepy`, que es el default; con `=bash` se apa
 
 Los avisos del preflight (instalación, "Building the Grepy index", "✓ Grepy index ready") ya no se borran al abrir la sesión: el arranque los empuja al scrollback en vez de limpiar pantalla y scrollback (auditoría, `arranque-borra-scrollback`).
 
+Privacidad y ruido:
+
+- Thrifty lanza codegraph con `DO_NOT_TRACK=1`; el buscador no reenvía
+  telemetría aunque la configuración global del usuario la tenga activada.
+- `exact` incluye dotfiles útiles, corta líneas minificadas en 4096 columnas y
+  omite `node_modules/**` salvo que ése sea el path solicitado.
+- `filename` usa `rg --files`, no `find -name`: respeta `.gitignore` y los
+  filtros `path`, `file_type`, `include`, `ignore_case` y `limit`.
+
 ### Veto en bash
 
 `grepy.bashSearchViolation` rechaza `grep`, `rg`, `ag`, `ack`, `zg`, `codegraph`, `git grep` y similares cuando se usan como comando. El modelo recibe un FormatError que le indica usar Grepy. Filtrar la salida de otro comando (`cmd | grep x`) sigue permitido. El texto entre comillas y los heredocs cuentan como datos, no como búsquedas.
@@ -58,16 +68,16 @@ En la TUI ese FormatError llega dentro del template propio (`src/miniswe/tui/con
 Descripción vigente:
 
 ```
-Search and map the code. The ONLY way to search files or code: never run rg, grep, ag, find -name or codegraph in bash. Pick the mode by what you bring: exact (a string or regex), concept (an idea, no name), graph (a symbol: its code or its relations).
+Search and map the code. The ONLY way to search files or code: never run rg, grep, ag, find -name or codegraph in bash. Pick the mode by what you bring: exact (text or regex inside files), filename (part of a path/name), concept (an idea, no name), graph (a symbol: its code or its relations).
 graph reads the code graph, not the text, so one short call answers what takes exact several:
 - node: a function's source plus who calls it and what it calls. Use it to find and read a function you know by name.
 - impact: everything that breaks if the symbol changes. Before changing a function, run graph impact on it to see what breaks.
 - callers / callees: follow a call chain.
 - affected: the test files that cover a changed file.
-Use exact for strings, messages, config keys and non-code text. When you change a function's signature, the harness also runs graph impact on it and appends the result to that command's output.
+Use exact for strings, messages, config keys and non-code text; use filename to locate files by name/path. When codegraph is available and you change a function's signature, the harness also runs graph impact on it and appends the result to that command's output.
 ```
 
-- `mode`: "What you bring: exact (a string or regex), concept (an idea, no name), graph (a symbol: its code or relations), auto (unsure)."
+- `mode`: "What you bring: exact (text or regex inside files), filename (part of a path/name), concept (an idea, no name), graph (a symbol: its code or relations), auto (unsure)."
 - `graph_op`: "For graph (default impact). impact: …; callers/callees: …; node: …; affected: …; explore: broad, large dump."
 
 ### Ruteo
@@ -116,7 +126,8 @@ Lenguajes en los que detecta definiciones:
 | unit `grepy` | construcción de comandos, citado, preflight, veto, display |
 | unit `grepy-graph` | `graph_op` implica graph, default impact, modo explícito manda, schema |
 | unit `edit-radius` | detección de definiciones, firma vs cuerpo, comando, resumen (JSON real de codegraph) |
-| unit `actions-toolcall` | schema de Grepy (veto y 4 modos), parser con y sin veto |
+| unit `actions-toolcall` | schema de Grepy (veto y 5 modos), parser con y sin veto |
+| e2e `tui-grepy-default` | binario real sin `MSWEA_SEARCH_TOOL`, CPR respondido, tool Grepy y `DO_NOT_TRACK=1` con binarios falsos |
 | integration `tui-system-prompt` | `graph_op` sin `mode` ejecuta codegraph de verdad (binario falso en el PATH) |
 | integration `edit-radius` | orden radio → sync, solo cuerpo = sin radio, opción apagada = no se toca codegraph |
 | e2e `edit-radius` | binario real + codegraph real indexando un proyecto Rust temporal (se salta si faltan las herramientas) |

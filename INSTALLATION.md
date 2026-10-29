@@ -134,6 +134,10 @@ Con Grepy activo, el primer arranque en un proyecto instala `zg` y `codegraph`
 
 Las sesiones se guardan en `~/.thrifty/sessions/sessions.db`:
 
+El directorio de sesiones se crea con permisos `0700` y `sessions.db`, sus
+archivos WAL/SHM y los candados quedan en `0600`: otras cuentas locales no
+pueden leer las conversaciones.
+
 ```sh
 thrifty sessions        # las de este directorio (--all: todas)
 thrifty -c              # retoma la última de este directorio

@@ -18,6 +18,15 @@ const root = @import("miniswe");
 const testing = std.testing;
 const helpers = @import("test_helpers");
 
+const BellSink = struct {
+    bytes: std.ArrayList(u8) = .empty,
+
+    fn write(ctx: *anyopaque, bytes: []const u8) void {
+        const self: *BellSink = @ptrCast(@alignCast(ctx));
+        self.bytes.appendSlice(std.testing.allocator, bytes) catch {};
+    }
+};
+
 /// Texto visible sin SGR (las filas de fx llevan estilo dentro de la frase:
 /// "● Ran " + comando en 245, por eso los pins comparan en plano).
 fn stripSgr(alloc: std.mem.Allocator, text: []const u8) ![]u8 {
@@ -849,8 +858,10 @@ test "una imagen adjunta viaja al modelo como content-part base64" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
     // PNG mínimo (magic + cuerpo): basta para detectar el media type.
-    const image_path = "/tmp/thrifty-ux-image-test.png";
+    const image_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/image.png", .{tmp.sub_path[0..]});
     try helpers.writeFile(alloc, image_path, "\x89PNG\r\n\x1a\n" ++ "cuerpo-de-prueba");
 
     var app = try app_mod.ThriftyApp.init(alloc, .{ .replies = &.{"veo un PNG"} });
@@ -892,7 +903,9 @@ test "las imágenes de turnos viejos no se reenvían al modelo" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    const image_path = "/tmp/thrifty-ux-image-prune.png";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const image_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/image.png", .{tmp.sub_path[0..]});
     try helpers.writeFile(alloc, image_path, "\x89PNG\r\n\x1a\n" ++ "cuerpo");
 
     var app = try app_mod.ThriftyApp.init(alloc, .{ .replies = &.{ "uno", "dos" } });
@@ -914,6 +927,111 @@ test "las imágenes de turnos viejos no se reenvían al modelo" {
     const second = try app.queryMessagesJsonForTesting(alloc);
     try testing.expect(std.mem.indexOf(u8, second, "data:image/png;base64,") == null);
     try testing.expect(std.mem.indexOf(u8, second, "[imagen omitida del contexto]") != null);
+}
+
+test "un modelo sin visión no recibe la imagen y avisa una sola vez" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const image_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/image.png", .{tmp.sub_path[0..]});
+    try helpers.writeFile(alloc, image_path, "\x89PNG\r\n\x1a\n" ++ "cuerpo");
+
+    // grok-composer-2.5-fast está declarado sin visión en el catálogo.
+    var app = try app_mod.ThriftyApp.init(alloc, .{
+        .replies = &.{"modelo-texto"},
+        .model_name = "grok-composer-2.5-fast",
+    });
+    defer app.deinit();
+
+    const attach = try std.fmt.allocPrint(alloc, "/image {s}", .{image_path});
+    for (attach) |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+    for ("mira esto [Image #1]") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+
+    const content = try app.lastUserContentJsonForTesting(alloc);
+    try testing.expect(std.mem.indexOf(u8, content, "image_url") == null);
+    try testing.expect(std.mem.indexOf(u8, content, "data:image/png;base64,") == null);
+    const transcript = try app.transcriptTextForTesting(alloc);
+    try testing.expect(std.mem.indexOf(u8, transcript, "Este modelo no admite imágenes") != null);
+    try testing.expect(std.mem.indexOf(u8, transcript, "la imagen no se enviará") != null);
+}
+
+test "errores de /theme y /image son comandos, no prompts al modelo" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var app = try app_mod.ThriftyApp.init(alloc, .{ .replies = &.{"NO-DEBE-IR-AL-MODELO"} });
+    defer app.deinit();
+
+    for ("/theme neón") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+    for ("/image") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+
+    const transcript = try app.transcriptTextForTesting(alloc);
+    try testing.expect(std.mem.indexOf(u8, transcript, "/theme light|dark") != null);
+    try testing.expect(std.mem.indexOf(u8, transcript, "usa /image <ruta>") != null);
+    try testing.expect(std.mem.indexOf(u8, transcript, "NO-DEBE-IR-AL-MODELO") == null);
+}
+
+test "un prompt de solo espacios no consume un reply ni llama al modelo" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var app = try app_mod.ThriftyApp.init(alloc, .{ .replies = &.{"NO-DEBE-IR-AL-MODELO"} });
+    defer app.deinit();
+
+    for ("   \t\r\n   ") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+
+    const transcript = try app.transcriptTextForTesting(alloc);
+    try testing.expect(std.mem.indexOf(u8, transcript, "NO-DEBE-IR-AL-MODELO") == null);
+    try testing.expectEqual(@as(usize, 0), app.stepsUsed());
+}
+
+test "un turno largo termina con BEL de notificación" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var sink = BellSink{};
+    defer sink.bytes.deinit(testing.allocator);
+    var app = try app_mod.ThriftyApp.init(alloc, .{
+        .frame_sink = .{ .ctx = &sink, .write = BellSink.write },
+    });
+    defer app.deinit();
+
+    app.turn_started_s = root.fsutil.nowF64() - 11;
+    app.endTurnStreamForTesting();
+    try app.paintFrameForTesting();
+    try testing.expect(std.mem.indexOfScalar(u8, sink.bytes.items, '\x07') != null);
+
+    const before = sink.bytes.items.len;
+    try app.paintFrameForTesting();
+    try testing.expect(std.mem.indexOfScalar(u8, sink.bytes.items[@min(before, sink.bytes.items.len)..], '\x07') == null);
+}
+
+test "un comando que solo menciona COMPLETE_TASK no se oculta" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var app = try app_mod.ThriftyApp.init(alloc, .{
+        .reply_values = &.{
+            try toolcallReply(alloc, "printf 'revisión de COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT'; true"),
+            try finalReply(alloc, "fin"),
+        },
+        .env = .{ .local = try root.environments.local.LocalEnvironment.init(alloc, .{}) },
+    });
+    defer app.deinit();
+
+    for ("revisa") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+
+    const transcript = try app.transcriptTextForTesting(alloc);
+    try testing.expect(std.mem.indexOf(u8, transcript, "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT") != null);
+    try testing.expect(std.mem.indexOf(u8, transcript, "fin") != null);
 }
 
 test "una respuesta sin tool calls se cierra como respuesta, sin reintento" {

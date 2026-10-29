@@ -167,6 +167,7 @@ const contracts = [_]Contract{
     .{ .name = "mini-extra-cli", .path = "tests/e2e/mini_extra_cli_test.zig", .kind = .e2e },
     .{ .name = "binaries", .path = "tests/e2e/binaries_test.zig", .kind = .e2e },
     .{ .name = "tui-cli", .path = "tests/e2e/tui_cli_test.zig", .kind = .e2e },
+    .{ .name = "tui-grepy-default", .path = "tests/e2e/tui_grepy_default_test.zig", .kind = .e2e },
     .{ .name = "usage-cache", .path = "tests/e2e/tui_usage_cache_test.zig", .kind = .e2e },
     .{ .name = "usage-rango", .path = "tests/e2e/tui_usage_rango_test.zig", .kind = .e2e },
     .{ .name = "json-profundo", .path = "tests/e2e/json_profundo_test.zig", .kind = .e2e },

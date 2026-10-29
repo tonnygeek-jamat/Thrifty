@@ -184,10 +184,15 @@ pub fn fileExists(alloc: std.mem.Allocator, path: []const u8) bool {
 
 pub const ChildResult = struct { code: u8, stdout: []const u8, stderr: []const u8 };
 
-/// Ejecuta un hijo capturando stdout/stderr (redirigidos a archivos temporales)
-/// con el entorno dado (null = hereda el del proceso padre).
+/// Ejecuta un hijo capturando stdout/stderr (redirigidos a archivos temporales).
+/// `env == null` usa el entorno sintético de `processEnv`: PATH/TMPDIR y modo
+/// bash determinista. Evita heredar por accidente credenciales del usuario y
+/// también el entorno vacío que `std.process.spawn` produce con null.
 pub fn runChild(alloc: std.mem.Allocator, argv: []const []const u8, env: ?*EnvMap) !ChildResult {
-    return runChildImpl(alloc, argv, env, null);
+    if (env) |e| return runChildImpl(alloc, argv, e, null);
+    var synthetic = try processEnv(alloc);
+    defer synthetic.deinit();
+    return runChildImpl(alloc, argv, &synthetic, null);
 }
 
 /// Como runChild pero alimentando `stdin_data` por stdin (análogo a `echo data | cmd`).
@@ -244,4 +249,13 @@ fn runChildImpl(alloc: std.mem.Allocator, argv: []const []const u8, env: ?*EnvMa
 
 test {
     _ = std.testing.refAllDecls(@This());
+}
+
+test "runChild(null) arranca con un entorno utilizable, no vacío" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const result = try runChild(alloc, &.{ "/usr/bin/env", "printenv", "TMPDIR" }, null);
+    try std.testing.expectEqual(@as(u8, 0), result.code);
+    try std.testing.expectEqualStrings("/tmp\n", result.stdout);
 }

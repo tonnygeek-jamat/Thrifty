@@ -42,7 +42,8 @@ const SERVER_SCRIPT =
     \\
     \\port = int(sys.argv[1])
     \\payload = sys.argv[2]
-    \\fail_on = int(sys.argv[3])
+    \\requests_path = sys.argv[3]
+    \\fail_on = int(sys.argv[4])
     \\count = 0
     \\
     \\class H(http.server.BaseHTTPRequestHandler):
@@ -59,12 +60,16 @@ const SERVER_SCRIPT =
     \\        global count
     \\        count += 1
     \\        n = int(self.headers.get("Content-Length", 0))
-    \\        self.rfile.read(n)
+    \\        body = self.rfile.read(n)
     \\        if fail_on > 0 and count == fail_on:
+    \\            with open(requests_path, "ab") as f:
+    \\                f.write(body + b"\\n--HTTP-413--\\n---REQUEST---\\n")
     \\            self._send(413, b'{"error":{"code":"context_length_exceeded",'
     \\                              b'"message":"maximum context length exceeded"}}')
     \\            return
     \\        with open(payload, "rb") as f:
+    \\            with open(requests_path, "ab") as out:
+    \\                out.write(body + b"\\n--HTTP-200--\\n---REQUEST---\\n")
     \\            self._send(200, f.read())
     \\    def log_message(self, *a):
     \\        pass
@@ -107,6 +112,11 @@ const Step = struct {
     expect: []const u8,
 };
 
+const ScenarioResult = struct {
+    output: []const u8,
+    requests: []const u8,
+};
+
 /// Corre un escenario completo y devuelve todo lo que el terminal recibió.
 fn runScenario(
     alloc: std.mem.Allocator,
@@ -114,13 +124,14 @@ fn runScenario(
     port: u16,
     fail_on: u32,
     steps: []const Step,
-) ![]const u8 {
+) !ScenarioResult {
     const io = threaded.io();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     const script_path = try std.fmt.allocPrint(alloc, "{s}/srv_compact.py", .{dir});
     const payload_path = try std.fmt.allocPrint(alloc, "{s}/payload.json", .{dir});
+    const requests_path = try std.fmt.allocPrint(alloc, "{s}/requests.log", .{dir});
     const config_path = try std.fmt.allocPrint(alloc, "{s}/mini.yaml", .{dir});
     try helpers.writeFile(alloc, script_path, SERVER_SCRIPT);
     try helpers.writeFile(alloc, payload_path, try buildPayload(alloc));
@@ -128,7 +139,7 @@ fn runScenario(
 
     const port_str = try std.fmt.allocPrint(alloc, "{d}", .{port});
     const fail_str = try std.fmt.allocPrint(alloc, "{d}", .{fail_on});
-    const srv_argv = [_][]const u8{ "python3", script_path, port_str, payload_path, fail_str };
+    const srv_argv = [_][]const u8{ "python3", script_path, port_str, payload_path, requests_path, fail_str };
     var server = try std.process.spawn(io, .{
         .argv = &srv_argv,
         .stdin = .ignore,
@@ -206,12 +217,20 @@ fn runScenario(
             }
         }
         if (!found) {
-            try helpers.writeFile(alloc, "/tmp/thrifty-compact-capture.txt", captured.items);
+            const capture_path = try std.fmt.allocPrint(
+                alloc,
+                ".zig-cache/tmp/{s}/capture.txt",
+                .{tmp.sub_path[0..]},
+            );
+            try helpers.writeFile(alloc, capture_path, captured.items);
             return error.StepNotReached;
         }
         mark = captured.items.len;
     }
-    return captured.items;
+    return .{
+        .output = captured.items,
+        .requests = try helpers.readFileAlloc(alloc, requests_path),
+    };
 }
 
 test "e2e: /compact en el binario real resume el tramo viejo" {
@@ -222,13 +241,14 @@ test "e2e: /compact en el binario real resume el tramo viejo" {
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
 
-    const captured = try runScenario(alloc, &threaded, 18471, 0, &.{
+    const result = try runScenario(alloc, &threaded, 18471, 0, &.{
         .{ .text = "hola\r", .expect = "FIN-DE-RESPUESTA" },
         .{ .text = "sigue\r", .expect = "FIN-DE-RESPUESTA" },
         .{ .text = "/compact\r", .expect = "compactado ×1" },
         .{ .text = "/records\r", .expect = "records · compactación ×1" },
     });
     // El statusline anuncia las generaciones de la sesión.
+    const captured = result.output;
     try std.testing.expect(std.mem.indexOf(u8, captured, "·×1") != null);
     // La evidencia de la pasada es consultable desde el binario real.
     try std.testing.expect(std.mem.indexOf(u8, captured, "M1") != null);
@@ -244,10 +264,23 @@ test "e2e: un 413 del proveedor compacta y reintenta el turno" {
 
     // El segundo request (turno 2) revienta por tamaño; la app debe compactar
     // en modo emergencia y reintentar hasta recibir la respuesta.
-    const captured = try runScenario(alloc, &threaded, 18472, 2, &.{
+    const result = try runScenario(alloc, &threaded, 18472, 2, &.{
         .{ .text = "hola\r", .expect = "FIN-DE-RESPUESTA" },
         .{ .text = "sigue\r", .expect = "FIN-DE-RESPUESTA" },
     });
+    const captured = result.output;
     try std.testing.expect(std.mem.indexOf(u8, captured, "compactado") != null);
     try std.testing.expect(std.mem.indexOf(u8, captured, "ContextWindowExceededError") == null);
+    // Evidencia del servidor: request 1 normal, request 2 con 413 y request 3
+    // real tras compactar. Un repintado de la respuesta no puede pasar.
+    const requests = result.requests;
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, requests, "--HTTP-413--"));
+    try std.testing.expect(std.mem.count(u8, requests, "--HTTP-200--") >= 2);
+    var parts = std.mem.splitSequence(u8, requests, "---REQUEST---");
+    var last: []const u8 = "";
+    while (parts.next()) |part| {
+        if (part.len > 10) last = part;
+    }
+    try std.testing.expect(std.mem.indexOf(u8, last, "--HTTP-200--") != null);
+    try std.testing.expect(std.mem.indexOf(u8, last, "sigue") != null);
 }

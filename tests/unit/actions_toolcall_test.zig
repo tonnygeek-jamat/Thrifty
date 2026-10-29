@@ -280,7 +280,7 @@ test "parse: call válido seguido de call inválido -> FormatError (sin acciones
 
 // ---------- Grepy: el buscador unificado ----------
 
-test "grepyTool: esquema con los cuatro modos y el veto en la descripcion" {
+test "grepyTool: esquema con los cinco modos y el veto en la descripcion" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -291,11 +291,12 @@ test "grepyTool: esquema con los cuatro modos y el veto en la descripcion" {
     try std.testing.expect(std.mem.indexOf(u8, desc, "ONLY way to search") != null);
     const props = fnv.get("parameters").?.object.get("properties").?.object;
     const modes = props.get("mode").?.object.get("enum").?;
-    try std.testing.expectEqual(@as(usize, 4), modes.array.items.len);
+    try std.testing.expectEqual(@as(usize, 5), modes.array.items.len);
     try std.testing.expectEqualStrings("exact", modes.array.items[0].string);
-    try std.testing.expectEqualStrings("concept", modes.array.items[1].string);
-    try std.testing.expectEqualStrings("graph", modes.array.items[2].string);
-    try std.testing.expectEqualStrings("auto", modes.array.items[3].string);
+    try std.testing.expectEqualStrings("filename", modes.array.items[1].string);
+    try std.testing.expectEqualStrings("concept", modes.array.items[2].string);
+    try std.testing.expectEqualStrings("graph", modes.array.items[3].string);
+    try std.testing.expectEqualStrings("auto", modes.array.items[4].string);
 }
 
 test "parse: Grepy se traduce al comando del buscador" {
@@ -308,7 +309,10 @@ test "parse: Grepy se traduce al comando del buscador" {
     const res = try actions_toolcall.parseToolcallActions(a, &calls, "tpl", null);
     try std.testing.expectEqual(@as(usize, 1), res.actions.len);
     const act = res.actions[0].object;
-    try std.testing.expectEqualStrings("rg -n -- 'usageOf' 'src'", helpers.str(act.get("command").?));
+    try std.testing.expectEqualStrings(
+        "rg -n --hidden --max-columns=4096 --glob='!node_modules/**' -- 'usageOf' 'src'",
+        helpers.str(act.get("command").?),
+    );
     try std.testing.expectEqualStrings("call_1", helpers.str(act.get("tool_call_id").?));
 }
 

@@ -64,6 +64,29 @@ test "ida y vuelta: metadatos, mensajes en orden y compactación" {
     try testing.expect((try store.load(alloc, "zzzz9999")) == null);
 }
 
+test "la base y su directorio quedan privados (0600/0700)" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    const dir = try tmpDir(alloc, "private");
+    defer alloc.free(dir);
+    var store = try history.Store.open(alloc, dir);
+    defer store.close(alloc);
+
+    var threaded = std.Io.Threaded.init(alloc, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const cwd = std.Io.Dir.cwd();
+    const db_path = try std.fs.path.join(alloc, &.{ dir, history.db_file_name });
+    defer alloc.free(db_path);
+    const db_stat = try cwd.statFile(io, db_path, .{});
+    try testing.expectEqual(@as(std.posix.mode_t, 0o600), db_stat.permissions.toMode() & 0o777);
+    // El directorio también se corrige si venía de una creación anterior.
+    var dir_obj = try cwd.openDir(io, dir, .{});
+    defer dir_obj.close(io);
+    const dir_stat = try dir_obj.stat(io);
+    try testing.expectEqual(@as(std.posix.mode_t, 0o700), dir_stat.permissions.toMode() & 0o777);
+}
+
 test "escritura incremental: agrega sólo lo nuevo y un recorte reemplaza la cola" {
     const alloc = testing.allocator;
     const dir = try tmpDir(alloc, "incremental");

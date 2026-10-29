@@ -51,9 +51,9 @@ pub fn bashToolDescribed(alloc: std.mem.Allocator) std.mem.Allocator.Error!Value
 /// que hace cada op, o el modelo nunca sale de exact.
 pub fn grepyTool(alloc: std.mem.Allocator) !Value {
     const props: []const struct { k: []const u8, v: []const u8 } = &.{
-        .{ .k = "query", .v = "\"type\":\"string\",\"description\":\"Regex or string for exact, plain-language question for concept, symbol name for graph (file path for affected).\"" },
-        .{ .k = "mode", .v = "\"type\":\"string\",\"enum\":[\"exact\",\"concept\",\"graph\",\"auto\"],\"description\":\"What you bring: exact (a string or regex), concept (an idea, no name), graph (a symbol: its code or relations), auto (unsure).\"" },
-        .{ .k = "graph_op", .v = "\"type\":\"string\",\"enum\":[\"callers\",\"callees\",\"impact\",\"explore\",\"node\",\"affected\"],\"description\":\"For graph (default impact). impact: everything affected if the symbol changes; callers/callees: direct calls; node: its source and call trail without reading the file; affected: test files for a changed file; explore: broad, large dump.\"" },
+        .{ .k = "query", .v = "\"type\":\"string\",\"description\":\"Regex or string for exact, filename substring for filename, plain-language question for concept, symbol name for graph (file path for affected).\"" },
+        .{ .k = "mode", .v = "\"type\":\"string\",\"enum\":[\"exact\",\"filename\",\"concept\",\"graph\",\"auto\"],\"description\":\"What you bring: exact (text or regex inside files), filename (part of a path/name), concept (an idea, no name), graph (a symbol: its code or relations), auto (unsure).\"" },
+        .{ .k = "graph_op", .v = "\"type\":\"string\",\"enum\":[\"callers\",\"callees\",\"impact\",\"explore\",\"node\",\"affected\"],\"description\":\"For graph (default impact). impact: everything affected if the symbol changes; callers/callees: direct calls; node: its source and call trail without reading the file; affected: test files for a changed file; explore: broad, large dump. When codegraph is available, the harness appends impact evidence after signature edits; if it is absent, run graph yourself or inspect callers.\"" },
         .{ .k = "path", .v = "\"type\":\"string\"" },
         .{ .k = "include", .v = "\"type\":\"string\",\"description\":\"One positive glob filter, e.g. *.zig\"" },
         .{ .k = "ignore_case", .v = "\"type\":\"boolean\"" },
@@ -181,7 +181,7 @@ pub fn parseToolcallActionsWith(
                 grepy_label = grepy_mod.displayLabel(alloc, ga) catch null;
             } else |_| {}
             if (grepy_command == null) {
-                try error_msg.appendSlice(alloc, "Invalid Grepy arguments: 'query' is required and 'mode' must be exact, concept, graph or auto. ");
+                try error_msg.appendSlice(alloc, "Invalid Grepy arguments: 'query' is required and 'mode' must be exact, filename, concept, graph or auto. ");
             }
         } else if (!std.mem.eql(u8, name, "bash")) {
             try error_msg.appendSlice(alloc, try std.fmt.allocPrint(alloc, "Unknown tool '{s}'.", .{name}));
@@ -195,7 +195,7 @@ pub fn parseToolcallActionsWith(
             } else if (opts.forbid_bash_search) {
                 const bash_cmd = strOf(command);
                 if (grepy_mod.bashSearchViolation(bash_cmd)) |bin| {
-                    try error_msg.appendSlice(alloc, try std.fmt.allocPrint(alloc, "Searching files with '{s}' in bash is disabled: call the Grepy tool instead (exact for strings or regex, graph node/impact for a known symbol, concept for ideas). Piping another command's output into grep is still fine.", .{bin}));
+                    try error_msg.appendSlice(alloc, try std.fmt.allocPrint(alloc, "Searching files with '{s}' in bash is disabled: call the Grepy tool instead (exact for text or regex, filename for paths/names, graph node/impact for a known symbol, concept for ideas). Piping another command's output into grep is still fine.", .{bin}));
                 }
             }
         }
