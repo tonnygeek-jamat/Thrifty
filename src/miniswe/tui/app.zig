@@ -1135,6 +1135,8 @@ pub const ThriftyApp = struct {
     terminal_too_small: bool = false,
     /// Una entrega vacía ya se devolvió al modelo en este turno.
     empty_submit_retried: bool = false,
+    /// Escrituras grabadas de la última respuesta del modelo (contrato de costo).
+    last_answer_writes: usize = 0,
     inline_clear_scrollback: bool = false,
     last_cursor_row: u16 = 0,
     last_cursor_col: u16 = 0,
@@ -6457,9 +6459,11 @@ pub const ThriftyApp = struct {
     fn renderAssistantMarkdown(self: *ThriftyApp, content: []const u8) !void {
         // Defensa contra mojibake del proveedor (doble codificación UTF-8).
         const body = try repairMojibake(self.alloc, content);
+        defer if (body.ptr != content.ptr) self.alloc.free(body);
         // Separación entre bloques: los modelos emiten títulos, listas y
         // párrafos pegados, y sin esto la respuesta se ve amontonada.
         const spaced = try block_spacing.normalize(self.alloc, body);
+        defer if (spaced.ptr != body.ptr) self.alloc.free(spaced);
         var md: assistant_presentation.MarkdownProcessor = .{
             .terminal_width = self.shell.layout.cols,
         };
@@ -6487,12 +6491,20 @@ pub const ThriftyApp = struct {
 
         // fx separa la respuesta del bloque anterior con una línea en blanco.
         try self.ensureBlankLineBefore();
+        self.last_answer_writes = 0;
         // Pacer de fx: la respuesta se ve llegar, pero SIEMPRE por líneas
         // completas ya envueltas (nunca se parte una secuencia SGR ni una
         // fila visual a medias).
         if (self.replaying) {
             // Al repintar una sesión restaurada no hay streaming: un solo writeTranscript evita O(sesión) clones
-            try self.shell.writeTranscript(self.alloc, &self.metrics, body_rows, true);
+            if (body_rows.len > 0 and body_rows[body_rows.len - 1] == '\n') {
+                try self.shell.writeTranscript(self.alloc, &self.metrics, body_rows, true);
+            } else {
+                const joined = try std.mem.concat(self.alloc, u8, &.{ body_rows, "\n" });
+                defer self.alloc.free(joined);
+                try self.shell.writeTranscript(self.alloc, &self.metrics, joined, true);
+            }
+            self.last_answer_writes = 1;
         } else {
             var start: usize = 0;
             while (start < body_rows.len) {
@@ -6513,6 +6525,7 @@ pub const ThriftyApp = struct {
                 }
                 if (stop <= start) stop = body_rows.len;
                 try self.shell.writeTranscript(self.alloc, &self.metrics, body_rows[start..stop], true);
+                self.last_answer_writes += 1;
                 start = stop;
                 try self.paintFrame();
                 sleepMs(6);
@@ -6522,6 +6535,7 @@ pub const ThriftyApp = struct {
         // concatena el divisor del footer al último renglón de la respuesta.
         if (body_rows.len > 0 and body_rows[body_rows.len - 1] != '\n') {
             try self.shell.writeTranscript(self.alloc, &self.metrics, "\n", true);
+            self.last_answer_writes += 1;
         }
     }
 
@@ -7311,6 +7325,10 @@ pub const ThriftyApp = struct {
     /// Bytes del documento ya liberados al terminal (contratos inline).
     pub fn inlineDocEmittedForTesting(self: *const ThriftyApp) usize {
         return self.inline_doc_emitted;
+    }
+
+    pub fn lastAnswerWritesForTesting(self: *const ThriftyApp) usize {
+        return self.last_answer_writes;
     }
 
     /// Wire incremental del último tick (contratos inline: anti-flicker).

@@ -428,3 +428,23 @@ test "una ruta absoluta como prompt no se toma por un comando slash" {
     try testing.expect(std.mem.indexOf(u8, text, "/Users/t/documento.md") != null);
     try testing.expect(std.mem.indexOf(u8, text, "listo-ruta") != null);
 }
+
+test "una respuesta larga hace menos de 24 escrituras grabadas" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var reply: std.ArrayList(u8) = .empty;
+    for (0..300) |index| {
+        try reply.print(a, "LINEA-LARGA-{d:0>3}\n", .{index});
+    }
+    const app = try app_mod.ThriftyApp.init(a, .{
+        .replies = &[_][]const u8{reply.items},
+    });
+    defer app.deinit();
+
+    try typeText(app, "muestra");
+    try app.ingestByte('\r');
+    try testing.expect(app.lastAnswerWritesForTesting() <= 24);
+    const text = try app.transcriptTextForTesting(a);
+    try testing.expectEqual(@as(usize, 300), std.mem.count(u8, text, "LINEA-LARGA-"));
+}

@@ -468,7 +468,7 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 *Parte 2*
 
-- [pendiente] `clon-transcript-por-escritura` — Cada escritura al transcript clona todas las entradas: O(sesión) por trozo y ~10 s en blanco al restaurar · alto, issue, esfuerzo M
+- [hecho] `clon-transcript-por-escritura` — Cada escritura al transcript clona todas las entradas: O(sesión) por trozo y ~10 s en blanco al restaurar · alto, issue, esfuerzo M
 - [hecho] `log-frame-sin-tope` — emitFrameRow agrega cada fila a un log de emisión sin tope y duplica sin liberar las filas que no cambiaron · medio, bug, esfuerzo S
 - [pendiente] `visor-ctrl-o-rerender` — El visor ctrl+o re-renderiza el bloque completo cada 100 ms aunque nada cambie · medio, issue, esfuerzo S
 
@@ -564,12 +564,12 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 ## 6. Estado al escribir este documento
 
-- **Hechos (56):** integrados en `fix/auditoria-integracion`, con contrato
+- **Hechos (57):** integrados en `fix/auditoria-integracion`, con contrato
   propio o regresión existente; la suite completa y los cruces a Linux
   x86_64/aarch64 (musl, compilación) pasaron el 28-oct.
 - **En curso (11):** terminados parcialmente o esperando la revisión
   adversarial del lote correspondiente (por ejemplo, política de reintentos).
-- **Pendientes (127):** oleadas 2 a 7.
+- **Pendientes (126):** oleadas 2 a 7.
 - La rama de integración todavía no se mezcla a `main` ni se sube.
 
 ## 7. Dónde viven los datos completos
