@@ -10,6 +10,8 @@
 //!   último byte; antes, SIGABRT sin request).
 //! - plantillas-bytes-vs-chars: con un template de la forma del usuario
 //!   (<output> si length < 10000), 4000 '─' llegan enteras, sin <warning>.
+//! - repair-mojibake-panic: una entrega COMPLETE_TASK con mojibake que
+//!   termina a mitad de una flecha se pinta reparada y /q cierra con 0.
 const std = @import("std");
 const builtin = @import("builtin");
 const helpers = @import("test_helpers");
@@ -54,6 +56,13 @@ const SERVER_SCRIPT =
     \\        r"""python3 -c "import sys; sys.stdout.buffer.write(b'\xe2\x94\x80' * 4000 + b'\n')" """,
     \\        "listo-final",
     \\    ],
+    \\    "moji": [
+    \\        r"printf 'COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\n\303\203\302\251 resumen \342\206'",
+    \\    ],
+    \\    "fe_empty": ["@empty", "listo-final", "listo-gracias"],
+    \\    "fe_own": ["@badargs", "listo-final"],
+    \\    "obs_trim": ["echo '  hola  '", "listo-final"],
+    \\    "big": [r"""python3 -c "print('x' * 20000)" """, "listo-final"],
     \\}
     \\turn = [0]
     \\class H(http.server.BaseHTTPRequestHandler):
@@ -80,6 +89,14 @@ const SERVER_SCRIPT =
     \\        if step.startswith("listo-"):
     \\            msg = {"role": "assistant", "content": step}
     \\            finish = "stop"
+    \\        elif step == "@empty":
+    \\            msg = {"role": "assistant", "content": ""}
+    \\            finish = "stop"
+    \\        elif step == "@badargs":
+    \\            msg = {"role": "assistant", "content": "",
+    \\                   "tool_calls": [{"id": "c%d" % n, "type": "function", "function": {
+    \\                       "name": "bash", "arguments": "{bad"}}]}
+    \\            finish = "tool_calls"
     \\        else:
     \\            msg = {"role": "assistant", "content": "",
     \\                   "tool_calls": [{"id": "c%d" % n, "type": "function", "function": {
@@ -415,5 +432,128 @@ test "e2e plantillas-bytes-vs-chars: 4000 '─' llegan enteras con un template d
     try std.testing.expect(std.mem.indexOf(u8, obs, "elided") == null);
     try std.testing.expectEqual(@as(usize, 4000), std.mem.count(u8, obs, "─"));
 
+    try std.testing.expectEqual(@as(c_int, 0), try s.quit());
+}
+
+test "e2e repair-mojibake-panic: entrega con mojibake y flecha truncada se pinta y /q cierra con 0" {
+    if (!supports_pty) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try scenarioDir(alloc, io, &tmp);
+
+    var s: Session = undefined;
+    try s.start(alloc, &threaded, dir, "20052", "moji", CONFIG_HEAD);
+    defer s.deinit();
+
+    try s.waitFor("Run /help for commands");
+    s.send("entrega\r");
+    // La entrega reparada ("Ã©" → "é"); antes, panic en utf8Decode2.
+    try s.waitFor("é resumen");
+    try s.expectNoPanic();
+    try std.testing.expect(std.mem.indexOf(u8, s.captured.items, "Ã©") == null);
+    try std.testing.expectEqual(@as(c_int, 0), try s.quit());
+    try s.expectNoPanic();
+}
+
+// ---------- parte 2 ----------
+
+/// `text` como block scalar YAML (`  key: |`) bajo la sección en curso.
+fn yamlBlock(alloc: std.mem.Allocator, key: []const u8, text: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(alloc, try std.fmt.allocPrint(alloc, "  {s}: |\n", .{key}));
+    var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, text, "\n"), '\n');
+    while (it.next()) |line| {
+        if (line.len > 0) try out.appendSlice(alloc, "    ");
+        try out.appendSlice(alloc, line);
+        try out.append(alloc, '\n');
+    }
+    return out.items;
+}
+
+fn expectNoBatchGuidance(alloc: std.mem.Allocator, dir: []const u8, upto: usize) !void {
+    for (1..upto + 1) |n| {
+        const text = try readBody(alloc, dir, n);
+        for ([_][]const u8{ "COMPLETE_TASK", "Every response needs" }) |bad| {
+            if (std.mem.indexOf(u8, text, bad) != null) {
+                std.debug.print("\n--- «{s}» en el body {d}\n", .{ bad, n });
+                return error.BatchGuidanceLeaked;
+            }
+        }
+    }
+}
+
+test "e2e formaterror-contradice-prompt: con el format_error_template batch del usuario, la respuesta vacía recibe el de la TUI" {
+    if (!supports_pty) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try scenarioDir(alloc, io, &tmp);
+
+    // mini.yaml con la forma del del usuario: el format_error_template batch
+    // («Every response needs… bash… COMPLETE_TASK») y sin el de la TUI.
+    const builtin_cfg = try miniswe.config.getConfigFromSpec(alloc, "builtin:mini.yaml", null);
+    const batch = builtin_cfg.object.get("model").?.object.get("format_error_template").?.string;
+    const config = try std.mem.concat(alloc, u8, &.{ CONFIG_HEAD, try yamlBlock(alloc, "format_error_template", batch) });
+    var s: Session = undefined;
+    try s.start(alloc, &threaded, dir, "20053", "fe_empty", config);
+    defer s.deinit();
+
+    try s.waitFor("Run /help for commands");
+    s.send("hola\r");
+    try s.waitFor("listo-final");
+    s.send("gracias\r");
+    try s.waitFor("listo-gracias");
+    try s.expectNoPanic();
+
+    // Ningún request lleva la guía batch (antes: el reintento y todo el
+    // turno siguiente); el reintento dice lo mismo que el system prompt.
+    try expectNoBatchGuidance(alloc, dir, 3);
+    const fe = try lastContent(alloc, try readBody(alloc, dir, 2), "user");
+    try std.testing.expect(std.mem.startsWith(u8, fe, "Your previous reply was empty"));
+    try std.testing.expectEqual(@as(c_int, 0), try s.quit());
+}
+
+test "e2e formaterror-contradice-prompt: agent.tui_format_error_template del YAML reemplaza al de fábrica" {
+    if (!supports_pty) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try scenarioDir(alloc, io, &tmp);
+
+    const config =
+        \\agent:
+        \\  system_template: "You are a helpful assistant."
+        \\  step_limit: 0
+        \\  tui_format_error_template: "FE-PROPIO {{ error }}"
+        \\model:
+        \\  cost_tracking: ignore_errors
+        \\
+    ;
+    var s: Session = undefined;
+    try s.start(alloc, &threaded, dir, "20054", "fe_own", config);
+    defer s.deinit();
+
+    try s.waitFor("Run /help for commands");
+    s.send("corre algo\r");
+    try s.waitFor("listo-final");
+    try s.expectNoPanic();
+    const fe = try lastContent(alloc, try readBody(alloc, dir, 2), "user");
+    try std.testing.expect(std.mem.startsWith(u8, fe, "FE-PROPIO Error parsing tool call arguments"));
     try std.testing.expectEqual(@as(c_int, 0), try s.quit());
 }

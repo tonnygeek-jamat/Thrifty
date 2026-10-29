@@ -36,6 +36,9 @@ pub const AgentConfig = struct {
     /// Guard de la TUI: solo los comandos destructivos piden confirmación.
     /// La configuración puede apagarlo con `agent.guard_destructive: false`.
     guard_destructive: bool = true,
+    /// Format error propio de la TUI (`tui/config/format_error.zig`); sin él
+    /// la TUI usa el de fábrica. El flujo batch sigue con el del modelo.
+    tui_format_error_template: ?[]const u8 = null,
 
     pub fn fromValue(alloc: std.mem.Allocator, v: Value) !AgentConfig {
         if (v != .object) return .{};
@@ -70,6 +73,10 @@ pub const AgentConfig = struct {
                 null,
             .mode = if (mode_str.len > 0) try alloc.dupe(u8, mode_str) else try alloc.dupe(u8, "confirm"),
             .guard_destructive = if (guard_value) |guard| guard == .bool and guard.bool else true,
+            .tui_format_error_template = if (litellm.strOf(o.get("tui_format_error_template")).len > 0)
+                try alloc.dupe(u8, litellm.strOf(o.get("tui_format_error_template")))
+            else
+                null,
         };
     }
 
@@ -136,6 +143,7 @@ pub const DefaultAgent = struct {
                 .observation_template = if (config.observation_template) |t| try alloc.dupe(u8, t) else null,
                 .search_template = if (config.search_template) |s| try alloc.dupe(u8, s) else null,
                 .tui_system_template = if (config.tui_system_template) |t| try alloc.dupe(u8, t) else null,
+                .tui_format_error_template = if (config.tui_format_error_template) |t| try alloc.dupe(u8, t) else null,
                 .mode = try alloc.dupe(u8, config.mode),
                 .guard_destructive = config.guard_destructive,
             },

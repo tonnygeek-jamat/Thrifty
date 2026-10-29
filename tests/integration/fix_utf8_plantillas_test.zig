@@ -9,6 +9,8 @@
 //!   mitad de carácter y el head de 5000 bytes partía un '─'.
 //! - plantillas-bytes-vs-chars: diferencial contra jinja2 (si está instalado)
 //!   y LitellmModel.formatObservationMessages con 4000 '─'.
+//! - repair-mojibake-panic: la entrega de COMPLETE_TASK con mojibake y un
+//!   carácter truncado sigue el camino real Submitted → repairMojibake.
 const std = @import("std");
 const builtin = @import("builtin");
 const helpers = @import("test_helpers");
@@ -340,4 +342,275 @@ test "plantillas-bytes-vs-chars: LitellmModel manda entera una salida de 4000 '�
     try testing.expect(std.mem.indexOf(u8, content, "elided") == null);
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, alloc, content, .{});
     try testing.expectEqualStrings(text, parsed.object.get("output").?.string);
+}
+
+/// Reply con un tool call bash (contrato de la entrega por COMPLETE_TASK).
+fn bashReply(alloc: std.mem.Allocator, command: []const u8) !std.json.Value {
+    var args: std.json.ObjectMap = .empty;
+    try args.put(alloc, "command", .{ .string = command });
+    var function: std.json.ObjectMap = .empty;
+    try function.put(alloc, "name", .{ .string = "bash" });
+    try function.put(alloc, "arguments", .{ .string = try std.json.Stringify.valueAlloc(alloc, std.json.Value{ .object = args }, .{}) });
+    var call: std.json.ObjectMap = .empty;
+    try call.put(alloc, "id", .{ .string = "call_0" });
+    try call.put(alloc, "type", .{ .string = "function" });
+    try call.put(alloc, "function", .{ .object = function });
+    var calls = std.json.Array.init(alloc);
+    try calls.append(.{ .object = call });
+    var act: std.json.ObjectMap = .empty;
+    try act.put(alloc, "command", .{ .string = command });
+    try act.put(alloc, "tool_call_id", .{ .string = "call_0" });
+    var actions = std.json.Array.init(alloc);
+    try actions.append(.{ .object = act });
+    var extra: std.json.ObjectMap = .empty;
+    try extra.put(alloc, "actions", .{ .array = actions });
+    var m: std.json.ObjectMap = .empty;
+    try m.put(alloc, "role", .{ .string = "assistant" });
+    try m.put(alloc, "content", .{ .string = "" });
+    try m.put(alloc, "tool_calls", .{ .array = calls });
+    try m.put(alloc, "extra", .{ .object = extra });
+    return .{ .object = m };
+}
+
+test "repair-mojibake-panic: entrega COMPLETE_TASK con mojibake y un carácter truncado" {
+    if (!supports_shell) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+
+    const app = try tui.app.ThriftyApp.init(alloc, .{
+        .cwd = dir,
+        .rows = 30,
+        .cols = 100,
+        // "Ã©" en octal: el comando es ASCII y la reparación del comando no
+        // lo toca; el mojibake (y la flecha truncada) sale solo en la salida.
+        .reply_values = &.{
+            try bashReply(alloc, "printf 'COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\\n\\303\\203\\302\\251 resumen \\342\\206'"),
+        },
+        .env = .{ .local = try miniswe.environments.local.LocalEnvironment.init(alloc, .{ .cwd = dir }) },
+    });
+    defer app.deinit();
+    try submit(app, "entrega");
+    const t = try app.transcriptTextForTesting(alloc);
+    // La entrega se pinta reparada: el byte truncado llega como U+FFFD
+    // (saneo en la fuente) y corta el tramo; antes, panic en utf8Decode2.
+    try expectContains(t, "é resumen");
+    try testing.expect(std.mem.indexOf(u8, t, "Ã©") == null);
+}
+
+// ---------- parte 2: servidor con guion ----------
+
+// Responde según un guion JSON (una entrada por POST; la última se repite):
+// {"kind": "text", "text": …}, {"kind": "empty"}, {"kind": "bash",
+// "command": …} o {"kind": "raw_args", "args": …} (arguments tal cual, para
+// una tool call malformada). Cada body se guarda en <dir>/bodyN.json.
+const SCRIPTED_SERVER =
+    \\import http.server, json, os, sys
+    \\port = int(sys.argv[1]); outdir = sys.argv[2]
+    \\steps = json.load(open(sys.argv[3], encoding="utf-8"))
+    \\turn = [0]
+    \\class H(http.server.BaseHTTPRequestHandler):
+    \\    def log_message(self, *a): pass
+    \\    def do_GET(self):
+    \\        self.send_response(200); self.send_header("Content-Length", "2"); self.end_headers(); self.wfile.write(b"ok")
+    \\    def do_POST(self):
+    \\        raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+    \\        turn[0] += 1
+    \\        n = turn[0]
+    \\        with open(os.path.join(outdir, "body%d.json" % n), "wb") as f: f.write(raw)
+    \\        step = steps[min(n, len(steps)) - 1]
+    \\        kind = step["kind"]
+    \\        if kind == "text":
+    \\            msg = {"role": "assistant", "content": step["text"]}; finish = "stop"
+    \\        elif kind == "empty":
+    \\            msg = {"role": "assistant", "content": ""}; finish = "stop"
+    \\        else:
+    \\            args = step["args"] if kind == "raw_args" else json.dumps({"command": step["command"]})
+    \\            msg = {"role": "assistant", "content": "",
+    \\                   "tool_calls": [{"id": "c%d" % n, "type": "function", "function": {"name": "bash", "arguments": args}}]}
+    \\            finish = "tool_calls"
+    \\        data = json.dumps({"id": "x", "object": "chat.completion", "created": 0, "model": "fake",
+    \\                "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
+    \\                "usage": {"prompt_tokens": 10, "completion_tokens": 5}}).encode()
+    \\        self.send_response(200); self.send_header("Content-Type", "application/json")
+    \\        self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+    \\http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+;
+
+const Scripted = struct {
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    dir: []const u8,
+    server: std.process.Child,
+
+    fn start(alloc: std.mem.Allocator, io: std.Io, dir: []const u8, port: []const u8, steps_json: []const u8) !Scripted {
+        const script = try std.fmt.allocPrint(alloc, "{s}/srv_script.py", .{dir});
+        const steps = try std.fmt.allocPrint(alloc, "{s}/steps.json", .{dir});
+        try helpers.writeFile(alloc, script, SCRIPTED_SERVER);
+        try helpers.writeFile(alloc, steps, steps_json);
+        const server = try std.process.spawn(io, .{
+            .argv = &.{ "python3", script, port, dir, steps },
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        const ok_url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{s}/ok", .{port});
+        var tries: usize = 0;
+        while (tries < 200) : (tries += 1) {
+            if (miniswe.httpclient.get(alloc, ok_url, .{})) |r| {
+                if (r.status == 200) return .{ .alloc = alloc, .io = io, .dir = dir, .server = server };
+            } else |_| std.Io.sleep(io, std.Io.Duration.fromMilliseconds(50), .awake) catch {};
+        }
+        var s = server;
+        s.kill(io);
+        return error.ServerNotReady;
+    }
+
+    fn stop(self: *Scripted) void {
+        self.server.kill(self.io);
+    }
+
+    fn body(self: *const Scripted, n: usize) ![]const u8 {
+        return helpers.readFileAlloc(self.alloc, try std.fmt.allocPrint(self.alloc, "{s}/body{d}.json", .{ self.dir, n }));
+    }
+};
+
+/// Modelo real por HTTP contra el servidor de `port`, con `cfg` como
+/// sección `model:` del YAML.
+fn httpModel(alloc: std.mem.Allocator, port: []const u8, cfg: *const std.json.Value) !miniswe.models.Model {
+    var env = try helpers.makeEnv(alloc, &.{
+        .{ "OPENAI_API_BASE", try std.fmt.allocPrint(alloc, "http://127.0.0.1:{s}", .{port}) },
+        .{ "OPENAI_API_KEY", "fake-key" },
+    });
+    const model = try miniswe.models.getModel(alloc, "openai/fake", cfg, &env, .{});
+    switch (model) {
+        .litellm => |m| m.runtime = litellm.defaultRuntime(),
+        .litellm_textbased => |m| m.inner.runtime = litellm.defaultRuntime(),
+        else => {},
+    }
+    return model;
+}
+
+fn appWith(alloc: std.mem.Allocator, dir: []const u8, model: miniswe.models.Model) !*tui.app.ThriftyApp {
+    return tui.app.ThriftyApp.init(alloc, .{
+        .model = model,
+        .model_name = "openai/fake",
+        .model_label = "openai/fake",
+        .env = .{ .local = try miniswe.environments.local.LocalEnvironment.init(alloc, .{ .cwd = dir }) },
+        .cwd = dir,
+        .rows = 30,
+        .cols = 100,
+        .step_limit = 0,
+    });
+}
+
+/// Último mensaje con `role` de un body capturado.
+fn lastOfRole(alloc: std.mem.Allocator, body_text: []const u8, role: []const u8) !std.json.Value {
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, alloc, body_text, .{});
+    const msgs = v.object.get("messages").?.array.items;
+    var i = msgs.len;
+    while (i > 0) {
+        i -= 1;
+        const r = msgs[i].object.get("role") orelse continue;
+        if (r == .string and std.mem.eql(u8, r.string, role)) return msgs[i];
+    }
+    return error.NoSuchMessage;
+}
+
+fn tmpScenarioDir(alloc: std.mem.Allocator, io: std.Io, tmp: *std.testing.TmpDir) ![]const u8 {
+    const repo = try std.process.currentPathAlloc(io, alloc);
+    return std.fmt.allocPrint(alloc, "{s}/.zig-cache/tmp/{s}", .{ repo, tmp.sub_path[0..] });
+}
+
+// ---------- formaterror-contradice-prompt ----------
+
+fn expectNoBatchGuidance(text: []const u8) !void {
+    for ([_][]const u8{ "COMPLETE_TASK", "Every response needs" }) |bad| {
+        if (std.mem.indexOf(u8, text, bad) != null) {
+            std.debug.print("\n--- «{s}» en el request:\n{s}\n", .{ bad, text[0..@min(text.len, 1500)] });
+            return error.BatchGuidanceLeaked;
+        }
+    }
+}
+
+/// Sección `model:` con el format_error_template batch de mini.yaml (el que
+/// el usuario tiene en su YAML), más el de la TUI aplicado encima.
+fn tuiModelWithBatchTemplate(alloc: std.mem.Allocator, port: []const u8) !miniswe.models.Model {
+    const builtin_cfg = try miniswe.config.getConfigFromSpec(alloc, "builtin:mini.yaml", null);
+    var base_cfg: std.json.ObjectMap = .empty;
+    try base_cfg.put(alloc, "cost_tracking", .{ .string = "ignore_errors" });
+    try base_cfg.put(alloc, "format_error_template", builtin_cfg.object.get("model").?.object.get("format_error_template").?);
+    const cfg = try alloc.create(std.json.Value);
+    cfg.* = .{ .object = base_cfg };
+    const model = try httpModel(alloc, port, cfg);
+    tui.format_error.apply(model, tui.format_error.resolve(null));
+    return model;
+}
+
+test "formaterror-contradice-prompt: una respuesta vacía recibe el format error de la TUI, no el batch" {
+    if (!supports_shell) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var threaded = std.Io.Threaded.init(alloc, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const dir = try tmpScenarioDir(alloc, io, &tmp);
+
+    var srv = try Scripted.start(alloc, io, dir, "20041",
+        \\[{"kind": "empty"}, {"kind": "text", "text": "listo-final"}, {"kind": "text", "text": "de-nada"}]
+    );
+    defer srv.stop();
+    const app = try appWith(alloc, dir, try tuiModelWithBatchTemplate(alloc, "20041"));
+    defer app.deinit();
+
+    try submit(app, "hola");
+    try testing.expect(std.mem.indexOf(u8, app.frameBytes(), "listo-final") != null);
+    try submit(app, "gracias");
+    try testing.expect(std.mem.indexOf(u8, app.frameBytes(), "de-nada") != null);
+
+    // El reintento lleva la rama vacía del template de la TUI, coherente con
+    // el system prompt; antes: «Every response needs at least one bash tool
+    // call… echo COMPLETE_TASK», y seguía en el request del turno siguiente.
+    const body2 = try srv.body(2);
+    const fe = try lastOfRole(alloc, body2, "user");
+    try testing.expectEqualStrings(
+        "Your previous reply was empty. Either call a tool to continue, or answer the user in plain text; a reply without tool calls ends your turn.",
+        helpers.msgText(fe),
+    );
+    try expectNoBatchGuidance(body2);
+    try expectNoBatchGuidance(try srv.body(3));
+}
+
+test "formaterror-contradice-prompt: una tool call malformada recibe el error real y cómo arreglarla" {
+    if (!supports_shell) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var threaded = std.Io.Threaded.init(alloc, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const dir = try tmpScenarioDir(alloc, io, &tmp);
+
+    var srv = try Scripted.start(alloc, io, dir, "20042",
+        \\[{"kind": "raw_args", "args": "{bad"}, {"kind": "text", "text": "listo-final"}]
+    );
+    defer srv.stop();
+    const app = try appWith(alloc, dir, try tuiModelWithBatchTemplate(alloc, "20042"));
+    defer app.deinit();
+
+    try submit(app, "corre algo");
+    try testing.expect(std.mem.indexOf(u8, app.frameBytes(), "listo-final") != null);
+    const body2 = try srv.body(2);
+    const fe = helpers.msgText(try lastOfRole(alloc, body2, "user"));
+    try expectContains(fe, "<error>\nError parsing tool call arguments");
+    try expectContains(fe, "Fix the call");
+    try expectNoBatchGuidance(body2);
 }

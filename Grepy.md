@@ -49,6 +49,8 @@ Los avisos del preflight (instalación, "Building the Grepy index", "✓ Grepy i
 
 `grepy.bashSearchViolation` rechaza `grep`, `rg`, `ag`, `ack`, `zg`, `codegraph`, `git grep` y similares cuando se usan como comando. El modelo recibe un FormatError que le indica usar Grepy. Filtrar la salida de otro comando (`cmd | grep x`) sigue permitido. El texto entre comillas y los heredocs cuentan como datos, no como búsquedas.
 
+En la TUI ese FormatError llega dentro del template propio (`src/miniswe/tui/config/format_error.zig`): «Your tool call could not be run: <error>…call the Grepy tool instead…</error> Fix the call and try again.», sin la guía batch del `format_error_template` del YAML («Every response needs to use the 'bash' tool… COMPLETE_TASK»). `agent.tui_format_error_template` lo reemplaza; el flujo batch sigue con el del YAML.
+
 ### Qué ve el modelo de Grepy
 
 **Solo la descripción del tool** (`src/miniswe/models/actions_toolcall.zig`, `grepyTool`) llega en todos los requests. El bloque `search_template` del `mini.yaml` builtin no llega si el usuario tiene su propio `mini.yaml`, que reemplaza al builtin completo; es el caso del config actual (ver Pendientes).
@@ -114,6 +116,7 @@ Lenguajes en los que detecta definiciones:
 | integration `tui-system-prompt` | `graph_op` sin `mode` ejecuta codegraph de verdad (binario falso en el PATH) |
 | integration `edit-radius` | orden radio → sync, solo cuerpo = sin radio, opción apagada = no se toca codegraph |
 | e2e `edit-radius` | binario real + codegraph real indexando un proyecto Rust temporal (se salta si faltan las herramientas) |
+| unit/integration/e2e `fix-utf8-plantillas` | el FormatError del veto (y de la respuesta vacía o la call malformada) usa el template de la TUI: Grepy sí, bash/COMPLETE_TASK no |
 
 Suite completa al cerrar el 2026-10-28, con caché nueva: unit 4987/4987, integración 68/68, e2e 41/41.
 
@@ -204,6 +207,13 @@ Las tres variantes usan el system prompt nuevo de la TUI; solo cambia la descrip
 ### 2026-10-28 — auditoría terminal-salida (lote fix/terminal-salida)
 
 - `arranque-borra-scrollback`: el binario dejaba de borrar con `\x1b[2J\x1b[3J` al arrancar; los avisos del preflight de Grepy (instalación e índice) quedan en el scrollback, visibles al hacer scroll.
+### 2026-10-28 — el veto ya no dice «usa Grepy» y «usa bash» a la vez
+
+**Diagnóstico** (auditoría, `formaterror-contradice-prompt`). El FormatError del veto se renderizaba con el `format_error_template` del YAML, que es el de mini-swe-agent: «<error>…call the Grepy tool instead…</error> Every response needs to use the 'bash' tool at least once… echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT». Un mismo mensaje pedía Grepy y bash, y contradecía el system prompt de la TUI («A reply without tool calls ends your turn»). Como entra al historial como mensaje `user`, viajaba en todos los requests siguientes hasta compactar. Lo mismo pasaba con una respuesta vacía o una tool call malformada.
+
+**Cambio.** La TUI instala su propio template (`tui/config/format_error.zig`, en inglés como el resto del arnés) en el modelo al arrancar y en cada `/model`, `/effort` o resume que reconstruye el modelo. Tres ramas: cortada por tokens, tool call que no se pudo correr (con el `<error>` real y «Fix the call and try again») y respuesta vacía («a reply without tool calls ends your turn», sin el texto fijo del parser). Ninguna menciona bash ni COMPLETE_TASK.
+
+**Evidencia.** Bodies capturados por el e2e `fix-utf8-plantillas` con un `mini.yaml` de la forma del usuario (format_error_template batch): ningún request lleva «COMPLETE_TASK» ni «Every response needs», y el reintento tras la respuesta vacía dice «Your previous reply was empty…». Con el arreglo revertido, el body 2 lleva COMPLETE_TASK. El veto con el template nuevo lo fija el unit del mismo contrato (`grep -rn x .` → menciona Grepy, no «bash tool call»). Falta medir el texto contra glm-5.3-flash con el request real (gasta cuota; ver Método).
 
 ---
 

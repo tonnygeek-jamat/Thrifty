@@ -1,5 +1,5 @@
-//! CONTRATO unit:fix-utf8-plantillas — UTF-8 en plantillas y salida de
-//! comandos (lote utf8-plantillas, parte 1).
+//! CONTRATO unit:fix-utf8-plantillas — UTF-8 en plantillas, salida de
+//! comandos y reparación de mojibake (lote utf8-plantillas, parte 1).
 //!
 //! - tojson-utf8-invalido: `tojson` copiaba crudos los bytes de continuación
 //!   sueltos (body con UTF-8 inválido → 400 en cada turno siguiente) y llegaba
@@ -10,6 +10,8 @@
 //! - plantillas-bytes-vs-chars: `| length`, los índices y los slices contaban
 //!   bytes; con salidas multibyte la plantilla elegía otra rama que Jinja y
 //!   cortaba caracteres por la mitad (y, con `| tojson`, panic).
+//! - repair-mojibake-panic: repairMojibake con un texto que termina a mitad
+//!   de un carácter de 3-4 bytes llegaba al assert de utf8Decode2/3.
 //!
 //! Los valores dorados salen de Python 3 (`bytes.decode("utf-8", "replace")`)
 //! y de jinja2 3.1.6.
@@ -243,4 +245,158 @@ test "plantillas-bytes-vs-chars: default.yaml manda completa una salida de 6000 
     // Una salida ASCII larga sigue yendo por la rama de siempre.
     const ascii = try renderObservation(a, tpl, try repeat(a, "a", 12_000));
     try testing.expect(std.mem.indexOf(u8, ascii, "2000 characters elided") != null);
+}
+
+// ---------- repair-mojibake-panic ----------
+
+test "repair-mojibake-panic: texto truncado a mitad de carácter vuelve intacto" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const truncated = [_][]const u8{
+        "Ã© resumen \xE2\x86",
+        "Ã© fin \xF0\x9F\x98",
+        "Ã© fin \xF0\x9F",
+        "Ã© x \xE2",
+    };
+    for (truncated) |text| {
+        try testing.expectEqualStrings(text, try app_mod.ThriftyApp.repairMojibakeForTesting(a, text));
+    }
+    // La reparación válida no cambia.
+    try testing.expectEqualStrings(
+        "¡Hola! Ya verifiqué el entorno → ok",
+        try app_mod.ThriftyApp.repairMojibakeForTesting(a, "Â¡Hola! Ya verifiquÃ© el entorno → ok"),
+    );
+    // Con el saneo en la fuente, el byte truncado llega como U+FFFD: corta el
+    // tramo y el resto se repara.
+    try testing.expectEqualStrings(
+        "é resumen " ++ R,
+        try app_mod.ThriftyApp.repairMojibakeForTesting(a, "Ã© resumen " ++ R),
+    );
+}
+
+test "repair-mojibake-panic: una respuesta truncada con mojibake no tumba el turno" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const app = try app_mod.ThriftyApp.init(a, .{ .replies = &.{"Ã© resumen \xE2\x86"}, .rows = 24, .cols = 80 });
+    defer app.deinit();
+    for ("hola") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+    const t = try app.transcriptTextForTesting(a);
+    try testing.expect(std.mem.indexOf(u8, t, "resumen") != null);
+}
+
+// ---------- formaterror-contradice-prompt ----------
+
+const format_error = miniswe.tui.format_error;
+
+fn renderFormatError(alloc: std.mem.Allocator, tpl: []const u8, err_text: []const u8, has_tool_calls: bool, finish_reason: ?[]const u8) ![]const u8 {
+    var vars: std.json.ObjectMap = .empty;
+    if (finish_reason) |fr| try vars.put(alloc, "finish_reason", .{ .string = fr });
+    try vars.put(alloc, "error", .{ .string = err_text });
+    try vars.put(alloc, "actions", .{ .array = std.json.Array.init(alloc) });
+    try vars.put(alloc, "has_tool_calls", .{ .bool = has_tool_calls });
+    return template.render(alloc, tpl, .{ .object = vars });
+}
+
+fn batchGuidanceIn(text: []const u8) ?[]const u8 {
+    for ([_][]const u8{ "COMPLETE_TASK", "bash tool", "Every response" }) |bad| {
+        if (std.mem.indexOf(u8, text, bad) != null) return bad;
+    }
+    return null;
+}
+
+fn expectNoBatchGuidance(text: []const u8) !void {
+    if (batchGuidanceIn(text)) |bad| {
+        std.debug.print("\n--- «{s}» en:\n{s}\n", .{ bad, text });
+        return error.BatchGuidanceLeaked;
+    }
+}
+
+test "formaterror-contradice-prompt: las tres ramas del template de la TUI, sin bash ni COMPLETE_TASK" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tpl = format_error.default_template;
+
+    // Respuesta vacía: el texto fijo del parser («Every response MUST…») no
+    // entra; dice lo mismo que el system prompt.
+    const empty = try renderFormatError(a, tpl, "No tool calls found in the response. Every response MUST include at least one tool call.", false, null);
+    try testing.expectEqualStrings(
+        "Your previous reply was empty. Either call a tool to continue, or answer the user in plain text; a reply without tool calls ends your turn.",
+        empty,
+    );
+    try testing.expect(std.mem.indexOf(u8, miniswe.tui.system_prompt.default_template, "A reply without tool calls ends your turn") != null);
+    try expectNoBatchGuidance(empty);
+
+    // Tool call malformada: el error real y cómo arreglarlo.
+    const calls = try renderFormatError(a, tpl, "Unknown tool 'foo'.", true, "tool_calls");
+    try testing.expect(std.mem.startsWith(u8, calls, "Your tool call could not be run:\n\n<error>\nUnknown tool 'foo'.\n</error>\n\nFix the call"));
+    try expectNoBatchGuidance(calls);
+
+    // Cortada por el límite de tokens.
+    const cut = try renderFormatError(a, tpl, "x", false, "length");
+    try testing.expect(std.mem.startsWith(u8, cut, "Your previous reply was cut off by the output token limit (finish_reason=length)."));
+    try expectNoBatchGuidance(cut);
+    const cut_calls = try renderFormatError(a, tpl, "x", false, "tool_calls");
+    try testing.expect(std.mem.indexOf(u8, cut_calls, "(finish_reason=tool_calls)") != null);
+
+    // Sin '\n' sobrante en ninguna rama.
+    for ([_][]const u8{ empty, calls, cut }) |text| try testing.expect(!std.mem.endsWith(u8, text, "\n"));
+
+    // Lo que se arregla: el template batch de mini.yaml decía todo eso.
+    const cfg = try miniswe.config.getConfigFromSpec(a, "builtin:mini.yaml", null);
+    const batch = cfg.object.get("model").?.object.get("format_error_template").?.string;
+    const old = try renderFormatError(a, batch, "No tool calls found in the response.", false, null);
+    try testing.expect(batchGuidanceIn(old) != null);
+}
+
+test "formaterror-contradice-prompt: el veto de Grepy pide Grepy y no una tool call de bash" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const calls = try helpers.parseJson(a,
+        \\[{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\": \"grep -rn x .\"}"}}]
+    );
+    const toolcall = miniswe.models.actions_toolcall;
+    const res = try toolcall.parseToolcallActionsWith(a, calls.array.items, format_error.default_template, null, .{ .forbid_bash_search = true });
+    try testing.expect(res == .format_error);
+    const content = helpers.msgText(res.format_error);
+    try testing.expect(std.mem.indexOf(u8, content, "Grepy") != null);
+    try testing.expect(std.mem.indexOf(u8, content, "Fix the call") != null);
+    try testing.expect(std.mem.indexOf(u8, content, "bash tool call") == null);
+    try expectNoBatchGuidance(content);
+}
+
+test "formaterror-contradice-prompt: tui_format_error_template del YAML y apply solo en los modelos con tools" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const AgentConfig = miniswe.agents.default.AgentConfig;
+
+    const own = try AgentConfig.fromValue(a, try helpers.parseJson(a, "{\"tui_format_error_template\": \"FE-PROPIO {{ error }}\"}"));
+    try testing.expectEqualStrings("FE-PROPIO {{ error }}", own.tui_format_error_template.?);
+    try testing.expectEqualStrings("FE-PROPIO {{ error }}", format_error.resolve(own.tui_format_error_template));
+    const none = try AgentConfig.fromValue(a, try helpers.parseJson(a, "{}"));
+    try testing.expect(none.tui_format_error_template == null);
+    try testing.expectEqualStrings(format_error.default_template, format_error.resolve(none.tui_format_error_template));
+    // dump() sigue con sus 7 claves (contrato del batch).
+    try testing.expectEqual(@as(usize, 7), (try own.dump(a)).object.count());
+
+    var env = try helpers.makeEnv(a, &.{.{ "OPENAI_API_KEY", "fake-key" }});
+    const cfg = try helpers.parseJson(a, "{\"cost_tracking\": \"ignore_errors\", \"format_error_template\": \"BATCH {{ error }}\"}");
+    const chat = try miniswe.models.getModel(a, "openai/fake", &cfg, &env, .{});
+    try testing.expectEqualStrings("BATCH {{ error }}", chat.litellm.opts.format_error_template);
+    format_error.apply(chat, format_error.default_template);
+    try testing.expectEqualStrings(format_error.default_template, chat.litellm.opts.format_error_template);
+
+    // Textbased: otro protocolo (bloques ```), su template no se toca.
+    const tb_cfg = try helpers.parseJson(a, "{\"model_class\": \"litellm_textbased\", \"cost_tracking\": \"ignore_errors\", \"format_error_template\": \"BATCH {{ error }}\"}");
+    const textbased = try miniswe.models.getModel(a, "openai/fake", &tb_cfg, &env, .{});
+    format_error.apply(textbased, format_error.default_template);
+    try testing.expectEqualStrings("BATCH {{ error }}", textbased.litellm_textbased.inner.opts.format_error_template);
+    // Deterministas: sin format error template; apply no hace nada.
+    const det = try miniswe.models.test_models.DeterministicModel.init(a, .{});
+    format_error.apply(.{ .deterministic = det }, format_error.default_template);
 }

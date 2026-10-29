@@ -411,6 +411,10 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         }
     }
     const local_env = try miniswe.environments.local.LocalEnvironment.init(a, env_opts);
+    // El format error de la TUI, no el batch del YAML («Every response needs
+    // a bash tool call… COMPLETE_TASK»): ese contradice el system prompt.
+    const format_error_template = tui.format_error.resolve(agent_conf.tui_format_error_template);
+    tui.format_error.apply(model, format_error_template);
     // Variables del entorno real (cwd, system, timeout, locale): el prompt le
     // dice al modelo lo que antes averiguaba con pwd/ls o a golpe de errores.
     var template_vars = try local_env.getTemplateVars(a);
@@ -510,8 +514,11 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         alloc: std.mem.Allocator,
         model_cfg: *const std.json.Value,
         env: *const @TypeOf(env),
+        /// /model, /effort y el resume que cambia de modelo no vuelven al
+        /// format error batch del YAML.
+        format_error_template: []const u8,
     };
-    var factory_ctx = ModelFactoryCtx{ .alloc = a, .model_cfg = &model_cfg, .env = &env };
+    var factory_ctx = ModelFactoryCtx{ .alloc = a, .model_cfg = &model_cfg, .env = &env, .format_error_template = format_error_template };
     const ModelFactory = struct {
         fn make(ctx_ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8, effort: []const u8) anyerror!miniswe.models.Model {
             const ctx: *ModelFactoryCtx = @ptrCast(@alignCast(ctx_ptr));
@@ -524,6 +531,7 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
                 .litellm_textbased => |m| m.inner.runtime = litellm.defaultRuntime(),
                 else => {},
             }
+            tui.format_error.apply(rebuilt, ctx.format_error_template);
             return rebuilt;
         }
     };

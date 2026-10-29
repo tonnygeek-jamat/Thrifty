@@ -39,6 +39,8 @@ pub const edit_watch = @import("execution/edit_watch.zig");
 pub const edit_radius = @import("execution/edit_radius.zig");
 /// System prompt de la TUI (charla vs trabajo, entorno, cierre del turno).
 pub const system_prompt = @import("config/system_prompt.zig");
+/// Format error de la TUI (respuesta vacía, tool call malformada, veto).
+pub const format_error = @import("config/format_error.zig");
 /// Historial de sesiones en SQLite (id corto, guardado paso a paso, /resume).
 pub const session_history = @import("session/session_history.zig");
 /// Listado de sesiones para la terminal (`thrifty sessions`).
