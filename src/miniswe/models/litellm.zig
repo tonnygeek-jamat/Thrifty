@@ -15,6 +15,7 @@ const model_registry = @import("model_registry.zig");
 const usage_tokens = @import("usage_tokens.zig");
 const retry_mod = @import("retry.zig");
 const response_guard = @import("response_guard.zig");
+const error_text = @import("error_text.zig");
 const models_mod = @import("../models.zig");
 
 pub const DEFAULT_FORMAT_ERROR_TEMPLATE = "{{ error }}";
@@ -87,8 +88,16 @@ pub const max_timeouts_per_query: u32 = 2;
 
 /// Texto de error de un plazo vencido (lastProviderErrorText).
 pub fn timeoutErrorText(alloc: std.mem.Allocator, seconds: u32) ![]const u8 {
-    return std.fmt.allocPrint(alloc, "Timeout: sin respuesta en {d}s", .{seconds});
+    return std.fmt.allocPrint(alloc, timeout_error_fmt, .{seconds});
 }
+
+/// Formato de timeoutErrorText, para escribirlo directo en el Slot del modelo.
+pub const timeout_error_fmt = "Timeout: sin respuesta en {d}s";
+
+/// Capacidades de los textos de error de los modelos HTTP (error_text.Slot):
+/// el cuerpo del proveedor se trunca a lo que quepa.
+pub const ProviderErrorSlot = error_text.Slot(4096);
+pub const CostErrorSlot = error_text.Slot(512);
 
 pub fn defaultTransport() Transport {
     return .{ .ctx = &default_ctx, .call = realCall };
@@ -527,9 +536,12 @@ pub const LitellmModel = struct {
     opts: Options,
     env: EnvMap,
     runtime: Runtime,
-    cost_error_text: []const u8 = "",
-    auth_error_text: []const u8 = "",
-    provider_error_text: []const u8 = "",
+    /// Textos del último error, en memoria del propio modelo: el slice del
+    /// allocator del query quedaba colgando cuando la compactación liberaba
+    /// su arena. Se limpian al empezar cada request.
+    cost_error: CostErrorSlot = .{},
+    auth_error: ProviderErrorSlot = .{},
+    provider_error: ProviderErrorSlot = .{},
     /// Plazo de cada request (resolveHttpTimeout, fijado en init).
     timeout_s: u32 = default_http_timeout_s,
 
@@ -581,15 +593,15 @@ pub const LitellmModel = struct {
     }
 
     pub fn lastCostError(self: *const LitellmModel) []const u8 {
-        return self.cost_error_text;
+        return self.cost_error.get();
     }
 
     pub fn lastAuthErrorText(self: *const LitellmModel) []const u8 {
-        return self.auth_error_text;
+        return self.auth_error.get();
     }
 
     pub fn lastProviderErrorText(self: *const LitellmModel) []const u8 {
-        return self.provider_error_text;
+        return self.provider_error.get();
     }
 
     /// mensajes sin extra + thinking reordenado + cache control
@@ -618,16 +630,15 @@ pub const LitellmModel = struct {
 
     /// costo por tokens desde la tabla de registro
     pub fn calculateCost(self: *const LitellmModel, alloc: std.mem.Allocator, response: Value) !f64 {
+        _ = alloc;
         const usage = if (response == .object) response.object.get("usage") else null;
         const prompt: f64 = @floatFromInt(intOf(if (usage) |u| (if (u == .object) u.object.get("prompt_tokens") else null) else null) orelse 0);
         const completion: f64 = @floatFromInt(intOf(if (usage) |u| (if (u == .object) u.object.get("completion_tokens") else null) else null) orelse 0);
         const entry = registeredCostFor(self.opts.model_name) orelse {
-            const txt = try std.fmt.allocPrint(
-                alloc,
+            @constCast(self).cost_error.print(
                 "Error calculating cost for model {s}: model not in cost registry, perhaps it's not registered?",
                 .{self.opts.model_name},
             );
-            @constCast(self).cost_error_text = txt;
             if (self.costTrackingStrict()) return error.CostCalculationError;
             return 0;
         };
@@ -638,7 +649,20 @@ pub const LitellmModel = struct {
         self.runtime.waitRetry(seconds, cancel);
     }
 
+    /// Cada query empieza sin el error del anterior: un 503 ya recuperado no
+    /// puede explicar un SyntaxError de otro turno.
+    pub fn clearErrors(self: *LitellmModel) void {
+        self.provider_error.clear();
+        self.auth_error.clear();
+        self.cost_error.clear();
+    }
+
     pub fn runTransport(self: *LitellmModel, alloc: std.mem.Allocator, req: Request) anyerror!Response {
+        // Se limpia al ENTRAR (no al tener éxito): el motivo de un reintento
+        // recuperado sigue legible tras esta llamada y nunca explica la
+        // siguiente.
+        self.provider_error.clear();
+        self.auth_error.clear();
         var state = retry_mod.RetryState{ .policy = retry_mod.policyFromEnv(&self.env) };
         var timeouts: u32 = 0;
         while (true) {
@@ -654,13 +678,13 @@ pub const LitellmModel = struct {
                 else
                     classifyHttpError(resp.status);
                 if (resp.status == 429) {
-                    @constCast(self).provider_error_text = "Rate limit exceeded";
+                    self.provider_error.set("Rate limit exceeded");
                 } else {
-                    @constCast(self).provider_error_text = try std.fmt.allocPrint(alloc, "HTTP {d}: {s}", .{ resp.status, resp.body });
+                    self.provider_error.print("HTTP {d}: {s}", .{ resp.status, resp.body });
                 }
                 if (isAbortError(api_err)) {
                     if (api_err == .authentication_error) {
-                        @constCast(self).auth_error_text = try std.fmt.allocPrint(alloc, "Authentication failed: {s}.{s}", .{ resp.body, AUTH_HINT });
+                        self.auth_error.setWithSuffix("Authentication failed: ", resp.body, "." ++ AUTH_HINT);
                     }
                     return apiErrorToZig(api_err);
                 }
@@ -680,7 +704,7 @@ pub const LitellmModel = struct {
                 // Plazo vencido: un reintento como mucho (si no, 10 × 600 s).
                 if (err == error.HttpTimeout) {
                     timeouts += 1;
-                    @constCast(self).provider_error_text = try timeoutErrorText(alloc, req.timeout_s);
+                    self.provider_error.print(timeout_error_fmt, .{req.timeout_s});
                     if (timeouts >= max_timeouts_per_query) return error.TimeoutError;
                     const d = state.recordError(error.TimeoutError, struct {
                         fn f(_: anyerror) bool {
@@ -694,7 +718,7 @@ pub const LitellmModel = struct {
                     }
                     continue;
                 }
-                @constCast(self).provider_error_text = try std.fmt.allocPrint(alloc, "Request failed: {any}", .{err});
+                self.provider_error.print("Request failed: {any}", .{err});
                 const d = state.recordError(error.ApiConnectionError, struct {
                     fn f(_: anyerror) bool {
                         return false;
@@ -710,6 +734,7 @@ pub const LitellmModel = struct {
     }
 
     pub fn query(self: *LitellmModel, alloc: std.mem.Allocator, messages: []const Value, ib: *const exceptions.InterruptBuffer) anyerror!Value {
+        self.clearErrors();
         const prepared = try self.prepareMessagesForApi(alloc, messages);
         var body: std.json.ObjectMap = .empty;
         try body.put(alloc, "model", .{ .string = apiModelName(self.opts.model_name) });
@@ -763,7 +788,7 @@ pub const LitellmModel = struct {
         // Un 200 cuyo JSON no es objeto ([], null, "x") es un error del
         // proveedor, no un panic: se cierra el turno con el cuerpo a la vista.
         const parsed = response_guard.parseObject(alloc, response.body) catch |e| {
-            if (e == error.InvalidProviderResponse) self.provider_error_text = try response_guard.invalidBodyText(alloc, response.body);
+            if (e == error.InvalidProviderResponse) self.provider_error.set(try response_guard.invalidBodyText(alloc, response.body));
             return e;
         };
         const cost = try self.calculateCost(alloc, parsed);
@@ -927,6 +952,7 @@ pub const LitellmTextbasedModel = struct {
     }
 
     pub fn query(self: *LitellmTextbasedModel, alloc: std.mem.Allocator, messages: []const Value, ib: *const exceptions.InterruptBuffer) anyerror!Value {
+        self.inner.clearErrors();
         const prepared = try self.inner.prepareMessagesForApi(alloc, messages);
         var body: std.json.ObjectMap = .empty;
         try body.put(alloc, "model", .{ .string = apiModelName(self.inner.opts.model_name) });
@@ -947,7 +973,7 @@ pub const LitellmTextbasedModel = struct {
         const response = try self.inner.runTransport(alloc, req);
 
         const parsed = response_guard.parseObject(alloc, response.body) catch |e| {
-            if (e == error.InvalidProviderResponse) self.inner.provider_error_text = try response_guard.invalidBodyText(alloc, response.body);
+            if (e == error.InvalidProviderResponse) self.inner.provider_error.set(try response_guard.invalidBodyText(alloc, response.body));
             return e;
         };
         const cost = try self.inner.calculateCost(alloc, parsed);

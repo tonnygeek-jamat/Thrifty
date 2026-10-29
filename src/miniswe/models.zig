@@ -13,6 +13,7 @@ pub const usage_tokens = @import("models/usage_tokens.zig");
 pub const context_windows = @import("models/context_windows.zig");
 pub const model_registry = @import("models/model_registry.zig");
 pub const response_guard = @import("models/response_guard.zig");
+pub const error_text = @import("models/error_text.zig");
 pub const anthropic_utils = @import("models/anthropic_utils.zig");
 pub const retry = @import("models/retry.zig");
 pub const test_models = @import("models/test_models.zig");
@@ -28,7 +29,9 @@ pub const ModelStats = struct {
     call_limit: u64 = 0,
     total_cost: f64 = 0,
     total_calls: u64 = 0,
-    last_error_text: []const u8 = "",
+    /// Texto del último corte global, en memoria propia: antes era un slice
+    /// del allocator del query, que la compactación libera al terminar.
+    last_error: error_text.Slot(256) = .{},
 
     pub fn init(env: ?*EnvMap) ModelStats {
         var s = ModelStats{};
@@ -44,16 +47,15 @@ pub const ModelStats = struct {
     }
 
     pub fn add(self: *ModelStats, alloc: std.mem.Allocator, amount: f64) !void {
+        // La firma conserva el allocator (contrato de los callers); el texto
+        // ya no se asigna con él.
+        _ = alloc;
         self.total_cost += amount;
         self.total_calls += 1;
         const over_cost = self.cost_limit > 0 and self.total_cost > self.cost_limit;
         const over_calls = self.call_limit > 0 and self.call_limit < self.total_calls + 1;
         if (over_cost or over_calls) {
-            self.last_error_text = try std.fmt.allocPrint(
-                alloc,
-                "Global cost/call limit exceeded: ${d:.4} / {d}",
-                .{ self.total_cost, self.total_calls },
-            );
+            self.last_error.print("Global cost/call limit exceeded: ${d:.4} / {d}", .{ self.total_cost, self.total_calls });
             return error.GlobalLimitExceeded;
         }
     }
@@ -67,7 +69,7 @@ pub const ModelStats = struct {
     }
 
     pub fn lastErrorText(self: *const ModelStats) []const u8 {
-        return self.last_error_text;
+        return self.last_error.get();
     }
 };
 
