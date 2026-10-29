@@ -1,6 +1,9 @@
 //! Cliente HTTP(S) del clon sobre std.http.Client (TLS con CAs del sistema).
-//! Un request por llamada: sin pool entre llamadas (simplicidad del clon).
+//! Un request por llamada: sin pool entre llamadas (simplicidad del clon) y
+//! sin túneles proxy (limitación documentada; `proxyFor` sólo la detecta).
 const std = @import("std");
+
+pub const EnvMap = std.process.Environ.Map;
 
 pub const Response = struct {
     status: u16,
@@ -11,6 +14,91 @@ pub const Response = struct {
 };
 
 pub const Header = struct { name: []const u8, value: []const u8 };
+
+pub const ProxyHit = struct {
+    var_name: []const u8,
+    value: []const u8,
+};
+
+fn nonEmptyEnv(env: *const EnvMap, names: []const []const u8) ?ProxyHit {
+    for (names) |name| {
+        const value = env.get(name) orelse continue;
+        if (value.len == 0) continue;
+        return .{ .var_name = name, .value = value };
+    }
+    return null;
+}
+
+fn hostOf(uri: std.Uri) []const u8 {
+    const host = uri.host orelse return "";
+    const raw = switch (host) {
+        .raw => |h| h,
+        .percent_encoded => |h| h,
+    };
+    if (raw.len >= 2 and raw[0] == '[' and raw[raw.len - 1] == ']') return raw[1 .. raw.len - 1];
+    return raw;
+}
+
+fn localHost(host: []const u8) bool {
+    if (std.ascii.eqlIgnoreCase(host, "localhost") or std.ascii.eqlIgnoreCase(host, "::1")) return true;
+    if (std.mem.endsWith(u8, host, ".localhost")) return true;
+    var octets: [4]u8 = undefined;
+    var count: usize = 0;
+    var parts = std.mem.splitScalar(u8, host, '.');
+    while (parts.next()) |part| {
+        if (count == octets.len) return false;
+        octets[count] = std.fmt.parseInt(u8, part, 10) catch return false;
+        count += 1;
+    }
+    if (count != 4) return false;
+    return octets[0] == 127;
+}
+
+fn noProxyEntry(entry_in: []const u8) []const u8 {
+    var entry = entry_in;
+    if (entry.len > 0 and entry[0] == '[') {
+        const end = std.mem.indexOfScalar(u8, entry, ']') orelse return entry[1..];
+        return entry[1..end];
+    }
+    if (std.mem.indexOfScalar(u8, entry, ':')) |colon| return entry[0..colon];
+    return entry;
+}
+
+fn noProxyMatches(host: []const u8, list: []const u8) bool {
+    var entries = std.mem.tokenizeAny(u8, list, ", \t");
+    while (entries.next()) |dirty| {
+        var entry = std.mem.trim(u8, dirty, " \t");
+        if (entry.len == 0) continue;
+        if (entry.len == 1 and entry[0] == '*') return true;
+        if (entry.len > 0 and entry[0] == '.') entry = entry[1..];
+        if (entry.len == 0) continue;
+        entry = noProxyEntry(entry);
+        if (entry.len == 0) continue;
+        if (std.ascii.eqlIgnoreCase(host, entry)) return true;
+        if (host.len > entry.len and host[host.len - entry.len - 1] == '.' and
+            std.ascii.eqlIgnoreCase(host[host.len - entry.len ..], entry)) return true;
+    }
+    return false;
+}
+
+/// Proxy del entorno que aplicaría a `url` según curl. Thrifty todavía no
+/// atraviesa proxies: esta detección alimenta el aviso y el error de conexión,
+/// sin cambiar el transporte directo ni romper cliproxy en loopback.
+pub fn proxyFor(url: []const u8, env: *const EnvMap) ?ProxyHit {
+    const uri = std.Uri.parse(url) catch return null;
+    const https = std.ascii.eqlIgnoreCase(uri.scheme, "https");
+    const http = std.ascii.eqlIgnoreCase(uri.scheme, "http");
+    if (!https and !http) return null;
+    const hit = nonEmptyEnv(env, if (https)
+        &.{ "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy" }
+    else
+        &.{ "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy" }) orelse return null;
+    const host = hostOf(uri);
+    if (localHost(host)) return null;
+    const no_proxy = nonEmptyEnv(env, &.{ "NO_PROXY", "no_proxy" });
+    if (no_proxy != null and noProxyMatches(host, no_proxy.?.value)) return null;
+    return hit;
+}
 
 pub const Options = struct {
     headers: []const Header = &.{},

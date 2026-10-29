@@ -241,7 +241,7 @@ pub const LitellmResponseModel = struct {
                     return error.ApiConnectionError;
                 }
                 connection_failures += 1;
-                self.provider_error.print("Request failed: {any}", .{err});
+                self.provider_error.print("{s}", .{try litellm.connectionFailureText(alloc, err, req.url, &self.env)});
                 if (connection_failures >= litellm.connection_attempt_cap) return error.ApiConnectionError;
                 const d = state.recordError(error.ApiConnectionError, struct {
                     fn f(_: anyerror) bool {

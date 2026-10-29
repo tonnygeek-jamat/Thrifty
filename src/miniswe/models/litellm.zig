@@ -19,6 +19,7 @@ const response_guard = @import("response_guard.zig");
 const error_text = @import("error_text.zig");
 const utf8safe = @import("../utf8safe.zig");
 const models_mod = @import("../models.zig");
+const httpclient = @import("../httpclient.zig");
 
 pub const DEFAULT_FORMAT_ERROR_TEMPLATE = "{{ error }}";
 pub const DEFAULT_OBSERVATION_TEMPLATE = "{% if output.exception_info %}<exception>{{output.exception_info}}</exception>\n{% endif %}<returncode>{{output.returncode}}</returncode>\n<output>\n{{output.output}}</output>";
@@ -58,7 +59,6 @@ var default_ctx: u8 = 0;
 
 /// Transporte real: HTTP(S) via std.http.Client (TLS con CAs del sistema).
 fn realCall(_: *anyopaque, alloc: std.mem.Allocator, req: Request) anyerror!Response {
-    const httpclient = @import("../httpclient.zig");
     const extra = try alloc.alloc(httpclient.Header, req.headers.len);
     for (req.headers, 0..) |h, i| extra[i] = .{ .name = h.name, .value = h.value };
     const res = try httpclient.post(alloc, req.url, req.body, .{ .headers = extra, .cancel = req.cancel, .timeout_seconds = req.timeout_s });
@@ -400,6 +400,15 @@ pub fn providerBaseUrl(model_name: []const u8, env: *EnvMap) []const u8 {
 pub fn chatCompletionsUrl(alloc: std.mem.Allocator, base: []const u8) ![]const u8 {
     const trimmed = std.mem.trim(u8, base, "/");
     return std.fmt.allocPrint(alloc, "{s}/chat/completions", .{trimmed});
+}
+
+/// Texto de un fallo de conexión. Si la URL habría pasado por un proxy del
+/// entorno, se dice explícitamente: el request salió directo porque Thrifty
+/// todavía no implementa túneles CONNECT.
+pub fn connectionFailureText(alloc: std.mem.Allocator, err: anyerror, url: []const u8, env: *const EnvMap) ![]const u8 {
+    const hit = httpclient.proxyFor(url, env) orelse
+        return std.fmt.allocPrint(alloc, "Request failed: {any}", .{err});
+    return std.fmt.allocPrint(alloc, "Request failed: {any} · {s} is set but Thrifty does not use proxies yet: the request went direct.", .{ err, hit.var_name });
 }
 
 pub fn authHeaders(alloc: std.mem.Allocator, model_name: []const u8, env: *EnvMap) ![]const Header {
@@ -837,7 +846,7 @@ pub const LitellmModel = struct {
                 // Conexión: tope propio (mínimo con la política); un
                 // ConnectionRefused no se arregla con backoff largo.
                 connection_failures += 1;
-                self.provider_error.print("Request failed: {any}", .{err});
+                self.provider_error.print("{s}", .{try connectionFailureText(alloc, err, req.url, &self.env)});
                 if (connection_failures >= connection_attempt_cap) return error.ApiConnectionError;
                 const d = state.recordError(error.ApiConnectionError, struct {
                     fn f(_: anyerror) bool {

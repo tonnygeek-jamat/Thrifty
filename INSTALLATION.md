@@ -94,6 +94,15 @@ El plazo también se fija por modelo en `mini.yaml` con `model.model_kwargs.time
 
 Se reintentan (con backoff exponencial de 4 a 60 s): 408, 429, 5xx y los errores de transporte. Cortan el turno a la primera: 400/401/403/404/413/426, cualquier otro 4xx (402, 409, 422…), los 3xx (`UnexpectedRedirectError`) y la cuota agotada de z.ai (429 con `error.code` 1113 o 1308). Un 429/503 con cabecera `Retry-After` se respeta si pide hasta 120 s, y mientras se espera el footer muestra «⚠ reintentando n/max en Ns · HTTP 503 | sin conexión | sin respuesta»; un `Retry-After` mayor corta con `RateLimitError`. Los errores de conexión tienen tope propio de 3 intentos (el menor frente a `MSWEA_MODEL_RETRY_STOP_AFTER_ATTEMPT`), y una URL inválida corta sin reintentar. Esc interrumpe la espera. `ProviderModel` (openrouter/portkey/requesty) conserva su clasificación propia con paridad de Python.
 
+### Limitaciones: proxies
+
+Thrifty detecta `HTTP_PROXY`, `HTTPS_PROXY` y `ALL_PROXY` (con las variantes
+minúsculas y respetando `NO_PROXY`), pero **todavía no implementa túneles
+CONNECT**: los requests al modelo salen directos. Al arrancar verás un aviso
+si tu configuración usaría proxy, y el error de conexión lo vuelve a decir.
+Loopback (`127.0.0.0/8`, `::1`, `localhost` y `*.localhost`) nunca usa proxy,
+así que gateways locales como cliproxy siguen funcionando.
+
 ### Rutas por prefijo
 
 En la clase litellm (la del `mini.yaml` integrado) el prefijo del modelo decide a qué proveedor va el request y con qué clave:

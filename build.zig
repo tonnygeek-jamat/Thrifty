@@ -53,6 +53,7 @@ const contracts = [_]Contract{
     .{ .name = "mini-extra-config", .path = "tests/unit/mini_extra_config_test.zig", .kind = .unit },
     // ---- tui (cascaron fx alojando Thrifty) ----
     .{ .name = "httpclient", .path = "tests/unit/httpclient_test.zig", .kind = .unit },
+    .{ .name = "proxy-http", .path = "tests/unit/proxy_http_test.zig", .kind = .unit },
     .{ .name = "dataset", .path = "tests/unit/dataset_test.zig", .kind = .unit },
     .{ .name = "litellm-transport", .path = "tests/unit/litellm_transport_test.zig", .kind = .unit },
     .{ .name = "swebench-batch", .path = "tests/unit/swebench_batch_test.zig", .kind = .unit },
@@ -126,6 +127,7 @@ const contracts = [_]Contract{
     .{ .name = "usage-rango", .path = "tests/integration/usage_rango_test.zig", .kind = .integration },
     .{ .name = "json-profundo", .path = "tests/integration/json_profundo_test.zig", .kind = .integration },
     .{ .name = "error-json-toolcall", .path = "tests/integration/error_json_toolcall_test.zig", .kind = .integration },
+    .{ .name = "proxy-http", .path = "tests/integration/proxy_http_test.zig", .kind = .integration },
     .{ .name = "compaction-app", .path = "tests/integration/compaction_app_test.zig", .kind = .integration },
     // Esc, steering y pasos detallados con transporte HTTP y bash reales
     .{ .name = "tui-live-steps", .path = "tests/integration/tui_live_steps_test.zig", .kind = .integration },
@@ -153,6 +155,7 @@ const contracts = [_]Contract{
     .{ .name = "usage-rango", .path = "tests/e2e/tui_usage_rango_test.zig", .kind = .e2e },
     .{ .name = "json-profundo", .path = "tests/e2e/json_profundo_test.zig", .kind = .e2e },
     .{ .name = "error-json-toolcall", .path = "tests/e2e/error_json_toolcall_test.zig", .kind = .e2e },
+    .{ .name = "proxy-http", .path = "tests/e2e/proxy_http_test.zig", .kind = .e2e },
     .{ .name = "compact", .path = "tests/e2e/tui_compact_test.zig", .kind = .e2e },
     // pasos detallados y Esc en el binario real (PTY)
     .{ .name = "tui-live-steps", .path = "tests/e2e/tui_live_steps_test.zig", .kind = .e2e },

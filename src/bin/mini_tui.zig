@@ -90,6 +90,42 @@ pub fn panic(msg: []const u8, error_return_trace: ?*std.builtin.StackTrace, ret_
     tui.exit_guard.restoreAbnormal();
     std.debug.defaultPanic(msg, ret_addr);
 }
+
+fn warnIfProxyModelRequest(
+    alloc: std.mem.Allocator,
+    model_name: []const u8,
+    model_cfg: std.json.Value,
+    env: *const std.process.Environ.Map,
+) !void {
+    var base: ?[]const u8 = null;
+    if (model_cfg == .object) {
+        for ([_][]const u8{ "api_base", "base_url" }) |key| {
+            const value = model_cfg.object.get(key) orelse continue;
+            if (value == .string and value.string.len > 0) {
+                base = value.string;
+                break;
+            }
+        }
+        if (base == null) {
+            if (model_cfg.object.get("model_kwargs")) |kwargs| {
+                if (kwargs == .object) {
+                    for ([_][]const u8{ "api_base", "base_url" }) |key| {
+                        const value = kwargs.object.get(key) orelse continue;
+                        if (value == .string and value.string.len > 0) {
+                            base = value.string;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    const effective_base = base orelse litellm.providerBaseUrl(model_name, @constCast(env));
+    const probe_url = try litellm.chatCompletionsUrl(alloc, effective_base);
+    const hit = miniswe.httpclient.proxyFor(probe_url, env) orelse return;
+    std.debug.print("Warning: {s} is set, but Thrifty does not use proxies yet; model requests go direct.\n", .{hit.var_name});
+}
+
 pub fn main(init: std.process.Init.Minimal) u8 {
     const a = std.heap.c_allocator;
     return run(a, init) catch |err| {
@@ -364,6 +400,13 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         .litellm_textbased => |m| m.inner.runtime = litellm.defaultRuntime(),
         else => {},
     }
+    const proxy_model_name: []const u8 = if (model_name) |n| n else switch (model) {
+        .litellm => |m| m.opts.model_name,
+        .litellm_textbased => |m| m.inner.opts.model_name,
+        .litellm_response => |m| m.opts.model_name,
+        else => "thrifty",
+    };
+    try warnIfProxyModelRequest(a, proxy_model_name, model_cfg, &env);
 
     const cwd = try miniswe.fsutil.getCwd(a);
 
