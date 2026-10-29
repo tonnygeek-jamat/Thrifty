@@ -412,6 +412,62 @@ test "el picker @ reemplaza el token sin duplicar la arroba ni el espacio" {
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.composerTextForTesting(), "@"));
 }
 
+test "backspace y Ctrl+H reabren y refrescan el picker @" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    try helpers.writeFile(a, try std.fmt.allocPrint(a, "{s}/alpha_one.txt", .{cwd}), "a");
+    try helpers.writeFile(a, try std.fmt.allocPrint(a, "{s}/beta_two.txt", .{cwd}), "b");
+    try helpers.writeFile(a, try std.fmt.allocPrint(a, "{s}/gamma_three.txt", .{cwd}), "c");
+    const app = try app_mod.ThriftyApp.init(a, .{ .cwd = cwd });
+    defer app.deinit();
+
+    try typeText(app, "@alp");
+    try testing.expectEqual(@as(usize, 1), app.file_picker.results.items.len);
+    for (0..3) |_| try app.ingestByte(0x7f);
+    try testing.expectEqualStrings("@", app.composerTextForTesting());
+    try testing.expectEqual(@as(usize, 3), app.file_picker.results.items.len);
+
+    try typeText(app, "b");
+    try testing.expectEqual(@as(usize, 1), app.file_picker.results.items.len);
+    try app.ingestByte(0x08);
+    try testing.expectEqual(@as(usize, 3), app.file_picker.results.items.len);
+}
+
+test "las flechas verticales mueven el cursor dentro de un composer multilinea" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const app = try app_mod.ThriftyApp.init(a, .{
+        .replies = &[_][]const u8{"ok"},
+    });
+    defer app.deinit();
+
+    try typeText(app, "historial");
+    try app.ingestByte('\r');
+    try typeText(app, "lineaA\x1b\rlineaB");
+    try testing.expectEqualStrings("lineaA\nlineaB", app.composerTextForTesting());
+    try app.ingestByte(0x1b);
+    try app.ingestByte('[');
+    try app.ingestByte('A');
+    try testing.expectEqualStrings("lineaA\nlineaB", app.composerTextForTesting());
+    try typeText(app, "X");
+    try testing.expectEqualStrings("lineaAX\nlineaB", app.composerTextForTesting());
+
+    try app.ingestByte(0x1b);
+    try app.ingestByte('[');
+    try app.ingestByte('B');
+    for (0..2) |_| {
+        try app.ingestByte(0x1b);
+        try app.ingestByte('[');
+        try app.ingestByte('A');
+    }
+    try testing.expectEqualStrings("historial", app.composerTextForTesting());
+}
+
 test "una ruta absoluta como prompt no se toma por un comando slash" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

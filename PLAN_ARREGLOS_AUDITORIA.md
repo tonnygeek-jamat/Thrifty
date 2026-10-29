@@ -276,8 +276,8 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 - [hecho] `remapped-byte-kitty-en-reposo` — Con kitty o modifyOtherKeys, los atajos Ctrl+letra que llegan como remapped_byte se pierden (salvo Ctrl+C) · medio, bug, esfuerzo S
 - [hecho] `paste-con-cr-crudo` — Un paste multilínea en reposo conserva los '\r': el composer se sobrescribe y el modelo recibe CR · alto, bug, esfuerzo S
-- [pendiente] `backspace-no-refresca-picker` — Backspace/Ctrl+H nunca llega a la rama 0x7f: los resultados del picker @ quedan viejos · medio, bug, esfuerzo S
-- [pendiente] `flechas-composer-multilinea` — ↑/↓ en un composer multilínea reemplazan el borrador por el historial en vez de mover el cursor · medio, bug, esfuerzo S
+- [hecho] `backspace-no-refresca-picker` — Backspace/Ctrl+H nunca llega a la rama 0x7f: los resultados del picker @ quedan viejos · medio, bug, esfuerzo S
+- [hecho] `flechas-composer-multilinea` — ↑/↓ en un composer multilínea reemplazan el borrador por el historial en vez de mover el cursor · medio, bug, esfuerzo S
 - [pendiente] `ctrl-c-semantica` — Ctrl+C: en reposo sale al primer toque y pierde el borrador; en turno deja un «again to exit» falso y fijo · medio, bug, esfuerzo M
 - [pendiente] `paste-cruza-fin-de-turno` — Un paste que cruza el fin del turno se trocea: envía un prompt parcial y el resto se vuelve steering · medio, bug, esfuerzo M
 
@@ -564,12 +564,12 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 ## 6. Estado al escribir este documento
 
-- **Hechos (60):** integrados en `fix/auditoria-integracion`, con contrato
+- **Hechos (62):** integrados en `fix/auditoria-integracion`, con contrato
   propio o regresión existente; la suite completa y los cruces a Linux
   x86_64/aarch64 (musl, compilación) pasaron el 28-oct.
 - **En curso (11):** terminados parcialmente o esperando la revisión
   adversarial del lote correspondiente (por ejemplo, política de reintentos).
-- **Pendientes (123):** oleadas 2 a 7.
+- **Pendientes (121):** oleadas 2 a 7.
 - La rama de integración todavía no se mezcla a `main` ni se sube.
 
 ## 7. Dónde viven los datos completos
