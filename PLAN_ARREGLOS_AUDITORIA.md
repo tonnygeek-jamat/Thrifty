@@ -150,11 +150,11 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 - [hecho] `autowrap-apagado-al-salir` — Al salir con /quit, /exit o Ctrl+C el terminal queda sin autowrap: el ?7l del arranque nunca se revierte · alto, bug, esfuerzo S
 - [hecho] `arranque-error-sin-restaurar` — Un error de arranque tras armar la TUI (YAML, modelo, plantilla) sale sin restaurar el terminal · medio, bug, esfuerzo S
-- [en curso] `senales-sin-limpieza` — SIGTERM/SIGHUP/SIGINT no restauran termios ni matan el grupo del hijo, y el handler se instala tarde · medio, bug, esfuerzo M
-- [en curso] `sin-panic-handler` — Sin panic handler: un panic deja el terminal en modo kitty, sin autowrap ni termios y el comando huérfano · medio, issue, esfuerzo S
+- [hecho] `senales-sin-limpieza` — SIGTERM/SIGHUP/SIGINT no restauran termios ni matan el grupo del hijo, y el handler se instala tarde · medio, bug, esfuerzo M
+- [hecho] `sin-panic-handler` — Sin panic handler: un panic deja el terminal en modo kitty, sin autowrap ni termios y el comando huérfano · medio, issue, esfuerzo S
 - [hecho] `arranque-borra-scrollback` — Cada arranque borra pantalla y todo el scrollback (ED 2 + 3J), incluidos los avisos de Grepy recién impresos · medio, bug, esfuerzo S
 - [hecho] `sonda-cpr-fallback` — Si la sonda CPR no responde, se asume la última fila y el header de bienvenida sube al scrollback · medio, bug, esfuerzo S
-- [en curso] `error-event-loop-silencioso` — Si el event loop falla, el error se borra de la pantalla y el proceso sale con código 0 · bajo, bug, esfuerzo S
+- [hecho] `error-event-loop-silencioso` — Si el event loop falla, el error se borra de la pantalla y el proceso sale con código 0 · bajo, bug, esfuerzo S
 
 *Parte 2*
 
@@ -171,8 +171,8 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 *Parte 2*
 
 - [en curso] `jinja-subconjunto` — Jinja fuera del subconjunto (trim, ~, for) solo falla en runtime y {# #} llega literal al modelo · medio, issue, esfuerzo L
-- [en curso] `formaterror-contradice-prompt` — El FormatError (template del yaml + texto fijo) contradice el system prompt de la TUI y queda en el historial · medio, bug, esfuerzo M
-- [en curso] `textos-espanol-al-modelo` — Llegan al modelo marcadores de la UI en español aunque los templates del arnés están en inglés · bajo, bug, esfuerzo S
+- [hecho] `formaterror-contradice-prompt` — El FormatError (template del yaml + texto fijo) contradice el system prompt de la TUI y queda en el historial · medio, bug, esfuerzo M
+- [hecho] `textos-espanol-al-modelo` — Llegan al modelo marcadores de la UI en español aunque los templates del arnés están en inglés · bajo, bug, esfuerzo S
 
 #### Lote `modelos-http` — contrato `fix-modelos-http` · puertos 20080–20119 · rama `fix/modelos-http`
 
@@ -185,8 +185,8 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 *Parte 2*
 
 - [en curso] `politica-reintentos` — Reintentos ciegos: 4xx definitivos y cuotas agotadas se reintentan ~4 min sin aviso ni motivo · medio, bug, esfuerzo L
-- [en curso] `provider-error-text-viejo` — provider_error_text nunca se limpia y tras una compactación fallida apunta a memoria liberada · medio, bug, esfuerzo S
-- [en curso] `ruteo-proveedor-y-clave` — Prefijos sin ruta propia (openrouter/, gemini/…) usan OPENAI_API_KEY y pueden enviarla a otro proveedor · medio, issue, esfuerzo M
+- [hecho] `provider-error-text-viejo` — provider_error_text nunca se limpia y tras una compactación fallida apunta a memoria liberada · medio, bug, esfuerzo S
+- [hecho] `ruteo-proveedor-y-clave` — Prefijos sin ruta propia (openrouter/, gemini/…) usan OPENAI_API_KEY y pueden enviarla a otro proveedor · medio, issue, esfuerzo M
 
 *Parte 3*
 
@@ -236,33 +236,33 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 *Parte 1*
 
-- [pendiente] `recorte-16kb-corrompe-paso` — Recortar una salida de más de 16 KB corrompe el paso mostrado: sin salida, sin «Exited N» y ctrl+o abre otro · alto, bug, esfuerzo S
-- [pendiente] `recorte-16kb-antes-del-template` — El tope de 16 KB se aplica antes del head/tail del template: <output_head> no es el inicio real · medio, bug, esfuerzo M
-- [pendiente] `salida-64mib-readfailed` — Una salida de 64 MiB o más aborta el turno con ReadFailed, deja el temporal en /tmp y un tool_call huérfano · medio, bug, esfuerzo M
-- [pendiente] `environment-ignorado` — La sección `environment` del mini.yaml se ignora: timeout fijo de 30 s y sin PAGER/TQDM_DISABLE · medio, gap, esfuerzo S
-- [pendiente] `timeout-por-iteraciones` — El timeout de comandos se cuenta por iteraciones: 30 s nominales duran unos 41 s · bajo, bug, esfuerzo S
+- [hecho] `recorte-16kb-corrompe-paso` — Recortar una salida de más de 16 KB corrompe el paso mostrado: sin salida, sin «Exited N» y ctrl+o abre otro · alto, bug, esfuerzo S
+- [hecho] `recorte-16kb-antes-del-template` — El tope de 16 KB se aplica antes del head/tail del template: <output_head> no es el inicio real · medio, bug, esfuerzo M
+- [hecho] `salida-64mib-readfailed` — Una salida de 64 MiB o más aborta el turno con ReadFailed, deja el temporal en /tmp y un tool_call huérfano · medio, bug, esfuerzo M
+- [hecho] `environment-ignorado` — La sección `environment` del mini.yaml se ignora: timeout fijo de 30 s y sin PAGER/TQDM_DISABLE · medio, gap, esfuerzo S
+- [hecho] `timeout-por-iteraciones` — El timeout de comandos se cuenta por iteraciones: 30 s nominales duran unos 41 s · bajo, bug, esfuerzo S
 
 *Parte 2*
 
-- [pendiente] `repair-mojibake-en-comando` — El comando a ejecutar pasa dos veces por repairMojibake: un 'Ã©' literal se ejecuta como 'é' · medio, bug, esfuerzo M
+- [hecho] `repair-mojibake-en-comando` — El comando a ejecutar pasa dos veces por repairMojibake: un 'Ã©' literal se ejecuta como 'é' · medio, bug, esfuerzo M
 - [pendiente] `complete-task-oculta-comandos` — Cualquier comando que mencione COMPLETE_TASK desaparece del transcript y de ctrl+o · bajo, bug, esfuerzo S
-- [pendiente] `diff-crlf` — El diff de una conversión CRLF→LF dice «Only whitespace at the end of the file changed» · bajo, bug, esfuerzo S
+- [hecho] `diff-crlf` — El diff de una conversión CRLF→LF dice «Only whitespace at the end of the file changed» · bajo, bug, esfuerzo S
 
 #### Lote `config-arranque` — contrato `fix-config-arranque` · puertos 20200–20239 · rama `fix/config-arranque`
 
 *Parte 1*
 
-- [pendiente] `mini-yaml-cwd` — Un mini.yaml en el cwd reemplaza en silencio tu config; si es de otra herramienta, Thrifty no arranca · medio, bug, esfuerzo M
-- [pendiente] `installation-carpeta-global` — INSTALLATION.md manda poner mini.yaml en la carpeta global, pero ahí se ignora salvo con MSWEA_CONFIG_DIR · medio, bug, esfuerzo S
-- [pendiente] `env-comentarios` — El .env no quita comentarios en línea: el comentario acaba dentro de la API key · medio, bug, esfuerzo S
-- [pendiente] `cache-session-env` — THRIFTY_CACHE_SESSION puesto en el .env se ignora · bajo, bug, esfuerzo S
+- [hecho] `mini-yaml-cwd` — Un mini.yaml en el cwd reemplaza en silencio tu config; si es de otra herramienta, Thrifty no arranca · medio, bug, esfuerzo M
+- [hecho] `installation-carpeta-global` — INSTALLATION.md manda poner mini.yaml en la carpeta global, pero ahí se ignora salvo con MSWEA_CONFIG_DIR · medio, bug, esfuerzo S
+- [hecho] `env-comentarios` — El .env no quita comentarios en línea: el comentario acaba dentro de la API key · medio, bug, esfuerzo S
+- [hecho] `cache-session-env` — THRIFTY_CACHE_SESSION puesto en el .env se ignora · bajo, bug, esfuerzo S
 - [pendiente] `yaml-parser` — El parser YAML rechaza YAML común (---, >, multilínea) y malinterpreta otros casos sin avisar · medio, gap, esfuerzo M
 
 *Parte 2*
 
 - [pendiente] `errores-sin-contexto` — Los errores de arranque salen como nombre de error sin contexto ni pista · bajo, gap, esfuerzo M
 - [pendiente] `cli-flags` — CLI: -m o sessions -n sin valor salen con 2 en silencio; no hay --version, --opt=valor ni prompt inicial · bajo, gap, esfuerzo M
-- [pendiente] `model-name-template` — La variable {{model_name}} del prompt vale siempre 'zai/glm-5.3-flash' si no se usa -m · bajo, bug, esfuerzo S
+- [hecho] `model-name-template` — La variable {{model_name}} del prompt vale siempre 'zai/glm-5.3-flash' si no se usa -m · bajo, bug, esfuerzo S
 - [pendiente] `cwd-en-system-prompt` — El cwd va en el system prompt y rompe el cache de prompt entre proyectos (ya conocido) · bajo, issue, esfuerzo S
 - [pendiente] `format-errors-config` — max_consecutive_format_errors del config no llega a la TUI · bajo, gap, esfuerzo S
 
@@ -439,7 +439,7 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 *Parte 1*
 
-- [pendiente] `picker-doble-arroba` — El picker @ inserta la ruta con doble arroba («@@build.zig»), y con comillas queda «@"@"ruta"» · alto, bug, esfuerzo S
+- [hecho] `picker-doble-arroba` — El picker @ inserta la ruta con doble arroba («@@build.zig»), y con comillas queda «@"@"ruta"» · alto, bug, esfuerzo S
 - [pendiente] `picker-dir-ilegible` — El índice del picker @ se corta en el primer directorio ilegible, aunque esté excluido · medio, bug, esfuerzo S
 - [pendiente] `picker-gitignore-tope` — El índice @ ignora .gitignore, el tope de 4000 archivos depende del orden del walk y se reconstruye cada 2 s · bajo, improvement, esfuerzo L
 - [pendiente] `limite-imagenes-sesion` — El tope de 8 imágenes «por turno» se aplica a toda la sesión: los adjuntos nunca se liberan al enviar · medio, bug, esfuerzo S
@@ -463,13 +463,13 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 *Parte 1*
 
-- [pendiente] `arena-global-nunca-libera` — El arena global de mini_tui retiene todo lo que el app libera: memoria cuadrática (~470 MB en 40 turnos) · alto, issue, esfuerzo M
+- [hecho] `arena-global-nunca-libera` — El arena global de mini_tui retiene todo lo que el app libera: memoria cuadrática (~470 MB en 40 turnos) · alto, issue, esfuerzo M
 - [pendiente] `arenas-por-query` — Las arenas por query y por comando no se liberan hasta salir (independiente del arena global) · medio, issue, esfuerzo L
 
 *Parte 2*
 
 - [pendiente] `clon-transcript-por-escritura` — Cada escritura al transcript clona todas las entradas: O(sesión) por trozo y ~10 s en blanco al restaurar · alto, issue, esfuerzo M
-- [pendiente] `log-frame-sin-tope` — emitFrameRow agrega cada fila a un log de emisión sin tope y duplica sin liberar las filas que no cambiaron · medio, bug, esfuerzo S
+- [hecho] `log-frame-sin-tope` — emitFrameRow agrega cada fila a un log de emisión sin tope y duplica sin liberar las filas que no cambiaron · medio, bug, esfuerzo S
 - [pendiente] `visor-ctrl-o-rerender` — El visor ctrl+o re-renderiza el bloque completo cada 100 ms aunque nada cambie · medio, issue, esfuerzo S
 
 #### Lote `seguridad` — contrato `fix-seguridad` · puertos 20640–20679 · rama `fix/seguridad`
@@ -489,7 +489,7 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 *Parte 1*
 
-- [pendiente] `subdirectorio-reindexa` — Thrifty no arranca desde un subdirectorio de un proyecto ya indexado: reindexa la raíz y sale con exit 1 · alto, bug, esfuerzo M
+- [hecho] `subdirectorio-reindexa` — Thrifty no arranca desde un subdirectorio de un proyecto ya indexado: reindexa la raíz y sale con exit 1 · alto, bug, esfuerzo M
 - [pendiente] `zvec-sin-gitignore` — El índice .zvec-grep/ (varios MB) queda sin ignorar en git y aparece en el picker @ · medio, issue, esfuerzo S
 - [pendiente] `grepy-default-otros-binarios` — mini, swebench y programbench activan Grepy y el veto de grep por defecto, sin preflight ni prompt de Grepy · alto, bug, esfuerzo S
 - [pendiente] `radio-homonimos` — El radio de edición reporta callers de otra función homónima (ignora filteredOut de codegraph) · medio, bug, esfuerzo S
@@ -499,28 +499,28 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 *Parte 2*
 
 - [pendiente] `concept-graph-ignoran-filtros` — concept y graph ignoran path, file_type y limit, aunque la etiqueta muestra «in <path>» · medio, bug, esfuerzo S
-- [pendiente] `auto-frases-a-exact` — auto manda a exact (regex de ripgrep) frases en lenguaje natural con '?', '.' o paréntesis · medio, bug, esfuerzo S
-- [pendiente] `npm-global-sin-version` — El arranque instala paquetes npm globales sin confirmación y codegraph va sin versión fija ni verificación · medio, issue, esfuerzo M
-- [pendiente] `indice-desactualizado` — El índice de Grepy no se refresca: concept y graph responden sobre código viejo tras editar o al reabrir · medio, gap, esfuerzo M
+- [hecho] `auto-frases-a-exact` — auto manda a exact (regex de ripgrep) frases en lenguaje natural con '?', '.' o paréntesis · medio, bug, esfuerzo S
+- [hecho] `npm-global-sin-version` — El arranque instala paquetes npm globales sin confirmación y codegraph va sin versión fija ni verificación · medio, issue, esfuerzo M
+- [hecho] `indice-desactualizado` — El índice de Grepy no se refresca: concept y graph responden sobre código viejo tras editar o al reabrir · medio, gap, esfuerzo M
 - [pendiente] `sin-busqueda-por-nombre` — No hay forma de buscar archivos por nombre: la descripción prohíbe find -name y Grepy no lo cubre · bajo, gap, esfuerzo S
 
 *Parte 3*
 
-- [pendiente] `veto-inconsistente` — El veto de bash es inconsistente: bloquea codegraph sync y zg index, se salta con if/timeout y bloquea `|&` · bajo, bug, esfuerzo M
+- [hecho] `veto-inconsistente` — El veto de bash es inconsistente: bloquea codegraph sync y zg index, se salta con if/timeout y bloquea `|&` · bajo, bug, esfuerzo M
 - [pendiente] `limit-por-archivo` — `limit` de Grepy es un tope por archivo y el recorte de 16 KB descarta los primeros resultados · bajo, bug, esfuerzo M
 - [pendiente] `exact-opciones-rg` — exact busca en node_modules sin git, omite dotfiles y no limita líneas minificadas · bajo, improvement, esfuerzo S
-- [pendiente] `query-con-guion` — Un query con guion inicial se toma como opción en concept y graph · bajo, bug, esfuerzo S
-- [pendiente] `mode-null-graph-op` — `mode: null` es FormatError y un graph_op desconocido cae en silencio a exact · bajo, bug, esfuerzo S
-- [pendiente] `preflight-fallos-sin-salida` — Si el preflight de Grepy falla (npm EACCES, codegraph roto), el mensaje engaña y no ofrece salida · medio, bug, esfuerzo S
+- [hecho] `query-con-guion` — Un query con guion inicial se toma como opción en concept y graph · bajo, bug, esfuerzo S
+- [hecho] `mode-null-graph-op` — `mode: null` es FormatError y un graph_op desconocido cae en silencio a exact · bajo, bug, esfuerzo S
+- [hecho] `preflight-fallos-sin-salida` — Si el preflight de Grepy falla (npm EACCES, codegraph roto), el mensaje engaña y no ofrece salida · medio, bug, esfuerzo S
 
 *Parte 4*
 
-- [pendiente] `carpeta-vacia-no-arranca` — Con Grepy por defecto, Thrifty no arranca en una carpeta vacía, sin código o de solo lectura · medio, gap, esfuerzo M
+- [hecho] `carpeta-vacia-no-arranca` — Con Grepy por defecto, Thrifty no arranca en una carpeta vacía, sin código o de solo lectura · medio, gap, esfuerzo M
 - [pendiente] `radios-juntos-al-restaurar` — Al restaurar sesión, varios radios se juntan en una sola fila y el resumen dice «1 dependent … still use» · bajo, bug, esfuerzo S
 - [pendiente] `descripcion-radio-promete` — La descripción del tool promete el radio en todo cambio de firma y su ausencia es ambigua · bajo, improvement, esfuerzo S
 - [pendiente] `preflight-antes-tty` — El preflight de Grepy (npm install -g e índice) corre antes de comprobar el TTY · medio, issue, esfuerzo S
 - [pendiente] `veto-texto-exact` — El texto del veto de Grepy manda los nombres a exact, justo la guía que la descripción del tool corrigió · bajo, issue, esfuerzo S
-- [pendiente] `numfield-intcast-panic` — Un tool call Grepy con limit o context mayor que 4294967295 aborta el proceso (@intCast en numField) · medio, bug, esfuerzo S
+- [hecho] `numfield-intcast-panic` — Un tool call Grepy con limit o context mayor que 4294967295 aborta el proceso (@intCast en numField) · medio, bug, esfuerzo S
 
 ---
 
@@ -530,19 +530,19 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 *Parte 1*
 
-- [pendiente] `linux-no-compila` — Thrifty no compila en Linux (posix_spawn de Darwin, flags O_*, arc4random) y nada lo verifica · medio, bug, esfuerzo L
-- [pendiente] `bin-sh-dash` — El tool se anuncia como «bash» pero LocalEnvironment ejecuta con /bin/sh, que en Debian/Ubuntu es dash · medio, bug, esfuerzo S
+- [hecho] `linux-no-compila` — Thrifty no compila en Linux (posix_spawn de Darwin, flags O_*, arc4random) y nada lo verifica · medio, bug, esfuerzo L
+- [hecho] `bin-sh-dash` — El tool se anuncia como «bash» pero LocalEnvironment ejecuta con /bin/sh, que en Debian/Ubuntu es dash · medio, bug, esfuerzo S
 - [pendiente] `paste-solo-macos` — /paste solo funciona en macOS (falta wl-paste/xclip en Linux) · bajo, gap, esfuerzo M
 
 *Parte 2*
 
-- [pendiente] `xdg-config-home` — En Linux se ignora XDG_CONFIG_HOME: Thrifty y mini-swe-agent leen .env y mini.yaml de carpetas distintas · bajo, bug, esfuerzo S
+- [hecho] `xdg-config-home` — En Linux se ignora XDG_CONFIG_HOME: Thrifty y mini-swe-agent leen .env y mini.yaml de carpetas distintas · bajo, bug, esfuerzo S
 
 #### Lote `ux-mejoras` — contrato `fix-ux-mejoras` · puertos 20760–20799 · rama `fix/ux-mejoras`
 
 *Parte 1*
 
-- [pendiente] `ayuda-teclas` — No hay ayuda de teclas: /help solo lista slash commands y el footer nunca dice «esc to interrupt» · medio, gap, esfuerzo S
+- [hecho] `ayuda-teclas` — No hay ayuda de teclas: /help solo lista slash commands y el footer nunca dice «esc to interrupt» · medio, gap, esfuerzo S
 - [pendiente] `tema-persistencia` — El tema no se detecta al arrancar ni persiste; /verbose y /tools tampoco · bajo, gap, esfuerzo M
 - [pendiente] `ctrl-o-solo-ultimo` — ctrl+o solo abre el último bloque: no se puede ver la salida de comandos anteriores · medio, gap, esfuerzo M
 
@@ -564,12 +564,13 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 ## 6. Estado al escribir este documento
 
-- **Hechos (10):** en las ramas `fix/terminal-salida` (4), `fix/utf8-plantillas` (3) y `fix/modelos-http` (3), ya revisados por contrato propio y por los contratos existentes que tocaban.
-- **En curso (16):** oleada 1 relanzada tras el corte de facturación del
-  28-oct; incluye un commit WIP rescatado por lote que los agentes terminan o
-  corrigen antes de que la revisión adversarial audite la rama completa.
-- **Pendientes (168):** oleadas 2 a 7.
-- `fix/auditoria` solo tiene el commit de la firma del registro de contratos.
+- **Hechos (46):** integrados en `fix/auditoria-integracion`, con contrato
+  propio o regresión existente; la suite completa y los cruces a Linux
+  x86_64/aarch64 (musl, compilación) pasaron el 28-oct.
+- **En curso (11):** terminados parcialmente o esperando la revisión
+  adversarial del lote correspondiente (por ejemplo, política de reintentos).
+- **Pendientes (137):** oleadas 2 a 7.
+- La rama de integración todavía no se mezcla a `main` ni se sube.
 
 ## 7. Dónde viven los datos completos
 
