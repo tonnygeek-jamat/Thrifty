@@ -91,6 +91,7 @@ const contracts = [_]Contract{
     .{ .name = "tui-doc-cap", .path = "tests/unit/tui_doc_cap_test.zig", .kind = .unit },
     // menú slash solo con lo cableado (/quit), aire sobre Thinking, robot
     .{ .name = "tui-retoques", .path = "tests/unit/tui_retoques_test.zig", .kind = .unit },
+    .{ .name = "fix-utf8-plantillas", .path = "tests/unit/fix_utf8_plantillas_test.zig", .kind = .unit },
     // compactación de contexto: /compact + auto-compact por presupuesto
     .{ .name = "compaction", .path = "tests/unit/compaction_test.zig", .kind = .unit },
     // búsqueda: picker @ (índice de archivos) y /records (evidencia M/T)
@@ -122,6 +123,7 @@ const contracts = [_]Contract{
     .{ .name = "cache-call-config", .path = "tests/integration/cache_call_config_test.zig", .kind = .integration },
     .{ .name = "tui-doc-cap", .path = "tests/integration/tui_doc_cap_test.zig", .kind = .integration },
     .{ .name = "tui-retoques", .path = "tests/integration/tui_retoques_test.zig", .kind = .integration },
+    .{ .name = "fix-utf8-plantillas", .path = "tests/integration/fix_utf8_plantillas_test.zig", .kind = .integration },
     .{ .name = "fix-terminal-salida", .path = "tests/integration/fix_terminal_salida_test.zig", .kind = .integration },
     // ---- e2e ----
     .{ .name = "mini-cli", .path = "tests/e2e/mini_cli_test.zig", .kind = .e2e },
@@ -141,6 +143,7 @@ const contracts = [_]Contract{
     .{ .name = "tui-model-filter", .path = "tests/e2e/tui_model_filter_test.zig", .kind = .e2e },
     .{ .name = "tui-doc-cap", .path = "tests/e2e/tui_doc_cap_test.zig", .kind = .e2e },
     .{ .name = "tui-retoques", .path = "tests/e2e/tui_retoques_test.zig", .kind = .e2e },
+    .{ .name = "fix-utf8-plantillas", .path = "tests/e2e/fix_utf8_plantillas_test.zig", .kind = .e2e },
     .{ .name = "fix-terminal-salida", .path = "tests/e2e/fix_terminal_salida_test.zig", .kind = .e2e },
 };
 
