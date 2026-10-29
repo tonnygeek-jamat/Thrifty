@@ -164,6 +164,7 @@ pub const MarkdownProcessor = struct {
     active_footnote: ?ActiveFootnote = null,
     next_footnote_number: usize = 0,
     previous_line_was_blank: bool = true,
+    terminal_width: usize = 0,
 
     pub fn deinit(self: *MarkdownProcessor, alloc: Allocator) void {
         self.line_buf.deinit(alloc);
@@ -463,7 +464,8 @@ pub const MarkdownProcessor = struct {
         }
 
         if (bp.isHorizontalRule(line)) {
-            try ansi.writeHorizontalRule(alloc, out);
+            const hr_w = if (self.terminal_width > 4) @min(self.terminal_width - 4, 60) else ansi.horizontal_rule_width;
+            try ansi.writeHorizontalRuleWidth(alloc, out, hr_w);
             return;
         }
 

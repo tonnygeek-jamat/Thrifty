@@ -182,6 +182,34 @@ test "veto bash: buscar en archivos se detecta, filtrar una salida no" {
     // Redirecciones y opciones de xargs con argumento.
     try std.testing.expectEqualStrings("grep", v("ls 2>/dev/null | xargs -I {} grep x {}").?);
     try std.testing.expectEqualStrings("grep", v("'grep' -rn x .").?);
+    // Veto consistente: no bloquea sync ni index, detecta if y timeout, permite |&
+    try std.testing.expect(v("codegraph sync -q") == null);
+    try std.testing.expect(v("zg index") == null);
+    try std.testing.expect(v("codegraph --version") == null);
+    try std.testing.expect(v("cat -n src/a.ts |& grep -n token") == null);
+    try std.testing.expectEqualStrings("grep", v("if grep -q pattern file; then echo ok; fi").?);
+    try std.testing.expectEqualStrings("rg", v("timeout 10 rg pattern src").?);
+}
+
+test "concept y graph con filtros y query con guion" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const zg_filtered = try cmd(a, .{ .query = "-v flag parsing", .mode = .concept, .path = "src/tui", .file_type = "zig" });
+    try std.testing.expect(std.mem.indexOf(u8, zg_filtered, "-t 'zig'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zg_filtered, "-g 'src/tui/**'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zg_filtered, "-- '-v flag parsing'") != null);
+
+    const cg_filtered = try cmd(a, .{ .query = "-foo", .mode = .graph, .graph_op = .impact, .path = "src/main.zig", .limit = 10 });
+    try std.testing.expect(std.mem.indexOf(u8, cg_filtered, "--file 'src/main.zig'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cg_filtered, "--limit 10") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cg_filtered, "-- '-foo'") != null);
+}
+
+test "auto: frases de 3+ palabras resuelven a concept aunque tengan puntuacion" {
+    try std.testing.expectEqual(grepy.Mode.concept, grepy.resolveMode(.{ .query = "how to configure config.yaml?" }));
+    try std.testing.expectEqual(grepy.Mode.concept, grepy.resolveMode(.{ .query = "where is the cache (split)?" }));
+    try std.testing.expectEqual(grepy.Mode.exact, grepy.resolveMode(.{ .query = "config.yaml" }));
 }
 
 test "display: la llamada se muestra como Grepy, con el modo resuelto" {

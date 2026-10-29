@@ -47,6 +47,14 @@ pub const Captured = struct {
     }
 };
 
+fn isConvertibleFormat(path: []const u8) bool {
+    const exts = [_][]const u8{ ".heic", ".HEIC", ".heif", ".HEIF", ".tiff", ".TIFF", ".tif", ".TIF", ".bmp", ".BMP" };
+    for (exts) |ext| {
+        if (std.mem.endsWith(u8, path, ext)) return true;
+    }
+    return false;
+}
+
 /// Lee un archivo del disco validando que sea una imagen soportada.
 pub fn loadImageFile(alloc: std.mem.Allocator, path: []const u8) CaptureError!Captured {
     const bytes = fsutil.readFileAlloc(alloc, path) catch |err| switch (err) {
@@ -58,15 +66,46 @@ pub fn loadImageFile(alloc: std.mem.Allocator, path: []const u8) CaptureError!Ca
         alloc.free(bytes);
         return error.ImageTooLarge;
     }
-    const media_type = image_data.detectMediaTypeFromBytes(bytes) orelse {
-        alloc.free(bytes);
+    var resolved_bytes = bytes;
+    var resolved_media_type: ?[]const u8 = image_data.detectMediaTypeFromBytes(bytes);
+    if (resolved_media_type == null and builtin.os.tag == .macos and isConvertibleFormat(path)) {
+        var rand_bytes: [8]u8 = undefined;
+        fsutil.randomBytes(&rand_bytes);
+        const temp_png = std.fmt.allocPrint(alloc, "/tmp/thrifty-conv-{x}.png", .{&rand_bytes}) catch null;
+        if (temp_png) |tmp| {
+            defer alloc.free(tmp);
+            defer fsutil.deleteFile(alloc, tmp) catch {};
+            const empty_env = [_]?[*:0]const u8{null};
+            const res = procrun.runSession(
+                alloc,
+                &[_][]const u8{ "/usr/bin/sips", "-s", "format", "png", path, "--out", tmp },
+                "",
+                &empty_env,
+                30,
+                false,
+            ) catch null;
+            if (res != null and res.?.returncode == 0) {
+                if (fsutil.readFileAlloc(alloc, tmp)) |converted| {
+                    if (converted.len > 0 and converted.len <= max_bytes) {
+                        alloc.free(resolved_bytes);
+                        resolved_bytes = converted;
+                        resolved_media_type = image_data.detectMediaTypeFromBytes(converted);
+                    } else {
+                        alloc.free(converted);
+                    }
+                } else |_| {}
+            }
+        }
+    }
+    const media_type = resolved_media_type orelse {
+        alloc.free(resolved_bytes);
         return error.UnsupportedImage;
     };
     var captured: Captured = .{
-        .bytes = bytes,
+        .bytes = resolved_bytes,
         .media_type = media_type,
         .path = alloc.dupe(u8, path) catch {
-            alloc.free(bytes);
+            alloc.free(resolved_bytes);
             return error.OutOfMemory;
         },
     };
@@ -115,7 +154,7 @@ fn downscaleForModel(alloc: std.mem.Allocator, captured: *Captured, max_edge: u3
     if (captured.bytes.len == 0 or max_edge == 0) return;
 
     var rand_bytes: [8]u8 = undefined;
-    std.c.arc4random_buf(&rand_bytes, rand_bytes.len);
+    fsutil.randomBytes(&rand_bytes);
     const ext = extensionFor(captured.media_type);
     const source_path = std.fmt.allocPrint(alloc, "/tmp/thrifty-img-{x}.{s}", .{ &rand_bytes, ext }) catch return;
     defer alloc.free(source_path);
@@ -168,7 +207,7 @@ pub fn captureFromClipboard(alloc: std.mem.Allocator) CaptureError!Captured {
 
     var rand_bytes: [8]u8 = undefined;
     // Mismo generador que usa procrun para sus temporales.
-    std.c.arc4random_buf(&rand_bytes, rand_bytes.len);
+    fsutil.randomBytes(&rand_bytes);
     const png_path = std.fmt.allocPrint(alloc, "/tmp/thrifty-paste-{x}.png", .{&rand_bytes}) catch
         return error.OutOfMemory;
     defer alloc.free(png_path);

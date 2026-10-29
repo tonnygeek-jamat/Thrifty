@@ -424,3 +424,23 @@ test "edit_watch: dispositivos y FIFOs no se leen (no bloquean la TUI)" {
     defer edit_watch.freeChanges(a, list);
     try testing.expectEqual(@as(usize, 0), list.len);
 }
+
+test "renderFileChange: conversion CRLF -> LF reporta cambio de finales de linea" {
+    const a = testing.allocator;
+    const pal = rows.Palette.plain;
+    const crlf_to_lf = try rows.renderFileChange(a, .{
+        .path = "test.txt",
+        .before = "linea1\r\nlinea2\r\n",
+        .after = "linea1\nlinea2\n",
+    }, 80, pal);
+    defer a.free(crlf_to_lf);
+    try testing.expect(std.mem.indexOf(u8, crlf_to_lf, "Line endings changed (CRLF → LF)") != null);
+
+    const lf_to_crlf = try rows.renderFileChange(a, .{
+        .path = "test.txt",
+        .before = "linea1\nlinea2\n",
+        .after = "linea1\r\nlinea2\r\n",
+    }, 80, pal);
+    defer a.free(lf_to_crlf);
+    try testing.expect(std.mem.indexOf(u8, lf_to_crlf, "Line endings changed (LF → CRLF)") != null);
+}

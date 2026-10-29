@@ -83,6 +83,19 @@ fn quoted(alloc: std.mem.Allocator, s: []const u8) ![]const u8 {
 }
 
 fn looksLikeExact(q: []const u8) bool {
+    // Si tiene 3 o más palabras, casi con seguridad es una frase en lenguaje natural.
+    var words: usize = 0;
+    var in_word = false;
+    for (q) |ch| {
+        if (ch == ' ' or ch == '\t' or ch == '\n') {
+            in_word = false;
+        } else if (!in_word) {
+            in_word = true;
+            words += 1;
+        }
+    }
+    if (words >= 3) return false;
+
     const meta = "\\^$.*+?()[]{}|";
     for (q) |ch| {
         if (std.mem.indexOfScalar(u8, meta, ch) != null) return true;
@@ -141,16 +154,43 @@ pub fn buildCommand(alloc: std.mem.Allocator, args: Args) ![]const u8 {
             }
         },
         .concept => {
-            try out.appendSlice(alloc, "zg query ");
-            try out.appendSlice(alloc, try quoted(alloc, args.query));
+            try out.appendSlice(alloc, "zg query");
+            if (args.file_type) |t| {
+                try out.appendSlice(alloc, " -t ");
+                try out.appendSlice(alloc, try quoted(alloc, t));
+            }
+            if (args.path) |p| {
+                const glob = if (std.mem.endsWith(u8, p, "/"))
+                    try std.fmt.allocPrint(alloc, "{s}**", .{p})
+                else
+                    try std.fmt.allocPrint(alloc, "{s}/**", .{p});
+                try out.appendSlice(alloc, " -g ");
+                try out.appendSlice(alloc, try quoted(alloc, glob));
+            }
             if (args.include) |g| {
                 try out.appendSlice(alloc, " -g ");
                 try out.appendSlice(alloc, try quoted(alloc, g));
             }
+            if (std.mem.startsWith(u8, args.query, "-")) {
+                try out.appendSlice(alloc, " --");
+            }
+            try out.append(alloc, ' ');
+            try out.appendSlice(alloc, try quoted(alloc, args.query));
         },
         .graph => {
             try out.appendSlice(alloc, "codegraph ");
             try out.appendSlice(alloc, opName(graphOpOf(args)));
+            if (args.path) |p| {
+                try out.appendSlice(alloc, " --file ");
+                try out.appendSlice(alloc, try quoted(alloc, p));
+            }
+            if (args.limit) |n| {
+                const b = try std.fmt.allocPrint(alloc, " --limit {d}", .{n});
+                try out.appendSlice(alloc, b);
+            }
+            if (std.mem.startsWith(u8, args.query, "-")) {
+                try out.appendSlice(alloc, " --");
+            }
             try out.append(alloc, ' ');
             try out.appendSlice(alloc, try quoted(alloc, args.query));
         },
@@ -301,8 +341,7 @@ pub fn collectFacts(alloc: std.mem.Allocator) !Facts {
 /// Version fijada del motor: instalar "latest" en cada arranque seria una
 /// loteria. Se instala esta y se verifica despues.
 pub const engine_package = "@zvec/zvec-grep@0.2.2";
-pub const graph_package = "@colbymchenry/codegraph";
-
+pub const graph_package = "@colbymchenry/codegraph@1.6.2";
 
 fn exec(alloc: std.mem.Allocator, envp: []const ?[*:0]const u8, cwd: []const u8, cmd: []const u8, timeout_s: u32) !procrun.SessionResult {
     return procrun.runSession(alloc, &[_][]const u8{ "/bin/sh", "-c", cmd }, cwd, envp, timeout_s, true);
@@ -315,9 +354,21 @@ fn packageManager(alloc: std.mem.Allocator, envp: []const ?[*:0]const u8) ![]con
     return error.NoPackageManager;
 }
 
-/// Instala lo que falte. Devuelve false si no se pudo: el llamador para.
+pub const BinaryOutcome = enum { ready, declined, failed };
+
+fn confirmInstall(pm: []const u8, pkg: []const u8) bool {
+    std.debug.print("Thrifty wants to install a Grepy dependency:\n  {s} install -g {s}\nInstall now? [Y/n] ", .{ pm, pkg });
+    var buf: [64]u8 = undefined;
+    const got = std.posix.read(0, &buf) catch return false;
+    if (got == 0) return false;
+    const first = buf[0];
+    return first == '\n' or first == '\r' or first == 'y' or first == 'Y';
+}
+
+/// Instala lo que falte, siempre con confirmación explícita. `declined`
+/// deja al llamador continuar con el buscador bash; `failed` es un error real.
 /// La salida va a stderr, que es la terminal del usuario.
-pub fn ensureBinaries(alloc: std.mem.Allocator) !bool {
+pub fn ensureBinaries(alloc: std.mem.Allocator) !BinaryOutcome {
     const envp = try shellEnv(alloc);
     var ok = true;
     const need = [_]struct { bin: []const u8, pkg: []const u8, label: []const u8 }{
@@ -326,27 +377,36 @@ pub fn ensureBinaries(alloc: std.mem.Allocator) !bool {
     };
     for (need) |item| {
         if (try whichShell(alloc, envp, item.bin)) continue;
-        std.debug.print("Grepy is not installed \u{2014} installing the {s} ({s})...\n", .{ item.label, item.pkg });
+        std.debug.print("Grepy is not installed \u{2014} it needs the {s} ({s}).\n", .{ item.label, item.pkg });
         const pm = packageManager(alloc, envp) catch {
             std.debug.print("Grepy install failed \u{2014} no npm, pnpm or bun on PATH.\n", .{});
-            return false;
+            return .failed;
         };
+        if (!confirmInstall(pm, item.pkg)) {
+            std.debug.print("Skipped. Continuing with the bash search tool for this session.\n", .{});
+            return .declined;
+        }
         const cmd = try std.fmt.allocPrint(alloc, "{s} install -g {s}", .{ pm, item.pkg });
         const res = exec(alloc, envp, "", cmd, 600) catch {
             std.debug.print("Grepy install failed \u{2014} could not run {s}.\n", .{pm});
-            return false;
+            return .failed;
         };
         if (res.returncode != 0) {
             std.debug.print("Grepy install failed \u{2014} {s} exited with {d}:\n{s}\n", .{ pm, res.returncode, res.output });
-            return false;
+            if (std.mem.indexOf(u8, res.output, "EACCES") != null) {
+                std.debug.print("Permission denied during npm global install. Try fixing npm permissions or run with MSWEA_SEARCH_TOOL=bash.\n", .{});
+            }
+            std.debug.print("Tip: Disable Grepy (MSWEA_SEARCH_TOOL=bash) to run without Grepy.\n", .{});
+            return .failed;
         }
         std.debug.print("\u{2713} Grepy installed ({s}).\n", .{item.pkg});
         if (!try whichShell(alloc, envp, item.bin)) {
             std.debug.print("Grepy install failed \u{2014} {s} is still not on PATH.\n", .{item.bin});
+            std.debug.print("Tip: Disable Grepy (MSWEA_SEARCH_TOOL=bash) to run without Grepy.\n", .{});
             ok = false;
         }
     }
-    return ok;
+    return if (ok) .ready else .failed;
 }
 
 /// Construye lo que falte del indice (grafo y/o motor) bajo un solo aviso.
@@ -357,19 +417,61 @@ pub const Built = struct {
     files: u64 = 0,
 };
 
+/// Busca la raíz del proyecto hacia arriba (donde esté .zvec-grep, .codegraph o .git).
+pub fn findGrepyRoot(alloc: std.mem.Allocator, start_dir: []const u8) ![]const u8 {
+    var cur = try alloc.dupe(u8, start_dir);
+    while (true) {
+        const test_path = try std.fmt.allocPrint(alloc, "{s}/.zvec-grep/index.zvec", .{cur});
+        defer alloc.free(test_path);
+        if (fsutil.fileExists(alloc, test_path)) return cur;
+        const test_git = try std.fmt.allocPrint(alloc, "{s}/.git", .{cur});
+        defer alloc.free(test_git);
+        if (fsutil.fileExists(alloc, test_git)) return cur;
+        const test_cg = try std.fmt.allocPrint(alloc, "{s}/.codegraph", .{cur});
+        defer alloc.free(test_cg);
+        if (fsutil.fileExists(alloc, test_cg)) return cur;
+        const parent = std.fs.path.dirname(cur) orelse break;
+        if (parent.len == cur.len) break;
+        const next = try alloc.dupe(u8, parent);
+        alloc.free(cur);
+        cur = next;
+    }
+    alloc.free(cur);
+    return try alloc.dupe(u8, start_dir);
+}
+
 pub fn ensureIndex(alloc: std.mem.Allocator) !Built {
     const envp = try shellEnv(alloc);
     const cwd = try fsutil.getCwd(alloc);
-    const index_path = try std.fmt.allocPrint(alloc, "{s}/.zvec-grep/index.zvec", .{cwd});
-    const status = codegraphStatusText(alloc, envp, cwd) catch "";
+    const root = try findGrepyRoot(alloc, cwd);
+    defer alloc.free(root);
+    const index_path = try std.fmt.allocPrint(alloc, "{s}/.zvec-grep/index.zvec", .{root});
+    defer alloc.free(index_path);
+    const status = codegraphStatusText(alloc, envp, root) catch "";
     const need_graph = parseCodegraphStatus(status) == .not_initialized;
     const need_engine = !fsutil.fileExists(alloc, index_path);
-    if (!need_graph and !need_engine) return .{ .outcome = .ready };
+    if (need_graph or need_engine) {
+        // Carpetas vacías, sin código o de solo lectura no deben impedir
+        // arrancar: Grepy queda para otra sesión y el turno usa bash.
+        if ((parseFileCount(status) orelse 0) == 0 and (parseNodeCount(status) orelse 0) == 0) {
+            return .{ .outcome = .unsupported, .files = 0 };
+        }
+        const probe = try std.fmt.allocPrint(alloc, "{s}/.thrifty-grepy-write-test", .{root});
+        defer alloc.free(probe);
+        fsutil.writeFile(alloc, probe, "ok") catch return .{ .outcome = .unsupported, .files = 0 };
+        fsutil.deleteFile(alloc, probe) catch {};
+    }
+    if (!need_graph and !need_engine) {
+        // El índice ya existe: sync incremental rápido
+        _ = exec(alloc, envp, root, "codegraph sync -q", 60) catch {};
+        _ = exec(alloc, envp, root, "zg index", 60) catch {};
+        return .{ .outcome = .ready };
+    }
     std.debug.print("\u{23f3} Building the Grepy index \u{2014} first run here, this takes a few seconds...\n", .{});
     const started = fsutil.nowF64();
     if (need_graph) {
         // -y: sin prompts; sin TTY init se quedaria esperando.
-        const g = exec(alloc, envp, cwd, "codegraph init -y", 900) catch {
+        const g = exec(alloc, envp, root, "codegraph init -y", 900) catch {
             std.debug.print("\u{2717} Grepy index failed \u{2014} could not run the code graph.\n", .{});
             return .{ .outcome = .failed };
         };
@@ -379,9 +481,9 @@ pub fn ensureIndex(alloc: std.mem.Allocator) !Built {
         }
         // Sin simbolos el proyecto no es soportado: se deshace lo creado
         // (el repo queda como estaba) y el veredicto rechaza con el motivo.
-        const after = codegraphStatusText(alloc, envp, cwd) catch "";
+        const after = codegraphStatusText(alloc, envp, root) catch "";
         if ((parseNodeCount(after) orelse 0) == 0) {
-            _ = exec(alloc, envp, cwd, "codegraph uninit -f", 60) catch {};
+            _ = exec(alloc, envp, root, "codegraph uninit -f", 60) catch {};
             return .{ .outcome = .unsupported, .files = parseFileCount(after) orelse 0 };
         }
     }
@@ -390,7 +492,7 @@ pub fn ensureIndex(alloc: std.mem.Allocator) !Built {
         std.debug.print("\u{2713} Grepy index ready \u{00b7} {d:.1}s\n", .{secs0});
         return .{ .outcome = .ready };
     }
-    const res = exec(alloc, envp, cwd, "zg index", 900) catch {
+    const res = exec(alloc, envp, root, "zg index", 900) catch {
         std.debug.print("\u{2717} Grepy index failed \u{2014} could not run the engine.\n", .{});
         return .{ .outcome = .failed };
     };
@@ -402,11 +504,15 @@ pub fn ensureIndex(alloc: std.mem.Allocator) !Built {
         std.debug.print("\u{2717} Grepy index failed \u{2014} the engine reported success but no index exists.\n", .{});
         return .{ .outcome = .failed };
     }
+    const zg_ignore = try std.fmt.allocPrint(alloc, "{s}/.zvec-grep/.gitignore", .{root});
+    defer alloc.free(zg_ignore);
+    if (!fsutil.fileExists(alloc, zg_ignore)) {
+        _ = exec(alloc, envp, root, "echo '*' > .zvec-grep/.gitignore", 10) catch {};
+    }
     const secs = fsutil.nowF64() - started;
     std.debug.print("\u{2713} Grepy index ready \u{00b7} {d:.1}s\n", .{secs});
     return .{ .outcome = .ready };
 }
-
 
 // ---------------------------------------------------------------------------
 // Display y veto en bash (solo con Grepy activo).
@@ -430,8 +536,23 @@ pub fn displayLabel(alloc: std.mem.Allocator, args: Args) ![]const u8 {
 }
 
 const search_bins = [_][]const u8{ "grep", "egrep", "fgrep", "rg", "ag", "ack", "zg", "codegraph" };
-const cmd_prefixes = [_][]const u8{ "sudo", "env", "command", "builtin", "time", "nohup", "exec", "nice", "{", "!" };
+const cmd_prefixes = [_][]const u8{
+    "sudo", "env",  "command", "builtin", "time", "nohup", "exec",  "nice", "{", "!",
+    "if",   "then", "else",    "elif",    "do",   "while", "until",
+};
 const xargs_opts_with_arg = [_][]const u8{ "-I", "-n", "-P", "-L", "-s", "-E", "-d", "-a" };
+
+fn isNonSearchSubcmd(tool: []const u8, sub: []const u8) bool {
+    if (std.mem.eql(u8, tool, "codegraph")) {
+        const allowed = [_][]const u8{ "sync", "index", "init", "uninit", "status", "--version", "-v", "--help", "-h" };
+        return inList(&allowed, sub);
+    }
+    if (std.mem.eql(u8, tool, "zg")) {
+        const allowed = [_][]const u8{ "index", "status", "--version", "-v", "--help", "-h" };
+        return inList(&allowed, sub);
+    }
+    return false;
+}
 
 fn inList(list: []const []const u8, w: []const u8) bool {
     for (list) |x| if (std.mem.eql(u8, x, w)) return true;
@@ -466,6 +587,8 @@ pub fn bashSearchViolation(cmd: []const u8) ?[]const u8 {
     var xargs_pending = false;
     var xargs_skip = false;
     var prev_exec = false;
+    var timeout_pending = false;
+    var pending_grepy_bin: ?[]const u8 = null;
     var heredoc_delim_pending = false;
     var heredoc_delim: [128]u8 = undefined;
     var heredoc_len: usize = 0;
@@ -478,10 +601,12 @@ pub fn bashSearchViolation(cmd: []const u8) ?[]const u8 {
             i += 1;
             continue;
         }
+        const is_pipe_and = (c == '|' and i + 1 < cmd.len and cmd[i + 1] == '&');
         const boundary = c == '\n' or c == ';' or c == '(' or c == ')' or c == '`' or c == '&' or
             (c == '|' and i + 1 < cmd.len and cmd[i + 1] == '|') or
             (c == '$' and i + 1 < cmd.len and cmd[i + 1] == '(');
-        if (boundary or c == '|') {
+        if (boundary or c == '|' or is_pipe_and) {
+            if (pending_grepy_bin) |b| return b;
             // Un heredoc empieza en la linea siguiente: se salta su cuerpo.
             if (c == '\n' and heredoc_active) {
                 heredoc_active = false;
@@ -502,16 +627,18 @@ pub fn bashSearchViolation(cmd: []const u8) ?[]const u8 {
                 if (!found) return null; // heredoc hasta el final: todo es datos
                 continue;
             }
-            const two = (c == '|' or c == '&' or c == '$') and i + 1 < cmd.len and (cmd[i + 1] == c or cmd[i + 1] == '(');
+            const two = ((c == '|' or c == '&' or c == '$') and i + 1 < cmd.len and (cmd[i + 1] == c or cmd[i + 1] == '(')) or is_pipe_and;
             i += if (two) 2 else 1;
             expect_cmd = true;
-            in_filter = (c == '|' and !two);
+            in_filter = ((c == '|' and !two) or is_pipe_and);
             skip_next = false;
             is_git = false;
             git_sub_seen = false;
             xargs_pending = false;
             xargs_skip = false;
             prev_exec = false;
+            timeout_pending = false;
+            pending_grepy_bin = null;
             continue;
         }
         if (c == '<' or c == '>') {
@@ -565,12 +692,36 @@ pub fn bashSearchViolation(cmd: []const u8) ?[]const u8 {
             continue;
         }
         if (overflow or word.len == 0) continue;
+        if (pending_grepy_bin) |b| {
+            if (isNonSearchSubcmd(b, word)) {
+                pending_grepy_bin = null;
+                continue;
+            } else {
+                return b;
+            }
+        }
+        if (timeout_pending) {
+            if (word.len > 0 and (word[0] == '-' or (word[0] >= '0' and word[0] <= '9'))) {
+                continue;
+            }
+            timeout_pending = false;
+        }
         if (expect_cmd) {
+            if (std.mem.eql(u8, word, "timeout")) {
+                timeout_pending = true;
+                continue;
+            }
             if (isAssignment(word) or inList(&cmd_prefixes, word)) continue;
             expect_cmd = false;
             is_git = std.mem.eql(u8, word, "git");
             if (!in_filter) {
-                if (searchBin(word)) |b| return b;
+                if (searchBin(word)) |b| {
+                    if (std.mem.eql(u8, b, "codegraph") or std.mem.eql(u8, b, "zg")) {
+                        pending_grepy_bin = b;
+                        continue;
+                    }
+                    return b;
+                }
             }
             if (std.mem.eql(u8, word, "xargs")) xargs_pending = true;
             continue;
@@ -602,5 +753,6 @@ pub fn bashSearchViolation(cmd: []const u8) ?[]const u8 {
             if (std.mem.eql(u8, word, "grep")) return "grep";
         }
     }
+    if (pending_grepy_bin) |b| return b;
     return null;
 }

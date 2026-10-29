@@ -34,6 +34,11 @@ pub const EnvMap = std.process.Environ.Map;
 
 pub fn globalConfigDir(alloc: std.mem.Allocator, env: *EnvMap) ![]const u8 {
     if (env.get("MSWEA_GLOBAL_CONFIG_DIR")) |d| return try alloc.dupe(u8, d);
+    if (builtin.os.tag != .macos and builtin.os.tag != .windows) {
+        if (env.get("XDG_CONFIG_HOME")) |xdg| {
+            if (xdg.len > 0) return try std.fmt.allocPrint(alloc, "{s}/mini-swe-agent", .{xdg});
+        }
+    }
     const home: []const u8 = env.get("HOME") orelse homeFromLibc() orelse return error.NoHomeDirectory;
     return switch (builtin.os.tag) {
         .macos => try std.fmt.allocPrint(alloc, "{s}/Library/Application Support/mini-swe-agent", .{home}),
@@ -57,7 +62,7 @@ pub fn globalConfigFile(alloc: std.mem.Allocator, env: *EnvMap) ![]const u8 {
     return try std.fmt.allocPrint(alloc, "{s}/.env", .{dir});
 }
 
-/// load_dotenv del .env global (python-dotenv): KEY=VALUE, export, comillas.
+/// load_dotenv del .env global (python-dotenv): KEY=VALUE, export, comillas, comentarios en línea.
 pub fn loadGlobalDotenv(alloc: std.mem.Allocator, path: []const u8, env: *EnvMap, override: bool) !void {
     const src = fsutil.readFileAlloc(alloc, path) catch |err| switch (err) {
         error.FileNotFound => return,
@@ -73,9 +78,63 @@ pub fn loadGlobalDotenv(alloc: std.mem.Allocator, path: []const u8, env: *EnvMap
         const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
         const key = std.mem.trim(u8, line[0..eq], " \t");
         var val = std.mem.trim(u8, line[eq + 1 ..], " \t");
-        if (val.len >= 2 and ((val[0] == '"' and val[val.len - 1] == '"') or (val[0] == '\'' and val[val.len - 1] == '\''))) {
-            val = val[1 .. val.len - 1];
+        var owned_val: ?[]const u8 = null;
+        defer if (owned_val) |ov| alloc.free(ov);
+
+        if (val.len > 0 and val[0] == '"') {
+            var end_quote: ?usize = null;
+            var i: usize = 1;
+            while (i < val.len) : (i += 1) {
+                if (val[i] == '\\' and i + 1 < val.len) {
+                    i += 1;
+                } else if (val[i] == '"') {
+                    end_quote = i;
+                    break;
+                }
+            }
+            if (end_quote) |eq_idx| {
+                const inner = val[1..eq_idx];
+                var buf: std.ArrayList(u8) = .empty;
+                defer buf.deinit(alloc);
+                var j: usize = 0;
+                while (j < inner.len) : (j += 1) {
+                    if (inner[j] == '\\' and j + 1 < inner.len) {
+                        j += 1;
+                        switch (inner[j]) {
+                            'n' => try buf.append(alloc, '\n'),
+                            'r' => try buf.append(alloc, '\r'),
+                            't' => try buf.append(alloc, '\t'),
+                            '\\' => try buf.append(alloc, '\\'),
+                            '"' => try buf.append(alloc, '"'),
+                            else => {
+                                try buf.append(alloc, '\\');
+                                try buf.append(alloc, inner[j]);
+                            },
+                        }
+                    } else {
+                        try buf.append(alloc, inner[j]);
+                    }
+                }
+                owned_val = try alloc.dupe(u8, buf.items);
+                val = owned_val.?;
+            }
+        } else if (val.len > 0 and val[0] == '\'') {
+            const end_quote = std.mem.indexOfScalarPos(u8, val, 1, '\'') orelse val.len;
+            val = val[1..end_quote];
+        } else {
+            var comment_pos: ?usize = null;
+            for (val, 0..) |c, ci| {
+                if (c == '#' and ci > 0 and (val[ci - 1] == ' ' or val[ci - 1] == '\t')) {
+                    comment_pos = ci - 1;
+                    break;
+                }
+            }
+            if (comment_pos) |pos| {
+                val = val[0..pos];
+            }
+            val = std.mem.trim(u8, val, " \t");
         }
+
         if (key.len == 0) continue;
         if (!override and env.get(key) != null) continue;
         try env.put(key, try alloc.dupe(u8, val));

@@ -31,6 +31,15 @@ fn count(haystack: []const u8, needle: []const u8) usize {
     return std.mem.count(u8, haystack, needle);
 }
 
+const WireSink = struct {
+    bytes: std.ArrayList(u8) = .empty,
+
+    fn write(ctx: *anyopaque, chunk: []const u8) void {
+        const self: *WireSink = @ptrCast(@alignCast(ctx));
+        self.bytes.appendSlice(testing.allocator, chunk) catch {};
+    }
+};
+
 /// Los números de "doc-NNNNN " en el orden en que aparecen en el wire (una
 /// sola pasada: el wire pesa megas y el test corre en Debug).
 fn docMarkers(alloc: std.mem.Allocator, wire: []const u8) ![]const usize {
@@ -49,7 +58,13 @@ test "pasar el tope del documento no salta ni repite líneas en el wire" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    const app = try app_mod.ThriftyApp.init(alloc, .{ .rows = 12, .cols = 100 });
+    var wire_sink = WireSink{};
+    defer wire_sink.bytes.deinit(testing.allocator);
+    const app = try app_mod.ThriftyApp.init(alloc, .{
+        .rows = 12,
+        .cols = 100,
+        .frame_sink = .{ .ctx = &wire_sink, .write = WireSink.write },
+    });
     defer app.deinit();
     try commitOnce(app);
 
@@ -73,7 +88,7 @@ test "pasar el tope del documento no salta ni repite líneas en el wire" {
     try testing.expectEqual(app.shell.transcript.items.len, app.inlineDocEmittedForTesting());
 
     // Cada línea salió exactamente una vez y en orden.
-    const seen = try docMarkers(alloc, app.frameBytes());
+    const seen = try docMarkers(alloc, wire_sink.bytes.items);
     try testing.expectEqual(total, seen.len);
     for (seen, 0..) |n, want| try testing.expectEqual(want, n);
 }

@@ -324,6 +324,50 @@ test "el system prompt del arnés no se mueve con el reloj, el cwd ni el modelo"
     try std.testing.expect(std.mem.indexOf(u8, one, "{{") == null);
 }
 
+test "tojson con UTF-8 truncado o invalido no aborta con assert ni emite bytes crudos" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. Secuencia truncada al final (primeros 2 bytes de '€' U+20AC: \xe2\x82)
+    const truncated = "abc\xe2\x82";
+    const res_truncated = try template.tojson(a, .{ .string = truncated });
+    // Verifica que sea JSON valido y no termine en panic
+    try std.testing.expect(res_truncated[0] == '"');
+    try std.testing.expect(res_truncated[res_truncated.len - 1] == '"');
+    try std.testing.expect(std.mem.indexOf(u8, res_truncated, "\\u00e2\\u0082") != null);
+
+    // 2. Byte invalido / Latin-1 \xff
+    const latin = "hola\xffmundo";
+    const res_latin = try template.tojson(a, .{ .string = latin });
+    try std.testing.expect(std.mem.indexOf(u8, res_latin, "\\u00ff") != null);
+}
+
+test "plantillas: length y slices operan sobre puntos de codigo Unicode (Jinja2 parity)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // '─' es U+2500 (3 bytes en UTF-8: \xe2\x94\x80)
+    // 10 caracteres '─' son 30 bytes, pero length debe ser 10
+    const str10 = "──────────";
+    try std.testing.expectEqual(@as(usize, 30), str10.len);
+
+    const out_len = try render(a, "{{ s | length }}", "{\"s\":\"──────────\"}");
+    try std.testing.expectEqualStrings("10", out_len);
+
+    // Slices operan sobre puntos de codigo
+    const out_slice_lo = try render(a, "{{ s[:3] }}", "{\"s\":\"──────────\"}");
+    try std.testing.expectEqualStrings("───", out_slice_lo);
+
+    const out_slice_hi = try render(a, "{{ s[-3:] }}", "{\"s\":\"──────────\"}");
+    try std.testing.expectEqualStrings("───", out_slice_hi);
+
+    // Indexacion opera sobre punto de codigo
+    const out_idx = try render(a, "{{ s[1] }}", "{\"s\":\"abcde\"}");
+    try std.testing.expectEqualStrings("b", out_idx);
+}
+
 test "el guardián muerde: una plantilla volátil SÍ cambia con esos dos juegos" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -333,4 +377,24 @@ test "el guardián muerde: una plantilla volátil SÍ cambia con esos dos juegos
     const one = try template.render(a, tpl, try systemPromptVars(a, false));
     const two = try template.render(a, tpl, try systemPromptVars(a, true));
     try std.testing.expect(!std.mem.eql(u8, one, two));
+}
+
+test "plantillas: soporte de comentarios {# ... #} y filtros trim, default, lower, upper" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Comentarios
+    const out_comm = try render(a, "hello {# este es un comentario #}world", "{}");
+    try std.testing.expectEqualStrings("hello world", out_comm);
+
+    // Filtro trim
+    const out_trim = try render(a, "{{ s | trim }}", "{\"s\":\"  espacios  \"}");
+    try std.testing.expectEqualStrings("espacios", out_trim);
+
+    // Filtro lower / upper
+    const out_low = try render(a, "{{ s | lower }}", "{\"s\":\"ABC\"}");
+    try std.testing.expectEqualStrings("abc", out_low);
+    const out_up = try render(a, "{{ s | upper }}", "{\"s\":\"abc\"}");
+    try std.testing.expectEqualStrings("ABC", out_up);
 }

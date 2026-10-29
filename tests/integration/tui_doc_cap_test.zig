@@ -65,6 +65,15 @@ fn submit(app: *tui.app.ThriftyApp, text: []const u8) !void {
     try app.ingestByte('\r');
 }
 
+const WireSink = struct {
+    bytes: std.ArrayList(u8) = .empty,
+
+    fn write(ctx: *anyopaque, chunk: []const u8) void {
+        const self: *WireSink = @ptrCast(@alignCast(ctx));
+        self.bytes.appendSlice(testing.allocator, chunk) catch {};
+    }
+};
+
 test "doce turnos grandes pasan el tope del documento sin panic ni líneas perdidas" {
     if (!supports_shell) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -110,6 +119,8 @@ test "doce turnos grandes pasan el tope del documento sin panic ni líneas perdi
         .litellm_textbased => |m| m.inner.runtime = litellm.defaultRuntime(),
         else => {},
     }
+    var wire_sink = WireSink{};
+    defer wire_sink.bytes.deinit(testing.allocator);
     const app = try tui.app.ThriftyApp.init(alloc, .{
         .model = model,
         .model_name = "openai/fake",
@@ -118,6 +129,7 @@ test "doce turnos grandes pasan el tope del documento sin panic ni líneas perdi
         .cols = 110,
         // Sin tope de pasos: el default (10) cortaría antes del turno 11.
         .step_limit = 0,
+        .frame_sink = .{ .ctx = &wire_sink, .write = WireSink.write },
     });
     defer app.deinit();
     app.shell.max_transcript_bytes = 48 * 1024;
@@ -131,7 +143,7 @@ test "doce turnos grandes pasan el tope del documento sin panic ni líneas perdi
     }
 
     // Cada párrafo de cada respuesta llegó al wire una vez y en orden.
-    const wire = app.frameBytes();
+    const wire = wire_sink.bytes.items;
     const seen = try paragraphMarkers(alloc, wire);
     try testing.expectEqual(turns * paragraphs, seen.len);
     for (seen, 0..) |m, k| {

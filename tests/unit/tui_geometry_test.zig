@@ -577,3 +577,37 @@ test "la observación al modelo se recorta tras 16 KB" {
     try testing.expect(max_len > 1000); // hubo salida grande
     try testing.expect(max_len <= 17_000); // pero al modelo no le llegó entera
 }
+
+test "/help muestra tabla de atajos de teclado (Keyboard Shortcuts)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var app = try app_mod.ThriftyApp.init(alloc, .{});
+    defer app.deinit();
+    try typeText(app, "/help");
+    try app.ingestByte('\r');
+    const text = try app.transcriptTextForTesting(alloc);
+    try testing.expect(std.mem.indexOf(u8, text, "Keyboard Shortcuts") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "Ctrl+O") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "Alt+Enter") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "Esc") != null);
+}
+
+test "terminal <= 4 filas muestra aviso y recupera al agrandar" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var app = try app_mod.ThriftyApp.init(alloc, .{ .rows = 10, .cols = 40 });
+    defer app.deinit();
+    try commitOnce(app);
+
+    try app.applyTerminalSize(3, 40);
+    try commitOnce(app);
+    try testing.expect(std.mem.indexOf(u8, app.lastDeltaBytesForTesting(), "Terminal too small") != null);
+
+    try app.applyTerminalSize(10, 40);
+    try commitOnce(app);
+    try testing.expect(std.mem.indexOf(u8, app.lastDeltaBytesForTesting(), "Terminal too small") == null);
+    try testing.expect(std.mem.indexOf(u8, app.lastDeltaBytesForTesting(), "\x1b[H\x1b[J") != null);
+    try testing.expect(std.mem.indexOf(u8, app.lastDeltaBytesForTesting(), "\x1b[6;1H") != null);
+}

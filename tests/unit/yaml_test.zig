@@ -278,7 +278,6 @@ test "documento tipo mini.yaml (estructura completa)" {
     try std.testing.expect(std.mem.indexOf(u8, helpers.str(model.object.get("observation_template").?), "tojson") != null);
 }
 
-
 test "lista de mapas con mapa y lista anidados (outputs de un config custom)" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -303,4 +302,28 @@ test "lista de mapas con mapa y lista anidados (outputs de un config custom)" {
     const actions = extra.object.get("actions").?.array.items;
     try std.testing.expectEqual(@as(usize, 1), actions.len);
     try std.testing.expectEqualStrings("echo hi", helpers.str(actions[0].object.get("command").?));
+}
+
+test "soporte de document separator ---, folded >, comillas simples escapadas y rechazo de tabs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const doc =
+        \\---
+        \\title: 'It''s fine'
+        \\folded: >
+        \\  first line
+        \\  second line
+        \\
+        \\  new paragraph
+        \\...
+    ;
+    const v = try yaml.parse(a, doc);
+    try std.testing.expectEqualStrings("It's fine", helpers.str(v.object.get("title").?));
+    try std.testing.expectEqualStrings("first line second line\nnew paragraph\n", helpers.str(v.object.get("folded").?));
+
+    // Tabs para indentación deben ser rechazados
+    const invalid_tab = "key:\n\tvalue: 123\n";
+    try std.testing.expectError(error.YamlParse, yaml.parse(a, invalid_tab));
 }

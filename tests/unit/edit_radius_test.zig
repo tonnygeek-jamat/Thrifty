@@ -222,3 +222,35 @@ test "resumen: con muchos dependientes lista el tope y cuenta el resto" {
     try testing.expect(std.mem.indexOf(u8, text, "45 direct dependents in 3 files") != null);
     try testing.expect(std.mem.endsWith(u8, text, "... +5 more (Grepy graph impact for the full list)"));
 }
+
+test "resumen: filteredOut devuelve null y no asocia homonimos" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const filtered_json =
+        \\{"symbol": "foo", "filteredOut": true, "definitions": [{"definition": {"name": "foo", "filePath": "other/foo.rs", "startLine": 1, "id": "f"}, "affected": [{"id": "b", "name": "bar", "filePath": "other/bar.rs", "startLine": 2}]}]}
+    ;
+    try testing.expect((try er.summarize(a, .{ .name = "foo", .path = "src/foo.zig" }, filtered_json)) == null);
+}
+
+test "resumen: caller actualizado en changes se descarta y 1 dependiente usa 'uses'" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const json =
+        \\{"definitions": [{"definition": {"name": "old_name", "filePath": "src/def.rs", "startLine": 1, "id": "d"}, "affected": [
+        \\  {"id": "d", "name": "old_name", "filePath": "src/def.rs", "startLine": 1},
+        \\  {"id": "c1", "name": "caller1", "filePath": "src/caller1.rs", "startLine": 10},
+        \\  {"id": "c2", "name": "caller2", "filePath": "src/caller2.rs", "startLine": 20}
+        \\]}]}
+    ;
+    // caller1 fue actualizado y ya no tiene "old_name"; caller2 no está en changes
+    const chs = [_]edit_watch.Change{
+        .{ .path = @constCast("src/caller1.rs"), .before = @constCast("old_name()"), .after = @constCast("new_name()") },
+    };
+    const text = (try er.summarizeWithChanges(a, .{ .name = "old_name", .path = "src/def.rs" }, json, &chs)) orelse return error.TestExpectedSummary;
+    // caller1 fue descartado, queda solo caller2 -> 1 direct dependent in 1 file still uses
+    try testing.expect(std.mem.indexOf(u8, text, "1 direct dependent in 1 file still uses the old definition") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "src/caller2.rs: caller2:20") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "caller1") == null);
+}

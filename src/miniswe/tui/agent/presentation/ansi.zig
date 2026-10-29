@@ -53,9 +53,14 @@ pub fn writeDim(alloc: Allocator, out: *std.ArrayList(u8), bytes: []const u8) !v
     try out.appendSlice(alloc, dim_close);
 }
 
-pub fn writeHorizontalRule(alloc: Allocator, out: *std.ArrayList(u8)) !void {
+pub fn writeHorizontalRuleWidth(alloc: Allocator, out: *std.ArrayList(u8), width: usize) !void {
     try out.appendSlice(alloc, dim_open);
+    const w = if (width > 0) width else horizontal_rule_width;
     var i: usize = 0;
-    while (i < horizontal_rule_width) : (i += 1) try out.appendSlice(alloc, table_horiz);
+    while (i < w) : (i += 1) try out.appendSlice(alloc, table_horiz);
     try out.appendSlice(alloc, dim_close);
+}
+
+pub fn writeHorizontalRule(alloc: Allocator, out: *std.ArrayList(u8)) !void {
+    try writeHorizontalRuleWidth(alloc, out, horizontal_rule_width);
 }

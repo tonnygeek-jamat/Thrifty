@@ -13,7 +13,8 @@ pub const CodeFence = struct {
 };
 
 /// Parses an opening or closing fence of three or more backticks or tildes,
-/// allowing any leading spaces so fences inside list items are recognized.
+/// allowing leading spaces/tabs for list items, adhering to CommonMark rules
+/// (no backticks in backtick info string).
 pub fn parseCodeFence(line: []const u8) ?CodeFence {
     var i: usize = 0;
     while (i < line.len and (line[i] == ' ' or line[i] == '\t')) : (i += 1) {}
@@ -24,6 +25,9 @@ pub fn parseCodeFence(line: []const u8) ?CodeFence {
     var run: usize = 0;
     while (i < line.len and line[i] == marker) : (i += 1) run += 1;
     if (run < 3) return null;
+    if (marker == '`') {
+        if (std.mem.indexOfScalar(u8, line[i..], '`') != null) return null;
+    }
     return .{ .marker = marker, .run = run, .indent = indent };
 }
 
@@ -33,10 +37,11 @@ pub fn codeFenceMarker(line: []const u8) ?u8 {
 }
 
 /// True when `line` closes a block opened by `open`: same marker, a run at
-/// least as long, and nothing but whitespace after it.
+/// least as long, indent at most open.indent + 3, and nothing but whitespace after it.
 pub fn closesCodeFence(line: []const u8, open: CodeFence) bool {
     const fence = parseCodeFence(line) orelse return false;
     if (fence.marker != open.marker or fence.run < open.run) return false;
+    if (fence.indent > open.indent + 3) return false;
     return tu.isBlankMarkdownLine(line[fence.indent + fence.run ..]);
 }
 

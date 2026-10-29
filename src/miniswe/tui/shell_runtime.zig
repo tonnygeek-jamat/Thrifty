@@ -173,6 +173,10 @@ pub const TerminalState = struct {
         self.raw_enabled = false;
     }
 
+    pub fn queryDimensions(self: TerminalState) !ui_terminal.TerminalSize {
+        return ui_terminal.queryTerminalSize(self.stdin_fd);
+    }
+
     pub fn queryLayout(self: TerminalState, footer_rows: u16) !Layout {
         return ui_terminal.queryLayout(self.stdin_fd, footer_rows);
     }

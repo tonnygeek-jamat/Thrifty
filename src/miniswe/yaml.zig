@@ -142,15 +142,16 @@ const Parser = struct {
     /// Valor en la misma línea que la clave: block scalar header, flow o escalar.
     fn parseInlineValue(self: *Parser, raw: []const u8, key_indent: usize) YamlError!Value {
         const v = std.mem.trim(u8, raw, " \t");
-        if (v.len > 0 and v[0] == '|') {
+        if (v.len > 0 and (v[0] == '|' or v[0] == '>')) {
             return self.parseBlockScalar(v, key_indent);
         }
         return parseFlowScalar(self.alloc, v);
     }
 
     fn parseBlockScalar(self: *Parser, header: []const u8, key_indent: usize) YamlError!Value {
-        var keep = false; // '|+'
-        var strip = false; // '|-'
+        const is_folded = (header.len > 0 and header[0] == '>');
+        var keep = false; // '|+', '>+'
+        var strip = false; // '|-', '>-'
         for (header[1..]) |c| {
             switch (c) {
                 '-' => strip = true,
@@ -162,21 +163,32 @@ const Parser = struct {
         var block_indent: ?usize = null;
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(self.alloc);
+        var prev_was_line = false;
         while (self.i < self.lines.len) {
             const l = self.lines[self.i];
             if (l.blank) {
                 self.i += 1;
                 try buf.appendSlice(self.alloc, "\n");
+                prev_was_line = false;
                 continue;
             }
             if (l.indent <= key_indent) break;
             if (block_indent == null) block_indent = l.indent;
             const extra = l.indent - block_indent.?;
+            if (is_folded and prev_was_line and extra == 0) {
+                try buf.append(self.alloc, ' ');
+            }
             var n: usize = 0;
             while (n < extra) : (n += 1) try buf.append(self.alloc, ' ');
             try buf.appendSlice(self.alloc, l.content);
-            try buf.append(self.alloc, '\n');
+            if (!is_folded) {
+                try buf.append(self.alloc, '\n');
+            }
+            prev_was_line = true;
             self.i += 1;
+        }
+        if (is_folded and prev_was_line) {
+            try buf.append(self.alloc, '\n');
         }
         var text: []const u8 = buf.items;
         if (!keep) {
@@ -370,7 +382,23 @@ fn typedScalar(alloc: std.mem.Allocator, v: []const u8) YamlError!Value {
     const s = std.mem.trim(u8, v, " \t");
     if (s.len == 0) return .{ .null = {} };
     if (s.len >= 2 and s[0] == '\'' and s[s.len - 1] == '\'') {
-        return .{ .string = try alloc.dupe(u8, s[1 .. s.len - 1]) };
+        const inner = s[1 .. s.len - 1];
+        if (std.mem.indexOf(u8, inner, "''") != null) {
+            var res: std.ArrayList(u8) = .empty;
+            errdefer res.deinit(alloc);
+            var i: usize = 0;
+            while (i < inner.len) {
+                if (inner[i] == '\'' and i + 1 < inner.len and inner[i + 1] == '\'') {
+                    try res.append(alloc, '\'');
+                    i += 2;
+                } else {
+                    try res.append(alloc, inner[i]);
+                    i += 1;
+                }
+            }
+            return .{ .string = try res.toOwnedSlice(alloc) };
+        }
+        return .{ .string = try alloc.dupe(u8, inner) };
     }
     if (s.len >= 2 and s[0] == '"' and s[s.len - 1] == '"') {
         return .{ .string = try unescapeDoubleQuoted(alloc, s[1 .. s.len - 1]) };
@@ -516,13 +544,16 @@ pub fn parse(alloc: std.mem.Allocator, src: []const u8) YamlError!Value {
         var cut = raw.len;
         if (cut > 0 and raw[cut - 1] == '\r') cut -= 1;
         const no_cr = raw[0..cut];
+        if (no_cr.len > 0 and no_cr[0] == '\t') return error.YamlParse;
         const trimmed_left = std.mem.trimStart(u8, no_cr, " ");
+        if (trimmed_left.len > 0 and trimmed_left[0] == '\t') return error.YamlParse;
         const indent = no_cr.len - trimmed_left.len;
         const content = std.mem.trimEnd(u8, trimmed_left, " \t");
+        const is_doc_boundary = (std.mem.eql(u8, content, "---") or std.mem.eql(u8, content, "..."));
         try lines.append(alloc, .{
             .indent = indent,
             .content = content,
-            .blank = content.len == 0,
+            .blank = content.len == 0 or is_doc_boundary,
         });
     }
     var p = Parser{ .alloc = alloc, .lines = lines.items };

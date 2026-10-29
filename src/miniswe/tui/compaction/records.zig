@@ -46,12 +46,14 @@ pub fn search(
     var matches: std.ArrayList([]const u8) = .empty;
     errdefer matches.deinit(alloc);
     var total: usize = 0;
+    var matching_count: usize = 0;
     var iterator = lineIterator(records);
     while (iterator.next()) |line| {
         const trimmed = std.mem.trim(u8, line, " \t\r");
         if (trimmed.len == 0) continue;
         total += 1;
         if (!containsIgnoreCase(trimmed, query)) continue;
+        matching_count += 1;
         if (matches.items.len < capped) try matches.append(alloc, trimmed);
     }
     // `toOwnedSlice` vacía la lista: la cuenta hay que tomarla ANTES o el flag
@@ -60,7 +62,7 @@ pub fn search(
     return .{
         .lines = try matches.toOwnedSlice(alloc),
         .total = total,
-        .truncated = total > capped and written >= capped,
+        .truncated = matching_count > written,
     };
 }
 

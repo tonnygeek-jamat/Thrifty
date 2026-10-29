@@ -482,6 +482,36 @@ fn toF64(v: Value) ?f64 {
     };
 }
 
+fn utf8CountCodePoints(s: []const u8) usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) {
+        const len = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
+        if (i + len <= s.len and (std.unicode.utf8Decode(s[i .. i + len]) catch null) != null) {
+            i += len;
+        } else {
+            i += 1;
+        }
+        count += 1;
+    }
+    return count;
+}
+
+fn utf8CodePointToByteOffset(s: []const u8, cp_index: usize) usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < s.len and count < cp_index) {
+        const len = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
+        if (i + len <= s.len and (std.unicode.utf8Decode(s[i .. i + len]) catch null) != null) {
+            i += len;
+        } else {
+            i += 1;
+        }
+        count += 1;
+    }
+    return i;
+}
+
 fn evalIn(scope: *Scope, e: *Expr) TemplateError!Value {
     switch (e.*) {
         .lit => |v| return v,
@@ -591,7 +621,7 @@ fn evalIn(scope: *Scope, e: *Expr) TemplateError!Value {
         .slice => |s| {
             const v = try evalIn(scope, s.e);
             const len: i64 = switch (v) {
-                .string => |x| @intCast(x.len),
+                .string => |x| @intCast(utf8CountCodePoints(x)),
                 .array => |x| @intCast(x.items.len),
                 else => return error.TemplateSyntaxError,
             };
@@ -618,7 +648,11 @@ fn evalIn(scope: *Scope, e: *Expr) TemplateError!Value {
             const ulo: usize = @intCast(lo);
             const uhi: usize = @intCast(hi);
             return switch (v) {
-                .string => |x| .{ .string = x[ulo..uhi] },
+                .string => |x| blk: {
+                    const byte_lo = utf8CodePointToByteOffset(x, ulo);
+                    const byte_hi = utf8CodePointToByteOffset(x, uhi);
+                    break :blk .{ .string = x[byte_lo..byte_hi] };
+                },
                 .array => |arr| blk: {
                     var out = std.json.Array.init(scope.alloc);
                     try out.appendSlice(arr.items[ulo..uhi]);
@@ -633,7 +667,7 @@ fn evalIn(scope: *Scope, e: *Expr) TemplateError!Value {
             const idx_f = toF64(iv) orelse return error.TemplateSyntaxError;
             var idx: i64 = @intFromFloat(@trunc(idx_f));
             const len: i64 = switch (v) {
-                .string => |x| @intCast(x.len),
+                .string => |x| @intCast(utf8CountCodePoints(x)),
                 .array => |x| @intCast(x.items.len),
                 else => return error.TemplateSyntaxError,
             };
@@ -641,7 +675,11 @@ fn evalIn(scope: *Scope, e: *Expr) TemplateError!Value {
             if (idx < 0 or idx >= len) return error.TemplateSyntaxError;
             const ui: usize = @intCast(idx);
             return switch (v) {
-                .string => |x| .{ .string = x[ui .. ui + 1] },
+                .string => |x| blk: {
+                    const byte_lo = utf8CodePointToByteOffset(x, ui);
+                    const byte_hi = utf8CodePointToByteOffset(x, ui + 1);
+                    break :blk .{ .string = x[byte_lo..byte_hi] };
+                },
                 .array => |arr| arr.items[ui],
                 else => error.TemplateSyntaxError,
             };
@@ -650,7 +688,7 @@ fn evalIn(scope: *Scope, e: *Expr) TemplateError!Value {
             const v = try evalIn(scope, f.e);
             if (std.mem.eql(u8, f.name, "length")) {
                 return switch (v) {
-                    .string => |s| .{ .integer = @intCast(s.len) },
+                    .string => |s| .{ .integer = @intCast(utf8CountCodePoints(s)) },
                     .array => |arr| .{ .integer = @intCast(arr.items.len) },
                     .object => |o| .{ .integer = @intCast(o.count()) },
                     else => error.TemplateSyntaxError,
@@ -658,6 +696,35 @@ fn evalIn(scope: *Scope, e: *Expr) TemplateError!Value {
             }
             if (std.mem.eql(u8, f.name, "tojson")) {
                 return .{ .string = try tojson(scope.alloc, v) };
+            }
+            if (std.mem.eql(u8, f.name, "trim")) {
+                return switch (v) {
+                    .string => |s| .{ .string = std.mem.trim(u8, s, " \t\r\n") },
+                    else => v,
+                };
+            }
+            if (std.mem.eql(u8, f.name, "default")) {
+                return switch (v) {
+                    .null => .{ .string = "" },
+                    .string => |s| if (s.len == 0) .{ .string = "" } else v,
+                    else => v,
+                };
+            }
+            if (std.mem.eql(u8, f.name, "lower")) {
+                if (v == .string) {
+                    var lower_buf = try scope.alloc.alloc(u8, v.string.len);
+                    for (v.string, 0..) |c, idx| lower_buf[idx] = std.ascii.toLower(c);
+                    return .{ .string = lower_buf };
+                }
+                return v;
+            }
+            if (std.mem.eql(u8, f.name, "upper")) {
+                if (v == .string) {
+                    var upper_buf = try scope.alloc.alloc(u8, v.string.len);
+                    for (v.string, 0..) |c, idx| upper_buf[idx] = std.ascii.toUpper(c);
+                    return .{ .string = upper_buf };
+                }
+                return v;
             }
             return error.TemplateSyntaxError;
         },
@@ -777,12 +844,17 @@ fn tojsonString(alloc: std.mem.Allocator, buf: *std.ArrayList(u8), s: []const u8
             i += 1;
         } else {
             const len = std.unicode.utf8ByteSequenceLength(c) catch {
-                try buf.append(alloc, c);
+                try appendUnicodeEscape(alloc, buf, c);
                 i += 1;
                 continue;
             };
-            const end = @min(i + len, s.len);
-            _ = std.unicode.utf8Decode(s[i..end]) catch {
+            if (i + len > s.len) {
+                while (i < s.len) : (i += 1) {
+                    try appendUnicodeEscape(alloc, buf, s[i]);
+                }
+                break;
+            }
+            _ = std.unicode.utf8Decode(s[i .. i + len]) catch {
                 // byte no-UTF8: escaparlo como latin-1 para mantener JSON valido
                 try appendUnicodeEscape(alloc, buf, c);
                 i += 1;
@@ -790,8 +862,8 @@ fn tojsonString(alloc: std.mem.Allocator, buf: *std.ArrayList(u8), s: []const u8
             };
             // UTF-8 crudo (no \uXXXX): el stack de zai/bigmodel alimenta los
             // escapes literales al modelo y este genera mojibake al copiarlos.
-            try buf.appendSlice(alloc, s[i..end]);
-            i = end;
+            try buf.appendSlice(alloc, s[i .. i + len]);
+            i += len;
         }
     }
     try buf.append(alloc, '"');
@@ -850,7 +922,7 @@ const Frame = struct {
     saw_else: bool = false,
 };
 
-const TagKind = enum { output, stmt };
+const TagKind = enum { output, stmt, comment };
 
 const TagFind = struct {
     at: usize,
@@ -887,7 +959,7 @@ const TplParser = struct {
             if (find.tag_kind == .output) {
                 const node = try self.outputNode(content);
                 try self.curBody().append(self.alloc, node);
-            } else {
+            } else if (find.tag_kind == .stmt) {
                 try self.statement(content);
             }
             if (closed.right_strip) {
@@ -906,16 +978,30 @@ const TplParser = struct {
     fn findTag(self: *TplParser) TagFind {
         const out = std.mem.indexOfPos(u8, self.src, self.pos, "{{");
         const stmt = std.mem.indexOfPos(u8, self.src, self.pos, "{%");
-        if (out == null and stmt == null) {
+        const comm = std.mem.indexOfPos(u8, self.src, self.pos, "{#");
+        if (out == null and stmt == null and comm == null) {
             return .{ .at = self.src.len, .header_len = 0, .left_strip = false, .tag_kind = .output, .found = false };
         }
-        var use_out = true;
-        if (out == null) {
-            use_out = false;
-        } else if (stmt != null and stmt.? < out.?) {
-            use_out = false;
+        var at = self.src.len;
+        var tag_kind: TagKind = .output;
+        if (out) |o| {
+            if (o < at) {
+                at = o;
+                tag_kind = .output;
+            }
         }
-        const at = if (use_out) out.? else stmt.?;
+        if (stmt) |s| {
+            if (s < at) {
+                at = s;
+                tag_kind = .stmt;
+            }
+        }
+        if (comm) |c| {
+            if (c < at) {
+                at = c;
+                tag_kind = .comment;
+            }
+        }
         var header_len: usize = 2;
         var left_strip = false;
         if (at + 2 < self.src.len and self.src[at + 2] == '-') {
@@ -926,7 +1012,7 @@ const TplParser = struct {
             .at = at,
             .header_len = header_len,
             .left_strip = left_strip,
-            .tag_kind = if (use_out) .output else .stmt,
+            .tag_kind = tag_kind,
             .found = true,
         };
     }
@@ -934,8 +1020,16 @@ const TplParser = struct {
     const CloseRes = struct { content: []const u8, right_strip: bool };
 
     fn findCloser(self: *TplParser, kind: TagKind) TemplateError!CloseRes {
-        const dash: []const u8 = if (kind == .output) "-}}" else "-%}";
-        const plain: []const u8 = if (kind == .output) "}}" else "%}";
+        const dash: []const u8 = switch (kind) {
+            .output => "-}}",
+            .stmt => "-%}",
+            .comment => "-#}",
+        };
+        const plain: []const u8 = switch (kind) {
+            .output => "}}",
+            .stmt => "%}",
+            .comment => "#}",
+        };
         const dash_at = std.mem.indexOfPos(u8, self.src, self.pos, dash);
         const plain_at = std.mem.indexOfPos(u8, self.src, self.pos, plain);
         if (dash_at) |d| {

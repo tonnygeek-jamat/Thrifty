@@ -88,9 +88,19 @@ fn runSessionsCommand(a: std.mem.Allocator, io: *cli.CliIo, env: anytype, args: 
 /// Señales fatales (fx app_lifecycle abnormalExitHandlerWithRestore): el
 /// handler restaura el terminal con write(2) async-signal-safe, repone la
 /// disposición por defecto y re-levanta la señal.
-const fatal_restore: []const u8 = tui.terminal.session_exit_restore_sequence;
+var global_termios: ?std.posix.termios = null;
+
+const fatal_restore: []const u8 = tui.terminal.inline_exit_restore_sequence ++
+    tui.terminal.alternate_screen_leave_sequence;
 
 fn onFatalSignal(sig: std.posix.SIG) callconv(.c) void {
+    const pgid = miniswe.procrun.active_pgid.load(.acquire);
+    if (pgid > 0) {
+        std.posix.kill(-pgid, std.posix.SIG.KILL) catch {};
+    }
+    if (global_termios) |orig| {
+        std.posix.tcsetattr(0, .NOW, orig) catch {};
+    }
     _ = std.c.write(1, fatal_restore.ptr, @intCast(fatal_restore.len));
     var dfl: std.posix.Sigaction = .{
         .handler = .{ .handler = std.posix.SIG.DFL },
@@ -99,6 +109,19 @@ fn onFatalSignal(sig: std.posix.SIG) callconv(.c) void {
     };
     std.posix.sigaction(sig, &dfl, null);
     std.posix.raise(sig) catch {};
+}
+
+pub fn panic(msg: []const u8, error_return_trace: ?*std.builtin.StackTrace, ret_addr: ?usize) noreturn {
+    _ = error_return_trace;
+    const pgid = miniswe.procrun.active_pgid.load(.acquire);
+    if (pgid > 0) {
+        std.posix.kill(-pgid, std.posix.SIG.KILL) catch {};
+    }
+    if (global_termios) |orig| {
+        std.posix.tcsetattr(0, .NOW, orig) catch {};
+    }
+    _ = std.c.write(1, fatal_restore.ptr, @intCast(fatal_restore.len));
+    std.debug.defaultPanic(msg, ret_addr);
 }
 
 /// Semilla de la fila viva para la sesión inline (fx main.zig): escribe la
@@ -164,12 +187,11 @@ fn installFatalHandlers() void {
     std.posix.sigaction(std.posix.SIG.TERM, &act, null);
     std.posix.sigaction(std.posix.SIG.HUP, &act, null);
     std.posix.sigaction(std.posix.SIG.INT, &act, null);
+    std.posix.sigaction(std.posix.SIG.QUIT, &act, null);
 }
 
 pub fn main(init: std.process.Init.Minimal) u8 {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
+    const a = std.heap.c_allocator;
     return run(a, init) catch |err| {
         std.debug.print("Error: {s}\n", .{@errorName(err)});
         return 1;
@@ -190,7 +212,21 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     }
 
     const io = try cli.CliIo.init(a);
+    installFatalHandlers();
     var env = try cli.processEnvMap(a);
+    const gcf = try miniswe.globalConfigFile(a, &env);
+    if (std.fs.path.dirname(gcf)) |gd| miniswe.fsutil.makeDirPath(a, gd) catch {};
+    try miniswe.loadGlobalDotenv(a, gcf, &env, false);
+
+    // `thrifty sessions`: listado y salida, sin banner, TTY ni preflight.
+    if (argv.len > 1 and std.mem.eql(u8, argv[1], "sessions")) {
+        return runSessionsCommand(a, io, &env, argv[2..]);
+    }
+    if (!miniswe.silentStartup(&env)) {
+        io.print("This is mini-swe-agent version {s}.\n", .{miniswe.version});
+        io.print("Loading global config from '{s}'\n", .{gcf});
+    }
+
     // Identidad estable de la sesión para el gateway local (cliproxy): ata la
     // afinidad de credencial y la clave de prompt cache entre turnos. Una por
     // proceso; `THRIFTY_CACHE_SESSION` en el entorno tiene prioridad.
@@ -199,32 +235,24 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     const user_cache_key = env.get("THRIFTY_CACHE_SESSION") != null;
     if (env.get("THRIFTY_CACHE_SESSION") == null) {
         var seed: [8]u8 = undefined;
-        std.c.arc4random_buf(&seed, seed.len);
+        miniswe.fsutil.randomBytes(&seed);
         const cache_seed = try std.fmt.allocPrint(a, "thrifty-{x}", .{&seed});
         env.put("THRIFTY_CACHE_SESSION", cache_seed) catch {};
     }
-
-    const gcf = try miniswe.globalConfigFile(a, &env);
-    if (std.fs.path.dirname(gcf)) |gd| miniswe.fsutil.makeDirPath(a, gd) catch {};
-    // `thrifty sessions`: listado y salida, sin banner, TTY ni preflight.
-    if (argv.len > 1 and std.mem.eql(u8, argv[1], "sessions")) {
-        try miniswe.loadGlobalDotenv(a, gcf, &env, false);
-        return runSessionsCommand(a, io, &env, argv[2..]);
-    }
-    if (!miniswe.silentStartup(&env)) {
-        io.print("This is mini-swe-agent version {s}.\n", .{miniswe.version});
-        io.print("Loading global config from '{s}'\n", .{gcf});
-    }
-    try miniswe.loadGlobalDotenv(a, gcf, &env, false);
     // Títulos de paso ("⏺ Read the project memory index"): el modelo describe
     // cada comando. Solo la TUI lo pide; THRIFTY_DESCRIBE_COMMANDS=0 lo apaga.
     if (env.get("THRIFTY_DESCRIBE_COMMANDS") == null) env.put("THRIFTY_DESCRIBE_COMMANDS", "1") catch {};
 
     var model_name: ?[]const u8 = null;
     var resume_request: ?tui.app.ResumeRequest = null;
+    var yolo_override = false;
     var i: usize = 1;
     while (i < argv.len) : (i += 1) {
         const s = argv[i];
+        if (std.mem.eql(u8, s, "--yolo")) {
+            yolo_override = true;
+            continue;
+        }
         if (std.mem.eql(u8, s, "-m") or std.mem.eql(u8, s, "--model")) {
             if (i + 1 >= argv.len) return 2;
             i += 1;
@@ -278,20 +306,34 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         return 1;
     }
 
+    // Estado del terminal real: se comprueba antes de tocar nada para que
+    // ejecuciones no interactivas (ej. echo hola | thrifty) salgan de inmediato
+    // sin alterar el sistema ni crear índices.
+    var state: tui.shell_runtime.TerminalState = .{ .stdin_fd = 0 };
+    state.ensureInteractive() catch |e| {
+        if (e == error.NotATerminal) {
+            std.debug.print("Error: NotATerminal (mini-tui requiere un TTY en stdin)\n", .{});
+            return 1;
+        }
+        return e;
+    };
+
     // Gate de Grepy (MSWEA_SEARCH_TOOL): o el buscador puede trabajar en
-    // este proyecto, o el proceso no arranca. Sin fallback ni modo
-    // degradado: la bandera encendida es una promesa, no un deseo.
-    const search_tool = miniswe.models.litellm.parseSearchTool(env.get("MSWEA_SEARCH_TOOL") orelse "grepy");
+    // este proyecto, o el proceso no arranca.
+    var search_tool = miniswe.models.litellm.parseSearchTool(env.get("MSWEA_SEARCH_TOOL") orelse "grepy");
     if (search_tool == .grepy) {
         // 1) Motor instalado (se instala solo si falta, avisando en terminal).
-        const installed = miniswe.grepy.ensureBinaries(a) catch |e| {
+        const binaries = miniswe.grepy.ensureBinaries(a) catch |e| {
             std.debug.print("Grepy could not verify this project: {s}\n", .{@errorName(e)});
+            std.debug.print("Tip: Disable Grepy (MSWEA_SEARCH_TOOL=bash) and try again.\n", .{});
             return 1;
         };
-        if (!installed) return 1;
+        if (binaries == .failed) return 1;
+        if (binaries == .declined) search_tool = .bash;
         // 2) Hechos reales del proyecto.
         var facts = miniswe.grepy.collectFacts(a) catch |e| {
             std.debug.print("Grepy could not verify this project: {s}\n", .{@errorName(e)});
+            std.debug.print("Tip: Disable Grepy (MSWEA_SEARCH_TOOL=bash) and try again.\n", .{});
             return 1;
         };
         // 3) Indice: se construye solo si el proyecto es soportado y falta.
@@ -299,24 +341,37 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
             const built = miniswe.grepy.ensureIndex(a) catch miniswe.grepy.Built{ .outcome = .failed };
             switch (built.outcome) {
                 .ready => {},
-                .failed => return 1,
-                .unsupported => {
-                    refuseUnsupported(built.files, 0);
+                .failed => {
+                    std.debug.print("Tip: Disable Grepy (MSWEA_SEARCH_TOOL=bash) and try again.\n", .{});
                     return 1;
                 },
+                .unsupported => {
+                    if (built.files == 0) {
+                        std.debug.print("Grepy: No source files found in this workspace yet. Falling back to bash search tool.\n", .{});
+                        search_tool = .bash;
+                    } else {
+                        refuseUnsupported(built.files, 0);
+                        std.debug.print("Tip: Disable Grepy (MSWEA_SEARCH_TOOL=bash) and try again.\n", .{});
+                        return 1;
+                    }
+                },
             }
-            facts = miniswe.grepy.collectFacts(a) catch |e| {
-                std.debug.print("Grepy could not verify this project: {s}\n", .{@errorName(e)});
-                return 1;
-            };
+            if (search_tool == .grepy) {
+                facts = miniswe.grepy.collectFacts(a) catch |e| {
+                    std.debug.print("Grepy could not verify this project: {s}\n", .{@errorName(e)});
+                    std.debug.print("Tip: Disable Grepy (MSWEA_SEARCH_TOOL=bash) and try again.\n", .{});
+                    return 1;
+                };
+            }
         }
         // 4) Veredicto final: o funciona o no se arranca.
-        switch (miniswe.grepy.verdict(facts)) {
+        if (search_tool == .grepy) switch (miniswe.grepy.verdict(facts)) {
             .ok => {},
             .codegraph_inactive, .codegraph_missing => {
                 // El motivo importa: "sin indice" y "sin gramatica" se
                 // confunden, y solo el segundo es definitivo.
                 refuseUnsupported(facts.files, facts.nodes);
+                std.debug.print("Tip: Disable Grepy (MSWEA_SEARCH_TOOL=bash) and try again.\n", .{});
                 return 1;
             },
             .zg_missing => {
@@ -331,45 +386,86 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
                 std.debug.print("Grepy needs ripgrep for exact searches. Install ripgrep (or disable Grepy).\n", .{});
                 return 1;
             },
-        }
+        };
     }
-    // estado del terminal real
-    var state: tui.shell_runtime.TerminalState = .{ .stdin_fd = 0 };
-    state.ensureInteractive() catch |e| {
-        if (e == error.NotATerminal) {
-            std.debug.print("Error: NotATerminal (mini-tui requiere un TTY en stdin)\n", .{});
-            return 1;
-        }
-        return e;
-    };
     try state.captureOriginalTermios();
+    global_termios = state.original_termios;
     try state.enableRawMode();
     defer state.disableRawMode();
 
     // Layout del terminal real (mismo tipo types.Layout en ambas ramas).
-    const layout = state.queryLayout(4) catch tui.terminal.layoutFromSize(24, 80, 4) catch unreachable;
+    const initial_dims = state.queryDimensions() catch null;
+    const initial_too_small = initial_dims != null and initial_dims.?.rows <= 4;
+    const layout = if (initial_too_small)
+        tui.app.Layout{
+            .rows = initial_dims.?.rows,
+            .cols = initial_dims.?.cols,
+            .content_bottom = 0,
+            .divider_top_row = 0,
+            .input_row = 0,
+            .divider_bottom_row = 0,
+            .hint_row = 0,
+        }
+    else
+        state.queryLayout(4) catch tui.terminal.layoutFromSize(24, 80, 4) catch unreachable;
     io.write(tui.terminal.interactiveModeEnableSequence(null));
-    // Arranque limpio estilo fx: pantalla y scrollback a cero ANTES de sondear
-    // la fila del cursor, para que el welcome y el composer caigan en la
-    // primera línea del terminal en vez de debajo del prompt del shell.
-    io.write("\x1b[H\x1b[2J\x1b[3J");
+    errdefer io.write(tui.terminal.inline_exit_restore_sequence);
     // MODELO INLINE de fx (FIX POST-ENTREGA 25): la sesión vive en el buffer
     // PRIMARIO — sin ?1049h. La conversación se imprime al scrollback nativo
     // del terminal (buscable, copiable, tmux) y la TUI solo posee la franja
     // inferior. El probe CPR pregunta dónde está el cursor para que el
     // welcome y el composer caigan justo debajo del prompt del shell.
-    const probe = probeLiveRow(io, layout.rows);
+    const probe = probeLiveRow(io, 1);
 
     // modelo real (litellm con transporte HTTP) desde mini.yaml
-    const config = try miniswe.config.getConfigFromSpec(a, "mini", &env);
+    // Precedencia segura: 1) MSWEA_CONFIG_DIR, 2) globalConfigDir/mini.yaml, 3) builtin:mini.yaml.
+    // No adopta silenciosamente un ./mini.yaml del cwd (finding #mini-yaml-cwd).
+    var config_spec: []const u8 = "mini";
+    if (env.get("MSWEA_CONFIG_DIR") == null) {
+        if (miniswe.globalConfigDir(a, &env)) |gdir| {
+            defer a.free(gdir);
+            const global_yaml = std.fmt.allocPrint(a, "{s}/mini.yaml", .{gdir}) catch null;
+            if (global_yaml) |gy| {
+                defer a.free(gy);
+                if (miniswe.fsutil.fileExists(a, gy)) {
+                    config_spec = try a.dupe(u8, gy);
+                } else {
+                    config_spec = "builtin:mini.yaml";
+                }
+            } else {
+                config_spec = "builtin:mini.yaml";
+            }
+        } else |_| {
+            config_spec = "builtin:mini.yaml";
+        }
+    }
+    const config = try miniswe.config.getConfigFromSpec(a, config_spec, &env);
     const empty_obj = std.json.Value{ .object = std.json.ObjectMap.empty };
     var model_cfg = if (config == .object) config.object.get("model") orelse empty_obj else empty_obj;
     if (model_cfg != .object) model_cfg = empty_obj;
+    var model_obj = try model_cfg.object.clone(a);
+    if (search_tool == .grepy) {
+        try model_obj.put(a, "search_tool", .{ .string = "grepy" });
+    }
+    if (model_obj.get("cost_tracking") == null) {
+        try model_obj.put(a, "cost_tracking", .{ .string = "ignore_errors" });
+    }
+    const tui_format_err =
+        \\Tool call error:
+        \\
+        \\<error>
+        \\{{error}}
+        \\</error>
+        \\
+        \\Please correct the tool call format and arguments.
+    ;
+    try model_obj.put(a, "format_error_template", .{ .string = tui_format_err });
+    model_cfg = .{ .object = model_obj };
     // Ventana de contexto REAL del modelo (CONTRATO_CACHE_TOKENS §ventana):
     // `model.context_window` del config, con `MSWEA_CONTEXT_WINDOW` como
     // override. Si no se conoce, no se inventa denominador: el statusline
     // publica sólo lo usado.
-    const context_window: ?u32 = blk: {
+    const explicit_context_window: ?u32 = blk: {
         if (model_cfg == .object) {
             if (model_cfg.object.get("context_window")) |v| {
                 if (v == .integer and v.integer > 0) break :blk @intCast(v.integer);
@@ -378,6 +474,9 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         if (env.get("MSWEA_CONTEXT_WINDOW")) |s| {
             break :blk std.fmt.parseInt(u32, s, 10) catch null;
         }
+        break :blk null;
+    };
+    const context_window: ?u32 = if (explicit_context_window) |w| w else blk: {
         // Tabla de ventanas VERIFICADAS (docs.z.ai / models.dev): el default
         // `zai/glm-5.3-flash` son 1M, no 200k. Sin dato verificado no hay
         // denominador.
@@ -394,15 +493,50 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
 
     const cwd = try miniswe.fsutil.getCwd(a);
 
+    // Etiqueta real del modelo para el prompt y el footer (finding #model-name-template):
+    const model_label: []const u8 = if (model_name) |n| n else switch (model) {
+        .litellm => |m| m.opts.model_name,
+        .litellm_textbased => |m| m.inner.opts.model_name,
+        .litellm_response => |m| m.opts.model_name,
+        else => "thrifty",
+    };
+
     // Thrifty UX (post-entrega 6): loop del agente con estatus visible —
     // entorno local (bash del arnés) + system prompt para que el modelo use
     // tool calls de verdad.
     const agent_cfg = if (config == .object) config.object.get("agent") orelse empty_obj else empty_obj;
     const agent_conf = try miniswe.agents.default.AgentConfig.fromValue(a, agent_cfg);
-    const local_env = try miniswe.environments.local.LocalEnvironment.init(a, .{
+    var default_env: std.json.ObjectMap = .empty;
+    try default_env.put(a, "PAGER", .{ .string = "cat" });
+    try default_env.put(a, "MANPAGER", .{ .string = "cat" });
+    try default_env.put(a, "LESS", .{ .string = "-R" });
+    try default_env.put(a, "PIP_PROGRESS_BAR", .{ .string = "off" });
+    try default_env.put(a, "TQDM_DISABLE", .{ .string = "1" });
+    var env_opts: miniswe.environments.local.Options = .{
         .cwd = cwd,
         .timeout = 30,
-    });
+        .env = .{ .object = default_env },
+    };
+    if (config == .object) {
+        if (config.object.get("environment")) |ec| {
+            if (ec == .object) {
+                const parsed_opts = try miniswe.environments.localOptsFromValue(a, ec);
+                if (parsed_opts.cwd.len > 0) env_opts.cwd = parsed_opts.cwd;
+                if (parsed_opts.timeout > 0) env_opts.timeout = parsed_opts.timeout;
+                if (parsed_opts.env == .object) {
+                    var merged_env = try parsed_opts.env.object.clone(a);
+                    var defaults_it = default_env.iterator();
+                    while (defaults_it.next()) |entry| {
+                        if (merged_env.get(entry.key_ptr.*) == null) {
+                            try merged_env.put(a, entry.key_ptr.*, entry.value_ptr.*);
+                        }
+                    }
+                    env_opts.env = .{ .object = merged_env };
+                }
+            }
+        }
+    }
+    const local_env = try miniswe.environments.local.LocalEnvironment.init(a, env_opts);
     // Variables del entorno real (cwd, system, timeout, locale): el prompt le
     // dice al modelo lo que antes averiguaba con pwd/ls o a golpe de errores.
     var template_vars = try local_env.getTemplateVars(a);
@@ -410,7 +544,7 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     try template_vars.object.put(a, "n_model_calls", .{ .integer = 0 });
     try template_vars.object.put(a, "model_cost", .{ .float = 0 });
     try template_vars.object.put(a, "elapsed_seconds", .{ .integer = 0 });
-    try template_vars.object.put(a, "model_name", .{ .string = model_name orelse "zai/glm-5.3-flash" });
+    try template_vars.object.put(a, "model_name", .{ .string = model_label });
     // El prompt de la TUI (charla vs trabajo, entorno, cierre del turno), no
     // el system_template batch de mini-swe-agent.
     var system_prompt = try tui.system_prompt.render(a, agent_conf.tui_system_template, template_vars);
@@ -436,26 +570,31 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         }
     };
 
-    installFatalHandlers();
-
     // Resize (post-entrega 13): sondeo de TIOCGWINSZ por commit de frame.
     const SizeProbe = struct {
         state: *tui.shell_runtime.TerminalState,
         fn read(ctx: *anyopaque) ?tui.app.Layout {
             const self: *@This() = @ptrCast(@alignCast(ctx));
-            return self.state.queryLayout(4) catch null;
+            if (self.state.queryDimensions()) |dims| {
+                if (dims.rows <= 4) {
+                    return tui.app.Layout{
+                        .rows = dims.rows,
+                        .cols = dims.cols,
+                        .content_bottom = 0,
+                        .divider_top_row = 0,
+                        .input_row = 0,
+                        .divider_bottom_row = 0,
+                        .hint_row = 0,
+                    };
+                }
+                return tui.terminal.layoutFromSize(dims.rows, dims.cols, 4) catch null;
+            } else |_| {
+                return self.state.queryLayout(4) catch null;
+            }
         }
     };
     var size_probe = SizeProbe{ .state = &state };
     var frame_writer = FrameWriter{ .io = io };
-    // Etiqueta real del modelo para el hint del footer (post-entrega 15):
-    // sin flag -m, la del modelo resuelto del config.
-    const model_label: []const u8 = if (model_name) |n| n else switch (model) {
-        .litellm => |m| m.opts.model_name,
-        .litellm_textbased => |m| m.inner.opts.model_name,
-        .litellm_response => |m| m.opts.model_name,
-        else => "thrifty",
-    };
     // Fábrica de modelos para /model y /effort: reconstruye el Model del
     // arnés con el nombre y el reasoning effort elegidos (model_kwargs).
     const ModelFactoryCtx = struct {
@@ -485,6 +624,9 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         .cwd = cwd,
         // Pasos legibles: "⏺ <qué hace>", comando, resultado y diffs.
         .tool_rows = .detailed,
+        // Guard destructivo: solo rm -r, sudo, curl|sh y similares piden
+        // aprobación. `mode: confirm` ya no frena los comandos benignos.
+        .confirm_mode = agent_conf.guard_destructive and !yolo_override,
         // Con Grepy codegraph está listo (preflight): tras editar una firma
         // el arnés corre su radio sin esperar a que el modelo lo pida.
         .edit_radius = search_tool == .grepy,
@@ -501,6 +643,7 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         .model_name = model_label,
         .model_factory = .{ .ctx = &factory_ctx, .make = ModelFactory.make },
         .context_window = context_window,
+        .explicit_context_window = explicit_context_window,
         .size_probe = .{ .ctx = &size_probe, .read = SizeProbe.read },
         .frame_sink = .{ .ctx = &frame_writer, .write = FrameWriter.write },
         // Historial de sesiones con candado entre terminales.
@@ -511,13 +654,15 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         .welcome_art = true,
         .home = env.get("HOME") orelse "",
     });
+    defer app.deinit();
+
+    var should_exit = false;
 
     // Pintado inicial: el welcome header (robot + "𝒕hrifty vX", modelo, cwd,
     // "Run /help...") y el composer aparecen apenas arranca la sesión, justo
     // bajo el prompt del shell (fila sembrada por el probe), sin esperar teclas.
     {
-        var should_exit0 = false;
-        const cb0 = app.callbacks(&should_exit0);
+        const cb0 = app.callbacks(&should_exit);
         try cb0.commit_frame(cb0.ctx);
     }
 
@@ -535,10 +680,12 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         };
     }
 
-    var should_exit = false;
-    _ = tui.event_loop.run(&state, &should_exit, 100, app.callbacks(&should_exit)) catch |err| {
-        std.debug.print("Error: event loop: {s}\n", .{@errorName(err)});
-    };
+    var loop_err: ?anyerror = null;
+    if (!should_exit and !app.exitRequested()) {
+        _ = tui.event_loop.run(&state, &should_exit, 100, app.callbacks(&should_exit)) catch |err| {
+            loop_err = err;
+        };
+    }
 
     // Salida INLINE (fx app_lifecycle normalExitRestoreSequence): la franja
     // propia se borra y el cursor baja bajo el contenido; el restore NO
@@ -548,9 +695,22 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     // Teclas que llegaron durante el probe de arranque: nada se descarta.
     io.write(tui.terminal.inline_exit_restore_sequence);
     io.write("\n");
+    if (loop_err) |err| {
+        std.debug.print("Error: event loop: {s}\n", .{@errorName(err)});
+        return 1;
+    }
     // Cómo volver: el id queda a la vista en el scrollback del shell.
-    if (app.savedSessionId()) |id| {
-        io.print("\x1b[2msesión {s} guardada · para seguir: thrifty -r {s}\x1b[0m\n", .{ id, id });
+    const exit_persist = app.persistOnExit();
+    if (exit_persist.id) |id| {
+        if (exit_persist.incomplete) {
+            if (exit_persist.err_msg) |msg| {
+                io.print("\x1b[33msesión {s} guardada de forma incompleta: {s} · para intentar seguir: thrifty -r {s}\x1b[0m\n", .{ id, msg, id });
+            } else {
+                io.print("\x1b[33msesión {s} guardada de forma incompleta · para intentar seguir: thrifty -r {s}\x1b[0m\n", .{ id, id });
+            }
+        } else {
+            io.print("\x1b[2msesión {s} guardada · para seguir: thrifty -r {s}\x1b[0m\n", .{ id, id });
+        }
     }
     return 0;
 }

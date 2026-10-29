@@ -201,8 +201,6 @@ pub const Options = struct {
     action_regex: ?[]const u8 = null,
 };
 
-extern "c" fn arc4random() u32;
-
 pub const ProviderModel = struct {
     opts: Options,
     spec: Spec,
@@ -547,6 +545,10 @@ pub const ProviderModel = struct {
                     return out;
                 },
             }
+        }
+
+        if (parsed != .object) {
+            return error.InvalidProviderResponse;
         }
 
         const choices = parsed.object.get("choices") orelse Value{ .array = std.json.Array.init(alloc) };

@@ -267,12 +267,15 @@ fn parseStatus(text: []const u8) u16 {
 
 /// Primer campo "message":"..." del cuerpo, acotado (sin asignar memoria).
 fn bodyMessage(text: []const u8) []const u8 {
-    const key = "\"message\":\"";
+    const key = "\"message\"";
     const at = std.mem.indexOf(u8, text, key) orelse return "";
-    const start = at + key.len;
-    var i = start;
+    var i = at + key.len;
+    while (i < text.len and (text[i] == ' ' or text[i] == '\t' or text[i] == ':')) : (i += 1) {}
+    if (i >= text.len or text[i] != '"') return "";
+    i += 1;
+    const start = i;
     while (i < text.len and text[i] != '"') : (i += 1) {
-        if (text[i] == '\\') i += 1;
+        if (text[i] == '\\' and i + 1 < text.len) i += 1;
     }
     const end = @min(i, text.len);
     return text[start..@min(end, start + 140)];

@@ -67,6 +67,15 @@ fn submit(app: *tui.app.ThriftyApp, text: []const u8) !void {
     try app.ingestByte('\r');
 }
 
+const WireSink = struct {
+    bytes: std.ArrayList(u8) = .empty,
+
+    fn write(ctx: *anyopaque, chunk: []const u8) void {
+        const self: *WireSink = @ptrCast(@alignCast(ctx));
+        self.bytes.appendSlice(testing.allocator, chunk) catch {};
+    }
+};
+
 test "turno con herramienta: aire sobre Thinking, header con robot, /help y /q" {
     if (!supports_shell) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -112,6 +121,8 @@ test "turno con herramienta: aire sobre Thinking, header con robot, /help y /q" 
         .litellm_textbased => |m| m.inner.runtime = litellm.defaultRuntime(),
         else => {},
     }
+    var wire_sink = WireSink{};
+    defer wire_sink.bytes.deinit(testing.allocator);
     const app = try tui.app.ThriftyApp.init(alloc, .{
         .model = model,
         .model_name = "openai/fake",
@@ -124,6 +135,7 @@ test "turno con herramienta: aire sobre Thinking, header con robot, /help y /q" 
         .step_limit = 0,
         .tool_rows = .detailed,
         .welcome_art = true,
+        .frame_sink = .{ .ctx = &wire_sink, .write = WireSink.write },
     });
     defer app.deinit();
 
@@ -134,7 +146,7 @@ test "turno con herramienta: aire sobre Thinking, header con robot, /help y /q" 
     try testing.expect(std.mem.indexOf(u8, header, "~/.zig-cache/tmp/") != null);
 
     try submit(app, "revisa");
-    const wire = app.frameBytes();
+    const wire = wire_sink.bytes.items;
     try testing.expect(std.mem.indexOf(u8, wire, "listo-final") != null);
     // Después de la salida de la herramienta, el label lleva su fila de aire.
     const out_at = std.mem.lastIndexOf(u8, wire, "salida-herramienta") orelse return error.NoToolOutput;

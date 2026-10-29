@@ -49,3 +49,14 @@ pub fn nowF64() f64 {
     _ = std.c.clock_gettime(std.c.CLOCK.REALTIME, &ts);
     return @as(f64, @floatFromInt(ts.sec)) + @as(f64, @floatFromInt(ts.nsec)) / 1e9;
 }
+
+pub fn randomBytes(buf: []u8) void {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    threaded.io().random(buf);
+}
+
+pub fn randomU32() u32 {
+    var buf: [4]u8 = undefined;
+    randomBytes(&buf);
+    return std.mem.readInt(u32, &buf, .little);
+}

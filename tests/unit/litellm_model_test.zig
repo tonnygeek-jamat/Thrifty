@@ -547,3 +547,11 @@ test "effort: el request al gateway lleva reasoning_effort" {
     const body = try helpers.parseJson(a, fr.bodies.items[0]);
     try std.testing.expectEqualStrings("xhigh", helpers.str(body.object.get("reasoning_effort").?));
 }
+
+test "quota 429: solo los codigos de cuota abortan, no cualquier 1113 en el body" {
+    try std.testing.expect(litellm.isZaiQuotaExhausted("{\"error\":{\"code\":1113,\"message\":\"quota\"}}"));
+    try std.testing.expect(litellm.isZaiQuotaExhausted("{\"error\":{\"type\":\"1308\",\"message\":\"plan window\"}}"));
+    try std.testing.expect(litellm.isZaiQuotaExhausted("{\"error\":{\"message\":\"insufficient_quota\"}}"));
+    try std.testing.expect(!litellm.isZaiQuotaExhausted("{\"id\":\"request-1113\",\"error\":{\"code\":1302}}"));
+    try std.testing.expect(!litellm.isZaiQuotaExhausted("{\"error\":{\"message\":\"rate limit\"}}"));
+}

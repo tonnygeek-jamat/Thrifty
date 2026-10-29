@@ -108,19 +108,46 @@ pub const ApiError = enum {
 };
 
 pub fn classifyHttpError(status: u16) ApiError {
-    return switch (status) {
-        400 => .unsupported_params_error,
-        401 => .authentication_error,
-        403 => .permission_denied_error,
-        // 426 Upgrade Required: el plan no incluye el modelo. Definitivo,
-        // como 403; reintentarlo solo retrasa ~4 min el error real.
-        426 => .permission_denied_error,
-        404 => .not_found_error,
-        408 => .timeout_error,
-        413 => .context_window_exceeded_error,
-        429 => .rate_limit_error,
-        else => .internal_server_error,
-    };
+    switch (status) {
+        401 => return .authentication_error,
+        402, 403, 426 => return .permission_denied_error,
+        404, 410 => return .not_found_error,
+        408 => return .timeout_error,
+        413 => return .context_window_exceeded_error,
+        429 => return .rate_limit_error,
+        else => {},
+    }
+    if (status >= 300 and status < 500) return .unsupported_params_error;
+    return .internal_server_error;
+}
+
+pub fn isZaiQuotaExhausted(body: []const u8) bool {
+    if (std.mem.indexOf(u8, body, "insufficient_quota") != null) return true;
+    const keys = [_][]const u8{ "\"code\"", "\"type\"" };
+    for (keys) |key| {
+        var at: usize = 0;
+        while (std.mem.indexOfPos(u8, body, at, key)) |found| {
+            var i = found + key.len;
+            while (i < body.len and (body[i] == ' ' or body[i] == '\t' or body[i] == ':')) : (i += 1) {}
+            if (i < body.len and (body[i] == '-' or std.ascii.isDigit(body[i]))) {
+                const start = i;
+                if (body[i] == '-') i += 1;
+                while (i < body.len and std.ascii.isDigit(body[i])) : (i += 1) {}
+                const code = body[start..i];
+                if (std.mem.eql(u8, code, "1113") or std.mem.eql(u8, code, "1308") or
+                    std.mem.eql(u8, code, "1309") or std.mem.eql(u8, code, "1310")) return true;
+            } else if (i < body.len and body[i] == '"') {
+                i += 1;
+                const start = i;
+                while (i < body.len and body[i] != '"') : (i += 1) {}
+                const code = body[start..@min(i, body.len)];
+                if (std.mem.eql(u8, code, "1113") or std.mem.eql(u8, code, "1308") or
+                    std.mem.eql(u8, code, "1309") or std.mem.eql(u8, code, "1310")) return true;
+            }
+            at = found + key.len;
+        }
+    }
+    return false;
 }
 
 pub fn isAbortError(e: ApiError) bool {
@@ -154,15 +181,14 @@ fn indexOfIgnoreCase(haystack: []const u8, needle: []const u8) ?usize {
 pub fn bodyMentionsContextOverflow(body: []const u8) bool {
     const needles = [_][]const u8{
         "context_length_exceeded",
-        "context length",
-        "context window",
-        "maximum context",
-        "too many tokens",
+        "maximum context length",
         "prompt is too long",
+        "prompt too long",
         "input is too long",
-        "exceeds the maximum",
+        "context_window_exceeded",
         "max_model_len",
         "context_overflow",
+        "1261",
     };
     for (needles) |needle| {
         if (indexOfIgnoreCase(body, needle) != null) return true;
@@ -175,7 +201,9 @@ test "overflow: reconoce el cuerpo de un 400 por tamaño de contexto" {
     try std.testing.expect(bodyMentionsContextOverflow("This model's maximum context length is 131072 tokens"));
     try std.testing.expect(bodyMentionsContextOverflow("prompt is too long: 210000 tokens > 200000 maximum"));
     try std.testing.expect(bodyMentionsContextOverflow("Maximum Context Length Exceeded"));
+    try std.testing.expect(bodyMentionsContextOverflow("{\"error\":{\"code\":1261,\"message\":\"Prompt is too long\"}}"));
     try std.testing.expect(!bodyMentionsContextOverflow("{\"error\":{\"message\":\"invalid api key\"}}"));
+    try std.testing.expect(!bodyMentionsContextOverflow("{\"error\":{\"message\":\"max_tokens exceeds the maximum allowed completion tokens\"}}"));
     try std.testing.expect(!bodyMentionsContextOverflow(""));
 }
 
@@ -223,12 +251,15 @@ pub fn apiModelName(model_name: []const u8) []const u8 {
 /// proveedor declaró (piso del residual, regla de Maka). Sin estos campos el
 /// badge del footer no puede separar las bandas y publica `cached 0 0%`.
 fn putUsageTokens(alloc: std.mem.Allocator, extra: *std.json.ObjectMap, usage: ?Value) !void {
-    const t = usage_tokens.normalize(usage);
-    try extra.put(alloc, "prompt_tokens", .{ .integer = @intCast(t.prompt) });
-    try extra.put(alloc, "completion_tokens", .{ .integer = @intCast(t.completion) });
-    try extra.put(alloc, "cached_tokens", .{ .integer = @intCast(t.cached) });
-    try extra.put(alloc, "cache_miss_tokens", .{ .integer = @intCast(t.cache_miss) });
-    try extra.put(alloc, "cache_write_tokens", .{ .integer = @intCast(t.cache_write) });
+    const u = usage orelse return;
+    if (u == .null) return;
+    const t = usage_tokens.normalize(u);
+    if (t.prompt == 0 and t.completion == 0 and t.cached == 0) return;
+    try extra.put(alloc, "prompt_tokens", .{ .integer = std.math.cast(i64, t.prompt) orelse std.math.maxInt(i64) });
+    try extra.put(alloc, "completion_tokens", .{ .integer = std.math.cast(i64, t.completion) orelse std.math.maxInt(i64) });
+    try extra.put(alloc, "cached_tokens", .{ .integer = std.math.cast(i64, t.cached) orelse std.math.maxInt(i64) });
+    try extra.put(alloc, "cache_miss_tokens", .{ .integer = std.math.cast(i64, t.cache_miss) orelse std.math.maxInt(i64) });
+    try extra.put(alloc, "cache_write_tokens", .{ .integer = std.math.cast(i64, t.cache_write) orelse std.math.maxInt(i64) });
 }
 
 pub fn providerBaseUrl(model_name: []const u8, env: *EnvMap) []const u8 {
@@ -248,7 +279,24 @@ pub fn providerBaseUrl(model_name: []const u8, env: *EnvMap) []const u8 {
         return "https://api.anthropic.com/v1";
     }
     if (std.mem.startsWith(u8, model_name, "openrouter")) {
+        if (env.get("OPENROUTER_API_BASE")) |base| return base;
         return "https://openrouter.ai/api/v1";
+    }
+    if (std.mem.startsWith(u8, model_name, "gemini/") or std.mem.startsWith(u8, model_name, "google/")) {
+        if (env.get("GEMINI_API_BASE")) |base| return base;
+        return "https://generativelanguage.googleapis.com/v1beta/openai";
+    }
+    if (std.mem.startsWith(u8, model_name, "deepseek/")) {
+        if (env.get("DEEPSEEK_API_BASE")) |base| return base;
+        return "https://api.deepseek.com/v1";
+    }
+    if (std.mem.startsWith(u8, model_name, "groq/")) {
+        if (env.get("GROQ_API_BASE")) |base| return base;
+        return "https://api.groq.com/openai/v1";
+    }
+    if (std.mem.startsWith(u8, model_name, "mistral/")) {
+        if (env.get("MISTRAL_API_BASE")) |base| return base;
+        return "https://api.mistral.ai/v1";
     }
     if (env.get("OPENAI_API_BASE")) |base| {
         return base;
@@ -257,7 +305,11 @@ pub fn providerBaseUrl(model_name: []const u8, env: *EnvMap) []const u8 {
 }
 
 pub fn chatCompletionsUrl(alloc: std.mem.Allocator, base: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(alloc, "{s}/chat/completions", .{base});
+    const trimmed = std.mem.trimEnd(u8, base, "/");
+    if (std.mem.endsWith(u8, trimmed, "/chat/completions")) {
+        return alloc.dupe(u8, trimmed);
+    }
+    return std.fmt.allocPrint(alloc, "{s}/chat/completions", .{trimmed});
 }
 
 pub fn authHeaders(alloc: std.mem.Allocator, model_name: []const u8, env: *EnvMap) ![]const Header {
@@ -275,7 +327,7 @@ pub fn authHeaders(alloc: std.mem.Allocator, model_name: []const u8, env: *EnvMa
                 return out.items;
             },
             .kimi => {
-                const key = env.get("KIMI_API_KEY") orelse env.get("OPENAI_API_KEY");
+                const key = env.get("KIMI_API_KEY") orelse env.get("MOONSHOT_API_KEY");
                 if (key) |k| {
                     const val = try std.fmt.allocPrint(alloc, "Bearer {s}", .{k});
                     try out.append(alloc, .{ .name = "authorization", .value = val });
@@ -296,11 +348,46 @@ pub fn authHeaders(alloc: std.mem.Allocator, model_name: []const u8, env: *EnvMa
             try out.append(alloc, .{ .name = "x-api-key", .value = key });
         }
         try out.append(alloc, .{ .name = "anthropic-version", .value = "2023-06-01" });
-    } else {
-        if (env.get("OPENAI_API_KEY")) |key| {
+        return out.items;
+    }
+    if (std.mem.startsWith(u8, model_name, "openrouter")) {
+        if (env.get("OPENROUTER_API_KEY")) |key| {
             const val = try std.fmt.allocPrint(alloc, "Bearer {s}", .{key});
             try out.append(alloc, .{ .name = "authorization", .value = val });
         }
+        return out.items;
+    }
+    if (std.mem.startsWith(u8, model_name, "gemini/") or std.mem.startsWith(u8, model_name, "google/")) {
+        if (env.get("GEMINI_API_KEY")) |key| {
+            const val = try std.fmt.allocPrint(alloc, "Bearer {s}", .{key});
+            try out.append(alloc, .{ .name = "authorization", .value = val });
+        }
+        return out.items;
+    }
+    if (std.mem.startsWith(u8, model_name, "deepseek/")) {
+        if (env.get("DEEPSEEK_API_KEY")) |key| {
+            const val = try std.fmt.allocPrint(alloc, "Bearer {s}", .{key});
+            try out.append(alloc, .{ .name = "authorization", .value = val });
+        }
+        return out.items;
+    }
+    if (std.mem.startsWith(u8, model_name, "groq/")) {
+        if (env.get("GROQ_API_KEY")) |key| {
+            const val = try std.fmt.allocPrint(alloc, "Bearer {s}", .{key});
+            try out.append(alloc, .{ .name = "authorization", .value = val });
+        }
+        return out.items;
+    }
+    if (std.mem.startsWith(u8, model_name, "mistral/")) {
+        if (env.get("MISTRAL_API_KEY")) |key| {
+            const val = try std.fmt.allocPrint(alloc, "Bearer {s}", .{key});
+            try out.append(alloc, .{ .name = "authorization", .value = val });
+        }
+        return out.items;
+    }
+    if (env.get("OPENAI_API_KEY")) |key| {
+        const val = try std.fmt.allocPrint(alloc, "Bearer {s}", .{key});
+        try out.append(alloc, .{ .name = "authorization", .value = val });
     }
     return out.items;
 }
@@ -386,7 +473,12 @@ pub fn intOf(v: ?Value) ?i64 {
     if (v) |x| {
         return switch (x) {
             .integer => |i| i,
-            .float => |f| @intFromFloat(f),
+            .float => |f| blk: {
+                if (std.math.isNan(f) or std.math.isInf(f)) break :blk null;
+                if (f > @as(f64, @floatFromInt(std.math.maxInt(i64)))) break :blk std.math.maxInt(i64);
+                if (f < @as(f64, @floatFromInt(std.math.minInt(i64)))) break :blk std.math.minInt(i64);
+                break :blk @intFromFloat(f);
+            },
             else => null,
         };
     }
@@ -478,8 +570,8 @@ pub const LitellmModel = struct {
                 .multimodal_regex = try alloc.dupe(u8, opts.multimodal_regex),
                 // La bandera viaja por env (MSWEA_SEARCH_TOOL) y el opt la
                 // puede fijar en codigo; con "bash" todo queda como siempre.
-                // Sin opt explicito manda la bandera; por defecto, Grepy.
-                .search_tool = opts.search_tool orelse parseSearchTool(env_copy.get("MSWEA_SEARCH_TOOL") orelse "grepy"),
+                // Sin opt explicito manda la bandera; por defecto, bash.
+                .search_tool = opts.search_tool orelse parseSearchTool(env_copy.get("MSWEA_SEARCH_TOOL") orelse "bash"),
                 .describe_commands = opts.describe_commands or envFlagOn(env_copy.get("THRIFTY_DESCRIBE_COMMANDS")),
             },
             .env = env_copy,
@@ -557,7 +649,16 @@ pub const LitellmModel = struct {
     }
 
     pub fn runTransport(self: *LitellmModel, alloc: std.mem.Allocator, req: Request) anyerror!Response {
+        self.provider_error_text = "";
+        self.auth_error_text = "";
         var state = retry_mod.RetryState{ .policy = retry_mod.policyFromEnv(&self.env) };
+        if (self.opts.model_kwargs == .object) {
+            if (self.opts.model_kwargs.object.get("num_retries")) |nr| {
+                if (nr == .integer and nr.integer >= 0) state.policy.stop_after_attempt = @intCast(nr.integer);
+            } else if (self.opts.model_kwargs.object.get("max_retries")) |mr| {
+                if (mr == .integer and mr.integer >= 0) state.policy.stop_after_attempt = @intCast(mr.integer);
+            }
+        }
         while (true) {
             // Abort del usuario: ni el primer intento ni un reintento más.
             if (req.cancel) |c| if (c.load(.acquire)) return error.Aborted;
@@ -571,7 +672,14 @@ pub const LitellmModel = struct {
                 else
                     classifyHttpError(resp.status);
                 if (resp.status == 429) {
-                    @constCast(self).provider_error_text = "Rate limit exceeded";
+                    if (isZaiQuotaExhausted(resp.body)) {
+                        @constCast(self).provider_error_text = try std.fmt.allocPrint(alloc, "Quota exceeded: {s}", .{resp.body});
+                        return error.PermissionDeniedError;
+                    }
+                    @constCast(self).provider_error_text = if (resp.body.len > 0)
+                        try std.fmt.allocPrint(alloc, "Rate limit exceeded (HTTP 429): {s}", .{resp.body})
+                    else
+                        "Rate limit exceeded";
                 } else {
                     @constCast(self).provider_error_text = try std.fmt.allocPrint(alloc, "HTTP {d}: {s}", .{ resp.status, resp.body });
                 }
@@ -594,6 +702,7 @@ pub const LitellmModel = struct {
             } else |err| {
                 if (err == error.Aborted) return error.Aborted;
                 if (req.cancel) |c| if (c.load(.acquire)) return error.Aborted;
+                if (err == error.InvalidUrl or err == error.UnsupportedUriScheme) return err;
                 @constCast(self).provider_error_text = try std.fmt.allocPrint(alloc, "Request failed: {any}", .{err});
                 const d = state.recordError(error.ApiConnectionError, struct {
                     fn f(_: anyerror) bool {
@@ -647,9 +756,25 @@ pub const LitellmModel = struct {
             }
         }
         const body_str = try template.tojson(alloc, .{ .object = body });
-        const base = providerBaseUrl(self.opts.model_name, &self.env);
+        var base = providerBaseUrl(self.opts.model_name, &self.env);
+        if (self.opts.model_kwargs == .object) {
+            if (self.opts.model_kwargs.object.get("api_base")) |ab| {
+                if (ab == .string and ab.string.len > 0) base = ab.string;
+            } else if (self.opts.model_kwargs.object.get("base_url")) |bu| {
+                if (bu == .string and bu.string.len > 0) base = bu.string;
+            }
+        }
         const url = try chatCompletionsUrl(alloc, base);
-        const auth = try authHeaders(alloc, self.opts.model_name, &self.env);
+        var auth = try authHeaders(alloc, self.opts.model_name, &self.env);
+        if (self.opts.model_kwargs == .object) {
+            if (self.opts.model_kwargs.object.get("api_key")) |ak| {
+                if (ak == .string and ak.string.len > 0) {
+                    var custom_auth: std.ArrayList(Header) = .empty;
+                    try custom_auth.append(alloc, .{ .name = "authorization", .value = try std.fmt.allocPrint(alloc, "Bearer {s}", .{ak.string}) });
+                    auth = custom_auth.items;
+                }
+            }
+        }
         const req = Request{ .url = url, .headers = auth, .body = body_str, .cancel = &ib.abort };
 
         const response = try self.runTransport(alloc, req);
@@ -661,6 +786,10 @@ pub const LitellmModel = struct {
         }
 
         const parsed = try std.json.parseFromSliceLeaky(Value, alloc, response.body, .{});
+        if (parsed != .object) {
+            self.provider_error_text = try std.fmt.allocPrint(alloc, "Invalid provider response (expected JSON object, got {s}): {s}", .{ @tagName(parsed), response.body });
+            return error.InvalidProviderResponse;
+        }
         const cost = try self.calculateCost(alloc, parsed);
         try models_mod.globalStats().add(alloc, cost);
 
@@ -720,6 +849,7 @@ pub const LitellmModel = struct {
                 if (message == .object) {
                     if (message.object.get("content")) |c| try out.put(alloc, "content", c);
                     if (message.object.get("tool_calls")) |tc| try out.put(alloc, "tool_calls", tc);
+                    if (message.object.get("reasoning_content")) |rc| try out.put(alloc, "reasoning_content", rc);
                 }
                 try out.put(alloc, "extra", .{ .object = extra });
                 return .{ .object = out };
@@ -842,6 +972,10 @@ pub const LitellmTextbasedModel = struct {
         const response = try self.inner.runTransport(alloc, req);
 
         const parsed = try std.json.parseFromSliceLeaky(Value, alloc, response.body, .{});
+        if (parsed != .object) {
+            self.inner.provider_error_text = try std.fmt.allocPrint(alloc, "Invalid provider response (expected JSON object, got {s}): {s}", .{ @tagName(parsed), response.body });
+            return error.InvalidProviderResponse;
+        }
         const cost = try self.inner.calculateCost(alloc, parsed);
         try models_mod.globalStats().add(alloc, cost);
 

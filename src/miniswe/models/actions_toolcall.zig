@@ -128,8 +128,8 @@ pub fn parseToolcallActionsWith(
         var args: ?Value = null;
         if (std.json.parseFromSliceLeaky(Value, alloc, args_str, .{})) |v| {
             args = v;
-        } else |_| {
-            try error_msg.appendSlice(alloc, "Error parsing tool call arguments: Expecting value. ");
+        } else |err| {
+            try error_msg.appendSlice(alloc, try std.fmt.allocPrint(alloc, "Error parsing tool call arguments: {s}. ", .{@errorName(err)}));
         }
         const is_grepy = std.mem.eql(u8, name, "Grepy");
         var grepy_command: ?[]const u8 = null;
@@ -146,13 +146,13 @@ pub fn parseToolcallActionsWith(
             try error_msg.appendSlice(alloc, try std.fmt.allocPrint(alloc, "Unknown tool '{s}'.", .{name}));
         }
         if (!is_grepy) {
-            const has_command = if (args) |v| (v == .object and v.object.get("command") != null) else false;
+            const has_command = if (args) |v| (v == .object and v.object.get("command") != null and v.object.get("command").? == .string) else false;
             if (!has_command) {
                 try error_msg.appendSlice(alloc, "Missing 'command' argument in bash tool call.");
             } else if (opts.forbid_bash_search) {
                 const bash_cmd = strOf(args.?.object.get("command"));
                 if (grepy_mod.bashSearchViolation(bash_cmd)) |bin| {
-                    try error_msg.appendSlice(alloc, try std.fmt.allocPrint(alloc, "Searching files with '{s}' in bash is disabled: call the Grepy tool instead (mode exact for names or regex, concept for ideas, graph for callers and impact). Piping another command's output into grep is still fine.", .{bin}));
+                    try error_msg.appendSlice(alloc, try std.fmt.allocPrint(alloc, "Searching files with '{s}' in bash is disabled: call the Grepy tool instead (exact for strings or regex, graph node/impact for a known symbol, concept for ideas). Piping another command's output into grep is still fine.", .{bin}));
                 }
             }
         }
@@ -210,7 +210,6 @@ fn formatError(
     return .{ .format_error = .{ .object = fe } };
 }
 
-
 fn boolField(o: std.json.ObjectMap, key: []const u8) bool {
     const v = o.get(key) orelse return false;
     return v == .bool and v.bool;
@@ -219,7 +218,7 @@ fn boolField(o: std.json.ObjectMap, key: []const u8) bool {
 fn numField(o: std.json.ObjectMap, key: []const u8) ?u32 {
     const v = o.get(key) orelse return null;
     if (v != .integer or v.integer < 0) return null;
-    return @intCast(v.integer);
+    return std.math.cast(u32, v.integer) orelse std.math.maxInt(u32);
 }
 
 /// Lee y valida los argumentos del tool call Grepy. Cualquier argumento
@@ -231,7 +230,16 @@ fn grepyArgsFrom(args: ?Value) !grepy_mod.Args {
     var a: grepy_mod.Args = .{ .query = strOf(o.get("query")) };
     if (a.query.len == 0) return error.InvalidArgs;
     if (o.get("mode")) |m| {
-        a.mode = grepy_mod.parseMode(strOf(m)) orelse return error.InvalidMode;
+        if (m == .string) {
+            const ms = strOf(m);
+            if (ms.len > 0 and !std.mem.eql(u8, ms, "null")) {
+                a.mode = grepy_mod.parseMode(ms) orelse return error.InvalidMode;
+            } else {
+                a.mode = .auto;
+            }
+        } else if (m == .null) {
+            a.mode = .auto;
+        } else return error.InvalidMode;
     }
     if (o.get("graph_op")) |g| {
         a.graph_op = grepy_mod.parseGraphOp(strOf(g));

@@ -31,6 +31,11 @@ pub const AgentConfig = struct {
     /// System prompt propio de la TUI (`tui/config/system_prompt.zig`); sin
     /// él la TUI usa el de fábrica. El flujo batch no lo lee.
     tui_system_template: ?[]const u8 = null,
+    /// Modo de ejecución: "confirm" (pide confirmación) o "yolo" (sin confirmación).
+    mode: []const u8 = "confirm",
+    /// Guard de la TUI: solo los comandos destructivos piden confirmación.
+    /// La configuración puede apagarlo con `agent.guard_destructive: false`.
+    guard_destructive: bool = true,
 
     pub fn fromValue(alloc: std.mem.Allocator, v: Value) !AgentConfig {
         if (v != .object) return .{};
@@ -41,6 +46,8 @@ pub const AgentConfig = struct {
         const sl = litellm.intOf(o.get("step_limit"));
         const wt = litellm.intOf(o.get("wall_time_limit_seconds"));
         const mfe = litellm.intOf(o.get("max_consecutive_format_errors"));
+        const mode_str = litellm.strOf(o.get("mode"));
+        const guard_value = o.get("guard_destructive");
         return .{
             .system_template = try alloc.dupe(u8, sys),
             .instance_template = try alloc.dupe(u8, inst),
@@ -61,6 +68,8 @@ pub const AgentConfig = struct {
                 try alloc.dupe(u8, litellm.strOf(o.get("tui_system_template")))
             else
                 null,
+            .mode = if (mode_str.len > 0) try alloc.dupe(u8, mode_str) else try alloc.dupe(u8, "confirm"),
+            .guard_destructive = if (guard_value) |guard| guard == .bool and guard.bool else true,
         };
     }
 
@@ -125,6 +134,10 @@ pub const DefaultAgent = struct {
                 .max_consecutive_format_errors = config.max_consecutive_format_errors,
                 .output_path = if (config.output_path) |p| try alloc.dupe(u8, p) else null,
                 .observation_template = if (config.observation_template) |t| try alloc.dupe(u8, t) else null,
+                .search_template = if (config.search_template) |s| try alloc.dupe(u8, s) else null,
+                .tui_system_template = if (config.tui_system_template) |t| try alloc.dupe(u8, t) else null,
+                .mode = try alloc.dupe(u8, config.mode),
+                .guard_destructive = config.guard_destructive,
             },
             .start = fsutil.nowF64(),
         };

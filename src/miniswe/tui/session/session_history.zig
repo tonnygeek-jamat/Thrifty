@@ -10,6 +10,7 @@
 //! Los mensajes se guardan tal cual viajan al modelo (JSON por fila); la
 //! transcripción visible se reconstruye de ellos al restaurar.
 const std = @import("std");
+const builtin = @import("builtin");
 const sqlite = @import("sqlite.zig");
 const io_mod = @import("../shared/io.zig");
 
@@ -144,16 +145,23 @@ pub const Store = struct {
         try std.Io.Dir.cwd().createDirPath(io, dir);
         const path = try std.fs.path.joinZ(alloc, &.{ dir, db_file_name });
         defer alloc.free(path);
-        var db = try sqlite.Db.open(path, 5000);
+        var db = try sqlite.Db.open(path, 1000);
         errdefer db.close();
         // WAL: los lectores no bloquean al que escribe. FULL: cada commit se
         // sincroniza al disco antes de volver (sobrevive a un apagón).
         try db.exec("PRAGMA journal_mode=WAL");
         try db.exec("PRAGMA synchronous=FULL");
+        if (builtin.os.tag == .macos) {
+            _ = db.exec("PRAGMA fullfsync=ON") catch {};
+        }
         const version = try db.scalarInt("PRAGMA user_version");
         if (version > schema_version) return error.SessionDbTooNew;
         try db.exec(schema);
         return .{ .db = db, .dir = try alloc.dupe(u8, dir) };
+    }
+
+    pub fn lastErrorMessage(self: *const Store) []const u8 {
+        return self.db.errorMessage();
     }
 
     pub fn close(self: *Store, alloc: Allocator) void {
@@ -460,7 +468,7 @@ fn readMeta(alloc: Allocator, stmt: *sqlite.Stmt) !Meta {
 /// Id aleatorio de `id_len` caracteres (primera letra nunca dígito).
 pub fn newId(buf: *[id_len]u8) void {
     var raw: [id_len]u8 = undefined;
-    std.c.arc4random_buf(&raw, raw.len);
+    io_mod.getIo().random(&raw);
     buf[0] = id_first_alphabet[raw[0] % id_first_alphabet.len];
     for (raw[1..], buf[1..]) |r, *out| out.* = id_alphabet[r % id_alphabet.len];
 }

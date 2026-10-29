@@ -306,6 +306,19 @@ pub fn buildBoundedHandledTranscript(
     return .{ .text = out.items, .ledger = ledger };
 }
 
+pub fn unwrapUserText(text: []const u8) []const u8 {
+    const open_prefix = "<user_steering>\n";
+    const close_tag = "\n</user_steering>";
+    if (std.mem.startsWith(u8, text, open_prefix) and std.mem.endsWith(u8, text, close_tag)) {
+        const inner = text[open_prefix.len .. text.len - close_tag.len];
+        if (std.mem.indexOf(u8, inner, "\n\n")) |sep| {
+            return std.mem.trim(u8, inner[sep + 2 ..], " \t\r\n");
+        }
+        return std.mem.trim(u8, inner, " \t\r\n");
+    }
+    return std.mem.trim(u8, text, " \t\r\n");
+}
+
 /// Resumen sin modelo: garantiza que la sesión nunca se quede sin contexto
 /// aunque la llamada de resumen falle.
 pub fn deterministicDigest(alloc: std.mem.Allocator, messages: []const std.json.Value) ![]const u8 {
@@ -314,8 +327,8 @@ pub fn deterministicDigest(alloc: std.mem.Allocator, messages: []const std.json.
     try out.appendSlice(alloc, "## Peticiones del usuario\n");
     var requests: usize = 0;
     for (messages) |msg| {
-        if (slice.roleOf(msg) != .user) continue;
-        const text = contentTextOf(msg);
+        if (!slice.isRealUserTurn(msg)) continue;
+        const text = unwrapUserText(contentTextOf(msg));
         if (text.len == 0) continue;
         requests += 1;
         try out.appendSlice(alloc, "- ");
@@ -408,8 +421,22 @@ test "digest determinista: lista peticiones y cuenta tool calls" {
     try user.put(a, "content", .{ .string = "primera petición" });
     try items.append(a, .{ .object = user });
 
+    // Format error user message should be ignored
+    var fe: std.json.ObjectMap = .empty;
+    try fe.put(a, "role", .{ .string = "user" });
+    try fe.put(a, "content", .{ .string = "Tool call error: missing argument" });
+    try items.append(a, .{ .object = fe });
+
+    // Steering user message should be unwrapped
+    var steering: std.json.ObjectMap = .empty;
+    try steering.put(a, "role", .{ .string = "user" });
+    try steering.put(a, "content", .{ .string = "<user_steering>\nApply this live update from the user...\n\nusa zig en vez de c\n</user_steering>" });
+    try items.append(a, .{ .object = steering });
+
     const digest = try deterministicDigest(a, items.items);
     try std.testing.expect(std.mem.indexOf(u8, digest, "primera petición") != null);
+    try std.testing.expect(std.mem.indexOf(u8, digest, "Tool call error") == null);
+    try std.testing.expect(std.mem.indexOf(u8, digest, "usa zig en vez de c") != null);
     try std.testing.expect(std.mem.indexOf(u8, digest, "tool calls") != null);
 }
 

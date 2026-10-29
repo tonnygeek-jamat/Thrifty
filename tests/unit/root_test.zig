@@ -71,6 +71,28 @@ test "loadGlobalDotenv: parsea KEY=VALUE, export y comillas; sin override por de
     try std.testing.expectEqualStrings("del_archivo", env.get("EXISTING").?);
 }
 
+test "loadGlobalDotenv: quita comentarios en linea en valores planos y entrecomillados" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const rel = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    const env_path = try std.fmt.allocPrint(a, "{s}/.env", .{rel});
+    try helpers.writeFile(a, env_path,
+        \\PLAIN=clave_sin_comillas # comentario final
+        \\QUOTED="clave \"con\" comillas" # otro comentario
+        \\SINGLE='clave single' # comentario single
+        \\WITH_HASH=https://example.com/api#anchor # esto no corta el anchor
+    );
+    var env = try helpers.makeEnv(a, &[_][2][]const u8{});
+    try miniswe.loadGlobalDotenv(a, env_path, &env, true);
+    try std.testing.expectEqualStrings("clave_sin_comillas", env.get("PLAIN").?);
+    try std.testing.expectEqualStrings("clave \"con\" comillas", env.get("QUOTED").?);
+    try std.testing.expectEqualStrings("clave single", env.get("SINGLE").?);
+    try std.testing.expectEqualStrings("https://example.com/api#anchor", env.get("WITH_HASH").?);
+}
+
 test "silentStartup: true solo si MSWEA_SILENT_STARTUP es no vacío" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

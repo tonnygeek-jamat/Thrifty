@@ -25,6 +25,27 @@ pub fn roleOf(msg: std.json.Value) Role {
     return .other;
 }
 
+/// ¿Es un mensaje genuino de usuario (y no un FormatError ni salida cruda)?
+pub fn isRealUserTurn(msg: std.json.Value) bool {
+    if (roleOf(msg) != .user) return false;
+    if (msg == .object) {
+        if (msg.object.get("extra")) |extra| {
+            if (extra == .object) {
+                if (extra.object.get("raw_output") != null) return false;
+                if (extra.object.get("interrupt_type") != null) return false;
+            }
+        }
+        if (msg.object.get("content")) |c| {
+            if (c == .string) {
+                if (std.mem.startsWith(u8, c.string, "Tool call error:")) return false;
+                if (std.mem.startsWith(u8, c.string, "<tool_call_error>")) return false;
+                if (std.mem.startsWith(u8, c.string, "Every response needs at least one")) return false;
+            }
+        }
+    }
+    return true;
+}
+
 pub const Plan = struct {
     /// Índice del primer mensaje que se conserva tal cual.
     first_kept: usize,
@@ -49,15 +70,21 @@ pub fn plan(messages: []const std.json.Value, keep_budget: usize) ?Plan {
 
     var accumulated: usize = 0;
     var index = messages.len;
-    var candidate: ?usize = null;
+    var user_candidate: ?usize = null;
+    var step_candidate: ?usize = null;
     while (index > 0) {
         index -= 1;
         accumulated += budget.estimateMessageTokens(messages[index]);
         if (accumulated > keep_budget) break;
-        if (roleOf(messages[index]) == .user) candidate = index;
+        const r = roleOf(messages[index]);
+        if (r == .user and isRealUserTurn(messages[index])) {
+            user_candidate = index;
+        } else if (r == .assistant and user_candidate == null) {
+            step_candidate = index;
+        }
     }
 
-    const first_kept = candidate orelse return null;
+    const first_kept = user_candidate orelse step_candidate orelse return null;
     // Cortar en 0 significa "no se tira nada": el turno de resumen costaría
     // sin ahorrar un solo token.
     if (first_kept == 0) return null;

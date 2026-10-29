@@ -138,7 +138,6 @@ const contracts = [_]Contract{
     .{ .name = "tui-model-filter", .path = "tests/e2e/tui_model_filter_test.zig", .kind = .e2e },
     .{ .name = "tui-doc-cap", .path = "tests/e2e/tui_doc_cap_test.zig", .kind = .e2e },
     .{ .name = "tui-retoques", .path = "tests/e2e/tui_retoques_test.zig", .kind = .e2e },
-
 };
 
 const ExeSpec = struct {
@@ -159,8 +158,9 @@ const exes = [_]ExeSpec{
 };
 
 pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
     // Modo de optimización de los BINARIOS (los contratos siguen en Debug,
-    // salvo tui-runtime-tests que fuerza ReleaseSafe). `-Doptimize=ReleaseFast`
+    // salvo tui-runtime-tests que fuerza ReleaseSafe). `-Doptimize=ReleaseSafe`
     // produce el binario de producción; sin flag, Debug como antes.
     const optimize = b.standardOptimizeOption(.{});
     const test_step = b.step("test", "Ejecuta TODOS los contratos (unit + integration + e2e)");
@@ -174,6 +174,7 @@ pub fn build(b: *std.Build) void {
     // Módulo raíz del clon (no existe todavía: por eso falla la compilación).
     const miniswe_mod = b.createModule(.{
         .root_source_file = b.path("src/miniswe.zig"),
+        .target = target,
         .optimize = optimize,
     });
     // El arnés TUI usa std.heap.c_allocator (debug_trace verbatim) y los
@@ -184,6 +185,8 @@ pub fn build(b: *std.Build) void {
     // desde todos los contratos sin salirnos del path del módulo).
     const helpers_mod = b.createModule(.{
         .root_source_file = b.path("tests/helpers.zig"),
+        .target = target,
+        .optimize = optimize,
     });
     helpers_mod.link_libc = true;
 
@@ -195,7 +198,7 @@ pub fn build(b: *std.Build) void {
     for (exes, 0..) |spec, i| {
         const exe_mod = b.createModule(.{
             .root_source_file = b.path(spec.src),
-            .target = b.graph.host,
+            .target = target,
             .optimize = optimize,
         });
         exe_mod.addImport("miniswe", miniswe_mod);
@@ -218,7 +221,7 @@ pub fn build(b: *std.Build) void {
     for (contracts) |c| {
         const t_mod = b.createModule(.{
             .root_source_file = b.path(c.path),
-            .target = b.graph.host,
+            .target = target,
         });
         t_mod.addImport("miniswe", miniswe_mod);
         t_mod.addImport("test_helpers", helpers_mod);

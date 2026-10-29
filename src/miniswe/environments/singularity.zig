@@ -183,11 +183,9 @@ pub fn buildExecCommand(
     return argv.items;
 }
 
-extern "c" fn arc4random_buf(buf: *anyopaque, len: usize) void;
-
 pub fn newSandboxDirname(alloc: std.mem.Allocator) std.mem.Allocator.Error![]const u8 {
     var bytes: [4]u8 = undefined;
-    arc4random_buf(&bytes, bytes.len);
+    fsutil.randomBytes(&bytes);
     var hex: [8]u8 = undefined;
     _ = std.fmt.bufPrint(&hex, "{x}", .{&bytes}) catch unreachable;
     return std.fmt.allocPrint(alloc, "minisweagent-{s}", .{hex});

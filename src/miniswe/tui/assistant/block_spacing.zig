@@ -14,6 +14,7 @@
 //! título/lista/párrafo/código, se colapsan los blancos repetidos y **no se
 //! toca nada dentro de un bloque de código**.
 const std = @import("std");
+const bp = @import("../agent/presentation/block_parse.zig");
 
 pub const LineKind = enum { blank, fence, heading, list_item, other };
 
@@ -26,8 +27,8 @@ fn trimLeft(line: []const u8) []const u8 {
 pub fn classify(line: []const u8) LineKind {
     const trimmed = std.mem.trim(u8, line, " \t\r");
     if (trimmed.len == 0) return .blank;
+    if (bp.parseCodeFence(line) != null) return .fence;
     const left = trimLeft(line);
-    if (std.mem.startsWith(u8, left, "```") or std.mem.startsWith(u8, left, "~~~")) return .fence;
     if (left[0] == '#') {
         var hashes: usize = 0;
         while (hashes < left.len and left[hashes] == '#') hashes += 1;
@@ -41,9 +42,18 @@ pub fn classify(line: []const u8) LineKind {
     return .other;
 }
 
-fn needsBlankBetween(previous: LineKind, current: LineKind) bool {
+fn isIndentedContinuation(line: []const u8) bool {
+    var sp: usize = 0;
+    while (sp < line.len and (line[sp] == ' ' or line[sp] == '\t')) : (sp += 1) {}
+    return sp >= 2 and sp < line.len;
+}
+
+fn needsBlankBetween(previous: LineKind, current: LineKind, current_line: []const u8) bool {
     if (previous == .heading or current == .heading) return true;
-    if (previous == .list_item and current == .other) return true;
+    if (previous == .list_item and current == .other) {
+        if (isIndentedContinuation(current_line)) return false;
+        return true;
+    }
     if (previous == .other and current == .list_item) return true;
     if (previous == .fence) return true;
     // Un bloque de código SIEMPRE va separado del texto que lo precede:
@@ -71,6 +81,7 @@ pub fn normalize(alloc: std.mem.Allocator, markdown: []const u8) ![]const u8 {
     errdefer out.deinit(alloc);
 
     var in_fence = false;
+    var open_fence: ?bp.CodeFence = null;
     var prev_kind: ?LineKind = null;
     // El modelo dejó (al menos) una línea en blanco entre lo anterior y lo
     // que viene: se recuerda para reinsertarla exactamente una vez.
@@ -80,8 +91,9 @@ pub fn normalize(alloc: std.mem.Allocator, markdown: []const u8) ![]const u8 {
         if (in_fence) {
             try out.appendSlice(alloc, line);
             try out.append(alloc, '\n');
-            if (classify(line) == .fence) {
+            if (open_fence != null and bp.closesCodeFence(line, open_fence.?)) {
                 in_fence = false;
+                open_fence = null;
                 prev_kind = .fence;
             }
             continue;
@@ -93,7 +105,7 @@ pub fn normalize(alloc: std.mem.Allocator, markdown: []const u8) ![]const u8 {
             continue;
         }
         if (prev_kind) |previous| {
-            const separated = pending_blank or needsBlankBetween(previous, kind);
+            const separated = pending_blank or needsBlankBetween(previous, kind, line);
             if (separated and !endsWithBlankLine(out.items)) try out.append(alloc, '\n');
         }
         try out.appendSlice(alloc, line);
@@ -101,6 +113,7 @@ pub fn normalize(alloc: std.mem.Allocator, markdown: []const u8) ![]const u8 {
         pending_blank = false;
         if (kind == .fence) {
             in_fence = true;
+            open_fence = bp.parseCodeFence(line);
             prev_kind = .fence;
         } else {
             prev_kind = kind;

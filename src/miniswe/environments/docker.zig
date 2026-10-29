@@ -3,12 +3,11 @@ const std = @import("std");
 const Value = std.json.Value;
 const exceptions = @import("../exceptions.zig");
 const procrun = @import("../procrun.zig");
+const fsutil = @import("../fsutil.zig");
 const local = @import("local.zig");
 const EnvMap = std.process.Environ.Map;
 
 pub const ENVIRONMENT_TYPE_NAME = "minisweagent.environments.docker.DockerEnvironment";
-
-extern "c" fn arc4random_buf(buf: *anyopaque, len: usize) void;
 
 pub const RunResult = struct {
     returncode: i32,
@@ -217,7 +216,7 @@ pub fn buildExecCommand(
 
 pub fn generateContainerName(alloc: std.mem.Allocator) std.mem.Allocator.Error![]const u8 {
     var bytes: [4]u8 = undefined;
-    arc4random_buf(&bytes, bytes.len);
+    fsutil.randomBytes(&bytes);
     var hex: [8]u8 = undefined;
     _ = std.fmt.bufPrint(&hex, "{x}", .{&bytes}) catch unreachable;
     return std.fmt.allocPrint(alloc, "minisweagent-{s}", .{hex});

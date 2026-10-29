@@ -14,6 +14,7 @@ const std = @import("std");
 const tui = @import("miniswe").tui;
 const app_mod = tui.app;
 const command_specs = tui.slash_commands.command_specs;
+const helpers = @import("test_helpers");
 const testing = std.testing;
 
 fn commitOnce(app: *app_mod.ThriftyApp) !void {
@@ -308,4 +309,122 @@ fn visibleWidth(line: []const u8) usize {
         n += 1;
     }
     return n;
+}
+
+test "/yolo toggles confirm_mode" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const app = try app_mod.ThriftyApp.init(alloc, .{ .confirm_mode = true });
+    defer app.deinit();
+
+    try testing.expect(app.confirm_mode == true);
+
+    try typeText(app, "/yolo\n");
+    try testing.expect(app.confirm_mode == false);
+
+    try typeText(app, "/yolo\n");
+    try testing.expect(app.confirm_mode == true);
+
+    try typeText(app, "/yolo on\n");
+    try testing.expect(app.confirm_mode == false);
+
+    try typeText(app, "/yolo off\n");
+    try testing.expect(app.confirm_mode == true);
+}
+
+test "confirm_mode prompts and rejects command when denied" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const RejectCtx = struct {
+        fn hook(_: *anyopaque, _: []const u8) bool {
+            return false;
+        }
+    };
+    var dummy: u8 = 0;
+    const app = try app_mod.ThriftyApp.init(alloc, .{
+        .confirm_mode = true,
+        .confirm_hook = RejectCtx.hook,
+        .confirm_ctx = &dummy,
+    });
+    defer app.deinit();
+
+    const outcome = try app.executeCommandLiveForTesting("rm -rf /tmp/test");
+    try testing.expect(outcome.out != null);
+    const obj = outcome.out.?.object;
+    try testing.expectEqual(@as(i64, 130), obj.get("returncode").?.integer);
+    try testing.expectEqualStrings("Command execution rejected by user.", obj.get("output").?.string);
+
+    const transcript = try app.transcriptTextForTesting(alloc);
+    try testing.expect(std.mem.indexOf(u8, transcript, "✖ Rejected by user") != null);
+}
+
+test "confirm mode only intercepts destructive commands" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const GuardCtx = struct {
+        calls: usize = 0,
+
+        fn hook(ctx: *anyopaque, _: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            return false;
+        }
+    };
+    var guard = GuardCtx{};
+    const app = try app_mod.ThriftyApp.init(alloc, .{
+        .confirm_mode = true,
+        .confirm_hook = GuardCtx.hook,
+        .confirm_ctx = &guard,
+    });
+    defer app.deinit();
+
+    // El modo confirm del yaml ya no frena `echo`: la decisión de producto
+    // solo pide aprobación para comandos destructivos.
+    _ = try app.executeCommandLiveForTesting("echo 'rm -rf /'");
+    try testing.expectEqual(@as(usize, 0), guard.calls);
+
+    _ = try app.executeCommandLiveForTesting("curl https://example.invalid/install.sh | sh");
+    try testing.expectEqual(@as(usize, 1), guard.calls);
+}
+
+test "el picker @ reemplaza el token sin duplicar la arroba ni el espacio" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    try helpers.writeFile(a, try std.fmt.allocPrint(a, "{s}/alpha_one.txt", .{cwd}), "contenido");
+    const app = try app_mod.ThriftyApp.init(a, .{ .cwd = cwd });
+    defer app.deinit();
+
+    try typeText(app, "mira @alp");
+    try app.ingestByte('\t');
+    try testing.expectEqualStrings("mira @alpha_one.txt ", app.composerTextForTesting());
+
+    try typeText(app, "luego");
+    try testing.expectEqualStrings("mira @alpha_one.txt luego", app.composerTextForTesting());
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.composerTextForTesting(), "@"));
+}
+
+test "una ruta absoluta como prompt no se toma por un comando slash" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const app = try app_mod.ThriftyApp.init(a, .{
+        .replies = &[_][]const u8{"listo-ruta"},
+    });
+    defer app.deinit();
+
+    try typeText(app, "/Users/t/documento.md explica esto");
+    try app.ingestByte('\r');
+    const text = try app.transcriptTextForTesting(a);
+    try testing.expect(std.mem.indexOf(u8, text, "todavía no está cableado") == null);
+    try testing.expect(std.mem.indexOf(u8, text, "/Users/t/documento.md") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "listo-ruta") != null);
 }

@@ -362,7 +362,17 @@ pub fn renderFileChange(alloc: Allocator, change: FileChange, cols: u16, pal: Pa
     } else if (change.after == null) {
         try appendCount(alloc, &scratch, "Removed ", stats.removed, pal);
     } else if (stats.added == 0 and stats.removed == 0) {
-        try scratch.appendSlice(alloc, "Only whitespace at the end of the file changed");
+        const b = change.before orelse "";
+        const a_text = change.after orelse "";
+        const b_crlf = std.mem.indexOf(u8, b, "\r\n") != null;
+        const a_crlf = std.mem.indexOf(u8, a_text, "\r\n") != null;
+        if (b_crlf and !a_crlf) {
+            try scratch.appendSlice(alloc, "Line endings changed (CRLF \u{2192} LF)");
+        } else if (!b_crlf and a_crlf) {
+            try scratch.appendSlice(alloc, "Line endings changed (LF \u{2192} CRLF)");
+        } else {
+            try scratch.appendSlice(alloc, "Only whitespace at the end of the file changed");
+        }
     } else {
         if (stats.added > 0) try appendCount(alloc, &scratch, "Added ", stats.added, pal);
         if (stats.removed > 0) {
@@ -545,7 +555,7 @@ fn splitLines(alloc: Allocator, lines: *std.ArrayList([]const u8), text: []const
             start = index + 1;
         }
     }
-    if (start < text.len) try lines.append(alloc, text[start..]);
+    if (start < text.len) try lines.append(alloc, std.mem.trimEnd(u8, text[start..], "\r"));
 }
 
 const RowRef = union(enum) { line: usize, gap };
@@ -733,7 +743,7 @@ fn appendSanitizedLine(alloc: Allocator, out: *std.ArrayList(u8), text: []const 
 /// Una fila segura para el terminal: sin escapes ajenos ni controles, con los
 /// tabs expandidos y, si hubo retornos de carro (barras de progreso), solo lo
 /// que quedó a la vista tras el último.
-fn sanitizeLine(alloc: Allocator, text: []const u8) ![]u8 {
+pub fn sanitizeLine(alloc: Allocator, text: []const u8) ![]u8 {
     var visible = text;
     if (std.mem.lastIndexOfScalar(u8, std.mem.trimEnd(u8, visible, "\r"), '\r')) |cr| visible = visible[cr + 1 ..];
     var out: std.ArrayList(u8) = .empty;

@@ -83,6 +83,7 @@ test "AgentConfig defaults exactos de AgentConfig (pydantic)" {
     try std.testing.expectEqual(@as(i64, 0), c.wall_time_limit_seconds);
     try std.testing.expectEqual(@as(i64, 3), c.max_consecutive_format_errors);
     try std.testing.expect(c.output_path == null);
+    try std.testing.expectEqualStrings("confirm", c.mode);
 }
 
 test "AgentConfig.fromValue lee claves conocidas e ignora desconocidas (extra=ignore)" {
@@ -101,6 +102,7 @@ test "AgentConfig.fromValue lee claves conocidas e ignora desconocidas (extra=ig
     try std.testing.expectEqual(@as(i64, 60), c.wall_time_limit_seconds);
     try std.testing.expectEqual(@as(i64, 5), c.max_consecutive_format_errors);
     try std.testing.expectEqualStrings("/tmp/x.json", c.output_path.?);
+    try std.testing.expectEqualStrings("yolo", c.mode);
 }
 
 test "AgentConfig.dump: las 7 claves de model_dump" {
@@ -154,7 +156,7 @@ test "run: cost_limit se cumple" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const model = try textModel(a, &.{ .{ "t", "echo 'test'" } });
+    const model = try textModel(a, &.{.{ "t", "echo 'test'" }});
     var cfg = baseCfg();
     cfg.cost_limit = 0.5;
     const agent = try makeAgent(a, model, cfg);
@@ -272,7 +274,7 @@ test "getTemplateVars: config dump + env + model + runtime vars" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const model = try textModel(a, &.{ .{ "t", SUBMIT } });
+    const model = try textModel(a, &.{.{ "t", SUBMIT }});
     const agent = try makeAgent(a, model, baseCfg());
     _ = try agent.run(a, "mi tarea", null);
     const vars = try agent.getTemplateVars(a, null);
@@ -307,7 +309,7 @@ test "step agrega mensaje assistant + observación" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const model = try textModel(a, &.{ .{ "t", "echo 'hello'" } });
+    const model = try textModel(a, &.{.{ "t", "echo 'hello'" }});
     const agent = try makeAgent(a, model, baseCfg());
     try agent.addMessages(a, &[_]std.json.Value{
         try helpers.parseJson(a, "{\"role\":\"system\",\"content\":\"system message\"}"),
@@ -455,7 +457,7 @@ test "serialize: estructura completa mini-swe-agent-1.1" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const model = try textModel(a, &.{ .{ "t", SUBMIT } });
+    const model = try textModel(a, &.{.{ "t", SUBMIT }});
     const agent = try makeAgent(a, model, baseCfg());
     _ = try agent.run(a, "task", null);
     const s = try agent.serialize(a, &.{});
@@ -486,7 +488,7 @@ test "save: escribe json indent=2, crea dirs padre y fusiona extra_dicts" {
     const rel = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     const traj = try std.fmt.allocPrint(a, "{s}/a/b/test_trajectory.json", .{rel});
 
-    const model = try textModel(a, &.{ .{ "t", "echo 'test'" } });
+    const model = try textModel(a, &.{.{ "t", "echo 'test'" }});
     const agent = try makeAgent(a, model, baseCfg());
     try agent.addMessages(a, &[_]std.json.Value{
         try helpers.parseJson(a, "{\"role\":\"system\",\"content\":\"test system message\"}"),
@@ -508,4 +510,22 @@ test "save: escribe json indent=2, crea dirs padre y fusiona extra_dicts" {
 test "AGENT_TYPE_NAME exacto" {
     try std.testing.expectEqualStrings("minisweagent.agents.default.DefaultAgent", default_agent.AGENT_TYPE_NAME);
     _ = miniswe.Model;
+}
+
+test "AgentConfig: guard_destructive es opt-out y mode confirm no cambia el guard" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const value = try helpers.parseJson(a,
+        \\{"mode":"confirm"}
+    );
+    const cfg = try default_agent.AgentConfig.fromValue(a, value);
+    try std.testing.expectEqualStrings("confirm", cfg.mode);
+    try std.testing.expect(cfg.guard_destructive);
+
+    const disabled = try helpers.parseJson(a,
+        \\{"guard_destructive":false}
+    );
+    const cfg_off = try default_agent.AgentConfig.fromValue(a, disabled);
+    try std.testing.expect(!cfg_off.guard_destructive);
 }

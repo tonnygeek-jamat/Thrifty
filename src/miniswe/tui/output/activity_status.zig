@@ -6,6 +6,7 @@
 //! compaction_activity, types) resuelven en el layout espejo.
 const std = @import("std");
 const types = @import("../shared/types.zig");
+const display_width = @import("../shared/display_width.zig");
 
 pub const StreamState = types.StreamState;
 const compaction_activity = @import("compaction_activity.zig");
@@ -125,7 +126,10 @@ pub fn buildTurnLabel(buf: []u8, stream: StreamState, now_ms: i64) ?[]const u8 {
     if (stream.activity_label) |activity| {
         if (activity.len > 0) {
             out.writeAll(" · ") catch return out.buffered();
-            out.writeAll(activity) catch return out.buffered();
+            const reserved_suffix_bytes: usize = 40;
+            const available = buf.len -| (out.buffered().len + reserved_suffix_bytes);
+            const act_clipped = display_width.prefixByWidth(activity, @min(available, 60));
+            out.writeAll(act_clipped) catch return out.buffered();
         }
     }
     appendTurnElapsedSuffix(&out, stream, now_ms) catch return out.buffered();

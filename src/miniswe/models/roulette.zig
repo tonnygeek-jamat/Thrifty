@@ -7,8 +7,7 @@ const exceptions = @import("../exceptions.zig");
 const models_mod = @import("../models.zig");
 const litellm = @import("litellm.zig");
 const actions_text = @import("actions_text.zig");
-
-extern "c" fn arc4random() u32;
+const fsutil = @import("../fsutil.zig");
 
 fn buildSubs(alloc: std.mem.Allocator, model_kwargs: Value, env: ?*const EnvMap) ![]models_mod.Model {
     var list: std.ArrayList(models_mod.Model) = .empty;
@@ -43,7 +42,7 @@ pub const RouletteModel = struct {
     }
 
     pub fn query(self: *const RouletteModel, alloc: std.mem.Allocator, messages: []const Value, ib: *const exceptions.InterruptBuffer) anyerror!Value {
-        const i: usize = if (self.models.len == 0) return error.NoSubmodels else @intCast(arc4random() % @as(u32, @intCast(self.models.len)));
+        const i: usize = if (self.models.len == 0) return error.NoSubmodels else @intCast(fsutil.randomU32() % @as(u32, @intCast(self.models.len)));
         var msg = try self.models[i].query(alloc, messages, ib);
         const chosen = subName(self.model_kwargs, i);
         if (msg == .object) {

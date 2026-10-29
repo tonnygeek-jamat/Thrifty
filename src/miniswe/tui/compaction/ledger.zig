@@ -72,8 +72,13 @@ fn contentTextOf(msg: std.json.Value) []const u8 {
     };
 }
 
-fn clip(text: []const u8, limit: usize) []const u8 {
-    return if (text.len <= limit) text else text[0..limit];
+fn flattenClip(alloc: std.mem.Allocator, text: []const u8, limit: usize) ![]const u8 {
+    const slice_len = @min(text.len, limit);
+    var out = try alloc.alloc(u8, slice_len);
+    for (text[0..slice_len], 0..) |c, i| {
+        out[i] = if (c == '\n' or c == '\r') ' ' else c;
+    }
+    return out;
 }
 
 /// Construye el ledger del tramo que se va a resumir.
@@ -93,11 +98,13 @@ pub fn build(
                 const text = contentTextOf(msg);
                 if (text.len == 0) continue;
                 turns += 1;
+                const clipped = try flattenClip(alloc, text, options.user_chars);
+                defer alloc.free(clipped);
                 try entries.append(alloc, .{
                     .handle = try std.fmt.allocPrint(alloc, "M{d}", .{turns}),
                     .kind = .turn,
                     .text = try std.fmt.allocPrint(alloc, "U: {s}{s}", .{
-                        clip(text, options.user_chars),
+                        clipped,
                         if (text.len > options.user_chars) "…" else "",
                     }),
                 });
@@ -105,10 +112,12 @@ pub fn build(
             .assistant => {
                 const text = contentTextOf(msg);
                 if (text.len > 0) {
+                    const clipped = try flattenClip(alloc, text, options.assistant_chars);
+                    defer alloc.free(clipped);
                     try entries.append(alloc, .{
                         .kind = .reply,
                         .text = try std.fmt.allocPrint(alloc, "A: {s}{s}", .{
-                            clip(text, options.assistant_chars),
+                            clipped,
                             if (text.len > options.assistant_chars) "…" else "",
                         }),
                     });
@@ -125,9 +134,14 @@ pub fn build(
                     const name = fn_obj.object.get("name") orelse continue;
                     if (name != .string) continue;
                     var args_text: []const u8 = "";
+                    var free_args = false;
                     if (fn_obj.object.get("arguments")) |args| {
-                        if (args == .string) args_text = clip(args.string, options.call_chars);
+                        if (args == .string) {
+                            args_text = try flattenClip(alloc, args.string, options.call_chars);
+                            free_args = true;
+                        }
                     }
+                    defer if (free_args) alloc.free(args_text);
                     calls += 1;
                     try entries.append(alloc, .{
                         .handle = try std.fmt.allocPrint(alloc, "T{d}", .{calls}),
@@ -139,10 +153,12 @@ pub fn build(
             .tool => {
                 const text = contentTextOf(msg);
                 if (text.len == 0) continue;
+                const clipped = try flattenClip(alloc, text, options.result_chars);
+                defer alloc.free(clipped);
                 try entries.append(alloc, .{
                     .kind = .result,
                     .text = try std.fmt.allocPrint(alloc, "-> {s}{s}", .{
-                        clip(text, options.result_chars),
+                        clipped,
                         if (text.len > options.result_chars) "…" else "",
                     }),
                 });
@@ -205,4 +221,18 @@ test "ledger: el turno conserva el texto del usuario recortado" {
     const ledger = try build(a, items.items, .{});
     try std.testing.expectEqualStrings("M1", ledger.entries[0].handle);
     try std.testing.expect(std.mem.indexOf(u8, ledger.entries[0].text, "arregla el footer") != null);
+}
+
+test "ledger: aplana saltos de línea para que cada entrada sea una sola línea" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var items: std.ArrayList(std.json.Value) = .empty;
+    try items.append(a, try message(a, "user", "linea 1\nlinea 2\r\nlinea 3"));
+    const ledger = try build(a, items.items, .{});
+    try std.testing.expectEqual(@as(usize, 1), ledger.turns);
+    try std.testing.expect(std.mem.indexOfScalar(u8, ledger.entries[0].text, '\n') == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, ledger.entries[0].text, '\r') == null);
+    try std.testing.expect(std.mem.indexOf(u8, ledger.entries[0].text, "linea 1 linea 2  linea 3") != null);
 }

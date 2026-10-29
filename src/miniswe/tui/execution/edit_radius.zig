@@ -31,8 +31,8 @@ pub const Definition = struct {
 
 const keywords = [_][]const u8{ "fn", "def", "function", "func" };
 const modifiers = [_][]const u8{
-    "pub",      "async",     "const",    "unsafe",   "extern", "\"C\"",    "export",   "default",
-    "inline",   "noinline",  "static",   "private",  "public", "protected", "override", "abstract",
+    "pub",    "async",    "const",  "unsafe",  "extern", "\"C\"",     "export",   "default",
+    "inline", "noinline", "static", "private", "public", "protected", "override", "abstract",
 };
 
 fn inList(list: []const []const u8, word: []const u8) bool {
@@ -201,11 +201,18 @@ fn intField(v: std.json.Value, key: []const u8) i64 {
 /// `impactCommand`. null si codegraph no conoce el símbolo (lenguaje sin
 /// gramática, archivo fuera del índice): ahí no hay nada útil que decir.
 pub fn summarize(alloc: Allocator, def: Definition, json_text: []const u8) !?[]u8 {
+    return summarizeWithChanges(alloc, def, json_text, &.{});
+}
+
+pub fn summarizeWithChanges(alloc: Allocator, def: Definition, json_text: []const u8, changes: []const edit_watch.Change) !?[]u8 {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
     const start = std.mem.indexOfScalar(u8, json_text, '{') orelse return null;
     const root = std.json.parseFromSliceLeaky(std.json.Value, a, json_text[start..], .{}) catch return null;
+    if (field(root, "filteredOut")) |fo| {
+        if (fo == .bool and fo.bool) return null;
+    }
     const defs = field(root, "definitions") orelse return null;
     if (defs != .array or defs.array.items.len == 0) return null;
 
@@ -216,6 +223,9 @@ pub fn summarize(alloc: Allocator, def: Definition, json_text: []const u8) !?[]u
     var where: []const u8 = def.path;
     var located = false;
     for (defs.array.items) |entry| {
+        if (field(entry, "filteredOut")) |fo| {
+            if (fo == .bool and fo.bool) continue;
+        }
         const d = field(entry, "definition") orelse continue;
         const id = strField(d, "id");
         if (!located) {
@@ -226,10 +236,22 @@ pub fn summarize(alloc: Allocator, def: Definition, json_text: []const u8) !?[]u
         if (affected != .array) continue;
         for (affected.array.items) |dep| {
             if (std.mem.eql(u8, strField(dep, "id"), id)) continue;
+            const file = strField(dep, "filePath");
+            var still_uses_old = true;
+            for (changes) |ch| {
+                if (std.mem.eql(u8, ch.path, file)) {
+                    if (ch.after) |after| {
+                        if (std.mem.indexOf(u8, after, def.name) == null) {
+                            still_uses_old = false;
+                        }
+                    }
+                    break;
+                }
+            }
+            if (!still_uses_old) continue;
             total += 1;
             if (listed >= max_listed) continue;
             listed += 1;
-            const file = strField(dep, "filePath");
             const group = for (groups.items) |*g| {
                 if (std.mem.eql(u8, g.file, file)) break g;
             } else blk: {
@@ -247,10 +269,11 @@ pub fn summarize(alloc: Allocator, def: Definition, json_text: []const u8) !?[]u
         try out.print(alloc, "This edit changed the definition of {s} ({s}). No other code calls it, so nothing else needs updating.", .{ def.name, where });
         return try out.toOwnedSlice(alloc);
     }
-    try out.print(alloc, "This edit changed the definition of {s} ({s}). {d} direct dependent{s} in {d} file{s} still use the old definition; update the ones the change breaks:", .{
-        def.name,                                  where,
-        total,                                     if (total == 1) "" else "s",
-        groups.items.len,                          if (groups.items.len == 1) "" else "s",
+    try out.print(alloc, "This edit changed the definition of {s} ({s}). {d} direct dependent{s} in {d} file{s} still {s} the old definition; update the ones the change breaks:", .{
+        def.name,                          where,
+        total,                             if (total == 1) "" else "s",
+        groups.items.len,                  if (groups.items.len == 1) "" else "s",
+        if (total == 1) "uses" else "use",
     });
     for (groups.items) |g| try out.print(alloc, "\n{s}: {s}", .{ g.file, g.names.items });
     if (total > listed) try out.print(alloc, "\n... +{d} more (Grepy graph impact for the full list)", .{total - listed});

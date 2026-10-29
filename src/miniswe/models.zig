@@ -335,6 +335,7 @@ pub fn getModel(
                 .model_name = model_name,
                 .model_kwargs = kv.object.get("model_kwargs") orelse Value{ .object = std.json.ObjectMap.empty },
                 .cost_tracking = litellm.strOf(kv.object.get("cost_tracking")),
+                .search_tool = if (kv.object.get("search_tool")) |st| litellm.parseSearchTool(litellm.strOf(st)) else null,
                 .litellm_model_registry = if (kv.object.get("litellm_model_registry")) |r| (if (r == .string) r.string else null) else null,
                 .set_cache_control = if (kv.object.get("set_cache_control")) |s| (if (s == .string) s.string else null) else null,
                 .format_error_template = if (litellm.strOf(kv.object.get("format_error_template")).len > 0) litellm.strOf(kv.object.get("format_error_template")) else litellm.DEFAULT_FORMAT_ERROR_TEMPLATE,

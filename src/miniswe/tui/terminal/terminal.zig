@@ -56,7 +56,8 @@ pub const inline_exit_restore_sequence = theme_notification_disable_sequence ++
     "\x1b[4l\x1b[?6l" ++
     "\x1b[?2004l" ++
     "\x1b]7501;state=clear\x1b\\" ++
-    "\x1b[<u\x1b[>4;0m";
+    "\x1b[<u\x1b[>4;0m" ++
+    "\x1b[?7h\x1b[0m\x1b[?25h";
 
 /// Re-export del probe de cursor (DSR/CPR) verbatim de fx: el arranque inline
 /// lo usa para sembrar la fila viva (dónde está el prompt del shell).
@@ -70,6 +71,8 @@ test "inline exit restore keeps the conversation in native scrollback" {
     try std.testing.expect(std.mem.find(u8, inline_exit_restore_sequence, "\x1b[?2004l") != null);
     try std.testing.expect(std.mem.find(u8, inline_exit_restore_sequence, "\x1b[<u") != null);
     try std.testing.expect(std.mem.find(u8, inline_exit_restore_sequence, "\x1b[>4;0m") != null);
+    try std.testing.expect(std.mem.find(u8, inline_exit_restore_sequence, "\x1b[?7h") != null);
+    try std.testing.expect(std.mem.find(u8, inline_exit_restore_sequence, "\x1b[?25h") != null);
     try std.testing.expect(std.mem.find(u8, inline_exit_restore_sequence, "\x1b]7501;state=clear\x1b\\") != null);
     try std.testing.expect(std.mem.find(u8, inline_exit_restore_sequence, "\x1b[?2026l") != null);
 }
@@ -90,6 +93,18 @@ pub fn interactiveModeEnableSequence(tmux: ?[]const u8) []const u8 {
         interactive_mode_enable_sequence
     else
         tmux_interactive_mode_enable_sequence;
+}
+
+pub const TerminalSize = struct { rows: u16, cols: u16 };
+
+pub fn queryTerminalSize(fd: std.posix.fd_t) !TerminalSize {
+    var ws: std.posix.winsize = .{ .row = 0, .col = 0, .xpixel = 0, .ypixel = 0 };
+    const req: c_int = @intCast(std.c.T.IOCGWINSZ);
+    const rc = std.c.ioctl(fd, req, &ws);
+    if (rc == -1 or ws.row == 0 or ws.col == 0) {
+        return error.UnableToReadTerminalSize;
+    }
+    return .{ .rows = ws.row, .cols = ws.col };
 }
 
 pub fn queryLayout(fd: std.posix.fd_t, footer_rows: u16) !types.Layout {

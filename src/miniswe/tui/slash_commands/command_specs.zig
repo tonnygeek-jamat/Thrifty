@@ -531,7 +531,10 @@ fn completionCommandMatchRank(command: []const u8, prefix: []const u8) ?usize {
     if (std.mem.eql(u8, command, prefix)) return 0;
     if (std.mem.startsWith(u8, command, prefix)) return 1;
     if (prefix.len <= 1 or command.len <= 1) return null;
-    if (std.mem.find(u8, command[1..], prefix[1..]) != null) return 2;
+    if (std.mem.find(u8, command[1..], prefix[1..]) != null) {
+        if (std.mem.eql(u8, command, "/clear") or std.mem.eql(u8, command, "/new")) return null;
+        return 2;
+    }
     return null;
 }
 

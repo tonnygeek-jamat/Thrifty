@@ -34,9 +34,10 @@ pub const LocalEnvironment = struct {
         const command = strOf(command_msg);
         const eff_cwd = if (cwd.len > 0) cwd else self.opts.cwd;
         const envp = try buildEnvp(alloc, self.opts.env, extra_env);
+        const shell_bin = if (fsutil.fileExists(alloc, "/bin/bash")) "/bin/bash" else "/bin/sh";
         const res = try procrun.runSessionAbortable(
             alloc,
-            &[_][]const u8{ "/bin/sh", "-c", command },
+            &[_][]const u8{ shell_bin, "-c", command },
             eff_cwd,
             envp,
             self.opts.timeout,

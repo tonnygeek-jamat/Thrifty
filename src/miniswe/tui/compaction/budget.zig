@@ -86,9 +86,60 @@ pub fn estimateValueTokens(value: std.json.Value) usize {
 
 /// Sobrecoste fijo por mensaje (rol, delimitadores, ids de tool call).
 pub const message_overhead_tokens: usize = 4;
+pub const fixed_image_tokens: usize = 800;
+
+pub fn estimateContentTokens(content: std.json.Value) usize {
+    switch (content) {
+        .string => |s| {
+            if (std.mem.startsWith(u8, s, "data:image/")) return fixed_image_tokens;
+            return estimateTextTokens(s);
+        },
+        .array => |arr| {
+            var total: usize = 0;
+            for (arr.items) |part| {
+                if (part == .object) {
+                    if (part.object.get("type")) |t| {
+                        if (t == .string and std.mem.eql(u8, t.string, "image_url")) {
+                            total += fixed_image_tokens;
+                            continue;
+                        }
+                    }
+                    if (part.object.get("text")) |t| {
+                        if (t == .string) {
+                            total += estimateTextTokens(t.string);
+                            continue;
+                        }
+                    }
+                    if (part.object.get("image_url") != null) {
+                        total += fixed_image_tokens;
+                        continue;
+                    }
+                }
+                total += estimateValueTokens(part);
+            }
+            return total;
+        },
+        else => return estimateValueTokens(content),
+    }
+}
 
 pub fn estimateMessageTokens(msg: std.json.Value) usize {
-    return message_overhead_tokens + estimateValueTokens(msg);
+    if (msg != .object) return message_overhead_tokens + estimateValueTokens(msg);
+    var total: usize = message_overhead_tokens;
+    var it = msg.object.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        // extra (raw_output, response, etc.) NEVER travels to the API
+        if (std.mem.eql(u8, key, "extra")) continue;
+        if (std.mem.eql(u8, key, "content")) {
+            total += estimateTextTokens(key);
+            total += estimateContentTokens(entry.value_ptr.*);
+        } else {
+            total += estimateTextTokens(key);
+            total += estimateValueTokens(entry.value_ptr.*);
+        }
+    }
+    return total;
 }
 
 pub fn estimateMessagesTokens(messages: []const std.json.Value) usize {
@@ -169,4 +220,28 @@ test "estimación: texto y mensajes" {
     var filler: [100]u8 = undefined;
     @memset(&filler, 'x');
     try std.testing.expectEqual(@as(usize, 25), estimateTextTokens(&filler));
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var extra = std.json.ObjectMap.init(a);
+    var huge_output: [1000]u8 = undefined;
+    @memset(&huge_output, 'o');
+    try extra.put("raw_output", .{ .string = &huge_output });
+
+    var msg_with_extra = std.json.ObjectMap.init(a);
+    try msg_with_extra.put("role", .{ .string = "user" });
+    try msg_with_extra.put("content", .{ .string = "hello" });
+    try msg_with_extra.put("extra", .{ .object = extra });
+
+    var msg_without_extra = std.json.ObjectMap.init(a);
+    try msg_without_extra.put("role", .{ .string = "user" });
+    try msg_without_extra.put("content", .{ .string = "hello" });
+
+    // estimateMessageTokens ignores `extra`
+    try std.testing.expectEqual(
+        estimateMessageTokens(.{ .object = msg_without_extra }),
+        estimateMessageTokens(.{ .object = msg_with_extra }),
+    );
 }
