@@ -556,7 +556,7 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 *Parte 1*
 
-- [pendiente] `binario-modo-produccion` — La guía compila el binario diario en Debug y build.zig recomienda ReleaseFast, que vuelve UB los panics · medio, gap, esfuerzo S
+- [hecho] `binario-modo-produccion` — La guía compila el binario diario en Debug y build.zig recomienda ReleaseFast, que vuelve UB los panics · medio, gap, esfuerzo S
 - [pendiente] `docs-desactualizados` — Documentación desactualizada: PLAN.md, build.zig, documentos de cache y planes viejos sin marcar · bajo, issue, esfuerzo M
 - [pendiente] `scripts-depuracion-raiz` — Scripts de depuración contra la API real versionados en la raíz (glmgen.zig, glmreq.zig) · bajo, issue, esfuerzo S
 
@@ -564,12 +564,12 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 ## 6. Estado al escribir este documento
 
-- **Hechos (69):** integrados en `fix/auditoria-integracion`, con contrato
+- **Hechos (70):** integrados en `fix/auditoria-integracion`, con contrato
   propio o regresión existente; la suite completa y los cruces a Linux
   x86_64/aarch64 (musl, compilación) pasaron el 28-oct.
 - **En curso (6):** terminados parcialmente o esperando la revisión
   adversarial del lote correspondiente (por ejemplo, política de reintentos).
-- **Pendientes (119):** oleadas 2 a 7.
+- **Pendientes (118):** oleadas 2 a 7.
 - La rama de integración todavía no se mezcla a `main` ni se sube.
 
 ## 7. Dónde viven los datos completos

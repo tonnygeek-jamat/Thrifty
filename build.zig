@@ -240,6 +240,27 @@ pub fn build(b: *std.Build) void {
         install_steps[i] = &install.step;
     }
 
+    // Binario diario del dueño (decisión de producto #6): siempre
+    // ReleaseSafe, con destino propio. Los e2e siguen usando zig-out/bin y
+    // nunca reemplazan el binario instalado para uso interactivo.
+    const thrifty_mod = b.createModule(.{
+        .root_source_file = b.path("src/bin/mini_tui.zig"),
+        .target = target,
+        .optimize = .ReleaseSafe,
+    });
+    thrifty_mod.addImport("miniswe", miniswe_mod);
+    thrifty_mod.link_libc = true;
+    thrifty_mod.linkSystemLibrary("sqlite3", .{});
+    const thrifty_exe = b.addExecutable(.{
+        .name = "thrifty",
+        .root_module = thrifty_mod,
+    });
+    const install_thrifty = b.addInstallArtifact(thrifty_exe, .{
+        .dest_dir = .{ .override = .{ .custom = "thrifty/bin" } },
+    });
+    const thrifty_step = b.step("install:thrifty", "Instala el binario diario en zig-out/thrifty/bin (ReleaseSafe)");
+    thrifty_step.dependOn(&install_thrifty.step);
+
     for (contracts) |c| {
         const t_mod = b.createModule(.{
             .root_source_file = b.path(c.path),

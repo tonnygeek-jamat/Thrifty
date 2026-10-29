@@ -37,10 +37,12 @@ Si falta, `zig build` falla al enlazar con un error parecido a
 ## Compilar
 
 ```sh
-zig build install:mini-tui
+zig build install:thrifty
 ```
 
-Deja el binario en `zig-out/bin/mini-tui`. `zig build` sin argumentos compila
+Deja el binario diario en `zig-out/thrifty/bin/thrifty`, siempre en
+**ReleaseSafe** (conserva los checks de pánico y no convierte fallos en UB).
+`zig build` sin argumentos compila
 todo **y corre todos los contratos**, así que tarda bastante más.
 
 ## Comando `thrifty`
@@ -49,11 +51,11 @@ El binario se llama `mini-tui`; el comando `thrifty` es un enlace a él:
 
 ```sh
 mkdir -p ~/.local/bin
-ln -sf "$PWD/zig-out/bin/mini-tui" ~/.local/bin/thrifty
+ln -sf "$PWD/zig-out/thrifty/bin/thrifty" ~/.local/bin/thrifty
 ```
 
 `~/.local/bin` tiene que estar en el `PATH`. Como es un enlace, cada
-`zig build install:mini-tui` actualiza `thrifty`; las sesiones que ya estén
+`zig build install:thrifty` actualiza `thrifty`; las sesiones que ya estén
 abiertas siguen con el binario anterior hasta que las reinicies.
 
 ## Configuración
