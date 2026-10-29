@@ -3,8 +3,13 @@
 //! VERBATIM de fx y su test in-file está firmado como contrato (ledger #30),
 //! así que lo que agrega Thrifty vive aquí y se compone sobre sus
 //! constantes sin tocarlas.
+//!
+//! También guarda lo que el handler de señales fatales necesita para dejar
+//! el shell limpio (termios original, modos armados, borde de la franja,
+//! pantalla alterna) y mata los grupos de procesos vivos de procrun.
 const std = @import("std");
 const terminal = @import("terminal.zig");
+const procrun = @import("../../procrun.zig");
 
 /// Limpieza final de fx (emitShutdownCleanupAndResume): SGR reset, autowrap
 /// on y cursor visible. El arranque apaga el autowrap (`?7l` de
@@ -22,3 +27,165 @@ pub const inline_exit_full_restore = terminal.inline_exit_restore_sequence ++ ex
 /// del teclado, bracketed paste, ?7l): la misma de la salida normal y un
 /// salto de línea para que el «Error: …» quede al principio de su fila.
 pub const startup_abort_restore = inline_exit_full_restore ++ "\r\n";
+
+// ---------- señales fatales (fx abnormalExitHandlerWithRestore) ----------
+//
+// El estado que lee el handler vive en globales atómicas que se escriben
+// FUERA de contexto de señal (arranque, cada frame, salida). El handler solo
+// llama write(2), tcsetattr(3), kill(2), poll(2) y unlink(2), todas
+// async-signal-safe: nada de allocator, locks ni CliIo.
+
+var in_fd = std.atomic.Value(std.posix.fd_t).init(0);
+var out_fd = std.atomic.Value(std.posix.fd_t).init(1);
+var saved_termios: std.posix.termios = undefined;
+var termios_saved = std.atomic.Value(bool).init(false);
+var raw_active = std.atomic.Value(bool).init(false);
+var modes_active = std.atomic.Value(bool).init(false);
+var band_top = std.atomic.Value(u16).init(0);
+var alt_screen = std.atomic.Value(bool).init(false);
+var frozen_flag = std.atomic.Value(bool).init(false);
+var seq_written = std.atomic.Value(bool).init(false);
+
+/// Termios original del tty (captureOriginalTermios) y su fd: el handler lo
+/// repone si el raw mode sigue activo.
+pub fn armTermios(fd: std.posix.fd_t, termios: std.posix.termios) void {
+    saved_termios = termios;
+    in_fd.store(fd, .release);
+    termios_saved.store(true, .release);
+}
+
+pub fn noteRawMode(active: bool) void {
+    raw_active.store(active, .release);
+}
+
+/// Los modos interactivos (kitty keyboard, modifyOtherKeys, bracketed
+/// paste, ?7l) quedaron armados sobre `fd`.
+pub fn armModes(fd: std.posix.fd_t) void {
+    out_fd.store(fd, .release);
+    seq_written.store(false, .release);
+    modes_active.store(true, .release);
+}
+
+/// La salida (normal o de arranque fallido) ya restauró el terminal: una
+/// señal posterior no vuelve a escribir.
+pub fn noteNormalRestoreDone() void {
+    modes_active.store(false, .release);
+    seq_written.store(true, .release);
+}
+
+/// Fila superior de la franja propia en el último frame (la que la salida
+/// borra con CUP + ED 0).
+pub fn noteBandTop(row: u16) void {
+    band_top.store(row, .release);
+}
+
+/// El visor de detalle (ctrl+o) entró o salió de la pantalla alterna.
+pub fn noteAltScreen(active: bool) void {
+    alt_screen.store(active, .release);
+}
+
+/// Tras una señal o un crash nadie más pinta: un frame de otro hilo no cae
+/// encima de la restauración.
+pub fn frozen() bool {
+    return frozen_flag.load(.acquire);
+}
+
+/// Estado global de vuelta a cero (contratos: cada test arma lo suyo).
+pub fn resetForTesting() void {
+    in_fd.store(0, .release);
+    out_fd.store(1, .release);
+    termios_saved.store(false, .release);
+    raw_active.store(false, .release);
+    modes_active.store(false, .release);
+    band_top.store(0, .release);
+    alt_screen.store(false, .release);
+    frozen_flag.store(false, .release);
+    seq_written.store(false, .release);
+}
+
+pub const Snapshot = struct {
+    modes: bool,
+    alt_screen: bool = false,
+    band_top: u16 = 0,
+};
+
+pub fn snapshot() Snapshot {
+    return .{
+        .modes = modes_active.load(.acquire),
+        .alt_screen = alt_screen.load(.acquire),
+        .band_top = band_top.load(.acquire),
+    };
+}
+
+/// Restauración de una salida ANORMAL, pura (cabe en 256 bytes): cierra el
+/// synchronized update que pudo quedar abierto, sale del visor si estaba en
+/// la pantalla alterna, borra la franja propia como prepareInlineExit y
+/// escribe la restauración inline completa. Sin modos armados no hay nada
+/// que revertir.
+pub fn buildAbnormalRestore(buf: []u8, s: Snapshot) []const u8 {
+    if (!s.modes) return "";
+    var w: std.Io.Writer = .fixed(buf);
+    w.writeAll("\x1b[?2026l") catch return "";
+    if (s.alt_screen) w.writeAll(terminal.alternate_screen_leave_sequence) catch return "";
+    if (s.band_top > 0) w.print("\x1b[{d};1H\x1b[0J", .{s.band_top}) catch return "";
+    w.writeAll("\r\n") catch return "";
+    w.writeAll(inline_exit_full_restore) catch return "";
+    return w.buffered();
+}
+
+fn writeAllFd(fd: std.posix.fd_t, bytes: []const u8) void {
+    var rest = bytes;
+    while (rest.len > 0) {
+        const n = std.c.write(fd, rest.ptr, rest.len);
+        if (n <= 0) {
+            if (n < 0 and std.posix.errno(n) == .INTR) continue;
+            return;
+        }
+        rest = rest[@intCast(n)..];
+    }
+}
+
+/// Lo que hace una salida anormal antes de morir: congela los frames,
+/// termina los grupos de comandos vivos (TERM, gracia, KILL) y borra sus
+/// temporales, escribe la restauración una sola vez y repone el termios.
+pub fn restoreAbnormal() void {
+    frozen_flag.store(true, .release);
+    procrun.terminateLiveGroups();
+    if (!seq_written.swap(true, .acq_rel)) {
+        var buf: [256]u8 = undefined;
+        writeAllFd(out_fd.load(.acquire), buildAbnormalRestore(&buf, snapshot()));
+    }
+    if (raw_active.load(.acquire) and termios_saved.load(.acquire)) {
+        _ = std.c.tcsetattr(in_fd.load(.acquire), .FLUSH, &saved_termios);
+    }
+}
+
+/// Handler de TERM/HUP/INT/QUIT: restaura, repone la disposición por
+/// defecto y re-levanta la señal (el proceso muere por ella, como fx).
+pub fn onFatalSignal(sig: std.posix.SIG) callconv(.c) void {
+    restoreAbnormal();
+    var dfl: std.posix.Sigaction = .{
+        .handler = .{ .handler = std.posix.SIG.DFL },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(sig, &dfl, null);
+    std.posix.raise(sig) catch {};
+}
+
+pub const fatal_signals = [_]std.posix.SIG{ .TERM, .HUP, .INT, .QUIT };
+
+/// Instala onFatalSignal. Va al principio del binario: un Ctrl-C (tty
+/// cocido) o cerrar la pestaña durante el preflight de Grepy también mata
+/// los grupos de npm, codegraph o zg. La máscara bloquea las demás señales
+/// fatales mientras corre el handler, para que no se aniden.
+pub fn installSignalHandlers() void {
+    var mask = std.posix.sigemptyset();
+    for (fatal_signals) |sig| std.posix.sigaddset(&mask, sig);
+    const act: std.posix.Sigaction = .{
+        .handler = .{ .handler = onFatalSignal },
+        .mask = mask,
+        .flags = 0,
+    };
+    for (fatal_signals) |sig| std.posix.sigaction(sig, &act, null);
+}

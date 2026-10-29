@@ -427,3 +427,162 @@ test "arranque-borra-scrollback: lo del shell sube al scrollback y el welcome qu
     try testing.expect(header_row != null and header_row.? <= 4);
     try testing.expect((try rowText(grid, 1)).len > 0);
 }
+
+// ---------- senales-sin-limpieza ----------
+
+/// frame_sink que escribe al esclavo del PTY, como el FrameWriter del binario.
+const SlaveSink = struct {
+    fd: std.posix.fd_t,
+    fn write(ctx: *anyopaque, bytes: []const u8) void {
+        const self: *SlaveSink = @ptrCast(@alignCast(ctx));
+        if (exit_guard.frozen()) return;
+        writeFd(self.fd, bytes);
+    }
+};
+
+/// Un comando real de procrun corriendo en su propio hilo.
+const SessionRun = struct {
+    cmd: []const u8,
+    took_ms: i64 = 0,
+    done: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *SessionRun) void {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const envp = [_]?[*:0]const u8{ "PATH=/usr/bin:/bin", null };
+        const t0 = app_mod.ThriftyApp.nowMillisForTesting();
+        _ = miniswe.procrun.runSessionAbortable(arena.allocator(), &.{ "/bin/sh", "-c", self.cmd }, "", &envp, 60, true, null) catch {};
+        self.took_ms = app_mod.ThriftyApp.nowMillisForTesting() - t0;
+        self.done.store(true, .release);
+    }
+};
+
+fn fileExists(path: []const u8) bool {
+    var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer threaded.deinit();
+    std.Io.Dir.cwd().access(threaded.io(), path, .{}) catch return false;
+    return true;
+}
+
+fn sleepMs(ms: u64) void {
+    var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer threaded.deinit();
+    std.Io.sleep(threaded.io(), std.Io.Duration.fromMilliseconds(@intCast(ms)), .awake) catch {};
+}
+
+/// Sesión armada sobre un PTY como la deja el binario: raw, modos, guardia
+/// y una franja pintada; con un comando de procrun en curso.
+const ArmedSession = struct {
+    pty: Pty,
+    state: tui.shell_runtime.TerminalState,
+    reader: *MasterReader,
+    sink: *SlaveSink,
+    app: *app_mod.ThriftyApp,
+    job: *SessionRun,
+    thread: std.Thread,
+    out_path: []const u8,
+
+    fn open(alloc: std.mem.Allocator, rows: u16, cols: u16, cmd: []const u8) !ArmedSession {
+        exit_guard.resetForTesting();
+        const pty = try Pty.open(rows, cols);
+        var state: tui.shell_runtime.TerminalState = .{ .stdin_fd = pty.slave };
+        try state.captureOriginalTermios();
+        exit_guard.armTermios(pty.slave, state.original_termios);
+        try state.enableRawMode();
+        exit_guard.noteRawMode(true);
+        const reader = try alloc.create(MasterReader);
+        reader.* = .{ .master = pty.master };
+        try reader.start();
+        writeFd(pty.slave, tui.terminal.interactive_mode_enable_sequence);
+        exit_guard.armModes(pty.slave);
+
+        const sink = try alloc.create(SlaveSink);
+        sink.* = .{ .fd = pty.slave };
+        const app = try app_mod.ThriftyApp.init(alloc, .{
+            .rows = rows,
+            .cols = cols,
+            .start_row = 1,
+            .welcome_art = true,
+            .model_label = "openai/fake",
+            .cwd = "/tmp/proyecto",
+            .frame_sink = .{ .ctx = sink, .write = SlaveSink.write },
+        });
+        try commitOnce(app);
+
+        const job = try alloc.create(SessionRun);
+        job.* = .{ .cmd = cmd };
+        const thread = try std.Thread.spawn(.{}, SessionRun.run, .{job});
+        var spins: usize = 0;
+        while (miniswe.procrun.liveGroupCount() == 0 and spins < 400) : (spins += 1) sleepMs(5);
+        if (miniswe.procrun.liveGroupCount() != 1) return error.CommandNotRunning;
+        const out_path = try alloc.dupe(u8, miniswe.procrun.firstLiveGroupPathForTesting().?);
+        return .{
+            .pty = pty,
+            .state = state,
+            .reader = reader,
+            .sink = sink,
+            .app = app,
+            .job = job,
+            .thread = thread,
+            .out_path = out_path,
+        };
+    }
+
+    /// Junta el hilo del comando, para el lector y cierra todo.
+    fn close(self: *ArmedSession, threaded: *std.Io.Threaded) []const u8 {
+        self.thread.join();
+        const wire = self.reader.finish();
+        self.state.raw_enabled = false;
+        self.app.deinit();
+        exit_guard.resetForTesting();
+        self.pty.close(threaded);
+        return wire;
+    }
+};
+
+test "senales-sin-limpieza: la restauración anormal borra la franja, repone el tty y mata el comando" {
+    if (!supports_pty) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try std.process.currentPathAlloc(threaded.io(), alloc);
+    const marker = try std.fmt.allocPrint(alloc, "{s}/.zig-cache/tmp/{s}/marker", .{ repo, tmp.sub_path[0..] });
+
+    var session = try ArmedSession.open(alloc, 20, 60, try std.fmt.allocPrint(alloc, "sleep 3; echo vivo > '{s}'", .{marker}));
+    const top = session.app.inlineOwnedTopForTesting();
+    try testing.expect(top > 1);
+    const original = session.state.original_termios;
+
+    // Lo que hace el handler de TERM/HUP/INT antes de re-levantar la señal.
+    exit_guard.restoreAbnormal();
+    const after = try session.pty.termios();
+    const wire = session.close(&threaded);
+
+    try testing.expect(session.job.took_ms < 2000);
+    try testing.expectEqual(@as(usize, 0), miniswe.procrun.liveGroupCount());
+    try testing.expect(!fileExists(session.out_path));
+    var head: [24]u8 = undefined;
+    const erase = try std.fmt.bufPrint(&head, "\x1b[{d};1H\x1b[0J", .{top});
+    const at = std.mem.lastIndexOf(u8, wire, erase) orelse return error.BandNotErased;
+    try testing.expect(std.mem.indexOf(u8, wire[at..], exit_guard.inline_exit_full_restore) != null);
+
+    var grid = try gridOf(alloc, wire, 60, 20);
+    defer grid.deinit();
+    try testing.expect(grid.autowrap);
+    try testing.expect(grid.cursor_visible);
+    var row = top;
+    while (row <= 20) : (row += 1) try testing.expectEqualStrings("", try rowText(grid, row));
+    try testing.expect(try gridHas(grid, "hrifty"));
+
+    try testing.expect(after.lflag.ICANON);
+    try testing.expect(after.lflag.ECHO);
+    try testing.expect(after.lflag.ISIG);
+    try testing.expectEqual(original.iflag.ICRNL, after.iflag.ICRNL);
+
+    sleepMs(3500);
+    try testing.expect(!fileExists(marker));
+}

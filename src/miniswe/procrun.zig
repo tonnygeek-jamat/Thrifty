@@ -37,9 +37,107 @@ pub const SessionResult = struct {
 /// git/npm soltar locks sin hacer esperar al usuario.
 const abort_grace_ms: usize = 500;
 
-pub var active_pgid: std.atomic.Value(std.c.pid_t) = std.atomic.Value(std.c.pid_t).init(0);
-
 pub const RunError = error{ SpawnFailed, OutOfMemory, ReadFailed };
+
+// ---------- grupos vivos (para el handler de señales fatales) ----------
+//
+// Cada comando en curso se anota aquí con su pid (= pgid, por SETSID) y la
+// ruta de su temporal. Si la TUI muere por una señal o un crash,
+// terminateLiveGroups los termina y borra sus temporales: sin esto el
+// grupo seguía corriendo huérfano y sin timeout. Solo átomos y arreglos
+// fijos, porque se lee desde contexto de señal.
+
+const max_live_groups = 8;
+/// Estado de un slot: 0 libre, `slot_reserving` mientras se anota, >0 el
+/// pid vivo, `slot_reaped` cuando el hilo del comando ya cosechó al líder
+/// (su pid puede reciclarse; solo queda borrar el temporal).
+const slot_reserving: std.c.pid_t = -1;
+const slot_reaped: std.c.pid_t = -2;
+var live_pids: [max_live_groups]std.atomic.Value(std.c.pid_t) = @splat(std.atomic.Value(std.c.pid_t).init(0));
+var live_paths: [max_live_groups][96]u8 = @splat(@splat(0));
+
+/// Anota un grupo vivo. Sin slot libre devuelve null y el comando corre
+/// igual (solo pierde la limpieza ante una señal).
+fn registerLiveGroup(pid: std.c.pid_t, out_path: []const u8) ?usize {
+    for (&live_pids, 0..) |*slot, i| {
+        if (slot.cmpxchgStrong(0, slot_reserving, .acq_rel, .monotonic) != null) continue;
+        if (out_path.len < live_paths[i].len) {
+            @memcpy(live_paths[i][0..out_path.len], out_path);
+            live_paths[i][out_path.len] = 0;
+        } else {
+            live_paths[i][0] = 0;
+        }
+        slot.store(pid, .release);
+        return i;
+    }
+    return null;
+}
+
+fn markLiveGroupReaped(slot: ?usize) void {
+    const i = slot orelse return;
+    live_pids[i].store(slot_reaped, .release);
+}
+
+fn unregisterLiveGroup(slot: ?usize) void {
+    const i = slot orelse return;
+    live_pids[i].store(0, .release);
+}
+
+/// Comandos en curso (contratos).
+pub fn liveGroupCount() usize {
+    var n: usize = 0;
+    for (&live_pids) |*slot| {
+        if (slot.load(.acquire) > 0) n += 1;
+    }
+    return n;
+}
+
+/// Temporal del primer comando en curso (contratos).
+pub fn firstLiveGroupPathForTesting() ?[]const u8 {
+    for (&live_pids, 0..) |*slot, i| {
+        if (slot.load(.acquire) > 0 and live_paths[i][0] != 0) {
+            return std.mem.sliceTo(&live_paths[i], 0);
+        }
+    }
+    return null;
+}
+
+/// TERM a cada grupo vivo, gracia de abort_grace_ms mientras el hilo de su
+/// comando lo cosecha, KILL al grupo (nietos que ignoraron el TERM) y
+/// borrado de los temporales. Async-signal-safe: kill, poll y unlink. No
+/// cosecha al líder: ese status es del hilo que corre el comando.
+pub fn terminateLiveGroups() void {
+    var termed: [max_live_groups]std.c.pid_t = @splat(0);
+    var any = false;
+    for (&live_pids, 0..) |*slot, i| {
+        const pid = slot.load(.acquire);
+        if (pid <= 0) continue;
+        _ = std.c.kill(-pid, std.posix.SIG.TERM);
+        termed[i] = pid;
+        any = true;
+    }
+    if (any) {
+        var waited: usize = 0;
+        while (waited < abort_grace_ms) : (waited += 20) {
+            var alive = false;
+            for (termed, 0..) |pid, i| {
+                if (pid > 0 and live_pids[i].load(.acquire) == pid) alive = true;
+            }
+            if (!alive) break;
+            var none: [1]std.posix.pollfd = undefined;
+            _ = std.c.poll(&none, 0, 20);
+        }
+        for (termed) |pid| {
+            if (pid > 0) _ = std.c.kill(-pid, std.posix.SIG.KILL);
+        }
+    }
+    for (&live_pids, 0..) |*slot, i| {
+        const state = slot.load(.acquire);
+        if ((state > 0 or state == slot_reaped) and live_paths[i][0] != 0) {
+            _ = std.c.unlink(@ptrCast(&live_paths[i]));
+        }
+    }
+}
 
 /// Corre argv en sesión nueva (líder de grupo), cwd opcional, env dado
 /// (slice terminado en null). timeout en segundos; al expirar mata al grupo.
@@ -147,8 +245,10 @@ pub fn runSessionAbortable(
         }
         pid = fork_res;
     }
-    active_pgid.store(pid, .release);
-    defer active_pgid.store(0, .release);
+    // Anotado mientras corre: una señal fatal de la TUI lo termina y borra
+    // su temporal en vez de dejarlo huérfano.
+    const live = registerLiveGroup(pid, out_path);
+    defer unregisterLiveGroup(live);
 
     var status: c_int = 0;
     var timed_out = false;
@@ -188,6 +288,9 @@ pub fn runSessionAbortable(
         }
         sleepMs(alloc, 20);
     }
+    // El líder ya se cosechó: su pid puede reciclarse. Desde aquí el handler
+    // solo borra el temporal.
+    markLiveGroupReaped(live);
 
     defer fsutil.deleteFile(alloc, out_path) catch {};
     const output = fsutil.readFileAlloc(alloc, out_path) catch |err| blk: {

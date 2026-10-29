@@ -85,56 +85,11 @@ fn runSessionsCommand(a: std.mem.Allocator, io: *cli.CliIo, env: anytype, args: 
     return 0;
 }
 
-/// Señales fatales (fx app_lifecycle abnormalExitHandlerWithRestore): el
-/// handler restaura el terminal con write(2) async-signal-safe, repone la
-/// disposición por defecto y re-levanta la señal.
-var global_termios: ?std.posix.termios = null;
-
-const fatal_restore: []const u8 = tui.terminal.inline_exit_restore_sequence ++
-    tui.terminal.alternate_screen_leave_sequence;
-
-fn onFatalSignal(sig: std.posix.SIG) callconv(.c) void {
-    const pgid = miniswe.procrun.active_pgid.load(.acquire);
-    if (pgid > 0) {
-        std.posix.kill(-pgid, std.posix.SIG.KILL) catch {};
-    }
-    if (global_termios) |orig| {
-        std.posix.tcsetattr(0, .NOW, orig) catch {};
-    }
-    _ = std.c.write(1, fatal_restore.ptr, @intCast(fatal_restore.len));
-    var dfl: std.posix.Sigaction = .{
-        .handler = .{ .handler = std.posix.SIG.DFL },
-        .mask = std.posix.sigemptyset(),
-        .flags = 0,
-    };
-    std.posix.sigaction(sig, &dfl, null);
-    std.posix.raise(sig) catch {};
-}
-
 pub fn panic(msg: []const u8, error_return_trace: ?*std.builtin.StackTrace, ret_addr: ?usize) noreturn {
     _ = error_return_trace;
-    const pgid = miniswe.procrun.active_pgid.load(.acquire);
-    if (pgid > 0) {
-        std.posix.kill(-pgid, std.posix.SIG.KILL) catch {};
-    }
-    if (global_termios) |orig| {
-        std.posix.tcsetattr(0, .NOW, orig) catch {};
-    }
-    _ = std.c.write(1, fatal_restore.ptr, @intCast(fatal_restore.len));
+    tui.exit_guard.restoreAbnormal();
     std.debug.defaultPanic(msg, ret_addr);
 }
-fn installFatalHandlers() void {
-    var act: std.posix.Sigaction = .{
-        .handler = .{ .handler = onFatalSignal },
-        .mask = std.posix.sigemptyset(),
-        .flags = 0,
-    };
-    std.posix.sigaction(std.posix.SIG.TERM, &act, null);
-    std.posix.sigaction(std.posix.SIG.HUP, &act, null);
-    std.posix.sigaction(std.posix.SIG.INT, &act, null);
-    std.posix.sigaction(std.posix.SIG.QUIT, &act, null);
-}
-
 pub fn main(init: std.process.Init.Minimal) u8 {
     const a = std.heap.c_allocator;
     return run(a, init) catch |err| {
@@ -155,6 +110,10 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
             return 0;
         }
     }
+    // Señales fatales (TERM, HUP, INT, QUIT) desde el principio: cerrar la
+    // pestaña o un Ctrl-C durante el preflight de Grepy también termina los
+    // grupos de npm/codegraph/zg; ya en la sesión, además restaura el tty.
+    tui.exit_guard.installSignalHandlers();
 
     const io = try cli.CliIo.init(a);
     installFatalHandlers();
@@ -473,17 +432,25 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     }
 
     try state.captureOriginalTermios();
-    global_termios = state.original_termios;
+    tui.exit_guard.armTermios(0, state.original_termios);
     try state.enableRawMode();
-    defer state.disableRawMode();
+    tui.exit_guard.noteRawMode(true);
+    defer {
+        state.disableRawMode();
+        tui.exit_guard.noteRawMode(false);
+    }
 
     // Layout del terminal real (mismo tipo types.Layout en ambas ramas).
     const layout = state.queryLayout(4) catch tui.terminal.layoutFromSize(24, 80, 4) catch unreachable;
     io.write(tui.terminal.interactiveModeEnableSequence(null));
+    tui.exit_guard.armModes(1);
     // Lo que todavía puede fallar con el terminal armado (ThriftyApp.init, el
     // primer frame) sale restaurándolo. Corre antes que el defer de termios
     // (LIFO); después del event loop no quedan returns de error.
-    errdefer io.write(tui.exit_guard.startup_abort_restore);
+    errdefer {
+        io.write(tui.exit_guard.startup_abort_restore);
+        tui.exit_guard.noteNormalRestoreDone();
+    }
     // MODELO INLINE de fx (FIX POST-ENTREGA 25): la sesión vive en el buffer
     // PRIMARIO — sin ?1049h. La conversación se imprime al scrollback nativo
     // del terminal (buscable, copiable, tmux) y la TUI solo posee la franja
@@ -504,8 +471,9 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
             // El frame ya llega POSICIONADO por el app (CUP por fila
             // absoluta + cursor del composer). Con contenido se envuelve en
             // synchronized updates (fx terminal_diff: ?2026) para que un
-            // terminal lento nunca muestre el frame a medias.
-            if (bytes.len == 0) return;
+            // terminal lento nunca muestre el frame a medias. Tras una señal
+            // o un crash ya no se pinta: la restauración es lo último.
+            if (bytes.len == 0 or tui.exit_guard.frozen()) return;
             self.io.write("\x1b[?2026h");
             self.io.write(bytes);
             self.io.write("\x1b[?2026l");
@@ -639,6 +607,7 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     // autowrap tras /quit o Ctrl+C.
     app.prepareInlineExit();
     io.write(tui.exit_guard.inline_exit_full_restore);
+    tui.exit_guard.noteNormalRestoreDone();
     io.write("\n");
     if (loop_err) |err| {
         std.debug.print("Error: event loop: {s}\n", .{@errorName(err)});

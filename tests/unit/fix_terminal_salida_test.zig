@@ -241,3 +241,96 @@ test "arranque-borra-scrollback: el arranque empuja al scrollback en vez de borr
         try testing.expect(std.mem.indexOf(u8, wire, "\x1b[3J") == null);
     }
 }
+
+// ---------- senales-sin-limpieza ----------
+
+test "senales-sin-limpieza: la restauración anormal borra la franja y revierte los modos" {
+    var buf: [256]u8 = undefined;
+    const seq = exit_guard.buildAbnormalRestore(&buf, .{ .modes = true, .alt_screen = false, .band_top = 7 });
+    try testing.expect(std.mem.startsWith(u8, seq, "\x1b[?2026l"));
+    try testing.expect(std.mem.indexOf(u8, seq, "\x1b[7;1H\x1b[0J") != null);
+    try testing.expect(std.mem.indexOf(u8, seq, "\x1b[<u") != null);
+    try testing.expect(std.mem.indexOf(u8, seq, "\x1b[?2004l") != null);
+    try testing.expect(std.mem.endsWith(u8, seq, "\x1b[?7h\x1b[?25h"));
+    // El buffer primario nunca entró a la pantalla alterna: sin ?1049l.
+    try testing.expect(std.mem.indexOf(u8, seq, "?1049l") == null);
+
+    var alt_buf: [256]u8 = undefined;
+    const alt = exit_guard.buildAbnormalRestore(&alt_buf, .{ .modes = true, .alt_screen = true, .band_top = 7 });
+    const leave = std.mem.indexOf(u8, alt, "\x1b[?1049l") orelse return error.NoAltLeave;
+    try testing.expect(leave < std.mem.indexOf(u8, alt, "\x1b[7;1H").?);
+
+    var none_buf: [256]u8 = undefined;
+    try testing.expectEqualStrings("", exit_guard.buildAbnormalRestore(&none_buf, .{ .modes = false, .band_top = 7 }));
+}
+
+const SessionRun = struct {
+    cmd: []const u8,
+    result: ?miniswe.procrun.RunError!miniswe.procrun.SessionResult = null,
+    took_ms: i64 = 0,
+
+    fn run(self: *SessionRun) void {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const envp = [_]?[*:0]const u8{ "PATH=/usr/bin:/bin", null };
+        const t0 = tui.app.ThriftyApp.nowMillisForTesting();
+        self.result = miniswe.procrun.runSessionAbortable(arena.allocator(), &.{ "/bin/sh", "-c", self.cmd }, "", &envp, 30, true, null);
+        self.took_ms = tui.app.ThriftyApp.nowMillisForTesting() - t0;
+    }
+};
+
+fn sleepMs(ms: u64) void {
+    var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer threaded.deinit();
+    std.Io.sleep(threaded.io(), std.Io.Duration.fromMilliseconds(@intCast(ms)), .awake) catch {};
+}
+
+test "senales-sin-limpieza: terminateLiveGroups mata el grupo en curso y su temporal" {
+    if (!supports_pty) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const repo = try std.process.currentPathAlloc(threaded.io(), alloc);
+    const marker = try std.fmt.allocPrint(alloc, "{s}/.zig-cache/tmp/{s}/m", .{ repo, tmp.sub_path[0..] });
+
+    var job = SessionRun{ .cmd = try std.fmt.allocPrint(alloc, "sleep 1; echo vivo > '{s}'", .{marker}) };
+    const thread = try std.Thread.spawn(.{}, SessionRun.run, .{&job});
+    var spins: usize = 0;
+    while (miniswe.procrun.liveGroupCount() == 0 and spins < 200) : (spins += 1) sleepMs(5);
+    try testing.expectEqual(@as(usize, 1), miniswe.procrun.liveGroupCount());
+    const out_path = try alloc.dupe(u8, miniswe.procrun.firstLiveGroupPathForTesting().?);
+
+    miniswe.procrun.terminateLiveGroups();
+    thread.join();
+    try testing.expect(job.took_ms < 2000);
+    try testing.expectEqual(@as(usize, 0), miniswe.procrun.liveGroupCount());
+    try testing.expect(!fileExists(out_path));
+    sleepMs(1500);
+    // El `echo vivo` nunca llegó a correr: el grupo entero murió.
+    try testing.expect(!fileExists(marker));
+}
+
+fn fileExists(path: []const u8) bool {
+    var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer threaded.deinit();
+    std.Io.Dir.cwd().access(threaded.io(), path, .{}) catch return false;
+    return true;
+}
+
+test "senales-sin-limpieza: installSignalHandlers instala el handler en TERM, HUP, INT y QUIT" {
+    if (!supports_pty) return error.SkipZigTest;
+    var previous: [exit_guard.fatal_signals.len]std.posix.Sigaction = undefined;
+    for (exit_guard.fatal_signals, 0..) |sig, i| std.posix.sigaction(sig, null, &previous[i]);
+    defer for (exit_guard.fatal_signals, 0..) |sig, i| std.posix.sigaction(sig, &previous[i], null);
+
+    exit_guard.installSignalHandlers();
+    for (exit_guard.fatal_signals) |sig| {
+        var now: std.posix.Sigaction = undefined;
+        std.posix.sigaction(sig, null, &now);
+        try testing.expectEqual(@intFromPtr(&exit_guard.onFatalSignal), @intFromPtr(now.handler.handler));
+    }
+}

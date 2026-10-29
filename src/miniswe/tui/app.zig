@@ -84,6 +84,7 @@ const image_attachments = @import("images/image_attachments.zig");
 const clipboard_image = @import("images/clipboard_image.zig");
 const model_capabilities = @import("config/model_capabilities.zig");
 const build_options = @import("build_options.zig");
+const exit_guard = @import("terminal/exit_guard.zig");
 const root = @import("../../miniswe.zig");
 
 pub const Options = struct {
@@ -6720,10 +6721,12 @@ pub const ThriftyApp = struct {
         if (self.detail_just_closed) {
             self.detail_just_closed = false;
             try self.emitRawBoth("\x1b[?1049l");
+            exit_guard.noteAltScreen(false);
         }
         if (self.detail.open and self.detail.just_opened) {
             self.detail.just_opened = false;
             try self.emitRawBoth("\x1b[?1049h\x1b[2J\x1b[H");
+            exit_guard.noteAltScreen(true);
             self.invalidateFrameRowsCache();
             self.inline_pending_reconcile = true;
         }
@@ -6864,6 +6867,9 @@ pub const ThriftyApp = struct {
             self.inline_clear_scrollback = false;
         }
 
+        // Borde de la franja para el handler de señales fatales: una muerte
+        // externa la borra como prepareInlineExit.
+        exit_guard.noteBandTop(self.inline_owned_top);
         if (self.opts.frame_sink) |sink| sink.write(sink.ctx, self.frame_delta.items);
     }
 
@@ -7204,6 +7210,7 @@ pub const ThriftyApp = struct {
             self.detail.open = false;
             self.frame_delta.appendSlice(self.alloc, "\x1b[?1049l") catch {};
             self.frame.appendSlice(self.alloc, "\x1b[?1049l") catch {};
+            exit_guard.noteAltScreen(false);
         }
         var head: [24]u8 = undefined;
         if (self.inline_owned_top > 0) {
