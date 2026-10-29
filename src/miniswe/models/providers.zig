@@ -388,8 +388,9 @@ pub const ProviderModel = struct {
                 const completion: i64 = litellm.intOf(if (usage) |u| (if (u == .object) u.object.get("completion_tokens") else null) else null) orelse 0;
                 const total: ?i64 = litellm.intOf(if (usage) |u| (if (u == .object) u.object.get("total_tokens") else null) else null);
                 if (total) |t| {
-                    if (t - prompt - completion != 0) {
-                        prompt = t - completion;
+                    const reconciled = t -| prompt -| completion;
+                    if (reconciled != 0) {
+                        prompt = t -| completion;
                     }
                 }
                 const cost_model = self.opts.litellm_model_name_override orelse self.opts.model_name;

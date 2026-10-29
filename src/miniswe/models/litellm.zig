@@ -386,11 +386,11 @@ pub fn apiModelName(model_name: []const u8) []const u8 {
 /// badge del footer no puede separar las bandas y publica `cached 0 0%`.
 fn putUsageTokens(alloc: std.mem.Allocator, extra: *std.json.ObjectMap, usage: ?Value) !void {
     const t = usage_tokens.normalize(usage);
-    try extra.put(alloc, "prompt_tokens", .{ .integer = @intCast(t.prompt) });
-    try extra.put(alloc, "completion_tokens", .{ .integer = @intCast(t.completion) });
-    try extra.put(alloc, "cached_tokens", .{ .integer = @intCast(t.cached) });
-    try extra.put(alloc, "cache_miss_tokens", .{ .integer = @intCast(t.cache_miss) });
-    try extra.put(alloc, "cache_write_tokens", .{ .integer = @intCast(t.cache_write) });
+    try extra.put(alloc, "prompt_tokens", .{ .integer = std.math.cast(i64, t.prompt) orelse std.math.maxInt(i64) });
+    try extra.put(alloc, "completion_tokens", .{ .integer = std.math.cast(i64, t.completion) orelse std.math.maxInt(i64) });
+    try extra.put(alloc, "cached_tokens", .{ .integer = std.math.cast(i64, t.cached) orelse std.math.maxInt(i64) });
+    try extra.put(alloc, "cache_miss_tokens", .{ .integer = std.math.cast(i64, t.cache_miss) orelse std.math.maxInt(i64) });
+    try extra.put(alloc, "cache_write_tokens", .{ .integer = std.math.cast(i64, t.cache_write) orelse std.math.maxInt(i64) });
 }
 
 pub fn providerBaseUrl(model_name: []const u8, env: *EnvMap) []const u8 {
@@ -552,7 +552,9 @@ pub fn intOf(v: ?Value) ?i64 {
     if (v) |x| {
         return switch (x) {
             .integer => |i| i,
-            .float => |f| @intFromFloat(f),
+            // lossyCast satura fuera de rango y convierte NaN/inf en 0. Un
+            // contador absurdo del proveedor no puede tumbar la TUI.
+            .float => |f| std.math.lossyCast(i64, f),
             else => null,
         };
     }

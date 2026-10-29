@@ -23,6 +23,15 @@ const std = @import("std");
 const Value = std.json.Value;
 const ObjectMap = std.json.ObjectMap;
 
+/// Tope de cordura para un contador de tokens. Las ventanas reales rondan
+/// 10^6, pero 10^12 deja margen a proveedores que reportan contextos
+/// agregados o históricos sin acercarse a los límites de i64/u64.
+pub const max_sane_tokens: u64 = 1_000_000_000_000;
+
+fn clampSane(v: u64) u64 {
+    return @min(v, max_sane_tokens);
+}
+
 pub const Tokens = struct {
     /// Entrada total facturada. Siempre incluye lo servido por el cache.
     prompt: u64 = 0,
@@ -44,9 +53,12 @@ pub const Tokens = struct {
 fn count(v: ?Value) ?u64 {
     const x = v orelse return null;
     return switch (x) {
-        .integer => |i| if (i <= 0) 0 else @intCast(i),
-        .float => |f| if (f <= 0) 0 else @intFromFloat(f),
-        .number_string => |s| std.fmt.parseInt(u64, s, 10) catch null,
+        .integer => |i| if (i <= 0) 0 else @min(@as(u64, @intCast(i)), max_sane_tokens),
+        .float => |f| if (!(f > 0)) 0 else if (f >= @as(f64, max_sane_tokens)) max_sane_tokens else @intFromFloat(f),
+        .number_string => |s| clampSane(std.fmt.parseInt(u64, s, 10) catch |e| switch (e) {
+            error.Overflow => max_sane_tokens,
+            else => return null,
+        }),
         else => null,
     };
 }

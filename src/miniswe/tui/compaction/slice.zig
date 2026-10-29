@@ -57,9 +57,9 @@ pub const Plan = struct {
     kept_tokens: usize,
 
     pub fn reductionPercent(self: Plan) u8 {
-        const total = self.dropped_tokens + self.kept_tokens;
+        const total = self.dropped_tokens +| self.kept_tokens;
         if (total == 0) return 0;
-        return @intCast(self.dropped_tokens * 100 / total);
+        return @intCast(self.dropped_tokens *| 100 / total);
     }
 };
 

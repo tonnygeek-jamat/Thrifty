@@ -432,7 +432,7 @@ fn appendSessionStatusSegments(
         if (statusline.context_total) |total| {
             const used_k = statusline.context_used / 1000;
             const total_k: u64 = @as(u64, total) / 1000;
-            const pct = if (total > 0) (statusline.context_used * 100) / @as(u64, total) else 0;
+            const pct = if (total > 0) (statusline.context_used *| 100) / @as(u64, total) else 0;
             var ctx_buf: [48]u8 = undefined;
             appendStatusSegment(out, end, std.mem.print(&ctx_buf, "{d}k/{d}k {d}%", .{ used_k, total_k, pct }) catch "");
         } else {
@@ -451,12 +451,12 @@ pub const subagent_status_width: u16 = 200;
 /// zero.
 pub fn compactTokenCount(value: u64, out: []u8) []const u8 {
     if (value >= 1_000_000) {
-        const tenths = (value + 50_000) / 100_000;
+        const tenths = (value +| 50_000) / 100_000;
         if (tenths % 10 == 0) return std.mem.print(out, "{d}M", .{tenths / 10}) catch "?";
         return std.mem.print(out, "{d}.{d}M", .{ tenths / 10, tenths % 10 }) catch "?";
     }
     if (value >= 1_000) {
-        const tenths = (value + 50) / 100;
+        const tenths = (value +| 50) / 100;
         if (tenths % 10 == 0) return std.mem.print(out, "{d}k", .{tenths / 10}) catch "?";
         return std.mem.print(out, "{d}.{d}k", .{ tenths / 10, tenths % 10 }) catch "?";
     }
@@ -519,7 +519,7 @@ pub fn buildUsageBadge(statusline: StatuslineItems, width: u16, out: []u8) []con
     const used_text = if (has_used) compactTokenCount(statusline.context_used, &used_buf) else "";
     const total_text = if (has_total) compactTokenCount(@as(u64, total_tokens.?), &total_buf) else "";
     const pct_text = if (has_used and has_total) blk: {
-        const pct = @min((statusline.context_used * 100) / @as(u64, total_tokens.?), 100);
+        const pct = @min((statusline.context_used *| 100) / @as(u64, total_tokens.?), 100);
         // A big window reads `0%` for a long time; `<1%` says the same thing
         // without claiming the context is empty.
         if (pct == 0) break :blk "<1%";

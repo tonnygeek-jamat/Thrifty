@@ -5714,9 +5714,11 @@ pub const ThriftyApp = struct {
         /// redondeado al alza en el empate medio. Sin entrada no hay tasa: una
         /// tasa sobre nada no es cero, es desconocida (Maka).
         pub fn hitPercent(self: TokenTotals) ?u8 {
-            const total = self.cached + self.uncached();
+            // u64.max + u64.max desborda; u128 deja el porcentaje en rango
+            // aunque una sesión vieja traiga contadores saturados.
+            const total: u128 = @as(u128, self.cached) + self.uncached();
             if (total == 0) return null;
-            return @intCast((self.cached * 200 + total) / (total * 2));
+            return @intCast((@as(u128, self.cached) * 200 + total) / (total * 2));
         }
     };
 
@@ -5859,14 +5861,14 @@ pub const ThriftyApp = struct {
                 .estimated = estimated_request,
                 .measured = measured,
             };
-            return measured + @as(u64, correction.apply(trailing));
+            return measured +| @as(u64, correction.apply(trailing));
         }
         // Sin medición posterior al corte: se estima la vista que se enviaría.
         if (self.compaction_state.active()) {
             const kept_from = @min(self.compaction_state.first_kept, items.len);
             const kept = compaction.budget.estimateMessagesTokens(items[kept_from..]);
             const summary_tokens = compaction.budget.estimateTextTokens(self.compaction_state.summary);
-            return @intCast(kept + summary_tokens);
+            return @as(u64, kept) +| @as(u64, summary_tokens);
         }
         return @as(u64, compaction.budget.estimateMessagesTokens(items));
     }
