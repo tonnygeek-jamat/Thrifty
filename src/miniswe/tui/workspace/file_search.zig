@@ -189,7 +189,7 @@ test "búsqueda: prefijo del basename gana a la ruta y a la subsecuencia" {
     defer index.deinit(a);
     try index.append(a, "src/miniswe/tui/app.zig");
     try index.append(a, "src/app_config.zig");
-    try index.append(a, "docs/aperitivo.md");
+    try index.append(a, "app/docs/notes.md");
 
     const found = try search(a, &index, "app", 10);
     try std.testing.expectEqual(@as(usize, 3), found.items.len);

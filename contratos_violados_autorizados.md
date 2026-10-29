@@ -254,3 +254,36 @@ el 2026-10-25 ~16:49 con "1 autorizo".)
   reserva la pantalla alterna para pantallas de excepción
   (app_render_runtime aserta CERO ?1049h/l en el render principal).
 - **Autorización:** orden directa del usuario (26-oct).
+
+## #33 — unit:src-inline: activa tests in-file históricamente sin raíz
+
+- **Archivos:** `src/miniswe/inline_tests_root.zig` (nuevo),
+  `src/miniswe/tui/compaction/budget.zig` y
+  `src/miniswe/tui/workspace/file_search.zig`.
+- **Cambio:** se activan 2.507 tests in-file que ningún contrato ejecutaba.
+  En `budget.zig` el fixture nuevo usaba la API vieja de `ObjectMap`; se
+  adapta a `ObjectMap.empty` + allocator. En `file_search.zig` el caso
+  «sólo coincide por ruta» usaba `docs/aperitivo.md`, que no contiene
+  `app`; se cambia por `app/docs/notes.md` para que ejerza exactamente el
+  rank 2 sin alterar el algoritmo.
+- **Justificación:** hallazgo `tests-inline-sin-correr`: los tests eran
+  código versionado pero nunca corrían; al activarlos se detectaron dos
+  fixtures inválidos. El contrato nuevo `src-inline-roots` evita volver a
+  dejar esas raíces huérfanas.
+- **Autorización:** cubierta por la firma general del 2026-10-28 10:58 CST
+  para los cambios exigidos por esta auditoría.
+
+---
+
+## Autorización en vigor — arreglos de la auditoría del 2026-10-28
+
+**Autorizado por:** TonnyDev (propietario del proyecto)
+**Fecha y hora:** 2026-10-28 10:58 (America/Mexico_City)
+**Medio:** respuesta directa del usuario en la sesión de Claude Code. A la
+pregunta «¿Autorizas modificar esos contratos, registrando cada cambio con
+su justificación en contratos_violados_autorizados.md con tu firma de
+hoy?» respondió «Sí, autorizo».
+**Alcance:** solo los contratos que un arreglo de la auditoría del
+2026-10-28 exija cambiar. Cada entrada que sigue indica archivo, cambio y
+justificación. Esta firma NO ratifica cambios anteriores: esos siguen
+«pendiente de ratificación» hasta que el usuario los firme.

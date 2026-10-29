@@ -225,19 +225,19 @@ test "estimación: texto y mensajes" {
     defer arena.deinit();
     const a = arena.allocator();
 
-    var extra = std.json.ObjectMap.init(a);
+    var extra: std.json.ObjectMap = .empty;
     var huge_output: [1000]u8 = undefined;
     @memset(&huge_output, 'o');
-    try extra.put("raw_output", .{ .string = &huge_output });
+    try extra.put(a, "raw_output", .{ .string = &huge_output });
 
-    var msg_with_extra = std.json.ObjectMap.init(a);
-    try msg_with_extra.put("role", .{ .string = "user" });
-    try msg_with_extra.put("content", .{ .string = "hello" });
-    try msg_with_extra.put("extra", .{ .object = extra });
+    var msg_with_extra: std.json.ObjectMap = .empty;
+    try msg_with_extra.put(a, "role", .{ .string = "user" });
+    try msg_with_extra.put(a, "content", .{ .string = "hello" });
+    try msg_with_extra.put(a, "extra", .{ .object = extra });
 
-    var msg_without_extra = std.json.ObjectMap.init(a);
-    try msg_without_extra.put("role", .{ .string = "user" });
-    try msg_without_extra.put("content", .{ .string = "hello" });
+    var msg_without_extra: std.json.ObjectMap = .empty;
+    try msg_without_extra.put(a, "role", .{ .string = "user" });
+    try msg_without_extra.put(a, "content", .{ .string = "hello" });
 
     // estimateMessageTokens ignores `extra`
     try std.testing.expectEqual(

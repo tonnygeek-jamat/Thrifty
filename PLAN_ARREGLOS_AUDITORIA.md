@@ -214,7 +214,7 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 - [pendiente] `puerto-fijo` — unit:dataset y unit:turn-abort comparten el puerto fijo 18772 y chocan de forma intermitente · bajo, bug, esfuerzo S
 - [pendiente] `sigterm-wait4-cuelgue` — Siete e2e terminan con SIGTERM + wait4 sin vaciar la PTY: cuelgue latente de `zig build test` · bajo, issue, esfuerzo M
 - [pendiente] `e2e-reinstala-binario` — Cualquier corrida e2e reinstala los binarios en zig-out/bin y reemplaza el `thrifty` vivo · medio, issue, esfuerzo M
-- [pendiente] `tests-inline-sin-correr` — 54 tests in-file nunca se ejecutan (compaction, block_spacing, file_search, catálogo de modelos…) · medio, gap, esfuerzo S
+- [hecho] `tests-inline-sin-correr` — 54 tests in-file nunca se ejecutan (compaction, block_spacing, file_search, catálogo de modelos…) · medio, gap, esfuerzo S
 - [pendiente] `contratos-sin-firma` — Hay contratos modificados sin entrada firmada en contratos_violados_autorizados.md · medio, gap, esfuerzo S
 
 *Parte 2*
@@ -564,12 +564,12 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 ## 6. Estado al escribir este documento
 
-- **Hechos (58):** integrados en `fix/auditoria-integracion`, con contrato
+- **Hechos (59):** integrados en `fix/auditoria-integracion`, con contrato
   propio o regresión existente; la suite completa y los cruces a Linux
   x86_64/aarch64 (musl, compilación) pasaron el 28-oct.
 - **En curso (11):** terminados parcialmente o esperando la revisión
   adversarial del lote correspondiente (por ejemplo, política de reintentos).
-- **Pendientes (125):** oleadas 2 a 7.
+- **Pendientes (124):** oleadas 2 a 7.
 - La rama de integración todavía no se mezcla a `main` ni se sube.
 
 ## 7. Dónde viven los datos completos

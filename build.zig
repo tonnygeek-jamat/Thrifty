@@ -95,6 +95,8 @@ const contracts = [_]Contract{
     // en code points y repairMojibake con texto truncado (lote utf8-plantillas)
     .{ .name = "fix-utf8-plantillas", .path = "tests/unit/fix_utf8_plantillas_test.zig", .kind = .unit },
     .{ .name = "build-e2e-inputs", .path = "tests/unit/build_e2e_inputs_test.zig", .kind = .unit },
+    .{ .name = "src-inline", .path = "src/miniswe/inline_tests_root.zig", .kind = .unit },
+    .{ .name = "src-inline-roots", .path = "tests/unit/src_inline_roots_test.zig", .kind = .unit },
     // compactación de contexto: /compact + auto-compact por presupuesto
     .{ .name = "compaction", .path = "tests/unit/compaction_test.zig", .kind = .unit },
     // búsqueda: picker @ (índice de archivos) y /records (evidencia M/T)
