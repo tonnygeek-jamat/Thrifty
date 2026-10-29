@@ -1112,11 +1112,9 @@ pub const ThriftyApp = struct {
     query_err: ?anyerror = null,
     should_exit: ?*bool = null,
     ib: root.exceptions.InterruptBuffer = .{},
-    /// Arenas por-query (fix race §8): cada hilo del modelo alloca en su
-    /// propia arena, aislada del allocator del loop de render (que pinta
-    /// cada 160 ms). Viven hasta deinit porque la conversación referencia
-    /// su memoria (messages/extra). Los comandos del entorno usan el mismo
-    /// aislamiento (hilo propio, arena propia).
+    /// Arenas transitorias de query/comando (fix race §8): cada hilo alloca
+    /// aislado del loop de render. El resultado útil se copia al arena de la
+    /// conversación y estas se liberan en cuanto el hilo hace join.
     query_arenas: std.ArrayList(*std.heap.ArenaAllocator) = .empty,
     query_arenas_count: usize = 0,
     /// Comando en vuelo (fx: worker de ejecución). El hilo del comando baja
@@ -2487,7 +2485,7 @@ pub const ThriftyApp = struct {
 
             const card = try std.fmt.allocPrint(
                 self.alloc,
-                "{s}usage{s}\n  {d} calls · {s} · ↑{s} ↓{s}\n{s}{s}{s}\n",
+                "{s}usage{s}\n  {d} calls · {s} · ↑{s} ↓{s}\n{s}  arenas {d}/{d} live\n{s}{s}\n",
                 .{
                     ui_render.subtitle_style,
                     ui_render.reset_style,
@@ -2496,6 +2494,8 @@ pub const ThriftyApp = struct {
                     ui_render.compactTokenCount(cum.prompt, &in_buf),
                     ui_render.compactTokenCount(cum.completion, &out_buf),
                     cache_line,
+                    self.liveQueryArenaCount(),
+                    self.query_arenas_count,
                     last_line,
                     series_line,
                 },
@@ -3145,7 +3145,8 @@ pub const ThriftyApp = struct {
         }
         self.command_result = null;
         self.command_err = null;
-        const calloc = (try self.takeQueryArena()).allocator();
+        const command_arena = try self.takeQueryArena();
+        const calloc = command_arena.allocator();
         self.command_pending.store(true, .release);
         const thread = std.Thread.spawn(.{}, runCommandThread, .{ self, cmd, calloc }) catch |err| {
             self.command_pending.store(false, .release);
@@ -3157,7 +3158,13 @@ pub const ThriftyApp = struct {
             try self.paintFrame();
         }
         thread.join();
-        return .{ .out = self.command_result, .err = self.command_err };
+        var outcome = CommandOutcome{ .out = self.command_result, .err = self.command_err };
+        if (outcome.out) |result| {
+            outcome.out = try serialize_mod.deepCopy(self.alloc, result);
+        }
+        if (self.ib.peek()) |interrupt| try self.stabilizeInterruptMessages(interrupt);
+        self.releaseQueryArena(command_arena);
+        return outcome;
     }
 
     fn confirmCommand(self: *ThriftyApp, cmd: []const u8) !bool {
@@ -3366,6 +3373,13 @@ pub const ThriftyApp = struct {
         // La bandera de abort corta el request en vuelo (y el backoff de un
         // reintento): el hilo vuelve en milisegundos y su resultado se descarta.
         th.join();
+        // El resultado (o los mensajes del FormatError) se copian al arena de
+        // la conversación; la arena grande del request/body vuelve al sistema.
+        if (self.query_result) |result| {
+            self.query_result = try serialize_mod.deepCopy(self.alloc, result);
+        }
+        if (self.ib.peek()) |interrupt| try self.stabilizeInterruptMessages(interrupt);
+        self.releaseQueryArena(qa);
         self.thinking = false;
         if (cancelled) {
             _ = self.ib.take();
@@ -7472,12 +7486,36 @@ pub const ThriftyApp = struct {
         return self.query_arenas_count;
     }
 
+    /// Arenas de query/comando vivas ahora mismo (contrato arenas-por-query).
+    pub fn liveQueryArenaCount(self: *const ThriftyApp) usize {
+        return self.query_arenas.items.len;
+    }
+
     pub fn releaseQueryArenas(self: *ThriftyApp) void {
         for (self.query_arenas.items) |qa| {
             qa.deinit();
             self.alloc.destroy(qa);
         }
         self.query_arenas.clearRetainingCapacity();
+    }
+
+    fn releaseQueryArena(self: *ThriftyApp, arena: *std.heap.ArenaAllocator) void {
+        for (self.query_arenas.items, 0..) |candidate, index| {
+            if (candidate != arena) continue;
+            _ = self.query_arenas.orderedRemove(index);
+            break;
+        }
+        arena.deinit();
+        self.alloc.destroy(arena);
+    }
+
+    fn stabilizeInterruptMessages(self: *ThriftyApp, interrupt: root.exceptions.Interrupt) !void {
+        if (interrupt.messages.len == 0) return;
+        const stable = try self.alloc.alloc(std.json.Value, interrupt.messages.len);
+        for (interrupt.messages, 0..) |message, index| {
+            stable[index] = try serialize_mod.deepCopy(self.alloc, message);
+        }
+        self.ib.set(.{ .err = interrupt.err, .messages = stable });
     }
 
     /// Salida inline (fx finishLeavingInteractiveMode + eraseCurrentFrame):

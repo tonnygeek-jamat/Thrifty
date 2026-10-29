@@ -97,6 +97,10 @@ Use exact for strings, messages, config keys and non-code text. When you change 
 4. El usuario lo ve como `⏺ Grepy(graph impact 'load_config')` debajo del diff, y lo puede abrir con ctrl+o.
 5. Al final corre `codegraph sync -q` para que las consultas siguientes vean el código nuevo.
 
+Cada comando del radio corre en una arena propia; su salida útil se copia al
+historial y la arena se libera al terminar el comando (no espera a salir de
+Thrifty).
+
 El orden importa. Codegraph **no** reindexa al consultar, así que justo después de la edición el grafo describe el código de antes; eso es lo que se quiere. Después del `sync`, los callers de una función renombrada desaparecen del grafo (verificado).
 
 Lenguajes en los que detecta definiciones:

@@ -48,6 +48,8 @@ pub fn recursiveMerge(alloc: std.mem.Allocator, dicts: []const ?Value) std.mem.A
 /// Copia profunda de un Value (los inputs de recursiveMerge nunca se mutan).
 pub fn deepCopy(alloc: std.mem.Allocator, v: Value) std.mem.Allocator.Error!Value {
     return switch (v) {
+        .string => |s| .{ .string = try alloc.dupe(u8, s) },
+        .number_string => |s| .{ .number_string = try alloc.dupe(u8, s) },
         .array => |arr| blk: {
             var out = std.json.Array.init(alloc);
             try out.ensureTotalCapacity(arr.items.len);
@@ -57,7 +59,7 @@ pub fn deepCopy(alloc: std.mem.Allocator, v: Value) std.mem.Allocator.Error!Valu
         .object => |obj| blk: {
             var out: std.json.ObjectMap = .empty;
             var it = obj.iterator();
-            while (it.next()) |e| try out.put(alloc, e.key_ptr.*, try deepCopy(alloc, e.value_ptr.*));
+            while (it.next()) |e| try out.put(alloc, try alloc.dupe(u8, e.key_ptr.*), try deepCopy(alloc, e.value_ptr.*));
             break :blk .{ .object = out };
         },
         else => v,

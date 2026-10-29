@@ -464,7 +464,7 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 *Parte 1*
 
 - [hecho] `arena-global-nunca-libera` — El arena global de mini_tui retiene todo lo que el app libera: memoria cuadrática (~470 MB en 40 turnos) · alto, issue, esfuerzo M
-- [pendiente] `arenas-por-query` — Las arenas por query y por comando no se liberan hasta salir (independiente del arena global) · medio, issue, esfuerzo L
+- [hecho] `arenas-por-query` — Las arenas por query y por comando no se liberan hasta salir (independiente del arena global) · medio, issue, esfuerzo L
 
 *Parte 2*
 
@@ -564,11 +564,11 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 ## 6. Estado al escribir este documento
 
-- **Hechos (80):** integrados en `fix/auditoria-integracion`, con contrato
+- **Hechos (81):** integrados en `fix/auditoria-integracion`, con contrato
   propio o regresión existente; la suite completa y los cruces a Linux
   x86_64/aarch64 (musl, compilación) pasaron el 28-oct.
 - **En curso (0):** nada abierto ahora mismo.
-- **Pendientes (113):** oleadas 2 a 7.
+- **Pendientes (112):** oleadas 2 a 7.
 - La rama de integración todavía no se mezcla a `main` ni se sube.
 
 ## 7. Dónde viven los datos completos
