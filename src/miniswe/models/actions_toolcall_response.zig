@@ -4,6 +4,7 @@ const Value = std.json.Value;
 const template = @import("../template.zig");
 const fsutil = @import("../fsutil.zig");
 const actions_text = @import("actions_text.zig");
+const actions_toolcall = @import("actions_toolcall.zig");
 const ParseResult = actions_text.ParseResult;
 
 pub fn bashToolResponseApi(alloc: std.mem.Allocator) std.mem.Allocator.Error!Value {
@@ -68,10 +69,9 @@ pub fn parseToolcallActionsResponse(
         const name = strOf(tc.object.get("name"));
         const args_str = strOf(tc.object.get("arguments"));
         var args: ?Value = null;
-        if (std.json.parseFromSliceLeaky(Value, alloc, args_str, .{})) |v| {
-            args = v;
-        } else |_| {
-            try error_msg.appendSlice(alloc, "Error parsing tool call arguments: Expecting value. ");
+        switch (try actions_toolcall.parseArgs(alloc, args_str)) {
+            .ok => |v| args = v,
+            .err => |e| try error_msg.appendSlice(alloc, try actions_toolcall.argsErrorText(alloc, e)),
         }
         if (!std.mem.eql(u8, name, "bash")) {
             try error_msg.appendSlice(alloc, try std.fmt.allocPrint(alloc, "Unknown tool '{s}'.", .{name}));

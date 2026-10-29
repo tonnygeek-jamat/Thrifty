@@ -101,6 +101,48 @@ pub const ParseOptions = struct {
     forbid_bash_search: bool = false,
 };
 
+pub const ArgsParse = union(enum) {
+    ok: Value,
+    err: struct {
+        name: []const u8,
+        line: u64,
+        column: u64,
+        offset: u64,
+    },
+};
+
+/// Parsea los arguments del tool call conservando la posición exacta en la
+/// que el scanner se detuvo. El texto original viaja en la respuesta del
+/// proveedor y un modelo que corta el JSON merece saber dónde lo cortó.
+pub fn parseArgs(alloc: std.mem.Allocator, args_str: []const u8) anyerror!ArgsParse {
+    var scanner = std.json.Scanner.initCompleteInput(alloc, args_str);
+    defer scanner.deinit();
+    var diagnostics: std.json.Diagnostics = .{};
+    scanner.enableDiagnostics(&diagnostics);
+    const parsed = std.json.parseFromTokenSourceLeaky(Value, alloc, &scanner, .{}) catch |e| {
+        if (e == error.OutOfMemory) return e;
+        return .{ .err = .{
+            .name = @errorName(e),
+            .line = diagnostics.getLine(),
+            .column = diagnostics.getColumn(),
+            .offset = diagnostics.getByteOffset(),
+        } };
+    };
+    return .{ .ok = parsed };
+}
+
+pub fn argsErrorText(alloc: std.mem.Allocator, parse_error: anytype) ![]const u8 {
+    const reason: []const u8 = if (std.mem.eql(u8, parse_error.name, "UnexpectedEndOfInput"))
+        "unexpected end of input (unterminated string or missing closing brace)"
+    else if (std.mem.eql(u8, parse_error.name, "SyntaxError"))
+        "invalid JSON syntax (inside a JSON string only the escapes for quote, backslash, slash, b, f, n, r, t and uXXXX are valid)"
+    else
+        parse_error.name;
+    return std.fmt.allocPrint(alloc, "Error parsing tool call arguments: {s} at line {d} column {d} (char {d}). ", .{
+        reason, parse_error.line, parse_error.column, parse_error.offset,
+    });
+}
+
 pub fn parseToolcallActions(
     alloc: std.mem.Allocator,
     tool_calls: []const Value,
@@ -126,10 +168,9 @@ pub fn parseToolcallActionsWith(
         const name = strOf(funcField(tc, "name"));
         const args_str = strOf(funcField(tc, "arguments"));
         var args: ?Value = null;
-        if (std.json.parseFromSliceLeaky(Value, alloc, args_str, .{})) |v| {
-            args = v;
-        } else |err| {
-            try error_msg.appendSlice(alloc, try std.fmt.allocPrint(alloc, "Error parsing tool call arguments: {s}. ", .{@errorName(err)}));
+        switch (try parseArgs(alloc, args_str)) {
+            .ok => |v| args = v,
+            .err => |e| try error_msg.appendSlice(alloc, try argsErrorText(alloc, e)),
         }
         const is_grepy = std.mem.eql(u8, name, "Grepy");
         var grepy_command: ?[]const u8 = null;

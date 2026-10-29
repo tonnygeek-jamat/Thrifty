@@ -74,6 +74,7 @@ const contracts = [_]Contract{
     .{ .name = "usage-cache", .path = "tests/unit/usage_cache_test.zig", .kind = .unit },
     .{ .name = "usage-rango", .path = "tests/unit/usage_rango_test.zig", .kind = .unit },
     .{ .name = "json-profundo", .path = "tests/unit/json_profundo_test.zig", .kind = .unit },
+    .{ .name = "error-json-toolcall", .path = "tests/unit/error_json_toolcall_test.zig", .kind = .unit },
     .{ .name = "tui-ux-parity", .path = "tests/unit/tui_ux_parity_test.zig", .kind = .unit },
     // Esc corta en vuelo (HTTP, proceso, turno) y steering en el boundary
     .{ .name = "turn-abort", .path = "tests/unit/turn_abort_test.zig", .kind = .unit },
@@ -124,6 +125,7 @@ const contracts = [_]Contract{
     .{ .name = "usage-cache", .path = "tests/integration/usage_cache_test.zig", .kind = .integration },
     .{ .name = "usage-rango", .path = "tests/integration/usage_rango_test.zig", .kind = .integration },
     .{ .name = "json-profundo", .path = "tests/integration/json_profundo_test.zig", .kind = .integration },
+    .{ .name = "error-json-toolcall", .path = "tests/integration/error_json_toolcall_test.zig", .kind = .integration },
     .{ .name = "compaction-app", .path = "tests/integration/compaction_app_test.zig", .kind = .integration },
     // Esc, steering y pasos detallados con transporte HTTP y bash reales
     .{ .name = "tui-live-steps", .path = "tests/integration/tui_live_steps_test.zig", .kind = .integration },
@@ -150,6 +152,7 @@ const contracts = [_]Contract{
     .{ .name = "usage-cache", .path = "tests/e2e/tui_usage_cache_test.zig", .kind = .e2e },
     .{ .name = "usage-rango", .path = "tests/e2e/tui_usage_rango_test.zig", .kind = .e2e },
     .{ .name = "json-profundo", .path = "tests/e2e/json_profundo_test.zig", .kind = .e2e },
+    .{ .name = "error-json-toolcall", .path = "tests/e2e/error_json_toolcall_test.zig", .kind = .e2e },
     .{ .name = "compact", .path = "tests/e2e/tui_compact_test.zig", .kind = .e2e },
     // pasos detallados y Esc en el binario real (PTY)
     .{ .name = "tui-live-steps", .path = "tests/e2e/tui_live_steps_test.zig", .kind = .e2e },

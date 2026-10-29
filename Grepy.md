@@ -215,6 +215,12 @@ Las tres variantes usan el system prompt nuevo de la TUI; solo cambia la descrip
 
 **Evidencia.** Bodies capturados por el e2e `fix-utf8-plantillas` con un `mini.yaml` de la forma del usuario (format_error_template batch): ningún request lleva «COMPLETE_TASK» ni «Every response needs», y el reintento tras la respuesta vacía dice «Your previous reply was empty…». Con el arreglo revertido, el body 2 lleva COMPLETE_TASK. El veto con el template nuevo lo fija el unit del mismo contrato (`grep -rn x .` → menciona Grepy, no «bash tool call»). Falta medir el texto contra glm-5.3-flash con el request real (gasta cuota; ver Método).
 
+### 2026-10-29 — diagnósticos de JSON roto en Grepy y bash
+
+**Cambio** (auditoría, `error-json-toolcall-generico`). Los `arguments` del tool call se parsean con `std.json.Scanner` + `Diagnostics`. Si el modelo corta el JSON (`{"query": "exact`), el FormatError ahora dice la causa (`unexpected end of input`), la línea, la columna y el offset, en los caminos chat-completions y Responses API. Un escape inválido explica que sólo son válidos `"` `\` `/` `b f n r t` y `uXXXX`; antes ambos casos se reportaban como «Expecting value». El veto de búsqueda y los modos de Grepy no cambian.
+
+**Evidencia.** Contrato `error-json-toolcall`: unit (chat, Responses y Grepy), integration con `ThriftyApp` real (el diagnóstico queda en el mensaje realimentado) y e2e con binario + PTY + servidor falso (el turno se recupera y llega a la respuesta final sin panic).
+
 ---
 
 ## Pendientes
