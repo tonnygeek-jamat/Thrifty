@@ -116,7 +116,6 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     tui.exit_guard.installSignalHandlers();
 
     const io = try cli.CliIo.init(a);
-    installFatalHandlers();
     var env = try cli.processEnvMap(a);
     const gcf = try miniswe.globalConfigFile(a, &env);
     if (std.fs.path.dirname(gcf)) |gd| miniswe.fsutil.makeDirPath(a, gd) catch {};
