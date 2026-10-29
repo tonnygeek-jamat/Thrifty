@@ -29,6 +29,8 @@ const supports_shell = switch (builtin.target.os.tag) {
 /// - noobj: POST#1 → 200 `[]`; después, respuesta válida.
 /// - hang: POST#1..#4 no responden en 30 s; después, respuesta válida.
 /// - errors: el último mensaje de usuario elige status y cuerpo.
+/// - stale: POST#1 → 503, POST#2 → respuesta válida, POST#3 → 200 con HTML
+///   (después, respuesta válida): un 503 recuperado y un SyntaxError real.
 const SERVER_SCRIPT =
     \\import http.server, json, sys, time, os, threading
     \\port, mode = int(sys.argv[1]), sys.argv[2]
@@ -55,6 +57,10 @@ const SERVER_SCRIPT =
     \\            if n <= 4:
     \\                time.sleep(30)
     \\            return self.send(200, json.dumps(final("respuesta-tras-timeout")).encode())
+    \\        if mode == "stale":
+    \\            if n == 1: return self.send(503, json.dumps({"error": {"message": "overloaded"}}).encode())
+    \\            if n == 3: return self.send(200, b"<html>bad gateway</html>")
+    \\            return self.send(200, json.dumps(final("respuesta-tras-503")).encode())
     \\        last = [m for m in body["messages"] if m.get("role") == "user"][-1].get("content", "")
     \\        if not isinstance(last, str): last = json.dumps(last)
     \\        if "caso-401" in last:
@@ -315,4 +321,118 @@ test "errores-proveedor-mal-atribuidos: la nota del aviso sigue la ruta y nombra
     const down_503 = try turnText(alloc, dir, repo, &env, "zai/glm-5.3-flash", "caso-503");
     try testing.expect(has(down_503, "el proveedor no está disponible o está saturado (HTTP 503: overloaded)"));
     try testing.expect(!has(down_503, "gateway"));
+}
+
+test "provider-error-text-viejo: un 503 recuperado no explica el SyntaxError del turno siguiente" {
+    if (!supports_shell) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var threaded = std.Io.Threaded.init(alloc, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const repo = try std.process.currentPathAlloc(io, alloc);
+    const dir = try std.fmt.allocPrint(alloc, "{s}/.zig-cache/tmp/{s}", .{ repo, tmp.sub_path[0..] });
+    var server = try Server.start(alloc, io, dir, 20094, "stale");
+    defer server.child.kill(io);
+
+    var env = try helpers.makeEnv(alloc, &.{
+        .{ "OPENAI_API_BASE", server.base },
+        .{ "OPENAI_API_KEY", "fake-key" },
+        .{ "MSWEA_SEARCH_TOOL", "bash" },
+    });
+    const runtime: litellm.Runtime = .{ .transport = litellm.defaultTransport(), .sleep_fn = noSleep };
+    const model = try litellm.LitellmModel.init(alloc, .{
+        .model_name = "openai/fake",
+        .cost_tracking = "ignore_errors",
+    }, &env, runtime);
+    const app = try makeApp(alloc, dir, repo, model.interface(), "openai/fake");
+    defer app.deinit();
+
+    // Turno 1: 503 → reintento (sin espera real) → respuesta. Sin aviso: el
+    // turno terminó bien y el texto del 503 quedó sólo en el modelo.
+    try submit(app, "hola");
+    const first = try app.transcriptTextForTesting(alloc);
+    try testing.expect(has(first, "respuesta-tras-503"));
+    try testing.expect(!has(first, "API:"));
+    try testing.expect(std.mem.startsWith(u8, model.lastProviderErrorText(), "HTTP 503: "));
+
+    // Turno 2: 200 con HTML → SyntaxError. El aviso explica ESTE fallo, no
+    // arrastra el «HTTP 503» del turno anterior (antes: slice sin dueño que
+    // la compactación/liberación dejaba colgando y ensuciaba el turno siguiente).
+    try submit(app, "otra");
+    const second = try app.transcriptTextForTesting(alloc);
+    const turn2 = since(second, first);
+    try testing.expect(has(turn2, "SyntaxError"));
+    try testing.expect(!has(turn2, "HTTP 503"));
+    try testing.expectEqualStrings("", model.lastProviderErrorText());
+}
+
+test "provider-error-text-viejo: la compactación con un 503 recuperado no envenena el turno siguiente" {
+    if (!supports_shell) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var threaded = std.Io.Threaded.init(alloc, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const repo = try std.process.currentPathAlloc(io, alloc);
+    const dir = try std.fmt.allocPrint(alloc, "{s}/.zig-cache/tmp/{s}", .{ repo, tmp.sub_path[0..] });
+    var server = try Server.start(alloc, io, dir, 20095, "stale");
+    defer server.child.kill(io);
+
+    var env = try helpers.makeEnv(alloc, &.{
+        .{ "OPENAI_API_BASE", server.base },
+        .{ "OPENAI_API_KEY", "fake-key" },
+        .{ "MSWEA_SEARCH_TOOL", "bash" },
+    });
+    const runtime: litellm.Runtime = .{ .transport = litellm.defaultTransport(), .sleep_fn = noSleep };
+    const model = try litellm.LitellmModel.init(alloc, .{
+        .model_name = "openai/fake",
+        .cost_tracking = "ignore_errors",
+    }, &env, runtime);
+    // Ventana chica (40k) para que una compactación manual tenga tramo que
+    // resumir con sólo unos mensajes grandes.
+    const app = try tui.app.ThriftyApp.init(alloc, .{
+        .model = model.interface(),
+        .model_name = "openai/fake",
+        .model_label = "openai/fake",
+        .env = .{ .local = try miniswe.environments.local.LocalEnvironment.init(alloc, .{ .cwd = dir }) },
+        .cwd = dir,
+        .home = repo,
+        .rows = 30,
+        .cols = 160,
+        .step_limit = 0,
+        .tool_rows = .detailed,
+        .context_window = 40_000,
+    });
+    defer app.deinit();
+    for (0..2) |_| {
+        const filler = try alloc.alloc(u8, 20_000);
+        @memset(filler, 'a');
+        var msg: std.json.ObjectMap = .empty;
+        try msg.put(alloc, "role", .{ .string = "user" });
+        try msg.put(alloc, "content", .{ .string = filler });
+        try app.messages.append(alloc, .{ .object = msg });
+    }
+
+    // La compactación pasa una arena TEMPORAL a model.query (POST 1 = 503,
+    // POST 2 = resumen): con el código viejo el texto del 503 quedaba apuntando
+    // a esa arena liberada.
+    _ = app.runCompaction(model.interface(), null) catch {};
+    try testing.expectEqual(@as(usize, 2), try server.posts(alloc));
+    const first = try app.transcriptTextForTesting(alloc);
+
+    // El turno siguiente (POST 3 = 200 con HTML) explica su propio fallo.
+    try submit(app, "hola");
+    const second = try app.transcriptTextForTesting(alloc);
+    const turn = since(second, first);
+    try testing.expect(has(turn, "SyntaxError"));
+    try testing.expect(!has(turn, "HTTP 503"));
 }

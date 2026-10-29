@@ -10,6 +10,9 @@
 //! - errores-proveedor-mal-atribuidos: un 401 de la ruta z.ai muestra
 //!   GLM_API_KEY y el mensaje del proveedor, sin «gateway local»; tras
 //!   `/model openai/fake`, un 400 enseña su mensaje («Unsupported value»).
+//! - provider-error-text-viejo: un 503 recuperado no contamina el turno
+//!   siguiente: tras el SyntaxError de un 200 con HTML ya no aparece ningún
+//!   «HTTP 503».
 const std = @import("std");
 const builtin = @import("builtin");
 const helpers = @import("test_helpers");
@@ -63,6 +66,10 @@ const SERVER_SCRIPT =
     \\            if n <= 2:
     \\                time.sleep(60)
     \\            return self.send(200, json.dumps(final("respuesta-tras-timeout")).encode())
+    \\        if mode == "stale":
+    \\            if n == 1: return self.send(503, json.dumps({"error": {"message": "overloaded"}}).encode())
+    \\            if n == 3: return self.send(200, b"<html>bad gateway</html>")
+    \\            return self.send(200, json.dumps(final("respuesta-tras-503")).encode())
     \\        if body.get("model") == "glm-5.3-flash":
     \\            return self.send(401, json.dumps({"error": {"message": "invalid api key", "type": "auth"}}, indent=2).encode())
     \\        return self.send(400, json.dumps({"error": {"message": "Unsupported value: reasoning_effort"}}).encode())
@@ -360,5 +367,38 @@ test "e2e errores-proveedor-mal-atribuidos: un 401 de z.ai nombra GLM_API_KEY y 
     try s.waitFor("Unsupported value");
     try std.testing.expect(s.shown("HTTP 400: Unsupported value: reasoning_effort"));
     try std.testing.expect(!s.shown("gateway local"));
+    try s.quit();
+}
+
+test "e2e provider-error-text-viejo: un 503 recuperado no contamina el SyntaxError siguiente" {
+    if (!supports_pty) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var s: Session = undefined;
+    try s.start(alloc, &threaded, &tmp, 20098, "stale", "openai/fake", &.{
+        .{ "MSWEA_MODEL_RETRY_STOP_AFTER_ATTEMPT", "3" },
+    });
+    defer s.stop();
+
+    try s.waitFor("Run /help for commands");
+    // Turno 1: POST#1 = 503 → backoff real (~4 s) → POST#2 = respuesta.
+    typeKeys(s.master, "hola\r");
+    try s.waitFor("respuesta-tras-503");
+    try std.testing.expect(s.alive());
+
+    // Turno 2: POST#3 = 200 con HTML → SyntaxError. Desde este punto la
+    // pantalla no vuelve a mostrar «HTTP 503»: el motivo del turno anterior
+    // (ya recuperado) no explica el fallo nuevo.
+    const mark = s.captured.items.len;
+    typeKeys(s.master, "otra\r");
+    try s.waitFor("SyntaxError");
+    const after = s.captured.items[mark..];
+    try std.testing.expect(std.mem.indexOf(u8, after, "HTTP 503") == null);
     try s.quit();
 }

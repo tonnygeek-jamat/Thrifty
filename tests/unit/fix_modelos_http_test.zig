@@ -579,6 +579,146 @@ test "errores-proveedor-mal-atribuidos: las funciones viejas siguen dando lo mis
     try testing.expectEqualStrings("API: InternalServerError — el turno se cerró; reintenta", try registry.apiErrorLine(a, "InternalServerError", "HTTP 500: boom"));
 }
 
+// =====================================================================
+// provider-error-text-viejo
+// =====================================================================
+
+/// Transporte guionado: cada llamada consume un paso {status, body} (o falla
+/// con `err`); así un 503 recuperado y un 200 con HTML viven en la misma
+/// secuencia de queries.
+const Step = struct {
+    status: u16 = 200,
+    body: []const u8 = "",
+    err: ?anyerror = null,
+};
+
+const SeqTransport = struct {
+    steps: []const Step,
+    calls: usize = 0,
+
+    fn call(ctx: *anyopaque, alloc: std.mem.Allocator, req: litellm.Request) anyerror!litellm.Response {
+        _ = req;
+        const self: *SeqTransport = @ptrCast(@alignCast(ctx));
+        const step = self.steps[@min(self.calls, self.steps.len - 1)];
+        self.calls += 1;
+        if (step.err) |e| return e;
+        return .{ .status = step.status, .body = try alloc.dupe(u8, step.body) };
+    }
+
+    fn runtime(self: *SeqTransport) litellm.Runtime {
+        return .{ .transport = .{ .ctx = self, .call = call }, .sleep_fn = countSleep };
+    }
+};
+
+test "provider-error-text-viejo: un 503 recuperado no explica el SyntaxError del turno siguiente" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const msgs = try userMessages(a);
+    var ib = exceptions.InterruptBuffer{};
+
+    // LitellmModel: query 1 = 503 → 200 (recuperado en la MISMA llamada);
+    // query 2 = 200 con HTML (SyntaxError). El texto del turno 1 queda legible
+    // tras esa llamada, pero el turno 2 ya no lo arrastra.
+    var lit = SeqTransport{ .steps = &.{
+        .{ .status = 503, .body = "{\"error\":{\"message\":\"overloaded\"}}" },
+        .{ .status = 200, .body = VALID_CHAT },
+        .{ .status = 200, .body = "<html>bad gateway</html>" },
+    } };
+    const m = try litellm.LitellmModel.init(a, .{ .model_name = "openai/fake", .cost_tracking = "ignore_errors", .search_tool = .bash }, null, lit.runtime());
+    _ = try m.query(a, msgs, &ib);
+    try testing.expect(std.mem.startsWith(u8, m.lastProviderErrorText(), "HTTP 503: "));
+    _ = m.query(a, msgs, &ib) catch |e| try testing.expect(e == error.SyntaxError);
+    try testing.expectEqualStrings("", m.lastProviderErrorText());
+
+    // LitellmResponseModel: lo mismo.
+    var rseq = SeqTransport{ .steps = &.{
+        .{ .status = 503, .body = "boom" },
+        .{ .status = 200, .body = VALID_RESPONSE },
+        .{ .status = 200, .body = "<html>" },
+    } };
+    const rm = try litellm_response.LitellmResponseModel.init(a, .{ .model_name = "openai/fake", .cost_tracking = "ignore_errors" }, null, rseq.runtime());
+    _ = try rm.query(a, msgs, &ib);
+    try testing.expect(std.mem.startsWith(u8, rm.lastProviderErrorText(), "HTTP 503: "));
+    _ = rm.query(a, msgs, &ib) catch |e| try testing.expect(e == error.SyntaxError);
+    try testing.expectEqualStrings("", rm.lastProviderErrorText());
+
+    // ProviderModel (openrouter): lo mismo.
+    var pseq = SeqTransport{ .steps = &.{
+        .{ .status = 503, .body = "boom" },
+        .{ .status = 200, .body = VALID_CHAT },
+        .{ .status = 200, .body = "<html>" },
+    } };
+    const pm = try providers.ProviderModel.init(a, .{ .spec_name = "openrouter", .model_name = "fake/model" }, null, pseq.runtime());
+    _ = try pm.query(a, msgs, &ib);
+    try testing.expect(std.mem.startsWith(u8, pm.lastProviderErrorText(), "HTTP 503: "));
+    _ = pm.query(a, msgs, &ib) catch |e| try testing.expect(e == error.SyntaxError);
+    try testing.expectEqualStrings("", pm.lastProviderErrorText());
+}
+
+test "provider-error-text-viejo: el texto sobrevive a que la compactación libere su arena" {
+    // El modelo vive en SU arena; el query corre con una arena propia (como
+    // runCompactionMode). Con el código viejo, el slice apuntaba a la arena
+    // del query: tras deinit() leía memoria liberada.
+    var model_arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer model_arena.deinit();
+    const msgs = try userMessages(model_arena.allocator());
+    var env1 = try helpers.makeEnv(model_arena.allocator(), &.{.{ "MSWEA_MODEL_RETRY_STOP_AFTER_ATTEMPT", "1" }});
+    var lit = SeqTransport{ .steps = &.{.{ .status = 503, .body = "{\"error\":\"down\"}" }} };
+    const m = try litellm.LitellmModel.init(model_arena.allocator(), .{ .model_name = "openai/fake", .cost_tracking = "ignore_errors" }, &env1, lit.runtime());
+    var ib = exceptions.InterruptBuffer{};
+    {
+        var query_arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer query_arena.deinit();
+        _ = m.query(query_arena.allocator(), msgs, &ib) catch |e| try testing.expect(e == error.InternalServerError);
+    }
+    // La arena del query ya no existe; el texto sigue SIENDO del modelo.
+    try testing.expectEqualStrings("HTTP 503: {\"error\":\"down\"}", m.lastProviderErrorText());
+
+    // El cost_error del corte global tampoco depende del allocator del query.
+    models.resetGlobalStatsForTests();
+    var lim_env = try helpers.makeEnv(model_arena.allocator(), &.{.{ "MSWEA_GLOBAL_CALL_LIMIT", "1" }});
+    models.globalStats().* = models.ModelStats.init(&lim_env);
+    _ = models.globalStats().add(model_arena.allocator(), 0) catch |e| try testing.expect(e == error.GlobalLimitExceeded);
+    try testing.expect(std.mem.indexOf(u8, models.globalStats().lastErrorText(), "Global cost/call limit exceeded: ") != null);
+    models.resetGlobalStatsForTests();
+}
+
+test "provider-error-text-viejo: un 401 con cuerpo enorme trunca pero conserva la pista de la clave" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const msgs = try userMessages(a);
+    var ib = exceptions.InterruptBuffer{};
+    var big: std.ArrayList(u8) = .empty;
+    try big.append(a, 'x');
+    for (0..10_000) |_| try big.append(a, 'k');
+
+    var lit = SeqTransport{ .steps = &.{.{ .status = 401, .body = big.items }} };
+    const m = try litellm.LitellmModel.init(a, .{ .model_name = "openai/fake", .cost_tracking = "ignore_errors" }, null, lit.runtime());
+    _ = m.query(a, msgs, &ib) catch |e| try testing.expect(e == error.AuthenticationError);
+    const auth = m.lastAuthErrorText();
+    try testing.expect(std.mem.indexOf(u8, auth, "You can permanently set your API key with") != null);
+    try testing.expect(auth.len <= litellm.ProviderErrorSlot.capacity);
+    const provider = m.lastProviderErrorText();
+    try testing.expect(std.mem.startsWith(u8, provider, "HTTP 401: xkkk"));
+    try testing.expect(provider.len <= litellm.ProviderErrorSlot.capacity);
+    try testing.expect(std.unicode.utf8ValidateSlice(auth));
+
+    // LitellmResponseModel y ProviderModel truncan igual (spec openrouter).
+    var rseq = SeqTransport{ .steps = &.{.{ .status = 401, .body = big.items }} };
+    const rm = try litellm_response.LitellmResponseModel.init(a, .{ .model_name = "openai/fake", .cost_tracking = "ignore_errors" }, null, rseq.runtime());
+    _ = rm.query(a, msgs, &ib) catch |e| try testing.expect(e == error.AuthenticationError);
+    try testing.expect(rm.lastAuthErrorText().len <= litellm.ProviderErrorSlot.capacity);
+    try testing.expect(std.mem.indexOf(u8, rm.lastAuthErrorText(), "mini-extra config set") != null);
+
+    var pseq = SeqTransport{ .steps = &.{.{ .status = 401, .body = big.items }} };
+    const pm = try providers.ProviderModel.init(a, .{ .spec_name = "openrouter", .model_name = "fake/model" }, null, pseq.runtime());
+    _ = pm.query(a, msgs, &ib) catch |e| try testing.expect(e == error.AuthenticationError);
+    try testing.expect(std.mem.indexOf(u8, pm.lastAuthErrorText(), "mini-extra config set OPENROUTER_API_KEY") != null);
+    try testing.expect(pm.lastProviderErrorText().len <= litellm.ProviderErrorSlot.capacity);
+}
+
 test "errores-proveedor-mal-atribuidos: Model.errorContext sigue la ruta y la clave de cada modelo" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
