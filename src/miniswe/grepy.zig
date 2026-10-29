@@ -311,17 +311,18 @@ pub fn collectFacts(alloc: std.mem.Allocator) !Facts {
     const rg = try whichShell(alloc, envp, "rg");
     const zg = try whichShell(alloc, envp, "zg");
     const cg = try whichShell(alloc, envp, "codegraph");
+    const root = try findGrepyRoot(alloc, cwd);
     var state: CodegraphState = .unknown;
     var files: u64 = 0;
     var nodes: u64 = 0;
     if (cg) {
-        const text = codegraphStatusText(alloc, envp, cwd) catch "";
+        const text = codegraphStatusText(alloc, envp, root) catch "";
         state = parseCodegraphStatus(text);
         files = parseFileCount(text) orelse 0;
         nodes = parseNodeCount(text) orelse 0;
     }
     // El indice es un DIRECTORIO (.zvec-grep/index.zvec/), no un archivo.
-    const index_path = try std.fmt.allocPrint(alloc, "{s}/.zvec-grep/index.zvec", .{cwd});
+    const index_path = try std.fmt.allocPrint(alloc, "{s}/.zvec-grep/index.zvec", .{root});
     const zg_indexed = fsutil.fileExists(alloc, index_path);
     return .{
         .codegraph = state,
@@ -417,17 +418,17 @@ pub const Built = struct {
     files: u64 = 0,
 };
 
-/// Busca la raíz del proyecto hacia arriba (donde esté .zvec-grep, .codegraph o .git).
+/// Raíz real de los índices: el workspace de zg (`manifest.json`) o el de
+/// codegraph (`codegraph.db`). Sin ninguno, el propio cwd; un ancestro con
+/// `.git` no basta para indexar todo el repositorio cuando el usuario abrió
+/// un subproyecto.
 pub fn findGrepyRoot(alloc: std.mem.Allocator, start_dir: []const u8) ![]const u8 {
     var cur = try alloc.dupe(u8, start_dir);
     while (true) {
-        const test_path = try std.fmt.allocPrint(alloc, "{s}/.zvec-grep/index.zvec", .{cur});
+        const test_path = try std.fmt.allocPrint(alloc, "{s}/.zvec-grep/manifest.json", .{cur});
         defer alloc.free(test_path);
         if (fsutil.fileExists(alloc, test_path)) return cur;
-        const test_git = try std.fmt.allocPrint(alloc, "{s}/.git", .{cur});
-        defer alloc.free(test_git);
-        if (fsutil.fileExists(alloc, test_git)) return cur;
-        const test_cg = try std.fmt.allocPrint(alloc, "{s}/.codegraph", .{cur});
+        const test_cg = try std.fmt.allocPrint(alloc, "{s}/.codegraph/codegraph.db", .{cur});
         defer alloc.free(test_cg);
         if (fsutil.fileExists(alloc, test_cg)) return cur;
         const parent = std.fs.path.dirname(cur) orelse break;
@@ -451,11 +452,9 @@ pub fn ensureIndex(alloc: std.mem.Allocator) !Built {
     const need_graph = parseCodegraphStatus(status) == .not_initialized;
     const need_engine = !fsutil.fileExists(alloc, index_path);
     if (need_graph or need_engine) {
-        // Carpetas vacías, sin código o de solo lectura no deben impedir
-        // arrancar: Grepy queda para otra sesión y el turno usa bash.
-        if ((parseFileCount(status) orelse 0) == 0 and (parseNodeCount(status) orelse 0) == 0) {
-            return .{ .outcome = .unsupported, .files = 0 };
-        }
+        // Una carpeta de solo lectura no debe impedir arrancar: Grepy queda
+        // para otra sesión y el turno usa bash. El caso sin código lo decide
+        // codegraph tras inicializar (antes del estado inicial file count=0).
         const probe = try std.fmt.allocPrint(alloc, "{s}/.thrifty-grepy-write-test", .{root});
         defer alloc.free(probe);
         fsutil.writeFile(alloc, probe, "ok") catch return .{ .outcome = .unsupported, .files = 0 };

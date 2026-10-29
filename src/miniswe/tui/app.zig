@@ -1022,6 +1022,11 @@ const SessionPicker = struct {
 /// Tope del log de wire acumulado (`ThriftyApp.frame`).
 const frame_log_cap: usize = 1 << 20;
 
+const ModelSummary = struct {
+    text: []const u8,
+    ledger: compaction.Ledger,
+};
+
 /// Qué restaurar al arrancar (`thrifty -c`, `-r`, `-r <id>`).
 pub const ResumeRequest = union(enum) {
     /// Abre el picker de sesiones.
@@ -5966,21 +5971,28 @@ pub const ThriftyApp = struct {
         var ledger_for_records: compaction.Ledger = .{};
         var confirmed_handles: usize = 0;
         var used_model = false;
+        var model_reply: ?ModelSummary = null;
         if (model_in) |model| {
-            if (self.summarizeWithModel(tmp, model, dropped, previous, instruction, first_kept) catch null) |reply| {
-                const cleaned = compaction.summary.cleanModelSummary(reply.text);
-                if (cleaned.len > 0) {
-                    ledger_for_records = reply.ledger;
-                    // Fase 4: todo handle citado debe existir en el tramo.
-                    const verdict = compaction.lint.check(tmp, cleaned, reply.ledger) catch null;
-                    if (verdict) |v| {
-                        confirmed_handles = v.confirmed;
-                        summary_text = try compaction.lint.annotate(tmp, cleaned, v);
-                    } else {
-                        summary_text = cleaned;
-                    }
-                    used_model = true;
+            model_reply = self.summarizeWithModel(tmp, model, dropped, previous, instruction, first_kept) catch null;
+        }
+        if (self.cancel_requested) {
+            outcome = .cancelled;
+            try self.writeCompactionNotice("compactar: cancelada (Esc); el historial enviado no cambió");
+            return false;
+        }
+        if (model_reply) |reply| {
+            const cleaned = compaction.summary.cleanModelSummary(reply.text);
+            if (cleaned.len > 0) {
+                ledger_for_records = reply.ledger;
+                // Fase 4: todo handle citado debe existir en el tramo.
+                const verdict = compaction.lint.check(tmp, cleaned, reply.ledger) catch null;
+                if (verdict) |v| {
+                    confirmed_handles = v.confirmed;
+                    summary_text = try compaction.lint.annotate(tmp, cleaned, v);
+                } else {
+                    summary_text = cleaned;
                 }
+                used_model = true;
             }
         }
         if (!used_model) {
@@ -6059,7 +6071,7 @@ pub const ThriftyApp = struct {
         previous: []const u8,
         instruction: ?[]const u8,
         first_kept: usize,
-    ) !struct { text: []const u8, ledger: compaction.Ledger } {
+    ) !ModelSummary {
         const directive = try compaction.summary.buildDirective(alloc, previous, instruction);
         var request: []const std.json.Value = undefined;
         var ledger: compaction.Ledger = undefined;
@@ -6107,6 +6119,34 @@ pub const ThriftyApp = struct {
             .ib_ptr = &self.ib,
         };
         const th = std.Thread.spawn(.{}, SummaryWorker.run, .{ &worker, alloc }) catch {
+            worker.run(alloc);
+            self.setCurrentActivityAs("Compacting", "summarizing context");
+            self.clearCurrentActivity();
+            if (worker.err) |err| {
+                if (err == error.FormatError) {
+                    if (self.ib.take()) |interrupt| {
+                        if (interrupt.messages.len > 0) {
+                            self.registerMsgCost(interrupt.messages[0]);
+                            if (conversationalAnswerOf(interrupt.messages[0])) |answer| {
+                                return .{ .text = try alloc.dupe(u8, answer), .ledger = ledger };
+                            }
+                        }
+                    }
+                }
+            }
+            if (worker.result) |reply| {
+                self.registerMsgCost(reply);
+                if (reply == .object) {
+                    if (reply.object.get("content")) |content| {
+                        if (content == .string and content.string.len > 0) {
+                            return .{ .text = try alloc.dupe(u8, content.string), .ledger = ledger };
+                        }
+                    }
+                }
+                if (conversationalAnswerOf(reply)) |answer| {
+                    return .{ .text = try alloc.dupe(u8, answer), .ledger = ledger };
+                }
+            }
             return .{ .text = "", .ledger = ledger };
         };
         self.setCurrentActivityAs("Compacting", "summarizing context");
@@ -6424,12 +6464,18 @@ pub const ThriftyApp = struct {
                     try self.shell.writeTranscript(self.alloc, &self.metrics, body_rows[start..], true);
                     break;
                 }
-                var end = std.mem.findScalarPos(u8, body_rows, start, '\n') orelse (body_rows.len - 1);
-                if (end + 1 < body_rows.len) {
-                    const second = std.mem.findScalarPos(u8, body_rows, end + 1, '\n');
-                    if (second) |s| end = s;
+                // El pacer es visual, no un mocked sleep obligatorio: con
+                // respuestas largas se entregan bloques de hasta 2 KiB / 16
+                // filas. Segue viéndose llegar, sin re-pintar el transcript
+                // cientos de veces por respuesta.
+                var stop = start;
+                var lines_in_chunk: usize = 0;
+                while (stop < body_rows.len and lines_in_chunk < 16 and stop - start < 2048) {
+                    const newline = std.mem.findScalarPos(u8, body_rows, stop, '\n') orelse break;
+                    stop = @min(newline + 1, body_rows.len);
+                    lines_in_chunk += 1;
                 }
-                const stop = @min(end + 1, body_rows.len);
+                if (stop <= start) stop = body_rows.len;
                 try self.shell.writeTranscript(self.alloc, &self.metrics, body_rows[start..stop], true);
                 start = stop;
                 try self.paintFrame();
