@@ -161,10 +161,12 @@ pub const LitellmResponseModel = struct {
         const base = litellm.providerBaseUrl(self.opts.model_name, &self.env);
         const url = try std.fmt.allocPrint(alloc, "{s}/responses", .{base});
         const auth = try litellm.authHeaders(alloc, self.opts.model_name, &self.env);
-        const req = litellm.Request{ .url = url, .headers = auth, .body = body_str, .cancel = &ib.abort, .timeout_s = self.timeout_s };
+        const req = litellm.Request{ .url = url, .headers = auth, .body = body_str, .cancel = &ib.abort, .timeout_s = self.timeout_s, .retry = @constCast(&ib.retry) };
 
+        defer if (req.retry) |r| r.clear();
         var state = retry_mod.RetryState{ .policy = retry_mod.policyFromEnv(&self.env) };
         var timeouts: u32 = 0;
+        var connection_failures: u32 = 0;
         var response: litellm.Response = undefined;
         while (true) {
             // Abort del usuario: ni el primer intento ni un reintento más.
@@ -175,10 +177,11 @@ pub const LitellmResponseModel = struct {
                     break;
                 }
                 const api_err = litellm.classifyHttpError(resp.status);
-                if (resp.status == 429) {
-                    self.provider_error.set("Rate limit exceeded");
-                } else {
-                    self.provider_error.print("HTTP {d}: {s}", .{ resp.status, resp.body });
+                // El 429 guarda su cuerpo como cualquier status (cuota agotada
+                // de z.ai incluida; ver LitellmModel.runTransport).
+                self.provider_error.print("HTTP {d}: {s}", .{ resp.status, resp.body });
+                if (resp.status == 429 and litellm.quotaExhaustedCode(resp.body) != null) {
+                    return error.RateLimitError;
                 }
                 if (litellm.isAbortError(api_err)) {
                     if (api_err == .authentication_error) {
@@ -194,7 +197,20 @@ pub const LitellmResponseModel = struct {
                 switch (d) {
                     .abort => |e| return e,
                     .give_up => |e| return e,
-                    .retry_wait_s => |w| self.runtime.waitRetry(w, req.cancel),
+                    .retry_wait_s => |w| {
+                        var wait = w;
+                        if ((resp.status == 429 or resp.status == 503) and resp.retry_after_s != null) {
+                            const ra = resp.retry_after_s.?;
+                            if (ra > litellm.max_retry_after_s) {
+                                self.provider_error.print("HTTP {d} (Retry-After {d}s): {s}", .{ resp.status, ra, resp.body });
+                                return error.RateLimitError;
+                            }
+                            wait = @max(wait, @as(f64, @floatFromInt(ra)));
+                        }
+                        litellm.publishRetryShared(req.retry, state.attempt, state.policy.stop_after_attempt, wait, resp.status, .http);
+                        self.runtime.waitRetry(wait, req.cancel);
+                        litellm.sleptRetryShared(req.retry);
+                    },
                 }
             } else |err| {
                 if (err == error.Aborted) return error.Aborted;
@@ -212,11 +228,21 @@ pub const LitellmResponseModel = struct {
                     switch (d) {
                         .abort => |e| return e,
                         .give_up => |e| return e,
-                        .retry_wait_s => |w| self.runtime.waitRetry(w, req.cancel),
+                        .retry_wait_s => |w| {
+                            litellm.publishRetryShared(req.retry, state.attempt, state.policy.stop_after_attempt, w, 0, .timeout);
+                            self.runtime.waitRetry(w, req.cancel);
+                            litellm.sleptRetryShared(req.retry);
+                        },
                     }
                     continue;
                 }
+                if (litellm.isInvalidUrlError(err)) {
+                    self.provider_error.print("URL inválida {s}: {any}", .{ req.url, err });
+                    return error.ApiConnectionError;
+                }
+                connection_failures += 1;
                 self.provider_error.print("Request failed: {any}", .{err});
+                if (connection_failures >= litellm.connection_attempt_cap) return error.ApiConnectionError;
                 const d = state.recordError(error.ApiConnectionError, struct {
                     fn f(_: anyerror) bool {
                         return false;
@@ -225,7 +251,11 @@ pub const LitellmResponseModel = struct {
                 switch (d) {
                     .abort => |e| return e,
                     .give_up => |e| return e,
-                    .retry_wait_s => |w| self.runtime.waitRetry(w, req.cancel),
+                    .retry_wait_s => |w| {
+                        litellm.publishRetryShared(req.retry, state.attempt, state.policy.stop_after_attempt, w, 0, .connection);
+                        self.runtime.waitRetry(w, req.cancel);
+                        litellm.sleptRetryShared(req.retry);
+                    },
                 }
             }
         }

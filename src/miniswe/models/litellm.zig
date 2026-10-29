@@ -37,11 +37,16 @@ pub const Request = struct {
     /// Plazo total del request en segundos (0 = sin plazo). Vencido, el
     /// transporte real devuelve error.HttpTimeout.
     timeout_s: u32 = 0,
+    /// Reintento en vuelo (InterruptBuffer.retry): el bucle de reintentos
+    /// publica aquí el estado que el footer pinta (politica-reintentos).
+    retry: ?*exceptions.RetryStatus = null,
 };
 
 pub const Response = struct {
     status: u16,
     body: []const u8,
+    /// Retry-After (s) que mandó el servidor con un 429/503, si lo mandó.
+    retry_after_s: ?u32 = null,
 };
 
 pub const Transport = struct {
@@ -57,7 +62,7 @@ fn realCall(_: *anyopaque, alloc: std.mem.Allocator, req: Request) anyerror!Resp
     const extra = try alloc.alloc(httpclient.Header, req.headers.len);
     for (req.headers, 0..) |h, i| extra[i] = .{ .name = h.name, .value = h.value };
     const res = try httpclient.post(alloc, req.url, req.body, .{ .headers = extra, .cancel = req.cancel, .timeout_seconds = req.timeout_s });
-    return .{ .status = res.status, .body = res.body };
+    return .{ .status = res.status, .body = res.body, .retry_after_s = res.retry_after_s };
 }
 
 /// Plazo por defecto de un request al modelo, como el SDK de OpenAI. No hay
@@ -88,27 +93,34 @@ pub fn resolveHttpTimeout(model_kwargs: Value, env: *const EnvMap) u32 {
 /// el primero se reintenta con el backoff normal, el segundo cierra el turno.
 pub const max_timeouts_per_query: u32 = 2;
 
-/// Texto de error de un plazo vencido (lastProviderErrorText).
-pub fn timeoutErrorText(alloc: std.mem.Allocator, seconds: u32) ![]const u8 {
-    return std.fmt.allocPrint(alloc, timeout_error_fmt, .{seconds});
-}
+/// Tope del Retry-After que se respeta (politica-reintentos): si el servidor
+/// pide esperar más que esto, el turno corta ya con RateLimitError en vez de
+/// dejar el «Thinking» clavado minutos.
+pub const max_retry_after_s: u32 = 120;
 
+/// Intentos de CONEXIÓN antes de rendirse (el mínimo con la política de
+/// reintentos manda): un ConnectionRefused no se arregla con backoff largo.
+pub const connection_attempt_cap: u32 = 3;
+
+/// Códigos de «cuota agotada» de z.ai: el 429 que los trae es definitivo
+/// (reintentar recarga la misma respuesta). Verificados en la documentación
+/// de z.ai; 1309/1310 quedan fuera hasta confirmarlos.
 pub const zai_quota_codes = [_][]const u8{ "1113", "1308" };
 
-/// `error.code` de cuota agotada (string o entero). El escaneo es acotado y
-/// sin allocator; sólo acepta la clave JSON `code`, no un 1113 casual en un
-/// id/timestamp del cuerpo.
+/// `error.code` del cuerpo (string o entero) cuando es uno de los códigos de
+/// cuota agotada, o null. Escaneo acotado sin allocator: el cuerpo ya se
+/// guarda completo en el provider_error.
 pub fn quotaExhaustedCode(body: []const u8) ?[]const u8 {
     const keys = [_][]const u8{ "\"code\"", "\"type\"" };
     for (keys) |key| {
         var from: usize = 0;
         while (std.mem.indexOfPos(u8, body, from, key)) |at| {
             from = at + key.len;
-            var i = at + key.len;
-            while (i < body.len and std.ascii.isWhitespace(body[i])) : (i += 1) {}
+            var i = from;
+            while (i < body.len and (body[i] == ' ' or body[i] == '\n' or body[i] == '\r' or body[i] == '\t')) : (i += 1) {}
             if (i >= body.len or body[i] != ':') continue;
             i += 1;
-            while (i < body.len and std.ascii.isWhitespace(body[i])) : (i += 1) {}
+            while (i < body.len and (body[i] == ' ' or body[i] == '\n' or body[i] == '\r' or body[i] == '\t')) : (i += 1) {}
             var value: []const u8 = "";
             if (i < body.len and body[i] == '"') {
                 const start = i + 1;
@@ -116,9 +128,9 @@ pub fn quotaExhaustedCode(body: []const u8) ?[]const u8 {
                 while (end < body.len and body[end] != '"') : (end += 1) {}
                 if (end >= body.len) continue;
                 value = body[start..end];
-            } else if (i < body.len and std.ascii.isDigit(body[i])) {
+            } else if (i < body.len and body[i] >= '0' and body[i] <= '9') {
                 const start = i;
-                while (i < body.len and std.ascii.isDigit(body[i])) : (i += 1) {}
+                while (i < body.len and body[i] >= '0' and body[i] <= '9') : (i += 1) {}
                 value = body[start..i];
             } else continue;
             for (zai_quota_codes) |code| {
@@ -127,6 +139,43 @@ pub fn quotaExhaustedCode(body: []const u8) ?[]const u8 {
         }
     }
     return null;
+}
+
+/// ¿El error de transporte es una URL inválida (scheme, host, puerto)?
+/// Reintentar no ayuda: cada intento falla igual en el parseo.
+pub fn isInvalidUrlError(err: anyerror) bool {
+    return switch (err) {
+        error.UnsupportedUriScheme,
+        error.UriMissingHost,
+        error.InvalidHostName,
+        error.NameTooLong,
+        error.UnexpectedCharacter,
+        error.InvalidFormat,
+        error.InvalidPort,
+        => true,
+        else => false,
+    };
+}
+
+/// Publica el reintento en el RetryStatus del InterruptBuffer (lo lee el
+/// footer: «⚠ reintentando n/max en Ns · motivo»). Compartido con el bucle
+/// de LitellmResponseModel.
+pub fn publishRetryShared(r: ?*exceptions.RetryStatus, attempt: u64, max_attempts: u32, wait_s: f64, status: u16, reason: exceptions.RetryReason) void {
+    const st = r orelse return;
+    const now_ms: i64 = @intFromFloat(fsutil.nowF64() * 1000);
+    const until: i64 = now_ms + @as(i64, @intFromFloat(wait_s * 1000));
+    st.publish(@intCast(attempt), max_attempts, until, status, reason);
+}
+
+/// Tras el sleep la espera ya no está en curso (el label no cuenta atrás
+/// mientras el request reintenta).
+pub fn sleptRetryShared(r: ?*exceptions.RetryStatus) void {
+    if (r) |st| st.wait_until_ms.store(0, .release);
+}
+
+/// Texto de error de un plazo vencido (lastProviderErrorText).
+pub fn timeoutErrorText(alloc: std.mem.Allocator, seconds: u32) ![]const u8 {
+    return std.fmt.allocPrint(alloc, timeout_error_fmt, .{seconds});
 }
 
 pub fn isZaiQuotaExhausted(body: []const u8) bool {
@@ -194,6 +243,11 @@ pub const ApiError = enum {
     rate_limit_error,
     internal_server_error,
     api_connection_error,
+    /// 4xx no listado (402, 405, 409, 422…): el request es inválido y
+    /// reintentarlo repite el mismo fallo (politica-reintentos).
+    bad_request_error,
+    /// 3xx: el endpoint se movió; sin seguirlo aquí es definitivo.
+    redirect_error,
 };
 
 pub fn classifyHttpError(status: u16) ApiError {
@@ -208,13 +262,21 @@ pub fn classifyHttpError(status: u16) ApiError {
         408 => .timeout_error,
         413 => .context_window_exceeded_error,
         429 => .rate_limit_error,
-        else => .internal_server_error,
+        // Antes todo lo no listado caía en internal_server_error (reintentable):
+        // un 422 o un 302 se reintentaban 10 veces con espera. Python reintenta
+        // 402/422; aquí seguimos la línea ya tomada con 400 y 426 (arriba).
+        else => if (status >= 300 and status < 400)
+            .redirect_error
+        else if (status >= 400 and status < 500)
+            .bad_request_error
+        else
+            .internal_server_error,
     };
 }
 
 pub fn isAbortError(e: ApiError) bool {
     return switch (e) {
-        .unsupported_params_error, .not_found_error, .permission_denied_error, .context_window_exceeded_error, .authentication_error => true,
+        .unsupported_params_error, .not_found_error, .permission_denied_error, .context_window_exceeded_error, .authentication_error, .bad_request_error, .redirect_error => true,
         else => false,
     };
 }
@@ -279,6 +341,8 @@ pub fn apiErrorToZig(e: ApiError) anyerror {
         .rate_limit_error => error.RateLimitError,
         .internal_server_error => error.InternalServerError,
         .api_connection_error => error.ApiConnectionError,
+        .bad_request_error => error.BadRequestError,
+        .redirect_error => error.UnexpectedRedirectError,
     };
 }
 
@@ -664,8 +728,10 @@ pub const LitellmModel = struct {
         // siguiente.
         self.provider_error.clear();
         self.auth_error.clear();
+        defer if (req.retry) |r| r.clear();
         var state = retry_mod.RetryState{ .policy = retry_mod.policyFromEnv(&self.env) };
         var timeouts: u32 = 0;
+        var connection_failures: u32 = 0;
         while (true) {
             // Abort del usuario: ni el primer intento ni un reintento más.
             if (req.cancel) |c| if (c.load(.acquire)) return error.Aborted;
@@ -678,10 +744,14 @@ pub const LitellmModel = struct {
                     ApiError.context_window_exceeded_error
                 else
                     classifyHttpError(resp.status);
-                if (resp.status == 429) {
-                    self.provider_error.set("Rate limit exceeded");
-                } else {
-                    self.provider_error.print("HTTP {d}: {s}", .{ resp.status, resp.body });
+                // El 429 guarda su cuerpo como cualquier status: el literal
+                // «Rate limit exceeded» tiraba el mensaje real del proveedor
+                // (la cuota agotada de z.ai llegaba sin código).
+                self.provider_error.print("HTTP {d}: {s}", .{ resp.status, resp.body });
+                // Cuota agotada de z.ai (1113/1308): el 429 que la trae es
+                // definitivo; reintentar recarga la misma respuesta.
+                if (resp.status == 429 and quotaExhaustedCode(resp.body) != null) {
+                    return error.RateLimitError;
                 }
                 if (isAbortError(api_err)) {
                     if (api_err == .authentication_error) {
@@ -697,7 +767,22 @@ pub const LitellmModel = struct {
                 switch (d) {
                     .abort => |e| return e,
                     .give_up => |e| return e,
-                    .retry_wait_s => |w| self.waitRetry(w, req.cancel),
+                    .retry_wait_s => |w| {
+                        var wait = w;
+                        // Retry-After del 429/503: se respeta si es razonable;
+                        // si pide más del tope, el turno corta ya.
+                        if ((resp.status == 429 or resp.status == 503) and resp.retry_after_s != null) {
+                            const ra = resp.retry_after_s.?;
+                            if (ra > max_retry_after_s) {
+                                self.provider_error.print("HTTP {d} (Retry-After {d}s): {s}", .{ resp.status, ra, resp.body });
+                                return error.RateLimitError;
+                            }
+                            wait = @max(wait, @as(f64, @floatFromInt(ra)));
+                        }
+                        publishRetryShared(req.retry, state.attempt, state.policy.stop_after_attempt, wait, resp.status, .http);
+                        self.waitRetry(wait, req.cancel);
+                        sleptRetryShared(req.retry);
+                    },
                 }
             } else |err| {
                 if (err == error.Aborted) return error.Aborted;
@@ -715,11 +800,24 @@ pub const LitellmModel = struct {
                     switch (d) {
                         .abort => |e| return e,
                         .give_up => |e| return e,
-                        .retry_wait_s => |w| self.waitRetry(w, req.cancel),
+                        .retry_wait_s => |w| {
+                            publishRetryShared(req.retry, state.attempt, state.policy.stop_after_attempt, w, 0, .timeout);
+                            self.waitRetry(w, req.cancel);
+                            sleptRetryShared(req.retry);
+                        },
                     }
                     continue;
                 }
+                // URL inválida: cada reintento fallaría igual en el parseo.
+                if (isInvalidUrlError(err)) {
+                    self.provider_error.print("URL inválida {s}: {any}", .{ req.url, err });
+                    return error.ApiConnectionError;
+                }
+                // Conexión: tope propio (mínimo con la política); un
+                // ConnectionRefused no se arregla con backoff largo.
+                connection_failures += 1;
                 self.provider_error.print("Request failed: {any}", .{err});
+                if (connection_failures >= connection_attempt_cap) return error.ApiConnectionError;
                 const d = state.recordError(error.ApiConnectionError, struct {
                     fn f(_: anyerror) bool {
                         return false;
@@ -728,7 +826,11 @@ pub const LitellmModel = struct {
                 switch (d) {
                     .abort => |e| return e,
                     .give_up => |e| return e,
-                    .retry_wait_s => |w| self.waitRetry(w, req.cancel),
+                    .retry_wait_s => |w| {
+                        publishRetryShared(req.retry, state.attempt, state.policy.stop_after_attempt, w, 0, .connection);
+                        self.waitRetry(w, req.cancel);
+                        sleptRetryShared(req.retry);
+                    },
                 }
             }
         }
@@ -779,7 +881,7 @@ pub const LitellmModel = struct {
         const base = providerBaseUrl(self.opts.model_name, &self.env);
         const url = try chatCompletionsUrl(alloc, base);
         const auth = try authHeaders(alloc, self.opts.model_name, &self.env);
-        const req = Request{ .url = url, .headers = auth, .body = body_str, .cancel = &ib.abort, .timeout_s = self.timeout_s };
+        const req = Request{ .url = url, .headers = auth, .body = body_str, .cancel = &ib.abort, .timeout_s = self.timeout_s, .retry = @constCast(&ib.retry) };
 
         const response = try self.runTransport(alloc, req);
 
@@ -973,7 +1075,7 @@ pub const LitellmTextbasedModel = struct {
         const base = providerBaseUrl(self.inner.opts.model_name, &self.inner.env);
         const url = try chatCompletionsUrl(alloc, base);
         const auth = try authHeaders(alloc, self.inner.opts.model_name, &self.inner.env);
-        const req = Request{ .url = url, .headers = auth, .body = body_str, .cancel = &ib.abort, .timeout_s = self.inner.timeout_s };
+        const req = Request{ .url = url, .headers = auth, .body = body_str, .cancel = &ib.abort, .timeout_s = self.inner.timeout_s, .retry = @constCast(&ib.retry) };
 
         const response = try self.inner.runTransport(alloc, req);
 

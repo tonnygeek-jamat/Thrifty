@@ -184,7 +184,7 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 *Parte 2*
 
-- [en curso] `politica-reintentos` — Reintentos ciegos: 4xx definitivos y cuotas agotadas se reintentan ~4 min sin aviso ni motivo · medio, bug, esfuerzo L
+- [hecho] `politica-reintentos` — Reintentos ciegos: 4xx definitivos y cuotas agotadas se reintentan ~4 min sin aviso ni motivo · medio, bug, esfuerzo L
 - [hecho] `provider-error-text-viejo` — provider_error_text nunca se limpia y tras una compactación fallida apunta a memoria liberada · medio, bug, esfuerzo S
 - [hecho] `ruteo-proveedor-y-clave` — Prefijos sin ruta propia (openrouter/, gemini/…) usan OPENAI_API_KEY y pueden enviarla a otro proveedor · medio, issue, esfuerzo M
 
@@ -319,7 +319,7 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 - [pendiente] `menu-enter-prefijo-ambiguo` — Enter en el menú slash ejecuta /clear con prefijos ambiguos o coincidencias por subcadena («/a», «/c», «/le») · bajo, issue, esfuerzo S
 - [pendiente] `slash-durante-turno` — Un slash tecleado durante el turno se encola crudo: «/mo»+Enter no usa el menú y /quit espera al final · medio, bug, esfuerzo M
 - [pendiente] `menu-sin-espacio-args` — Tab/Enter del menú no agregan espacio tras comandos con argumento: «/ren»+Enter ejecuta /rename vacío · bajo, improvement, esfuerzo S
-- [pendiente] `model-arg-literal` — «/model <texto>» aplica el texto literal como id de modelo aunque /help promete <id-or-query> · medio, bug, esfuerzo S
+- [hecho] `model-arg-literal` — «/model <texto>» aplica el texto literal como id de modelo aunque /help promete <id-or-query> · medio, bug, esfuerzo S
 
 *Parte 2*
 
@@ -564,12 +564,12 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 ## 6. Estado al escribir este documento
 
-- **Hechos (63):** integrados en `fix/auditoria-integracion`, con contrato
+- **Hechos (65):** integrados en `fix/auditoria-integracion`, con contrato
   propio o regresión existente; la suite completa y los cruces a Linux
   x86_64/aarch64 (musl, compilación) pasaron el 28-oct.
 - **En curso (11):** terminados parcialmente o esperando la revisión
   adversarial del lote correspondiente (por ejemplo, política de reintentos).
-- **Pendientes (120):** oleadas 2 a 7.
+- **Pendientes (118):** oleadas 2 a 7.
 - La rama de integración todavía no se mezcla a `main` ni se sube.
 
 ## 7. Dónde viven los datos completos

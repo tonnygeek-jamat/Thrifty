@@ -803,7 +803,7 @@ test "ruteo-proveedor-y-clave: cada prefijo resuelve base, override, clave y est
         try testing.expectEqual(c.auth, r.auth);
 
         // El *_API_BASE re-apunta la ruta (y quita el corte por clave).
-        var over = try helpers.makeEnv(a, &.{ .{ c.base_env, "http://127.0.0.1:9/v1" } });
+        var over = try helpers.makeEnv(a, &.{.{ c.base_env, "http://127.0.0.1:9/v1" }});
         const r2 = routes.resolve(c.name, &over);
         try testing.expectEqualStrings("http://127.0.0.1:9/v1", r2.base);
         try testing.expect(r2.base_overridden);
@@ -901,4 +901,229 @@ test "ruteo-proveedor-y-clave: kimi ya no cae a OPENAI_API_KEY (opción A del du
     try testing.expectEqual(@as(usize, 1), or_h.len);
     try testing.expectEqualStrings("authorization", or_h[0].name);
     try testing.expectEqualStrings("Bearer or-key", or_h[0].value);
+}
+
+// =====================================================================
+// politica-reintentos
+// =====================================================================
+
+test "politica-reintentos: 402/409/422 y 301/302 son definitivos; 408/429 siguen reintentables" {
+    try testing.expectEqual(litellm.ApiError.bad_request_error, litellm.classifyHttpError(402));
+    try testing.expectEqual(litellm.ApiError.bad_request_error, litellm.classifyHttpError(405));
+    try testing.expectEqual(litellm.ApiError.bad_request_error, litellm.classifyHttpError(409));
+    try testing.expectEqual(litellm.ApiError.bad_request_error, litellm.classifyHttpError(422));
+    try testing.expectEqual(litellm.ApiError.redirect_error, litellm.classifyHttpError(301));
+    try testing.expectEqual(litellm.ApiError.redirect_error, litellm.classifyHttpError(302));
+    try testing.expect(litellm.isAbortError(.bad_request_error));
+    try testing.expect(litellm.isAbortError(.redirect_error));
+    try testing.expectEqual(error.BadRequestError, litellm.apiErrorToZig(.bad_request_error));
+    try testing.expectEqual(error.UnexpectedRedirectError, litellm.apiErrorToZig(.redirect_error));
+    // Los casos fijados no cambian.
+    try testing.expectEqual(litellm.ApiError.rate_limit_error, litellm.classifyHttpError(429));
+    try testing.expectEqual(litellm.ApiError.timeout_error, litellm.classifyHttpError(408));
+    try testing.expectEqual(litellm.ApiError.internal_server_error, litellm.classifyHttpError(503));
+    try testing.expect(!litellm.isAbortError(.rate_limit_error));
+    try testing.expect(!litellm.isAbortError(.internal_server_error));
+}
+
+/// Sleep que captura lo que el bucle de reintentos espera (y el RetryStatus
+/// publicado durante esa espera).
+const SleepSpy = struct {
+    seconds: f64 = 0,
+    saw_attempt: u32 = 0,
+    saw_max: u32 = 0,
+    saw_status: u16 = 0,
+    saw_reason: exceptions.RetryReason = .none,
+    retry_ptr: ?*const exceptions.RetryStatus = null,
+
+    fn sleep(ctx: ?*anyopaque, seconds: f64) void {
+        const self: *SleepSpy = @ptrCast(@alignCast(ctx.?));
+        const r: *const exceptions.RetryStatus = self.retry_ptr.?;
+        self.seconds = seconds;
+        self.saw_attempt = r.attempt.load(.acquire);
+        self.saw_max = r.max.load(.acquire);
+        self.saw_status = r.status.load(.acquire);
+        self.saw_reason = r.reason.load(.acquire);
+    }
+};
+
+test "politica-reintentos: 422 aborta con el cuerpo; 429 de cuota (1113) para ya; 429 normal reintenta" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const msgs = try userMessages(a);
+    var ib = exceptions.InterruptBuffer{};
+    const q422 = "{\"error\":{\"message\":\"unprocessable entity\"}}";
+
+    var t422 = SeqTransport{ .steps = &.{.{ .status = 422, .body = q422 }} };
+    const m422 = try litellm.LitellmModel.init(a, .{ .model_name = "openai/fake", .cost_tracking = "ignore_errors", .search_tool = .bash }, null, t422.runtime());
+    try testing.expectError(error.BadRequestError, m422.query(a, msgs, &ib));
+    try testing.expectEqual(@as(usize, 1), t422.calls);
+    try testing.expectEqualStrings("HTTP 422: " ++ q422, m422.lastProviderErrorText());
+    const line = try registry.apiErrorLineFor(a, "BadRequestError", m422.lastProviderErrorText(), litellm.errorContextFor(m422.opts.model_name, &m422.env));
+    try testing.expectEqualStrings("API: BadRequestError (HTTP 422: unprocessable entity) — el turno se cerró", line);
+
+    // Cuota agotada de z.ai: un solo intento con el código real a la vista.
+    const quota_body = "{\"error\":{\"code\":\"1113\",\"message\":\"cuota agotada\"}}";
+    var tq = SeqTransport{ .steps = &.{.{ .status = 429, .body = quota_body }} };
+    const mq = try litellm.LitellmModel.init(a, .{ .model_name = "openai/fake", .cost_tracking = "ignore_errors", .search_tool = .bash }, null, tq.runtime());
+    try testing.expectError(error.RateLimitError, mq.query(a, msgs, &ib));
+    try testing.expectEqual(@as(usize, 1), tq.calls);
+    try testing.expect(std.mem.indexOf(u8, mq.lastProviderErrorText(), "1113") != null);
+
+    // El código entero también cuenta; 1302 es rate normal (reintenta y sale).
+    try testing.expectEqualStrings("1113", litellm.quotaExhaustedCode(quota_body).?);
+    try testing.expectEqualStrings("1308", litellm.quotaExhaustedCode("{\"error\":{\"code\":1308}}").?);
+    try testing.expect(litellm.quotaExhaustedCode("{\"error\":{\"code\":\"1302\"}}") == null);
+    try testing.expect(litellm.quotaExhaustedCode("{}") == null);
+
+    var env1 = try helpers.makeEnv(a, &.{.{ "MSWEA_MODEL_RETRY_STOP_AFTER_ATTEMPT", "1" }});
+    var tr = SeqTransport{ .steps = &.{.{ .status = 429, .body = "{\"error\":{\"code\":\"1302\"}}" }} };
+    const mr = try litellm.LitellmModel.init(a, .{ .model_name = "openai/fake", .cost_tracking = "ignore_errors", .search_tool = .bash }, &env1, tr.runtime());
+    try testing.expectError(error.RateLimitError, mr.query(a, msgs, &ib));
+    try testing.expect(std.mem.startsWith(u8, mr.lastProviderErrorText(), "HTTP 429: "));
+    // 429 y luego 200: dos llamadas, turno recuperado.
+    var tok = SeqTransport{ .steps = &.{ .{ .status = 429, .body = "{\"error\":{\"code\":\"1302\"}}" }, .{ .status = 200, .body = VALID_CHAT } } };
+    const mok = try litellm.LitellmModel.init(a, .{ .model_name = "openai/fake", .cost_tracking = "ignore_errors", .search_tool = .bash }, null, tok.runtime());
+    _ = try mok.query(a, msgs, &ib);
+    try testing.expectEqual(@as(usize, 2), tok.calls);
+    try testing.expect(std.mem.startsWith(u8, mok.lastProviderErrorText(), "HTTP 429: "));
+}
+
+test "politica-reintentos: Retry-After se respeta hasta 120 s; más corta con RateLimitError" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const msgs = try userMessages(a);
+    var ib = exceptions.InterruptBuffer{};
+
+    // retry_after_s=7 con backoff 4: espera max(4,7)=7.
+    var spy = SleepSpy{};
+    const RT7 = struct {
+        fn call(ctx: *anyopaque, alloc: std.mem.Allocator, req: litellm.Request) anyerror!litellm.Response {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            _ = req;
+            self.n += 1;
+            if (self.n == 1) return .{ .status = 429, .body = try alloc.dupe(u8, "{\"error\":\"slow down\"}"), .retry_after_s = 7 };
+            return .{ .status = 200, .body = try alloc.dupe(u8, VALID_CHAT) };
+        }
+        n: usize = 0,
+    };
+    var rt7 = RT7{};
+    const m7 = try litellm.LitellmModel.init(a, .{ .model_name = "openai/fake", .cost_tracking = "ignore_errors", .search_tool = .bash }, null, .{ .transport = .{ .ctx = &rt7, .call = RT7.call }, .sleep_fn = SleepSpy.sleep, .sleep_ctx = &spy });
+    spy.retry_ptr = &ib.retry;
+    _ = try m7.query(a, msgs, &ib);
+    try testing.expectEqual(@as(usize, 2), rt7.n);
+    try testing.expect(spy.seconds >= 7);
+    // Lo que el footer lee durante la espera: intento 1 de 10, HTTP 429.
+    try testing.expectEqual(@as(u32, 1), spy.saw_attempt);
+    try testing.expectEqual(@as(u32, 10), spy.saw_max);
+    try testing.expectEqual(@as(u16, 429), spy.saw_status);
+    try testing.expect(exceptions.RetryReason.http == spy.saw_reason);
+    // Al terminar el query no queda estado publicado.
+    try testing.expectEqual(@as(u32, 0), ib.retry.attempt.load(.acquire));
+
+    // retry_after_s=3600 (> tope): un solo intento y RateLimitError con el
+    // Retry-After en el texto.
+    const RTBIG = struct {
+        fn call(_: *anyopaque, alloc: std.mem.Allocator, req: litellm.Request) anyerror!litellm.Response {
+            _ = req;
+            return .{ .status = 429, .body = try alloc.dupe(u8, "{\"error\":\"slow down\"}"), .retry_after_s = 3600 };
+        }
+    };
+    var rtbig = RTBIG{};
+    const mbig = try litellm.LitellmModel.init(a, .{ .model_name = "openai/fake", .cost_tracking = "ignore_errors", .search_tool = .bash }, null, .{ .transport = .{ .ctx = &rtbig, .call = RTBIG.call }, .sleep_fn = SleepSpy.sleep, .sleep_ctx = &spy });
+    try testing.expectError(error.RateLimitError, mbig.query(a, msgs, &ib));
+    try testing.expect(std.mem.indexOf(u8, mbig.lastProviderErrorText(), "(Retry-After 3600s)") != null);
+}
+
+test "politica-reintentos: URL inválida corta; conexión para en 3 intentos" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const msgs = try userMessages(a);
+    var ib = exceptions.InterruptBuffer{};
+
+    var tu = SeqTransport{ .steps = &.{.{ .err = error.UnsupportedUriScheme }} };
+    const mu = try litellm.LitellmModel.init(a, .{ .model_name = "openai/fake", .cost_tracking = "ignore_errors", .search_tool = .bash }, null, tu.runtime());
+    try testing.expectError(error.ApiConnectionError, mu.query(a, msgs, &ib));
+    try testing.expectEqual(@as(usize, 1), tu.calls);
+    try testing.expect(std.mem.startsWith(u8, mu.lastProviderErrorText(), "URL inválida "));
+
+    var tc = SeqTransport{ .steps = &.{.{ .err = error.ConnectionRefused }} };
+    const mc = try litellm.LitellmModel.init(a, .{ .model_name = "openai/fake", .cost_tracking = "ignore_errors", .search_tool = .bash }, null, tc.runtime());
+    try testing.expectError(error.ApiConnectionError, mc.query(a, msgs, &ib));
+    try testing.expectEqual(@as(usize, litellm.connection_attempt_cap), tc.calls);
+    try testing.expect(std.mem.startsWith(u8, mc.lastProviderErrorText(), "Request failed: "));
+
+    // La política sigue mandando si es MÁS chica que el tope de conexión.
+    var env2 = try helpers.makeEnv(a, &.{.{ "MSWEA_MODEL_RETRY_STOP_AFTER_ATTEMPT", "2" }});
+    var tp = SeqTransport{ .steps = &.{.{ .err = error.ConnectionRefused }} };
+    const mp = try litellm.LitellmModel.init(a, .{ .model_name = "openai/fake", .cost_tracking = "ignore_errors", .search_tool = .bash }, &env2, tp.runtime());
+    try testing.expectError(error.ApiConnectionError, mp.query(a, msgs, &ib));
+    try testing.expectEqual(@as(usize, 2), tp.calls);
+}
+
+/// Servidor para httpclient: /ra responde 429 con Retry-After: 7; /redir
+/// responde 302 a /ok; /ok responde 200.
+const RA_SERVER =
+    \\import http.server, sys, os, threading, time
+    \\class H(http.server.BaseHTTPRequestHandler):
+    \\    def log_message(self, *a): pass
+    \\    def do_GET(self):
+    \\        if self.path == "/redir":
+    \\            self.send_response(302); self.send_header("Location", "/ok"); self.send_header("Content-Length", "0"); self.end_headers()
+    \\            return
+    \\        self.send_response(200); self.send_header("Content-Length", "2"); self.end_headers(); self.wfile.write(b"ok")
+    \\    def do_POST(self):
+    \\        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+    \\        self.send_response(429); self.send_header("Content-Type", "application/json")
+    \\        self.send_header("Retry-After", "7"); self.send_header("Content-Length", "9"); self.end_headers(); self.wfile.write(b"{\"ok\":1}")
+    \\ppid = os.getppid()
+    \\def watchdog():
+    \\    while os.getppid() == ppid: time.sleep(0.5)
+    \\    os._exit(0)
+    \\threading.Thread(target=watchdog, daemon=True).start()
+    \\http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+;
+
+test "politica-reintentos: el POST lee Retry-After de la cabecera y el GET sigue redirecciones" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const rel = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/ra.py", .{tmp.sub_path[0..]});
+    try helpers.writeFile(a, rel, RA_SERVER);
+    var threaded = std.Io.Threaded.init(a, .{});
+    const port_s = try std.fmt.allocPrint(a, "{d}", .{20087});
+    var child = try std.process.spawn(threaded.io(), .{
+        .argv = &[_][]const u8{ "python3", rel, port_s },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer child.kill(threaded.io());
+    var tries: usize = 0;
+    while (tries < 200) : (tries += 1) {
+        if (httpclient.get(a, "http://127.0.0.1:20087/ok", .{})) |r| {
+            if (r.status == 200) break;
+        } else |_| sleepMs(50);
+    }
+    try testing.expect(tries < 200);
+
+    // POST: 429 con Retry-After: 7 → retry_after_s == 7 (y cuerpo intacto).
+    const r429 = try httpclient.post(a, "http://127.0.0.1:20087/ra", "{}", .{});
+    try testing.expectEqual(@as(u16, 429), r429.status);
+    try testing.expectEqualStrings("{\"ok\":1}", r429.body);
+    try testing.expectEqual(@as(u32, 7), r429.retry_after_s.?);
+    // El transporte real de litellm lo copia al Response del modelo.
+    const transport = litellm.defaultTransport();
+    const via = try transport.call(transport.ctx, a, .{ .url = "http://127.0.0.1:20087/ra", .body = "{}" });
+    try testing.expectEqual(@as(u32, 7), via.retry_after_s.?);
+
+    // GET: el 302 a /ok se sigue como siempre (dataset depende de eso).
+    const redir = try httpclient.get(a, "http://127.0.0.1:20087/redir", .{});
+    try testing.expectEqual(@as(u16, 200), redir.status);
+    try testing.expectEqualStrings("ok", redir.body);
 }

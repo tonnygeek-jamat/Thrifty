@@ -64,6 +64,15 @@ const SERVER_SCRIPT =
     \\            if n <= 4:
     \\                time.sleep(30)
     \\            return self.send(200, json.dumps(final("respuesta-tras-timeout")).encode())
+    \\        if mode == "retry":
+    \\            last = [m for m in body["messages"] if m.get("role") == "user"][-1].get("content", "")
+    \\            if not isinstance(last, str): last = json.dumps(last)
+    \\            if "caso-422" in last:
+    \\                return self.send(422, json.dumps({"error": {"message": "unprocessable"}}).encode())
+    \\            if "caso-quota" in last:
+    \\                return self.send(429, json.dumps({"error": {"code": "1113", "message": "insufficient balance"}}, indent=2).encode())
+    \\            if n == 1: return self.send(503, json.dumps({"error": {"message": "overloaded"}}).encode())
+    \\            return self.send(200, json.dumps(final("respuesta-tras-503")).encode())
     \\        if mode == "stale":
     \\            if n == 1: return self.send(503, json.dumps({"error": {"message": "overloaded"}}).encode())
     \\            if n == 3: return self.send(200, b"<html>bad gateway</html>")
@@ -540,4 +549,123 @@ test "ruteo-proveedor-y-clave: /model manda cada prefijo a su base y su clave; u
     try testing.expect(has(since(second, first), "respuesta-normal"));
     const auth2 = try miniswe.httpclient.get(alloc, try std.fmt.allocPrint(alloc, "{s}/auth", .{server.base}), .{});
     try testing.expectEqualStrings("Bearer gem-key|gemini-x", auth2.body);
+}
+
+/// Sleep que fotografía el RetryStatus publicado durante la espera del
+/// reintento (el mismo mecanismo que lee el footer).
+const RetrySnap = struct {
+    seconds: f64 = 0,
+    attempt: u32 = 0,
+    max: u32 = 0,
+    status: u16 = 0,
+    reason: miniswe.exceptions.RetryReason = .none,
+    retry_ptr: ?*const miniswe.exceptions.RetryStatus = null,
+
+    fn sleep(ctx: ?*anyopaque, seconds: f64) void {
+        const self: *RetrySnap = @ptrCast(@alignCast(ctx.?));
+        const r: *const miniswe.exceptions.RetryStatus = self.retry_ptr.?;
+        self.seconds = seconds;
+        self.attempt = r.attempt.load(.acquire);
+        self.max = r.max.load(.acquire);
+        self.status = r.status.load(.acquire);
+        self.reason = r.reason.load(.acquire);
+    }
+};
+
+test "politica-reintentos: un 503 recuperado publica el reintento que el footer pinta" {
+    if (!supports_shell) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var threaded = std.Io.Threaded.init(alloc, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const repo = try std.process.currentPathAlloc(io, alloc);
+    const dir = try std.fmt.allocPrint(alloc, "{s}/.zig-cache/tmp/{s}", .{ repo, tmp.sub_path[0..] });
+    var server = try Server.start(alloc, io, dir, 20099, "retry");
+    defer server.child.kill(io);
+
+    var env = try helpers.makeEnv(alloc, &.{
+        .{ "OPENAI_API_BASE", server.base },
+        .{ "OPENAI_API_KEY", "fake-key" },
+        .{ "MSWEA_SEARCH_TOOL", "bash" },
+        .{ "MSWEA_MODEL_RETRY_STOP_AFTER_ATTEMPT", "3" },
+    });
+    var snap = RetrySnap{};
+    const model = try litellm.LitellmModel.init(alloc, .{
+        .model_name = "openai/fake",
+        .cost_tracking = "ignore_errors",
+    }, &env, .{ .transport = litellm.defaultTransport(), .sleep_fn = RetrySnap.sleep, .sleep_ctx = &snap });
+    const app = try makeApp(alloc, dir, repo, model.interface(), "openai/fake");
+    defer app.deinit();
+    snap.retry_ptr = &app.ib.retry;
+
+    // Turno: POST#1 503 → reintento (sin espera real) → POST#2 respuesta.
+    try submit(app, "hola");
+    const first = try app.transcriptTextForTesting(alloc);
+    try testing.expect(has(first, "respuesta-tras-503"));
+    try testing.expect(!has(first, "API:"));
+    try testing.expectEqual(@as(usize, 2), try server.posts(alloc));
+
+    // Durante la espera el transporte publicó el reintento (lo que el hilo de
+    // render lee con sus átomos).
+    try testing.expectEqual(@as(u32, 1), snap.attempt);
+    try testing.expectEqual(@as(u32, 3), snap.max);
+    try testing.expectEqual(@as(u16, 503), snap.status);
+    try testing.expect(miniswe.exceptions.RetryReason.http == snap.reason);
+    // Y al terminar el turno no queda estado (el label se apaga).
+    try testing.expectEqual(@as(u32, 0), app.ib.retry.attempt.load(.acquire));
+
+    // El footer pinta el label de reintento a partir de ese estado: se
+    // reproducen los valores fotografiados y se pide el planner input.
+    app.ib.retry.publish(snap.attempt, snap.max, 0, snap.status, snap.reason);
+    app.thinking = true;
+    const label = app.footerPlannerInput().active_label;
+    try testing.expect(label != null);
+    try testing.expect(std.mem.indexOf(u8, label.?, "reintentando 1/3") != null);
+    try testing.expect(std.mem.indexOf(u8, label.?, "HTTP 503") != null);
+    app.ib.retry.clear();
+    app.thinking = false;
+}
+
+test "politica-reintentos: 422 para a la primera; la cuota 1113 de z.ai no se reintenta" {
+    if (!supports_shell) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var threaded = std.Io.Threaded.init(alloc, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const repo = try std.process.currentPathAlloc(io, alloc);
+    const dir = try std.fmt.allocPrint(alloc, "{s}/.zig-cache/tmp/{s}", .{ repo, tmp.sub_path[0..] });
+    var server = try Server.start(alloc, io, dir, 20100, "retry");
+    defer server.child.kill(io);
+
+    var env = try helpers.makeEnv(alloc, &.{
+        .{ "OPENAI_API_BASE", server.base },
+        .{ "ZAI_API_BASE", server.base },
+        .{ "OPENAI_API_KEY", "fake-key" },
+        .{ "GLM_API_KEY", "fake" },
+        .{ "MSWEA_SEARCH_TOOL", "bash" },
+    });
+
+    // 422: un solo POST y el aviso con el mensaje del cuerpo.
+    const t422 = try turnText(alloc, dir, repo, &env, "openai/fake", "caso-422");
+    try testing.expect(has(t422, "API: BadRequestError (HTTP 422: unprocessable) — el turno se cerró"));
+    try testing.expect(!has(t422, "reintenta"));
+    try testing.expectEqual(@as(usize, 1), try server.posts(alloc));
+
+    // 429 con código 1113 por la ruta zai: un solo POST y aviso de cuota con
+    // el mensaje real del proveedor, sin invitar a reintentar.
+    const tquota = try turnText(alloc, dir, repo, &env, "zai/glm-5.3-flash", "caso-quota");
+    try testing.expect(has(tquota, "el plan de esa cuenta no incluye este modelo"));
+    try testing.expect(has(tquota, "(HTTP 429: insufficient balance)"));
+    try testing.expect(!has(tquota, "reintenta"));
+    try testing.expectEqual(@as(usize, 2), try server.posts(alloc));
 }

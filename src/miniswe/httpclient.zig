@@ -2,7 +2,13 @@
 //! Un request por llamada: sin pool entre llamadas (simplicidad del clon).
 const std = @import("std");
 
-pub const Response = struct { status: u16, body: []const u8 };
+pub const Response = struct {
+    status: u16,
+    body: []const u8,
+    /// Cabecera Retry-After (segundos) de la respuesta, si venía con un
+    /// entero válido (politica-reintentos). El GET no la lee.
+    retry_after_s: ?u32 = null,
+};
 
 pub const Header = struct { name: []const u8, value: []const u8 };
 
@@ -102,10 +108,12 @@ fn fetchOnce(
     payload: ?[]const u8,
     opts: Options,
 ) FetchResult {
+    if (method == .POST) return postOnce(alloc, client, url, payload orelse "", opts);
     var aw = std.Io.Writer.Allocating.init(alloc);
     const extra = try alloc.alloc(std.http.Header, opts.headers.len);
     for (opts.headers, 0..) |h, i| extra[i] = .{ .name = h.name, .value = h.value };
 
+    // El GET sigue por client.fetch: dataset.zig necesita sus redirecciones.
     const res = try client.fetch(.{
         .location = .{ .url = url },
         .method = method,
@@ -118,6 +126,73 @@ fn fetchOnce(
         },
     });
     return .{ .status = @backingInt(res.status), .body = try alloc.dupe(u8, aw.written()) };
+}
+
+/// POST con lectura de Retry-After (politica-reintentos). Copia acotada de
+/// std.http.Client.fetch de Zig 0.17 (lib/std/http/Client.zig:1807-1869):
+/// mismo request(.POST) con redirect_behavior=.unhandled (lo que fetch ya
+/// usa para POST), transfer_encoding content_length, sendBodyUnflushed +
+/// writeAll + end + flush, receiveHead y la MISMA descompresión (identity,
+/// gzip, deflate, zstd). La única diferencia: recorre las cabeceras de la
+/// respuesta ANTES de abrir el reader (readerDecompressing invalida los
+/// strings del head) y copia Retry-After a un entero.
+fn postOnce(
+    alloc: std.mem.Allocator,
+    client: *std.http.Client,
+    url: []const u8,
+    payload: []const u8,
+    opts: Options,
+) FetchResult {
+    const extra = try alloc.alloc(std.http.Header, opts.headers.len);
+    for (opts.headers, 0..) |h, i| extra[i] = .{ .name = h.name, .value = h.value };
+
+    const uri = try std.Uri.parse(url);
+    var req = try client.request(.POST, uri, .{
+        .redirect_behavior = .unhandled,
+        .headers = .{
+            .content_type = .{ .override = opts.content_type },
+            .user_agent = .{ .override = opts.user_agent },
+        },
+        .extra_headers = extra,
+    });
+    defer req.deinit();
+
+    req.transfer_encoding = .{ .content_length = payload.len };
+    var body = try req.sendBodyUnflushed(&.{});
+    try body.writer.writeAll(payload);
+    try body.end();
+    try req.connection.?.flush();
+
+    var response = try req.receiveHead(&.{});
+    var retry_after_s: ?u32 = null;
+    var it = response.head.iterateHeaders();
+    while (it.next()) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "retry-after")) {
+            retry_after_s = std.fmt.parseInt(u32, std.mem.trim(u8, h.value, " \t"), 10) catch null;
+        }
+    }
+
+    var aw = std.Io.Writer.Allocating.init(alloc);
+    const decompress_buffer: []u8 = switch (response.head.content_encoding) {
+        .identity => &.{},
+        .zstd => try alloc.alloc(u8, std.compress.zstd.default_window_len),
+        .deflate, .gzip => try alloc.alloc(u8, std.compress.flate.max_window_len),
+        .compress => return error.UnsupportedCompressionMethod,
+    };
+    defer if (decompress_buffer.len > 0) alloc.free(decompress_buffer);
+    var transfer_buffer: [64]u8 = undefined;
+    var decompress: std.http.Decompress = undefined;
+    const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
+    _ = reader.streamRemaining(&aw.writer) catch |err| switch (err) {
+        error.ReadFailed => return response.bodyErr().?,
+        else => |e| return e,
+    };
+
+    return .{
+        .status = @backingInt(response.head.status),
+        .body = try alloc.dupe(u8, aw.written()),
+        .retry_after_s = retry_after_s,
+    };
 }
 
 pub fn get(alloc: std.mem.Allocator, url: []const u8, opts: Options) !Response {

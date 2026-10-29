@@ -116,11 +116,48 @@ pub const Interrupt = struct {
     messages: []const Value,
 };
 
+/// Por qué se está reintentando (etiqueta del footer).
+pub const RetryReason = enum(u8) {
+    none = 0,
+    http = 1,
+    connection = 2,
+    timeout = 3,
+};
+
+/// Estado del reintento en vuelo, publicado por el bucle del transporte y
+/// leído por el hilo de render (la TUI pinta «⚠ reintentando n/max…» en vez
+/// de un «Thinking» mudo). Atómico de punta a punta: el query escribe y la
+/// UI lee sin lock.
+pub const RetryStatus = struct {
+    attempt: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    max: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    /// Instante (ms del reloj real) en que termina la espera; 0 = sin espera
+    /// en curso.
+    wait_until_ms: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
+    status: std.atomic.Value(u16) = std.atomic.Value(u16).init(0),
+    reason: std.atomic.Value(RetryReason) = std.atomic.Value(RetryReason).init(.none),
+
+    pub fn publish(self: *RetryStatus, attempt: u32, max_attempts: u32, wait_until_ms: i64, status: u16, reason: RetryReason) void {
+        self.attempt.store(attempt, .release);
+        self.max.store(max_attempts, .release);
+        self.wait_until_ms.store(wait_until_ms, .release);
+        self.status.store(status, .release);
+        self.reason.store(reason, .release);
+    }
+
+    pub fn clear(self: *RetryStatus) void {
+        self.publish(0, 0, 0, 0, .none);
+    }
+};
+
 pub const InterruptBuffer = struct {
     inner: ?Interrupt = null,
     /// Abort del usuario (Esc) en vuelo: la TUI la levanta desde su hilo y
     /// la leen el transporte HTTP y el ejecutor de comandos para cortar YA.
     abort: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Reintento en vuelo (politica-reintentos): lo publica el transporte,
+    /// lo lee el footer.
+    retry: RetryStatus = .{},
 
     pub fn aborted(self: *const InterruptBuffer) bool {
         return self.abort.load(.acquire);

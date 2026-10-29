@@ -1077,6 +1077,9 @@ pub const ThriftyApp = struct {
     /// Thrifty UX (post-entrega 4): true mientras el query del modelo está
     /// en vuelo; el footer proyecta "• Thinking" como fx.
     thinking: bool = false,
+    /// Label del reintento en vuelo (politica-reintentos): «⚠ reintentando
+    /// n/max en Ns · motivo». Memoria propia: la mira el hilo de render.
+    retry_label_buf: [160]u8 = undefined,
     /// Instante en que arrancó el turno (para la línea resumen "Ns (↑a ↓b)").
     turn_started_s: f64 = 0,
     /// Fase del parpadeo del bullet "• Thinking" (fx alterna el marcador
@@ -6681,9 +6684,9 @@ pub const ThriftyApp = struct {
             picker_kind = .slash;
         }
         return .{
-            .active_label = if (self.stream.active) "• Thinking" else null,
-            .activity_projection = if (self.stream.active)
-                .{ .turn_thinking = .{ .label = "• Thinking" } }
+            .active_label = self.turnActivityLabel(),
+            .activity_projection = if (self.turnActivityLabel()) |label|
+                .{ .turn_thinking = .{ .label = label, .tone = if (self.ib.retry.attempt.load(.acquire) > 0) .warning else .thinking } }
             else
                 .none,
             .ctx = self.renderContext(),
@@ -6717,6 +6720,31 @@ pub const ThriftyApp = struct {
             },
             .input_window = visual_layout.visibleWindow(summary.cursor.row_index, @max(summary.total_rows, 1), row_limit),
         };
+    }
+
+    /// Label de actividad del turno (footer): el reintento en vuelo gana al
+    /// «• Thinking» (politica-reintentos) — un 503 con su espera visible en
+    /// vez de un spinner mudo. null si no hay nada que mostrar.
+    fn turnActivityLabel(self: *ThriftyApp) ?[]const u8 {
+        const retry = &self.ib.retry;
+        const attempt = retry.attempt.load(.acquire);
+        if (self.thinking and attempt > 0) {
+            var cause_buf: [32]u8 = undefined;
+            const cause: []const u8 = switch (retry.reason.load(.acquire)) {
+                .http => std.fmt.bufPrint(&cause_buf, "HTTP {d}", .{retry.status.load(.acquire)}) catch "HTTP",
+                .connection => "sin conexión",
+                .timeout => "sin respuesta",
+                .none => "",
+            };
+            const until = retry.wait_until_ms.load(.acquire);
+            const left_s: u64 = if (until > 0) blk: {
+                const now_ms: i64 = @intFromFloat(root.fsutil.nowF64() * 1000);
+                break :blk @intCast(@max(0, until - now_ms + 999) / 1000);
+            } else 0;
+            return std.fmt.bufPrint(&self.retry_label_buf, "⚠ reintentando {d}/{d} en {d}s · {s}", .{ attempt, retry.max.load(.acquire), left_s, cause }) catch null;
+        }
+        if (self.stream.active) return "• Thinking";
+        return null;
     }
 
     /// RenderContext mínimo del cascarón (la forma del testContext de fx).

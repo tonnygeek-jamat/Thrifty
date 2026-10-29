@@ -84,8 +84,13 @@ Solo hacen falta las de los proveedores que vayas a usar. Otras variables útile
 | `THRIFTY_SESSIONS_DIR` | dónde se guardan las sesiones (default `~/.thrifty/sessions`) |
 | `ZAI_API_BASE`, `KIMI_API_BASE`, `CLIPROXY_API_BASE`, `OPENAI_API_BASE` | redirigen cada proveedor a otra URL |
 | `THRIFTY_HTTP_TIMEOUT` | plazo total de cada request al modelo, en segundos (default `600`; `0` = sin plazo). Vencido, se reintenta una vez y el turno se cierra con `TimeoutError` |
+| `MSWEA_MODEL_RETRY_STOP_AFTER_ATTEMPT` | tope de intentos ante errores transitorios (default `10`; ver «Política de reintentos») |
 
 El plazo también se fija por modelo en `mini.yaml` con `model.model_kwargs.timeout` (segundos, como en litellm), que gana a `THRIFTY_HTTP_TIMEOUT`.
+
+### Política de reintentos
+
+Se reintentan (con backoff exponencial de 4 a 60 s): 408, 429, 5xx y los errores de transporte. Cortan el turno a la primera: 400/401/403/404/413/426, cualquier otro 4xx (402, 409, 422…), los 3xx (`UnexpectedRedirectError`) y la cuota agotada de z.ai (429 con `error.code` 1113 o 1308). Un 429/503 con cabecera `Retry-After` se respeta si pide hasta 120 s, y mientras se espera el footer muestra «⚠ reintentando n/max en Ns · HTTP 503 | sin conexión | sin respuesta»; un `Retry-After` mayor corta con `RateLimitError`. Los errores de conexión tienen tope propio de 3 intentos (el menor frente a `MSWEA_MODEL_RETRY_STOP_AFTER_ATTEMPT`), y una URL inválida corta sin reintentar. Esc interrumpe la espera. `ProviderModel` (openrouter/portkey/requesty) conserva su clasificación propia con paridad de Python.
 
 ### Rutas por prefijo
 
