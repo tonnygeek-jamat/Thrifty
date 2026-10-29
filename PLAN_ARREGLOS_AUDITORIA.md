@@ -441,7 +441,7 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 - [hecho] `picker-doble-arroba` — El picker @ inserta la ruta con doble arroba («@@build.zig»), y con comillas queda «@"@"ruta"» · alto, bug, esfuerzo S
 - [pendiente] `picker-dir-ilegible` — El índice del picker @ se corta en el primer directorio ilegible, aunque esté excluido · medio, bug, esfuerzo S
-- [pendiente] `picker-gitignore-tope` — El índice @ ignora .gitignore, el tope de 4000 archivos depende del orden del walk y se reconstruye cada 2 s · bajo, improvement, esfuerzo L
+- [hecho] `picker-gitignore-tope` — El índice @ ignora .gitignore, el tope de 4000 archivos depende del orden del walk y se reconstruye cada 2 s · bajo, improvement, esfuerzo L
 - [pendiente] `limite-imagenes-sesion` — El tope de 8 imágenes «por turno» se aplica a toda la sesión: los adjuntos nunca se liberan al enviar · medio, bug, esfuerzo S
 
 *Parte 2*
@@ -564,11 +564,11 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 ## 6. Estado al escribir este documento
 
-- **Hechos (78):** integrados en `fix/auditoria-integracion`, con contrato
+- **Hechos (79):** integrados en `fix/auditoria-integracion`, con contrato
   propio o regresión existente; la suite completa y los cruces a Linux
   x86_64/aarch64 (musl, compilación) pasaron el 28-oct.
 - **En curso (0):** nada abierto ahora mismo.
-- **Pendientes (115):** oleadas 2 a 7.
+- **Pendientes (114):** oleadas 2 a 7.
 - La rama de integración todavía no se mezcla a `main` ni se sube.
 
 ## 7. Dónde viven los datos completos

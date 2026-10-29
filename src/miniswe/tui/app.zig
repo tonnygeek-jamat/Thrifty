@@ -69,6 +69,7 @@ const model_cache_runtime = @import("app/model_cache_runtime.zig");
 const file_picker_path = @import("input/file_picker_path.zig");
 const file_index = @import("workspace/file_index.zig");
 const file_search = @import("workspace/file_search.zig");
+const workspace_walk = @import("workspace/workspace_walk.zig");
 const session_store = @import("session/session_store.zig");
 const session_catalog = @import("session/session_catalog.zig");
 const session_history = @import("session/session_history.zig");
@@ -4714,7 +4715,7 @@ pub const ThriftyApp = struct {
     const max_indexed_files: usize = 4000;
     const max_file_results: usize = 200;
     /// Antigüedad máxima del índice del picker `@` antes de re-walkear.
-    const file_index_ttl_ms: i64 = 2000;
+    const file_index_ttl_ms: i64 = 30_000;
 
     /// Índice del workspace: walk del cwd (sin red) saltando directorios
     /// ruidosos. Es la fuente del picker `@` y se puede reconstruir: el índice
@@ -4722,33 +4723,13 @@ pub const ThriftyApp = struct {
     /// sesión no aparecía nunca.
     fn rebuildFileIndex(self: *ThriftyApp) !void {
         self.file_index.clear(self.alloc);
-        const io = io_mod.getIo();
         const workspace_root = if (self.opts.cwd.len > 0) self.opts.cwd else ".";
-        var dir = std.Io.Dir.cwd().openDir(io, workspace_root, .{ .iterate = true }) catch {
-            self.file_index.markBuilt(ThriftyApp.nowMillisForTesting(), true);
-            return;
-        };
-        defer dir.close(io);
-        var walker = std.Io.Dir.walk(dir, self.alloc) catch {
-            self.file_index.markBuilt(ThriftyApp.nowMillisForTesting(), true);
-            return;
-        };
-        defer walker.deinit();
-        var count: usize = 0;
-        while (count < max_indexed_files) {
-            const entry = (walker.next(io) catch continue) orelse break;
-            switch (entry.kind) {
-                .directory => {
-                    if (excludedPathComponent(entry.basename)) walker.leave(io);
-                },
-                .file => {
-                    self.file_index.append(self.alloc, entry.path) catch break;
-                    count += 1;
-                },
-                else => {},
-            }
+        const walked = try workspace_walk.walk(self.alloc, workspace_root, max_indexed_files);
+        defer workspace_walk.freeResult(self.alloc, walked);
+        for (walked.paths) |path| {
+            self.file_index.append(self.alloc, path) catch break;
         }
-        self.file_index.markBuilt(ThriftyApp.nowMillisForTesting(), count >= max_indexed_files);
+        self.file_index.markBuilt(ThriftyApp.nowMillisForTesting(), walked.truncated);
     }
 
     /// Refresco perezoso: reconstruye el índice como mucho una vez por TTL, así

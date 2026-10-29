@@ -31,6 +31,10 @@ pub const usage_series = @import("usage_series.zig");
 pub const compaction = @import("compaction/root.zig");
 /// Índice y búsqueda del picker `@`.
 pub const file_search = @import("workspace/file_search.zig");
+/// Walk determinista del workspace, respetando los .gitignore internos.
+pub const workspace_walk = @import("workspace/workspace_walk.zig");
+pub const workspace_ignore = @import("workspace/ignore.zig");
+pub const wildmatch = @import("workspace/wildmatch.zig");
 /// Presentación detallada de herramientas (⏺ título, ⎿ comando, diffs).
 pub const tool_rows = @import("output/tool_rows.zig");
 /// Qué archivos cambió un comando de bash (foto antes/después).
