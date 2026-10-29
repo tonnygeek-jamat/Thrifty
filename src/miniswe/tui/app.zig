@@ -3778,6 +3778,28 @@ pub const ThriftyApp = struct {
         try self.paintFrame();
     }
 
+    /// Reconstruye el modelo tras restaurar un esfuerzo/modelo. Si la fábrica
+    /// falla, el footer vuelve al effort del modelo vivo: nunca promete una
+    /// configuración que no se construyó.
+    fn rebuildModelForEffort(self: *ThriftyApp, previous: types.ReasoningEffort) !void {
+        const factory = self.opts.model_factory orelse return;
+        if (self.current_model_name.len == 0) return;
+        const next = self.effort;
+        if (factory.make(factory.ctx, self.alloc, self.current_model_name, next.label())) |model| {
+            self.model = model;
+            try self.applySessionCacheKey(model);
+        } else |err| {
+            self.effort = previous;
+            const msg = try std.fmt.allocPrint(
+                self.alloc,
+                "no se pudo aplicar el effort {s} de la sesión ({s})",
+                .{ next.label(), @errorName(err) },
+            );
+            defer self.alloc.free(msg);
+            try self.writeNotice(msg);
+        }
+    }
+
     fn effortFromLabel(label: []const u8) ?types.ReasoningEffort {
         if (std.mem.eql(u8, label, "auto")) return .auto;
         // Cualquier nivel del catálogo (minimal/none/low/…/xhigh/max).
@@ -4344,12 +4366,15 @@ pub const ThriftyApp = struct {
         try self.applySessionCacheKey(self.model);
 
         const old_effort = self.effort;
+        const old_model_name = self.current_model_name;
         if (effortFromLabel(loaded.meta.effort)) |effort| self.effort = effort;
+        var model_rebuilt = false;
         if (restore_model and loaded.meta.model.len > 0 and !std.mem.eql(u8, loaded.meta.model, self.opts.model_label)) {
             const owned = try self.alloc.dupe(u8, loaded.meta.model);
             if (self.opts.model_factory) |factory| {
                 if (factory.make(factory.ctx, self.alloc, owned, self.effort.label())) |model| {
                     self.model = model;
+                    model_rebuilt = true;
                     try self.applySessionCacheKey(model);
                     if (self.model_label_owned) |old| self.alloc.free(old);
                     self.model_label_owned = owned;
@@ -4366,13 +4391,11 @@ pub const ThriftyApp = struct {
                 self.current_model_name = owned;
                 self.opts.model_name = owned;
             }
-        } else if (!std.mem.eql(u8, self.effort.label(), old_effort.label())) {
-            if (self.opts.model_factory) |factory| {
-                if (factory.make(factory.ctx, self.alloc, self.opts.model_label, self.effort.label())) |model| {
-                    self.model = model;
-                    try self.applySessionCacheKey(model);
-                } else |_| {}
-            }
+        }
+        const model_changed = !std.mem.eql(u8, self.current_model_name, old_model_name);
+        const effort_changed = !std.mem.eql(u8, self.effort.label(), old_effort.label());
+        if (!model_rebuilt and (model_changed or effort_changed)) {
+            try self.rebuildModelForEffort(old_effort);
         }
         self.recalculateContextWindow(self.opts.model_name);
         self.session_picker = .{};

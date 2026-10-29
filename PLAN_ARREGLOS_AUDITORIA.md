@@ -375,7 +375,7 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 *Parte 1*
 
-- [pendiente] `effort-restaurado-no-viaja` — Al restaurar con el mismo modelo (o con -m), el effort solo cambia el footer: el request lleva el anterior · alto, bug, esfuerzo S
+- [hecho] `effort-restaurado-no-viaja` — Al restaurar con el mismo modelo (o con -m), el effort solo cambia el footer: el request lleva el anterior · alto, bug, esfuerzo S
 - [pendiente] `titulo-corte-bytes` — El título de sesión se corta por bytes (80/120) y puede partir un carácter UTF-8 · bajo, bug, esfuerzo S
 - [pendiente] `guardado-falso-al-salir` — Al salir dice «sesión X guardada» aunque los últimos turnos no llegaron a la base · medio, bug, esfuerzo M
 - [pendiente] `resume-sin-separador` — /resume a mitad de conversación pega la sesión restaurada debajo de la vieja sin separador · medio, bug, esfuerzo S
@@ -564,12 +564,12 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 ## 6. Estado al escribir este documento
 
-- **Hechos (54):** integrados en `fix/auditoria-integracion`, con contrato
+- **Hechos (55):** integrados en `fix/auditoria-integracion`, con contrato
   propio o regresión existente; la suite completa y los cruces a Linux
   x86_64/aarch64 (musl, compilación) pasaron el 28-oct.
 - **En curso (11):** terminados parcialmente o esperando la revisión
   adversarial del lote correspondiente (por ejemplo, política de reintentos).
-- **Pendientes (129):** oleadas 2 a 7.
+- **Pendientes (128):** oleadas 2 a 7.
 - La rama de integración todavía no se mezcla a `main` ni se sube.
 
 ## 7. Dónde viven los datos completos
