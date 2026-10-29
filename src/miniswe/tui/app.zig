@@ -2099,10 +2099,10 @@ pub const ThriftyApp = struct {
             } else if (sub_matches > 1) {
                 try self.openModelPicker();
             } else {
-                const msg = try std.fmt.allocPrint(self.alloc, "modelo no encontrado en el catálogo: {s} · /model para elegir", .{arg});
-                defer self.alloc.free(msg);
-                try self.writeNotice(msg);
-                try self.paintFrame();
+                // El catálogo visual no es la fuente de verdad: los prefijos
+                // con ruta propia no están en él y un typo se rechaza en
+                // applyModel con la sugerencia del registro real.
+                try self.applyModel(arg);
             }
             return;
         }

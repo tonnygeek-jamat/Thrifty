@@ -92,6 +92,47 @@ pub fn timeoutErrorText(alloc: std.mem.Allocator, seconds: u32) ![]const u8 {
     return std.fmt.allocPrint(alloc, timeout_error_fmt, .{seconds});
 }
 
+pub const zai_quota_codes = [_][]const u8{ "1113", "1308" };
+
+/// `error.code` de cuota agotada (string o entero). El escaneo es acotado y
+/// sin allocator; sólo acepta la clave JSON `code`, no un 1113 casual en un
+/// id/timestamp del cuerpo.
+pub fn quotaExhaustedCode(body: []const u8) ?[]const u8 {
+    const keys = [_][]const u8{ "\"code\"", "\"type\"" };
+    for (keys) |key| {
+        var from: usize = 0;
+        while (std.mem.indexOfPos(u8, body, from, key)) |at| {
+            from = at + key.len;
+            var i = at + key.len;
+            while (i < body.len and std.ascii.isWhitespace(body[i])) : (i += 1) {}
+            if (i >= body.len or body[i] != ':') continue;
+            i += 1;
+            while (i < body.len and std.ascii.isWhitespace(body[i])) : (i += 1) {}
+            var value: []const u8 = "";
+            if (i < body.len and body[i] == '"') {
+                const start = i + 1;
+                var end = start;
+                while (end < body.len and body[end] != '"') : (end += 1) {}
+                if (end >= body.len) continue;
+                value = body[start..end];
+            } else if (i < body.len and std.ascii.isDigit(body[i])) {
+                const start = i;
+                while (i < body.len and std.ascii.isDigit(body[i])) : (i += 1) {}
+                value = body[start..i];
+            } else continue;
+            for (zai_quota_codes) |code| {
+                if (std.mem.eql(u8, value, code)) return code;
+            }
+        }
+    }
+    return null;
+}
+
+pub fn isZaiQuotaExhausted(body: []const u8) bool {
+    return quotaExhaustedCode(body) != null or
+        std.mem.indexOf(u8, body, "insufficient_quota") != null;
+}
+
 /// Formato de timeoutErrorText, para escribirlo directo en el Slot del modelo.
 pub const timeout_error_fmt = "Timeout: sin respuesta en {d}s";
 
