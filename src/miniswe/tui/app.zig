@@ -1148,6 +1148,8 @@ pub const ThriftyApp = struct {
     terminal_too_small: bool = false,
     /// Una entrega vacía ya se devolvió al modelo en este turno.
     empty_submit_retried: bool = false,
+    /// La plantilla de observación ya avisó su fallo en esta sesión.
+    observation_template_failure_noticed: bool = false,
     /// Escrituras grabadas de la última respuesta del modelo (contrato de costo).
     last_answer_writes: usize = 0,
     inline_clear_scrollback: bool = false,
@@ -2805,9 +2807,7 @@ pub const ThriftyApp = struct {
         while (outputs.items.len < actions.len) try outputs.append(self.alloc, try self.notRunOutput());
         try self.flushCommandStep(results);
         self.clearCurrentActivity();
-        if (self.formatObservations(m, msg, outputs.items)) |obs| {
-            for (obs) |o| try self.messages.append(self.alloc, o);
-        } else |_| {}
+        _ = try self.appendObservationsOrFallback(m, msg, outputs.items);
         try self.writeCancellationNotice();
         try self.paintFrame();
     }
@@ -2829,6 +2829,78 @@ pub const ThriftyApp = struct {
         const obs = try m.formatObservationMessages(self.alloc, msg, outputs, null);
         try root.text_cap.capObservationMessages(self.alloc, obs);
         return obs;
+    }
+
+    fn observationFallbackMessages(
+        self: *ThriftyApp,
+        m: root.Model,
+        msg: std.json.Value,
+        outputs: []const std.json.Value,
+        template_err: anyerror,
+    ) ![]const std.json.Value {
+        const actions = root.models.litellm.actionsOf(msg);
+        var fallback: std.ArrayList(std.json.Value) = .empty;
+        for (actions, 0..) |action, i| {
+            var not_executed: std.json.ObjectMap = .empty;
+            try not_executed.put(self.alloc, "output", .{ .string = "" });
+            try not_executed.put(self.alloc, "returncode", .{ .integer = -1 });
+            try not_executed.put(self.alloc, "exception_info", .{ .string = "action was not executed" });
+            const output = if (i < outputs.len) outputs[i] else std.json.Value{ .object = not_executed };
+            const raw = outputTextOf(output);
+            const content = try std.fmt.allocPrint(
+                self.alloc,
+                "<returncode>{d}</returncode>\n<output>\n{s}\n</output>\n<harness_note>The configured observation_template failed ({s}); this is the raw output.</harness_note>",
+                .{ outputReturnCodeOf(output), raw, @errorName(template_err) },
+            );
+            var extra: std.json.ObjectMap = .empty;
+            try extra.put(self.alloc, "raw_output", .{ .string = raw });
+            try extra.put(self.alloc, "returncode", .{ .integer = outputReturnCodeOf(output) });
+            try extra.put(self.alloc, "observation_template_fallback", .{ .bool = true });
+            var fallback_msg: std.json.ObjectMap = .empty;
+            const call_id = if (action == .object) action.object.get("tool_call_id") else null;
+            switch (m) {
+                .litellm_response => {
+                    try fallback_msg.put(self.alloc, "type", .{ .string = "function_call_output" });
+                    try fallback_msg.put(self.alloc, "call_id", call_id orelse std.json.Value{ .string = "user" });
+                    try fallback_msg.put(self.alloc, "output", .{ .string = content });
+                },
+                else => {
+                    try fallback_msg.put(self.alloc, "role", .{ .string = "tool" });
+                    try fallback_msg.put(self.alloc, "tool_call_id", call_id orelse std.json.Value{ .string = "user" });
+                    try fallback_msg.put(self.alloc, "content", .{ .string = content });
+                },
+            }
+            try fallback_msg.put(self.alloc, "extra", .{ .object = extra });
+            try fallback.append(self.alloc, .{ .object = fallback_msg });
+        }
+        const result = fallback.items;
+        try root.text_cap.capObservationMessages(self.alloc, result);
+        return result;
+    }
+
+    fn appendObservationsOrFallback(
+        self: *ThriftyApp,
+        m: root.Model,
+        msg: std.json.Value,
+        outputs: []const std.json.Value,
+    ) !?anyerror {
+        if (self.formatObservations(m, msg, outputs)) |obs| {
+            for (obs) |o| try self.messages.append(self.alloc, o);
+            return null;
+        } else |err| {
+            if (err == error.OutOfMemory) return err;
+            const fallback = try self.observationFallbackMessages(m, msg, outputs, err);
+            for (fallback) |o| try self.messages.append(self.alloc, o);
+            if (!self.observation_template_failure_noticed) {
+                self.observation_template_failure_noticed = true;
+                try self.writeNotice(try std.fmt.allocPrint(
+                    self.alloc,
+                    "observation_template falló ({s}): la salida se mandó sin plantilla; revisa tu mini.yaml",
+                    .{@errorName(err)},
+                ));
+            }
+            return @as(?anyerror, err);
+        }
     }
 
     fn runActions(
@@ -2906,10 +2978,7 @@ pub const ThriftyApp = struct {
                     try err_map.put(self.alloc, "exception_info", .{ .string = @errorName(err) });
                     try outputs.append(self.alloc, .{ .object = err_map });
                 }
-                const obs = self.formatObservations(m, msg, outputs.items) catch null;
-                if (obs) |o_list| {
-                    for (o_list) |o| try self.messages.append(self.alloc, o);
-                }
+                _ = try self.appendObservationsOrFallback(m, msg, outputs.items);
                 return true;
             }
             const out = executed.out.?;
@@ -2954,11 +3023,7 @@ pub const ThriftyApp = struct {
                             self.clearCurrentActivity();
                             self.stream.phase = .thinking;
                             try self.paintFrame();
-                            const obs = self.formatObservations(m, msg, outputs.items) catch |err| {
-                                try self.writeNotice(@errorName(err));
-                                return true;
-                            };
-                            for (obs) |o| try self.messages.append(self.alloc, o);
+                            _ = try self.appendObservationsOrFallback(m, msg, outputs.items);
                             return false;
                         }
                         try self.writeNotice("el modelo terminó sin respuesta final (entregó vacío dos veces)");
@@ -2967,27 +3032,18 @@ pub const ThriftyApp = struct {
                     }
                     if (submission.len > 0) {
                         try outputs.append(self.alloc, out);
-                        const obs = self.formatObservations(m, msg, outputs.items) catch null;
-                        if (obs) |o_list| {
-                            for (o_list) |o| try self.messages.append(self.alloc, o);
-                        }
+                        _ = try self.appendObservationsOrFallback(m, msg, outputs.items);
                         try self.messages.append(self.alloc, .{ .object = synth });
                         try self.appendAssistant(.{ .object = synth });
                     } else if (content.len > 0) {
                         try outputs.append(self.alloc, out);
-                        const obs = self.formatObservations(m, msg, outputs.items) catch null;
-                        if (obs) |o_list| {
-                            for (o_list) |o| try self.messages.append(self.alloc, o);
-                        }
+                        _ = try self.appendObservationsOrFallback(m, msg, outputs.items);
                         try self.messages.append(self.alloc, .{ .object = synth });
                         try self.renderAssistantMarkdown(content);
                         try self.writeTurnSummary(.{ .object = synth });
                     } else {
                         try outputs.append(self.alloc, out);
-                        const obs = self.formatObservations(m, msg, outputs.items) catch null;
-                        if (obs) |o_list| {
-                            for (o_list) |o| try self.messages.append(self.alloc, o);
-                        }
+                        _ = try self.appendObservationsOrFallback(m, msg, outputs.items);
                         try self.messages.append(self.alloc, .{ .object = synth });
                         try self.writeTurnSummary(.{ .object = synth });
                     }
@@ -3033,11 +3089,7 @@ pub const ThriftyApp = struct {
         self.clearCurrentActivity();
         self.stream.phase = .thinking;
         try self.paintFrame();
-        const obs = self.formatObservations(m, msg, outputs.items) catch |err| {
-            try self.writeNotice(@errorName(err));
-            return true;
-        };
-        for (obs) |o| try self.messages.append(self.alloc, o);
+        _ = try self.appendObservationsOrFallback(m, msg, outputs.items);
         return false;
     }
 
@@ -5057,6 +5109,12 @@ pub const ThriftyApp = struct {
         if (out != .object) return "";
         const o = out.object.get("output") orelse return "";
         return if (o == .string) o.string else "";
+    }
+
+    fn outputReturnCodeOf(out: std.json.Value) i64 {
+        if (out != .object) return -1;
+        const rc = out.object.get("returncode") orelse return -1;
+        return if (rc == .integer) rc.integer else -1;
     }
 
     /// Estilos del pipeline de salida de comandos de fx.

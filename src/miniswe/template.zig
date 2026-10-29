@@ -12,9 +12,15 @@ const utf8safe = @import("utf8safe.zig");
 
 pub const TemplateError = error{ UndefinedVariable, TemplateSyntaxError, OutOfMemory };
 
+pub const Problem = struct {
+    line: usize,
+    near: []const u8,
+    reason: []const u8,
+};
+
 // ---------- AST de expresiones ----------
 
-const BinOp = enum { add, sub, mul, div, eq, ne, lt, le, gt, ge, land, lor, in };
+const BinOp = enum { add, sub, mul, div, concat, eq, ne, lt, le, gt, ge, land, lor, in };
 
 const Expr = union(enum) {
     lit: Value,
@@ -24,7 +30,7 @@ const Expr = union(enum) {
     neg: *Expr,
     slice: struct { e: *Expr, lo: ?*Expr, hi: ?*Expr },
     index: struct { e: *Expr, i: *Expr },
-    filter: struct { e: *Expr, name: []const u8 },
+    filter: struct { e: *Expr, name: []const u8, args: []const *Expr },
     list: []const *Expr,
     isdef: *Expr,
     notdef: *Expr,
@@ -54,6 +60,7 @@ const TokKind = enum {
     colon,
     dot,
     pipe,
+    tilde,
     plus,
     minus,
     star,
@@ -175,6 +182,7 @@ fn tokenize(alloc: std.mem.Allocator, src: []const u8) TemplateError![]Tok {
             ':' => .colon,
             '.' => .dot,
             '|' => .pipe,
+            '~' => .tilde,
             '+' => .plus,
             '-' => .minus,
             '*' => .star,
@@ -252,12 +260,12 @@ const ExprParser = struct {
     }
 
     fn parseComparison(self: *ExprParser) TemplateError!*Expr {
-        const l = try self.parseArith();
+        const l = try self.parseConcat();
         const t = self.peek();
         switch (t.kind) {
             .eq, .ne, .lt, .le, .gt, .ge => {
                 _ = self.advance();
-                const r = try self.parseArith();
+                const r = try self.parseConcat();
                 const op: BinOp = switch (t.kind) {
                     .eq => .eq,
                     .ne => .ne,
@@ -271,7 +279,7 @@ const ExprParser = struct {
             },
             .kw_in => {
                 _ = self.advance();
-                const r = try self.parseArith();
+                const r = try self.parseConcat();
                 return self.mk(.{ .bin = .{ .op = .in, .l = l, .r = r } });
             },
             .kw_is => {
@@ -287,6 +295,16 @@ const ExprParser = struct {
             },
             else => return l,
         }
+    }
+
+    fn parseConcat(self: *ExprParser) TemplateError!*Expr {
+        var l = try self.parseArith();
+        while (self.peek().kind == .tilde) {
+            _ = self.advance();
+            const r = try self.parseArith();
+            l = try self.mk(.{ .bin = .{ .op = .concat, .l = l, .r = r } });
+        }
+        return l;
     }
 
     fn parseArith(self: *ExprParser) TemplateError!*Expr {
@@ -371,7 +389,22 @@ const ExprParser = struct {
                     _ = self.advance();
                     const name = self.advance();
                     if (name.kind != .ident) return error.TemplateSyntaxError;
-                    e = try self.mk(.{ .filter = .{ .e = e, .name = name.text } });
+                    var args: std.ArrayList(*Expr) = .empty;
+                    if (self.peek().kind == .lparen) {
+                        _ = self.advance();
+                        if (self.peek().kind != .rparen) {
+                            while (true) {
+                                try args.append(self.alloc, try self.parseExpr());
+                                if (self.peek().kind == .comma) {
+                                    _ = self.advance();
+                                    continue;
+                                }
+                                break;
+                            }
+                        }
+                        try self.expect(.rparen);
+                    }
+                    e = try self.mk(.{ .filter = .{ .e = e, .name = name.text, .args = args.items } });
                 },
                 else => return e,
             }
@@ -416,6 +449,52 @@ const ExprParser = struct {
         }
     }
 };
+
+fn filterArity(name: []const u8) ?struct { min: usize, max: usize } {
+    if (std.mem.eql(u8, name, "length")) return .{ .min = 0, .max = 0 };
+    if (std.mem.eql(u8, name, "tojson")) return .{ .min = 0, .max = 0 };
+    if (std.mem.eql(u8, name, "int")) return .{ .min = 0, .max = 1 };
+    if (std.mem.eql(u8, name, "lower")) return .{ .min = 0, .max = 0 };
+    if (std.mem.eql(u8, name, "upper")) return .{ .min = 0, .max = 0 };
+    if (std.mem.eql(u8, name, "trim")) return .{ .min = 0, .max = 1 };
+    if (std.mem.eql(u8, name, "default")) return .{ .min = 0, .max = 2 };
+    if (std.mem.eql(u8, name, "replace")) return .{ .min = 2, .max = 3 };
+    return null;
+}
+
+fn validateExpr(alloc: std.mem.Allocator, e: *Expr, reason: *?[]const u8) TemplateError!void {
+    switch (e.*) {
+        .lit => {},
+        .path => {},
+        .bin => |b| {
+            try validateExpr(alloc, b.l, reason);
+            try validateExpr(alloc, b.r, reason);
+        },
+        .not, .neg, .isdef, .notdef => |x| try validateExpr(alloc, x, reason),
+        .slice => |s| {
+            try validateExpr(alloc, s.e, reason);
+            if (s.lo) |x| try validateExpr(alloc, x, reason);
+            if (s.hi) |x| try validateExpr(alloc, x, reason);
+        },
+        .index => |ix| {
+            try validateExpr(alloc, ix.e, reason);
+            try validateExpr(alloc, ix.i, reason);
+        },
+        .filter => |f| {
+            try validateExpr(alloc, f.e, reason);
+            for (f.args) |arg| try validateExpr(alloc, arg, reason);
+            const arity = filterArity(f.name) orelse {
+                reason.* = std.fmt.allocPrint(alloc, "unknown filter '{s}'", .{f.name}) catch return error.OutOfMemory;
+                return error.TemplateSyntaxError;
+            };
+            if (f.args.len < arity.min or f.args.len > arity.max) {
+                reason.* = "invalid filter arguments";
+                return error.TemplateSyntaxError;
+            }
+        },
+        .list => |items| for (items) |item| try validateExpr(alloc, item, reason),
+    }
+}
 
 // ---------- Evaluación ----------
 
@@ -585,6 +664,11 @@ fn evalIn(scope: *Scope, e: *Expr) TemplateError!Value {
                     }
                     return error.TemplateSyntaxError;
                 },
+                .concat => {
+                    const ls = try fmtValue(scope.alloc, l);
+                    const rs = try fmtValue(scope.alloc, r);
+                    return .{ .string = try std.mem.concat(scope.alloc, u8, &[_][]const u8{ ls, rs }) };
+                },
                 .land, .lor => unreachable,
             }
         },
@@ -665,7 +749,19 @@ fn evalIn(scope: *Scope, e: *Expr) TemplateError!Value {
             };
         },
         .filter => |f| {
-            const v = try evalIn(scope, f.e);
+            var v: Value = undefined;
+            if (std.mem.eql(u8, f.name, "default")) {
+                v = evalIn(scope, f.e) catch |err| {
+                    if (err != error.UndefinedVariable) return err;
+                    if (f.args.len > 0) return evalIn(scope, f.args[0]);
+                    return .{ .string = "" };
+                };
+                if (f.args.len > 1 and truthy(try evalIn(scope, f.args[1])) and !truthy(v)) {
+                    return evalIn(scope, f.args[0]);
+                }
+                return v;
+            }
+            v = try evalIn(scope, f.e);
             if (std.mem.eql(u8, f.name, "length")) {
                 return switch (v) {
                     .string => |s| .{ .integer = @intCast(utf8safe.countCodepoints(s)) },
@@ -677,18 +773,51 @@ fn evalIn(scope: *Scope, e: *Expr) TemplateError!Value {
             if (std.mem.eql(u8, f.name, "tojson")) {
                 return .{ .string = try tojson(scope.alloc, v) };
             }
+            if (std.mem.eql(u8, f.name, "int")) {
+                if (f.args.len == 1) {
+                    const fallback = try evalIn(scope, f.args[0]);
+                    if (toF64(v) == null) return fallback;
+                }
+                const number = toF64(v) orelse return .{ .integer = 0 };
+                return .{ .integer = @intFromFloat(@trunc(number)) };
+            }
             if (std.mem.eql(u8, f.name, "trim")) {
+                const chars = if (f.args.len == 1)
+                    (try evalIn(scope, f.args[0])).string
+                else
+                    " \t\n\r\x0b\x0c";
                 return switch (v) {
-                    .string => |s| .{ .string = std.mem.trim(u8, s, " \t\r\n") },
+                    .string => |s| .{ .string = std.mem.trim(u8, s, chars) },
                     else => v,
                 };
             }
-            if (std.mem.eql(u8, f.name, "default")) {
-                return switch (v) {
-                    .null => .{ .string = "" },
-                    .string => |s| if (s.len == 0) .{ .string = "" } else v,
-                    else => v,
-                };
+            if (std.mem.eql(u8, f.name, "replace")) {
+                if (f.args.len < 2) return error.TemplateSyntaxError;
+                const old = (try evalIn(scope, f.args[0])).string;
+                const new = (try evalIn(scope, f.args[1])).string;
+                var remaining: ?usize = null;
+                if (f.args.len == 3) {
+                    const count = toF64(try evalIn(scope, f.args[2])) orelse return error.TemplateSyntaxError;
+                    if (count >= 0) remaining = @intFromFloat(@max(0, @trunc(count)));
+                }
+                if (v != .string or old.len == 0) return error.TemplateSyntaxError;
+                var out: std.ArrayList(u8) = .empty;
+                var i: usize = 0;
+                while (i < v.string.len) {
+                    if (remaining) |*left| {
+                        if (left.* == 0) break;
+                    }
+                    if (i + old.len <= v.string.len and std.mem.eql(u8, v.string[i .. i + old.len], old)) {
+                        if (remaining) |*left| left.* -= 1;
+                        try out.appendSlice(scope.alloc, new);
+                        i += old.len;
+                    } else {
+                        try out.append(scope.alloc, v.string[i]);
+                        i += 1;
+                    }
+                }
+                if (i < v.string.len) try out.appendSlice(scope.alloc, v.string[i..]);
+                return .{ .string = out.items };
             }
             if (std.mem.eql(u8, f.name, "lower")) {
                 if (v == .string) {
@@ -907,6 +1036,8 @@ const TplParser = struct {
     alloc: std.mem.Allocator,
     src: []const u8,
     pos: usize = 0,
+    tag_at: usize = 0,
+    problem: ?[]const u8 = null,
     top: std.ArrayList(Node) = .empty,
     stack: std.ArrayList(Frame) = .empty,
 
@@ -924,6 +1055,7 @@ const TplParser = struct {
                 try self.curBody().append(self.alloc, .{ .text = try self.alloc.dupe(u8, text) });
             }
             if (!find.found) break;
+            self.tag_at = find.at;
             self.pos = find.at + find.header_len;
             const closed = try self.findCloser(find.tag_kind);
             const content = std.mem.trim(u8, closed.content, " \t\r\n");
@@ -942,7 +1074,10 @@ const TplParser = struct {
                 }
             }
         }
-        if (self.stack.items.len > 0) return error.TemplateSyntaxError;
+        if (self.stack.items.len > 0) {
+            self.problem = "missing {% endif %}";
+            return error.TemplateSyntaxError;
+        }
         return self.top.items;
     }
 
@@ -1015,21 +1150,36 @@ const TplParser = struct {
             self.pos = p + plain.len;
             return .{ .content = content, .right_strip = false };
         }
+        self.problem = "unclosed tag";
         return error.TemplateSyntaxError;
     }
 
     fn outputNode(self: *TplParser, content: []const u8) TemplateError!Node {
         if (content.len == 0) return error.TemplateSyntaxError;
         var p = ExprParser{ .alloc = self.alloc, .toks = try tokenize(self.alloc, content) };
-        const e = try p.parseExpr();
-        if (p.peek().kind != .end) return error.TemplateSyntaxError;
+        const e = p.parseExpr() catch |err| {
+            if (err == error.TemplateSyntaxError and self.problem == null) self.problem = "unsupported syntax in expression";
+            return err;
+        };
+        if (p.peek().kind != .end) {
+            if (self.problem == null) self.problem = "unsupported syntax in expression";
+            return error.TemplateSyntaxError;
+        }
+        validateExpr(self.alloc, e, &self.problem) catch |err| return err;
         return .{ .output = e };
     }
 
     fn parseCond(self: *TplParser, src: []const u8) TemplateError!*Expr {
         var p = ExprParser{ .alloc = self.alloc, .toks = try tokenize(self.alloc, src) };
-        const e = try p.parseExpr();
-        if (p.peek().kind != .end) return error.TemplateSyntaxError;
+        const e = p.parseExpr() catch |err| {
+            if (err == error.TemplateSyntaxError and self.problem == null) self.problem = "unsupported syntax in expression";
+            return err;
+        };
+        if (p.peek().kind != .end) {
+            if (self.problem == null) self.problem = "unsupported syntax in expression";
+            return error.TemplateSyntaxError;
+        }
+        validateExpr(self.alloc, e, &self.problem) catch |err| return err;
         return e;
     }
 
@@ -1076,6 +1226,7 @@ const TplParser = struct {
                 .expr = e,
             } });
         } else {
+            self.problem = try std.fmt.allocPrint(self.alloc, "unsupported tag '{s}' (supported: if/elif/else/endif/set)", .{word});
             return error.TemplateSyntaxError;
         }
     }
@@ -1091,6 +1242,26 @@ pub fn render(alloc: std.mem.Allocator, src: []const u8, vars: Value) TemplateEr
     var out: std.ArrayList(u8) = .empty;
     try execNodes(alloc, nodes, &scope, &out);
     return out.items;
+}
+
+pub fn check(alloc: std.mem.Allocator, src: []const u8) error{OutOfMemory}!?Problem {
+    var parser = TplParser{ .alloc = alloc, .src = src };
+    _ = parser.parseAll() catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            var line: usize = 1;
+            for (src[0..@min(parser.tag_at, src.len)]) |c| {
+                if (c == '\n') line += 1;
+            }
+            const end = @min(src.len, parser.tag_at + 60);
+            return .{
+                .line = line,
+                .near = alloc.dupe(u8, src[@min(parser.tag_at, src.len)..end]) catch return error.OutOfMemory,
+                .reason = parser.problem orelse "invalid template syntax",
+            };
+        },
+    };
+    return null;
 }
 
 fn execNodes(alloc: std.mem.Allocator, nodes: []const Node, scope: *Scope, out: *std.ArrayList(u8)) TemplateError!void {

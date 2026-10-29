@@ -126,6 +126,28 @@ fn warnIfProxyModelRequest(
     std.debug.print("Warning: {s} is set, but Thrifty does not use proxies yet; model requests go direct.\n", .{hit.var_name});
 }
 
+fn validateTemplate(
+    alloc: std.mem.Allocator,
+    src: []const u8,
+    config_path: []const u8,
+    key: []const u8,
+    samples: []const []const u8,
+) !void {
+    if (try miniswe.template.check(alloc, src)) |problem| {
+        std.debug.print("Thrifty: {s}: {s}: line {d}: {s}\n", .{ config_path, key, problem.line, problem.reason });
+        std.debug.print("  {s}\n", .{problem.near});
+        return error.InvalidTemplate;
+    }
+    for (samples) |sample| {
+        const vars = std.json.parseFromSliceLeaky(std.json.Value, alloc, sample, .{}) catch return error.InvalidTemplate;
+        _ = miniswe.template.render(alloc, src, vars) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            std.debug.print("Thrifty: {s}: {s}: test render failed: {s}\n", .{ config_path, key, @errorName(err) });
+            return error.InvalidTemplate;
+        };
+    }
+}
+
 pub fn main(init: std.process.Init.Minimal) u8 {
     const a = std.heap.c_allocator;
     return run(a, init) catch |err| {
@@ -245,6 +267,75 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         return 1;
     }
 
+    // Config pura antes de Grepy y antes de tocar el terminal: una plantilla
+    // inválida debe ser un error de arranque legible, no un fallo a mitad de
+    // turno ni un terminal a medio restaurar.
+    var config_spec: []const u8 = "mini";
+    if (env.get("MSWEA_CONFIG_DIR") == null) {
+        if (miniswe.globalConfigDir(a, &env)) |gdir| {
+            defer a.free(gdir);
+            const global_yaml = std.fmt.allocPrint(a, "{s}/mini.yaml", .{gdir}) catch null;
+            if (global_yaml) |gy| {
+                defer a.free(gy);
+                if (miniswe.fsutil.fileExists(a, gy)) {
+                    config_spec = try a.dupe(u8, gy);
+                } else {
+                    config_spec = "builtin:mini.yaml";
+                }
+            } else {
+                config_spec = "builtin:mini.yaml";
+            }
+        } else |_| {
+            config_spec = "builtin:mini.yaml";
+        }
+    }
+    var search_tool = miniswe.models.litellm.parseSearchTool(env.get("MSWEA_SEARCH_TOOL") orelse "grepy");
+    const config = try miniswe.config.getConfigFromSpec(a, config_spec, &env);
+    const empty_obj = std.json.Value{ .object = std.json.ObjectMap.empty };
+    var model_cfg = if (config == .object) config.object.get("model") orelse empty_obj else empty_obj;
+    if (model_cfg != .object) model_cfg = empty_obj;
+    var model_obj = try model_cfg.object.clone(a);
+    if (search_tool == .grepy) {
+        try model_obj.put(a, "search_tool", .{ .string = "grepy" });
+    }
+    if (model_obj.get("cost_tracking") == null) {
+        try model_obj.put(a, "cost_tracking", .{ .string = "ignore_errors" });
+    }
+    const tui_format_err =
+        \\Tool call error:
+        \\
+        \\<error>
+        \\{{error}}
+        \\</error>
+        \\
+        \\Please correct the tool call format and arguments.
+    ;
+    try model_obj.put(a, "format_error_template", .{ .string = tui_format_err });
+    model_cfg = .{ .object = model_obj };
+    const raw_observation = if (model_cfg == .object) model_cfg.object.get("observation_template") else null;
+    const observation_template = if (raw_observation != null and raw_observation.? == .string and raw_observation.?.string.len > 0)
+        raw_observation.?.string
+    else
+        litellm.DEFAULT_OBSERVATION_TEMPLATE;
+    validateTemplate(
+        a,
+        observation_template,
+        config_spec,
+        "model.observation_template",
+        &.{"{\"output\":{\"output\":\"x\",\"returncode\":0,\"exception_info\":\"\"}}"},
+    ) catch return 1;
+    validateTemplate(
+        a,
+        tui_format_err,
+        config_spec,
+        "model.format_error_template",
+        &.{
+            "{\"error\":\"boom\",\"actions\":[],\"has_tool_calls\":false}",
+            "{\"error\":\"boom\",\"actions\":[],\"has_tool_calls\":true}",
+            "{\"error\":\"boom\",\"actions\":[],\"has_tool_calls\":false,\"finish_reason\":\"length\"}",
+        },
+    ) catch return 1;
+
     // Estado del terminal real: se comprueba antes de tocar nada para que
     // ejecuciones no interactivas (ej. echo hola | thrifty) salgan de inmediato
     // sin alterar el sistema ni crear índices.
@@ -260,7 +351,6 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
 
     // Gate de Grepy (MSWEA_SEARCH_TOOL): o el buscador puede trabajar en
     // este proyecto, o el proceso no arranca.
-    var search_tool = miniswe.models.litellm.parseSearchTool(env.get("MSWEA_SEARCH_TOOL") orelse "grepy");
     if (search_tool == .grepy) {
         // 1) Motor instalado (se instala solo si falta, avisando en terminal).
         const binaries = miniswe.grepy.ensureBinaries(a) catch |e| {
@@ -328,50 +418,6 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
             },
         };
     }
-    // modelo real (litellm con transporte HTTP) desde mini.yaml
-    // Precedencia segura: 1) MSWEA_CONFIG_DIR, 2) globalConfigDir/mini.yaml, 3) builtin:mini.yaml.
-    // No adopta silenciosamente un ./mini.yaml del cwd (finding #mini-yaml-cwd).
-    var config_spec: []const u8 = "mini";
-    if (env.get("MSWEA_CONFIG_DIR") == null) {
-        if (miniswe.globalConfigDir(a, &env)) |gdir| {
-            defer a.free(gdir);
-            const global_yaml = std.fmt.allocPrint(a, "{s}/mini.yaml", .{gdir}) catch null;
-            if (global_yaml) |gy| {
-                defer a.free(gy);
-                if (miniswe.fsutil.fileExists(a, gy)) {
-                    config_spec = try a.dupe(u8, gy);
-                } else {
-                    config_spec = "builtin:mini.yaml";
-                }
-            } else {
-                config_spec = "builtin:mini.yaml";
-            }
-        } else |_| {
-            config_spec = "builtin:mini.yaml";
-        }
-    }
-    const config = try miniswe.config.getConfigFromSpec(a, config_spec, &env);
-    const empty_obj = std.json.Value{ .object = std.json.ObjectMap.empty };
-    var model_cfg = if (config == .object) config.object.get("model") orelse empty_obj else empty_obj;
-    if (model_cfg != .object) model_cfg = empty_obj;
-    var model_obj = try model_cfg.object.clone(a);
-    if (search_tool == .grepy) {
-        try model_obj.put(a, "search_tool", .{ .string = "grepy" });
-    }
-    if (model_obj.get("cost_tracking") == null) {
-        try model_obj.put(a, "cost_tracking", .{ .string = "ignore_errors" });
-    }
-    const tui_format_err =
-        \\Tool call error:
-        \\
-        \\<error>
-        \\{{error}}
-        \\</error>
-        \\
-        \\Please correct the tool call format and arguments.
-    ;
-    try model_obj.put(a, "format_error_template", .{ .string = tui_format_err });
-    model_cfg = .{ .object = model_obj };
     // Ventana de contexto REAL del modelo (CONTRATO_CACHE_TOKENS §ventana):
     // `model.context_window` del config, con `MSWEA_CONTEXT_WINDOW` como
     // override. Si no se conoce, no se inventa denominador: el statusline
@@ -424,6 +470,37 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     // tool calls de verdad.
     const agent_cfg = if (config == .object) config.object.get("agent") orelse empty_obj else empty_obj;
     const agent_conf = try miniswe.agents.default.AgentConfig.fromValue(a, agent_cfg);
+    const effective_format_error = tui.format_error.resolve(agent_conf.tui_format_error_template);
+    validateTemplate(
+        a,
+        effective_format_error,
+        config_spec,
+        "agent.tui_format_error_template",
+        &.{
+            "{\"error\":\"boom\",\"actions\":[],\"has_tool_calls\":false}",
+            "{\"error\":\"boom\",\"actions\":[],\"has_tool_calls\":true}",
+            "{\"error\":\"boom\",\"actions\":[],\"has_tool_calls\":false,\"finish_reason\":\"length\"}",
+        },
+    ) catch return 1;
+    const effective_system = agent_conf.tui_system_template orelse tui.system_prompt.default_template;
+    validateTemplate(
+        a,
+        effective_system,
+        config_spec,
+        "agent.tui_system_template",
+        &.{"{\"cwd\":\"/tmp\",\"system\":\"Darwin\",\"timeout\":0,\"locale\":\"es_MX\"}"},
+    ) catch return 1;
+    if (search_tool == .grepy) {
+        if (agent_conf.search_template) |search_tpl| {
+            validateTemplate(
+                a,
+                search_tpl,
+                config_spec,
+                "agent.search_template",
+                &.{"{\"cwd\":\"/tmp\",\"system\":\"Darwin\",\"timeout\":0,\"locale\":\"es_MX\"}"},
+            ) catch return 1;
+        }
+    }
     var default_env: std.json.ObjectMap = .empty;
     try default_env.put(a, "PAGER", .{ .string = "cat" });
     try default_env.put(a, "MANPAGER", .{ .string = "cat" });

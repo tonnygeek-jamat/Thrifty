@@ -85,8 +85,11 @@ la primera `zig build` truena en todos los contratos y se desbloquea contrato po
   usan los configs builtin.
 - YAML: subconjunto exacto que usan los configs builtin (mapas anidados, escalares citados y planos,
   ints/floats/bools/null, listas por guiones, block scalar `|`, comentarios).
-- Jinja: subconjunto exacto que usan default.yaml/mini.yaml y los templates del código:
-  `{{ expr }}`, rutas con puntos, filtros `length`/`tojson`, `{% if/elif/else/endif %}`, `{% set %}`,
+- Jinja: subconjunto documentado, validado al arrancar y usado por default.yaml/mini.yaml
+  y los templates del código:
+  `{{ expr }}`, rutas con puntos, comentarios `{# #}`, concatenación `~`, filtros
+  `length`/`tojson`/`int`/`trim`/`default`/`replace` (más `lower`/`upper` del código),
+  `{% if/elif/else/endif %}`, `{% set %}`,
   operadores de comparación/lógicos/`in`/`is defined`, slicing `[:n]`/`[-n:]`, aritmética `+ -`,
   control de espacios `{%- -%}`, StrictUndefined. Sobre strings, `length`, los índices y los
   slices cuentan code points como el `str` de Python (no bytes); con UTF-8 inválido, cada
