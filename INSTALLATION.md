@@ -87,6 +87,25 @@ Solo hacen falta las de los proveedores que vayas a usar. Otras variables útile
 
 El plazo también se fija por modelo en `mini.yaml` con `model.model_kwargs.timeout` (segundos, como en litellm), que gana a `THRIFTY_HTTP_TIMEOUT`.
 
+### Rutas por prefijo
+
+En la clase litellm (la del `mini.yaml` integrado) el prefijo del modelo decide a qué proveedor va el request y con qué clave:
+
+| Prefijo | Base por defecto | Variable de base | Clave |
+|---|---|---|---|
+| `zai/` | `open.bigmodel.cn/api/coding/paas/v4` | `ZAI_API_BASE` | `GLM_API_KEY` |
+| `anthropic/…` | `api.anthropic.com/v1` | — | `ANTHROPIC_API_KEY` |
+| `openrouter/` | `openrouter.ai/api/v1` | `OPENROUTER_API_BASE` | `OPENROUTER_API_KEY` |
+| `gemini/` | `generativelanguage.googleapis.com/v1beta/openai` | `GEMINI_API_BASE` | `GEMINI_API_KEY` |
+| `deepseek/` | `api.deepseek.com/v1` | `DEEPSEEK_API_BASE` | `DEEPSEEK_API_KEY` |
+| `groq/` | `api.groq.com/openai/v1` | `GROQ_API_BASE` | `GROQ_API_KEY` |
+| `mistral/` | `api.mistral.ai/v1` | `MISTRAL_API_BASE` | `MISTRAL_API_KEY` |
+| `xai/` | `api.x.ai/v1` | `XAI_API_BASE` | `XAI_API_KEY` |
+| `moonshotai/` | `api.moonshot.ai/v1` | `MOONSHOT_API_BASE` | `MOONSHOT_API_KEY` |
+| `openai/`, `openai-` | `api.openai.com/v1` | `OPENAI_API_BASE` | `OPENAI_API_KEY` |
+
+Sin prefijo conocido, el modelo va al fallback OpenAI (`OPENAI_API_BASE` o `api.openai.com`, sin exigir clave). Reglas de corte ANTES de enviar: si el prefijo exige clave (`zai/`, `openrouter/`, `gemini/`, …) y falta su `*_API_KEY`, el turno cierra con `falta <KEY> para <proveedor>` en vez de esperar reintentos de un 401 (Kimi del catálogo exige `KIMI_API_KEY`; ya NO cae a `OPENAI_API_KEY`). Los prefijos `azure/`, `google/`, `portkey/` y `requesty/` no tienen ruta en esta clase: usa la `model_class` de ese proveedor o `openai/<id>` con `OPENAI_API_BASE`. En `/model`, un id que no está en el catálogo y no lleva prefijo se rechaza con una sugerencia (un typo ya no manda la conversación a api.openai.com).
+
 ## Primer arranque
 
 ```sh

@@ -44,6 +44,7 @@ const SERVER_SCRIPT =
     \\import http.server, json, sys, time, os, threading
     \\port, mode = int(sys.argv[1]), sys.argv[2]
     \\count = [0]
+    \\last_auth = ["", ""]
     \\def final(text):
     \\    return {"id": "x", "object": "chat.completion", "created": 0, "model": "fake",
     \\            "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
@@ -54,10 +55,14 @@ const SERVER_SCRIPT =
     \\        self.send_response(code); self.send_header("Content-Type", "application/json")
     \\        self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
     \\    def do_GET(self):
+    \\        if self.path == "/auth":
+    \\            return self.send(200, (last_auth[0] + "|" + last_auth[1]).encode())
     \\        self.send(200, str(count[0]).encode())
     \\    def do_POST(self):
     \\        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
     \\        count[0] += 1
+    \\        last_auth[0] = self.headers.get("Authorization", "")
+    \\        last_auth[1] = body.get("model", "")
     \\        n = count[0]
     \\        if mode == "noobj":
     \\            if n == 1: return self.send(200, b"[]")
@@ -70,6 +75,8 @@ const SERVER_SCRIPT =
     \\            if n == 1: return self.send(503, json.dumps({"error": {"message": "overloaded"}}).encode())
     \\            if n == 3: return self.send(200, b"<html>bad gateway</html>")
     \\            return self.send(200, json.dumps(final("respuesta-tras-503")).encode())
+    \\        if mode == "auth":
+    \\            return self.send(200, json.dumps(final("respuesta-normal")).encode())
     \\        if body.get("model") == "glm-5.3-flash":
     \\            return self.send(401, json.dumps({"error": {"message": "invalid api key", "type": "auth"}}, indent=2).encode())
     \\        return self.send(400, json.dumps({"error": {"message": "Unsupported value: reasoning_effort"}}).encode())
@@ -400,5 +407,53 @@ test "e2e provider-error-text-viejo: un 503 recuperado no contamina el SyntaxErr
     try s.waitFor("SyntaxError");
     const after = s.captured.items[mark..];
     try std.testing.expect(std.mem.indexOf(u8, after, "HTTP 503") == null);
+    try s.quit();
+}
+
+test "e2e ruteo-proveedor-y-clave: openrouter viaja con su clave y k3 sin KIMI_API_KEY corta" {
+    if (!supports_pty) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Todas las rutas al servidor falso (que registra la cabecera Authorization).
+    var s: Session = undefined;
+    try s.start(alloc, &threaded, &tmp, 20097, "auth", "openai/fake", &.{
+        .{ "OPENAI_API_KEY", "sk-OPENAI-SECRET" },
+        .{ "OPENROUTER_API_BASE", "http://127.0.0.1:20097" },
+        .{ "OPENROUTER_API_KEY", "or-key" },
+    });
+    defer s.stop();
+
+    try s.waitFor("Run /help for commands");
+    // /model openrouter/qwen/qwen3-coder: el request lleva Bearer or-key y el
+    // id pelado del prefijo, nunca la clave de OpenAI.
+    typeKeys(s.master, "/model openrouter/qwen/qwen3-coder");
+    try settle(alloc, s.master, &s.captured);
+    typeKeys(s.master, "\r");
+    try settle(alloc, s.master, &s.captured);
+    typeKeys(s.master, "hola\r");
+    try s.waitFor("respuesta-normal");
+    const auth = try miniswe.httpclient.get(alloc, "http://127.0.0.1:20097/auth", .{});
+    try std.testing.expectEqualStrings("Bearer or-key|qwen/qwen3-coder", auth.body);
+
+    // /model k3 sin KIMI_API_KEY (opción A del dueño): el turno corta antes
+    // de enviar y la pantalla nombra KIMI_API_KEY; el servidor jamás ve la
+    // clave de OpenAI (ni POST nuevo).
+    const posts_before = try s.posts();
+    typeKeys(s.master, "/model k3");
+    try settle(alloc, s.master, &s.captured);
+    typeKeys(s.master, "\r");
+    try settle(alloc, s.master, &s.captured);
+    typeKeys(s.master, "otra\r");
+    try s.waitFor("KIMI_API_KEY");
+    try s.waitFor("falta KIMI_API_KEY para Kimi");
+    try std.testing.expectEqual(posts_before, try s.posts());
+    const auth2 = try miniswe.httpclient.get(alloc, "http://127.0.0.1:20097/auth", .{});
+    try std.testing.expect(std.mem.indexOf(u8, auth2.body, "sk-OPENAI-SECRET") == null);
     try s.quit();
 }

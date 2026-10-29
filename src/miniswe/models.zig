@@ -12,6 +12,7 @@ pub const cache_control = @import("models/cache_control.zig");
 pub const usage_tokens = @import("models/usage_tokens.zig");
 pub const context_windows = @import("models/context_windows.zig");
 pub const model_registry = @import("models/model_registry.zig");
+pub const provider_routes = @import("models/provider_routes.zig");
 pub const response_guard = @import("models/response_guard.zig");
 pub const error_text = @import("models/error_text.zig");
 pub const anthropic_utils = @import("models/anthropic_utils.zig");

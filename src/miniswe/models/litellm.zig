@@ -12,6 +12,7 @@ const actions_text = @import("actions_text.zig");
 const anthropic_utils = @import("anthropic_utils.zig");
 const cache_control = @import("cache_control.zig");
 const model_registry = @import("model_registry.zig");
+const provider_routes = @import("provider_routes.zig");
 const usage_tokens = @import("usage_tokens.zig");
 const retry_mod = @import("retry.zig");
 const response_guard = @import("response_guard.zig");
@@ -278,28 +279,7 @@ fn putUsageTokens(alloc: std.mem.Allocator, extra: *std.json.ObjectMap, usage: ?
 }
 
 pub fn providerBaseUrl(model_name: []const u8, env: *EnvMap) []const u8 {
-    // Catálogo portado de Maka: la ruta manda sobre la heurística de prefijos.
-    if (model_registry.find(model_name)) |entry| {
-        switch (entry.route) {
-            .cliproxy => return env.get("CLIPROXY_API_BASE") orelse model_registry.cliproxy_default_base,
-            .zai => return env.get("ZAI_API_BASE") orelse model_registry.zai_default_base,
-            .kimi => return env.get("KIMI_API_BASE") orelse model_registry.kimi_default_base,
-        }
-    }
-    if (std.mem.startsWith(u8, model_name, "zai/")) {
-        if (env.get("ZAI_API_BASE")) |base| return base;
-        return "https://open.bigmodel.cn/api/coding/paas/v4";
-    }
-    if (std.mem.startsWith(u8, model_name, "anthropic")) {
-        return "https://api.anthropic.com/v1";
-    }
-    if (std.mem.startsWith(u8, model_name, "openrouter")) {
-        return "https://openrouter.ai/api/v1";
-    }
-    if (env.get("OPENAI_API_BASE")) |base| {
-        return base;
-    }
-    return "https://api.openai.com/v1";
+    return provider_routes.resolve(model_name, env).base;
 }
 
 pub fn chatCompletionsUrl(alloc: std.mem.Allocator, base: []const u8) ![]const u8 {
@@ -308,45 +288,22 @@ pub fn chatCompletionsUrl(alloc: std.mem.Allocator, base: []const u8) ![]const u
 
 pub fn authHeaders(alloc: std.mem.Allocator, model_name: []const u8, env: *EnvMap) ![]const Header {
     var out: std.ArrayList(Header) = .empty;
-    // Rutas portadas de Maka: cliproxy es local y no pide api-key; zai y kimi
-    // usan su clave propia.
-    if (model_registry.find(model_name)) |entry| {
-        switch (entry.route) {
-            .cliproxy => return out.items,
-            .zai => {
-                if (env.get("GLM_API_KEY")) |key| {
-                    const val = try std.fmt.allocPrint(alloc, "Bearer {s}", .{key});
-                    try out.append(alloc, .{ .name = "authorization", .value = val });
-                }
-                return out.items;
-            },
-            .kimi => {
-                const key = env.get("KIMI_API_KEY") orelse env.get("OPENAI_API_KEY");
-                if (key) |k| {
-                    const val = try std.fmt.allocPrint(alloc, "Bearer {s}", .{k});
-                    try out.append(alloc, .{ .name = "authorization", .value = val });
-                }
-                return out.items;
-            },
-        }
-    }
-    if (std.mem.startsWith(u8, model_name, "zai/")) {
-        if (env.get("GLM_API_KEY")) |key| {
-            const val = try std.fmt.allocPrint(alloc, "Bearer {s}", .{key});
-            try out.append(alloc, .{ .name = "authorization", .value = val });
-        }
-        return out.items;
-    }
-    if (std.mem.startsWith(u8, model_name, "anthropic")) {
-        if (env.get("ANTHROPIC_API_KEY")) |key| {
-            try out.append(alloc, .{ .name = "x-api-key", .value = key });
-        }
-        try out.append(alloc, .{ .name = "anthropic-version", .value = "2023-06-01" });
-    } else {
-        if (env.get("OPENAI_API_KEY")) |key| {
-            const val = try std.fmt.allocPrint(alloc, "Bearer {s}", .{key});
-            try out.append(alloc, .{ .name = "authorization", .value = val });
-        }
+    const r = provider_routes.resolve(model_name, env);
+    switch (r.auth) {
+        .none => {},
+        .bearer => {
+            if (r.key.len > 0) {
+                const val = try std.fmt.allocPrint(alloc, "Bearer {s}", .{r.key});
+                try out.append(alloc, .{ .name = "authorization", .value = val });
+            }
+        },
+        .x_api_key => {
+            // Ruta Anthropic: x-api-key + versión, como siempre.
+            if (r.key.len > 0) {
+                try out.append(alloc, .{ .name = "x-api-key", .value = r.key });
+            }
+            try out.append(alloc, .{ .name = "anthropic-version", .value = "2023-06-01" });
+        },
     }
     return out.items;
 }
@@ -357,40 +314,45 @@ pub fn envNonEmpty(env: *const EnvMap, key: []const u8) bool {
     return v.len > 0;
 }
 
-/// Contexto para explicar un fallo del proveedor: la ruta (gateway local o
-/// directa) y la clave que authHeaders manda para este modelo. Sigue la
-/// misma tabla que authHeaders: un 401 de z.ai nombra GLM_API_KEY, no al
-/// gateway local que esa ruta no usa.
-pub fn errorContextFor(model_name: []const u8, env: *const EnvMap) model_registry.ErrorContext {
-    const Direct = struct {
-        fn ctx(e: *const EnvMap, label: []const u8, key: []const u8) model_registry.ErrorContext {
-            return .{
-                .gateway = false,
-                .provider_label = label,
-                .key_env = key,
-                .key_present = envNonEmpty(e, key),
-            };
-        }
-    };
-    if (model_registry.find(model_name)) |entry| {
-        switch (entry.route) {
-            .cliproxy => return .{},
-            .zai => return Direct.ctx(env, "z.ai", "GLM_API_KEY"),
-            // authHeaders cae a OPENAI_API_KEY si falta la de Kimi: se nombra
-            // la clave que de verdad viajó.
-            .kimi => {
-                const kimi_set = envNonEmpty(env, "KIMI_API_KEY");
-                const openai_set = envNonEmpty(env, "OPENAI_API_KEY");
-                const key = if (!kimi_set and openai_set) "OPENAI_API_KEY" else "KIMI_API_KEY";
-                return Direct.ctx(env, "Kimi", key);
-            },
-        }
+/// Corte antes de enviar (ruteo-proveedor-y-clave): un prefijo sin ruta en
+/// esta clase o una clave que falta no merecen esperar 10 reintentos de un
+/// 401 que ya se sabe. Escribe el motivo en el provider_error del modelo.
+/// Devuelve el error con el que el query debe cortar, o null si la ruta está
+/// completa.
+pub fn routeCutError(provider_error: *ProviderErrorSlot, model_name: []const u8, env: *const EnvMap) ?anyerror {
+    const r = provider_routes.resolve(model_name, env);
+    switch (r.kind) {
+        .unroutable => {
+            provider_error.print("sin ruta para '{s}' en la clase litellm: usa la model_class de ese proveedor o openai/{s} con OPENAI_API_BASE", .{ r.prefix, model_name[r.prefix.len..] });
+            return error.UnroutableModel;
+        },
+        else => {},
     }
-    if (std.mem.startsWith(u8, model_name, "zai/")) return Direct.ctx(env, "z.ai", "GLM_API_KEY");
-    if (std.mem.startsWith(u8, model_name, "anthropic")) return Direct.ctx(env, "Anthropic", "ANTHROPIC_API_KEY");
-    if (std.mem.startsWith(u8, model_name, "openrouter")) return Direct.ctx(env, "OpenRouter", "OPENAI_API_KEY");
-    const label = if (env.get("OPENAI_API_BASE") != null) "el endpoint de OPENAI_API_BASE" else "OpenAI";
-    return Direct.ctx(env, label, "OPENAI_API_KEY");
+    if (r.require_key and !r.base_overridden and r.key.len == 0) {
+        provider_error.print("falta {s} para {s}", .{ r.key_env, r.label });
+        return error.MissingApiKey;
+    }
+    return null;
+}
+
+/// Contexto para explicar un fallo del proveedor: la ruta (gateway local o
+/// directa) y la clave que authHeaders manda para este modelo (misma tabla:
+/// provider_routes.resolve). Un 401 de z.ai nombra GLM_API_KEY, no al gateway
+/// local que esa ruta no usa.
+pub fn errorContextFor(model_name: []const u8, env: *const EnvMap) model_registry.ErrorContext {
+    const r = provider_routes.resolve(model_name, env);
+    // El fallback OpenAI y el prefijo openai/ nombran el endpoint real cuando
+    // OPENAI_API_BASE re-apunta la ruta (como siempre).
+    const label = if (std.mem.eql(u8, r.key_env, "OPENAI_API_KEY") and r.kind != .catalog_cliproxy)
+        (if (env.get("OPENAI_API_BASE") != null) "el endpoint de OPENAI_API_BASE" else "OpenAI")
+    else
+        r.label;
+    return .{
+        .gateway = r.kind == .catalog_cliproxy,
+        .provider_label = label,
+        .key_env = r.key_env,
+        .key_present = r.key.len > 0,
+    };
 }
 
 // ---------- tabla de costos ----------
@@ -735,6 +697,9 @@ pub const LitellmModel = struct {
 
     pub fn query(self: *LitellmModel, alloc: std.mem.Allocator, messages: []const Value, ib: *const exceptions.InterruptBuffer) anyerror!Value {
         self.clearErrors();
+        // Corte antes de enviar: prefijo sin ruta en esta clase o clave que
+        // falta (ruteo-proveedor-y-clave). Sin transporte.
+        if (routeCutError(&self.provider_error, self.opts.model_name, &self.env)) |e| return e;
         const prepared = try self.prepareMessagesForApi(alloc, messages);
         var body: std.json.ObjectMap = .empty;
         try body.put(alloc, "model", .{ .string = apiModelName(self.opts.model_name) });
@@ -953,6 +918,7 @@ pub const LitellmTextbasedModel = struct {
 
     pub fn query(self: *LitellmTextbasedModel, alloc: std.mem.Allocator, messages: []const Value, ib: *const exceptions.InterruptBuffer) anyerror!Value {
         self.inner.clearErrors();
+        if (routeCutError(&self.inner.provider_error, self.inner.opts.model_name, &self.inner.env)) |e| return e;
         const prepared = try self.inner.prepareMessagesForApi(alloc, messages);
         var body: std.json.ObjectMap = .empty;
         try body.put(alloc, "model", .{ .string = apiModelName(self.inner.opts.model_name) });

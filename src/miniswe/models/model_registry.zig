@@ -14,7 +14,7 @@
 //!               sesión se ata con `prompt_cache_key`, que es también la clave
 //!               del prompt cache de la config de cliproxy.
 //!   .zai      → open.bigmodel.cn/api/coding/paas/v4 (GLM_API_KEY)
-//!   .kimi     → api.kimi.com/coding/v1 (OPENAI_API_KEY)
+//!   .kimi     → api.kimi.com/coding/v1 (KIMI_API_KEY)
 const std = @import("std");
 const response_guard = @import("response_guard.zig");
 
@@ -416,6 +416,11 @@ pub fn apiErrorLineFor(alloc: std.mem.Allocator, err_name: []const u8, provider_
         } else {
             try reason_buf.appendSlice(alloc, e.note);
         }
+    } else if (std.mem.eql(u8, err_name, "MissingApiKey") or std.mem.eql(u8, err_name, "UnroutableModel")) {
+        // Corte antes de enviar (ruteo-proveedor-y-clave): el provider_text
+        // YA es la explicación («falta KIMI_API_KEY para Kimi», «sin ruta
+        // para 'azure/'…»).
+        try reason_buf.print(alloc, " · {s}", .{response_guard.utf8Prefix(provider_text, 140)});
     }
 
     var detail_buf: std.ArrayList(u8) = .empty;

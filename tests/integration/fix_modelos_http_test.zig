@@ -31,10 +31,13 @@ const supports_shell = switch (builtin.target.os.tag) {
 /// - errors: el último mensaje de usuario elige status y cuerpo.
 /// - stale: POST#1 → 503, POST#2 → respuesta válida, POST#3 → 200 con HTML
 ///   (después, respuesta válida): un 503 recuperado y un SyntaxError real.
+/// - auth: además registra la última cabecera Authorization y el model del
+///   body (GET /auth devuelve "auth|model" del último POST).
 const SERVER_SCRIPT =
     \\import http.server, json, sys, time, os, threading
     \\port, mode = int(sys.argv[1]), sys.argv[2]
     \\count = [0]
+    \\last_auth = ["", ""]
     \\def final(text):
     \\    return {"id": "x", "object": "chat.completion", "created": 0, "model": "fake",
     \\            "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
@@ -45,10 +48,14 @@ const SERVER_SCRIPT =
     \\        self.send_response(code); self.send_header("Content-Type", "application/json")
     \\        self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
     \\    def do_GET(self):
+    \\        if self.path == "/auth":
+    \\            return self.send(200, (last_auth[0] + "|" + last_auth[1]).encode())
     \\        self.send(200, str(count[0]).encode())
     \\    def do_POST(self):
     \\        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
     \\        count[0] += 1
+    \\        last_auth[0] = self.headers.get("Authorization", "")
+    \\        last_auth[1] = body.get("model", "")
     \\        n = count[0]
     \\        if mode == "noobj":
     \\            if n == 1: return self.send(200, b"[]")
@@ -435,4 +442,102 @@ test "provider-error-text-viejo: la compactación con un 503 recuperado no enven
     const turn = since(second, first);
     try testing.expect(has(turn, "SyntaxError"));
     try testing.expect(!has(turn, "HTTP 503"));
+}
+
+test "ruteo-proveedor-y-clave: /model manda cada prefijo a su base y su clave; un typo se rechaza" {
+    if (!supports_shell) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var threaded = std.Io.Threaded.init(alloc, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const repo = try std.process.currentPathAlloc(io, alloc);
+    const dir = try std.fmt.allocPrint(alloc, "{s}/.zig-cache/tmp/{s}", .{ repo, tmp.sub_path[0..] });
+    var server = try Server.start(alloc, io, dir, 20096, "auth");
+    defer server.child.kill(io);
+
+    // TODAS las bases al servidor falso: ningún request sale de la máquina.
+    var env = try helpers.makeEnv(alloc, &.{
+        .{ "OPENAI_API_BASE", server.base },
+        .{ "ZAI_API_BASE", server.base },
+        .{ "KIMI_API_BASE", server.base },
+        .{ "CLIPROXY_API_BASE", server.base },
+        .{ "OPENROUTER_API_BASE", server.base },
+        .{ "GEMINI_API_BASE", server.base },
+        .{ "OPENAI_API_KEY", "sk-OPENAI-SECRET" },
+        .{ "GEMINI_API_KEY", "gem-key" },
+        .{ "KIMI_API_KEY", "kimi-key" },
+        .{ "MSWEA_SEARCH_TOOL", "bash" },
+    });
+
+    // Fábrica real (como mini_tui): getModel sobre la config compartida, con
+    // el transporte real y sleep no-op, contando las construcciones.
+    const FactoryCtx = struct {
+        alloc: std.mem.Allocator,
+        env: *helpers.EnvMap,
+        base_cfg: std.json.Value,
+        makes: usize = 0,
+        fn make(ctx_ptr: *anyopaque, a: std.mem.Allocator, name: []const u8, effort: []const u8) anyerror!miniswe.models.Model {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            self.makes += 1;
+            const cfg = try miniswe.models.configWithReasoningEffort(a, self.base_cfg, effort);
+            const rebuilt = try miniswe.models.getModel(a, name, &cfg, self.env, .{});
+            switch (rebuilt) {
+                .litellm => |m| m.runtime = .{ .transport = litellm.defaultTransport(), .sleep_fn = noSleep },
+                .litellm_textbased => |m| m.inner.runtime = .{ .transport = litellm.defaultTransport(), .sleep_fn = noSleep },
+                else => {},
+            }
+            return rebuilt;
+        }
+    };
+    var cfg_obj: std.json.ObjectMap = .empty;
+    try cfg_obj.put(alloc, "cost_tracking", .{ .string = "ignore_errors" });
+    var fctx = FactoryCtx{ .alloc = alloc, .env = &env, .base_cfg = .{ .object = cfg_obj } };
+    const start_model = try miniswe.models.getModel(alloc, "openai/fake", &.{ .object = cfg_obj }, &env, .{});
+    const app = try tui.app.ThriftyApp.init(alloc, .{
+        .model = start_model,
+        .model_name = "openai/fake",
+        .model_label = "openai/fake",
+        .env = .{ .local = try miniswe.environments.local.LocalEnvironment.init(alloc, .{ .cwd = dir }) },
+        .cwd = dir,
+        .home = repo,
+        .rows = 30,
+        .cols = 160,
+        .step_limit = 0,
+        .tool_rows = .detailed,
+        .model_factory = .{ .ctx = &fctx, .make = FactoryCtx.make },
+    });
+    defer app.deinit();
+
+    // /model gemini/gemini-x + mensaje: el servidor recibe Bearer gem-key en
+    // /chat/completions y el model pelado «gemini-x».
+    try submit(app, "/model gemini/gemini-x");
+    try submit(app, "hola");
+    var first = try app.transcriptTextForTesting(alloc);
+    try testing.expect(has(since(first, ""), "respuesta-normal"));
+    const auth = try miniswe.httpclient.get(alloc, try std.fmt.allocPrint(alloc, "{s}/auth", .{server.base}), .{});
+    try testing.expectEqualStrings("Bearer gem-key|gemini-x", auth.body);
+    try testing.expectEqual(@as(usize, 1), fctx.makes);
+
+    // /model glm-5.4 (typo): rechazo con sugerencia, sin reconstruir y sin
+    // ningún POST nuevo con la clave de OpenAI.
+    const posts_before = try server.posts(alloc);
+    try submit(app, "/model glm-5.4");
+    first = try app.transcriptTextForTesting(alloc);
+    try testing.expect(has(first, "modelo desconocido: glm-5.4"));
+    try testing.expect(has(first, "openai/glm-5.4"));
+    try testing.expect(std.mem.indexOf(u8, first, "quisiste decir glm-5.") != null);
+    try testing.expectEqual(@as(usize, 1), fctx.makes);
+    try testing.expectEqual(posts_before, try server.posts(alloc));
+
+    // El modelo sigue siendo gemini: el turno siguiente responde con gem-key.
+    try submit(app, "otra");
+    const second = try app.transcriptTextForTesting(alloc);
+    try testing.expect(has(since(second, first), "respuesta-normal"));
+    const auth2 = try miniswe.httpclient.get(alloc, try std.fmt.allocPrint(alloc, "{s}/auth", .{server.base}), .{});
+    try testing.expectEqualStrings("Bearer gem-key|gemini-x", auth2.body);
 }

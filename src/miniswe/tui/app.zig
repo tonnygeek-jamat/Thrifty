@@ -3736,6 +3736,24 @@ pub const ThriftyApp = struct {
             try self.writeNotice("cambio de modelo no disponible: el binario no inyectó la fábrica");
             return;
         };
+        // ruteo-proveedor-y-clave (opción C): un id sin catálogo y sin prefijo
+        // con ruta es un typo; antes caía al fallback OpenAI y mandaba la
+        // conversación completa a OPENAI_API_BASE o a api.openai.com. Se
+        // rechaza sugiriendo el id más parecido. El nombre con el que ARRANCÓ
+        // la sesión se respeta (vino de la config del dueño): sólo corta un
+        // nombre NUEVO tecleado en /model.
+        if (!std.mem.eql(u8, name, self.current_model_name) and !root.models.provider_routes.isKnownName(name)) {
+            const suggestion = root.models.provider_routes.closestCatalogId(name);
+            const msg = if (suggestion) |close|
+                try std.fmt.allocPrint(self.alloc, "modelo desconocido: {s} · ¿quisiste decir {s}? para un endpoint propio usa openai/{s} con OPENAI_API_BASE", .{ name, close, name })
+            else
+                try std.fmt.allocPrint(self.alloc, "modelo desconocido: {s} · para un endpoint propio usa openai/{s} con OPENAI_API_BASE", .{ name, name });
+            defer self.alloc.free(msg);
+            self.closeModelPicker();
+            try self.writeNotice(msg);
+            try self.paintFrame();
+            return;
+        }
         const model = factory.make(factory.ctx, self.alloc, name, self.effort.label()) catch |err| {
             try self.writeNotice(@errorName(err));
             return;

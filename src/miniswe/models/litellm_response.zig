@@ -141,6 +141,9 @@ pub const LitellmResponseModel = struct {
         // recuperado sigue legible tras esta llamada y nunca explica la
         // siguiente.
         self.clearErrors();
+        // Corte antes de enviar: prefijo sin ruta en esta clase o clave que
+        // falta (ruteo-proveedor-y-clave). Sin transporte.
+        if (litellm.routeCutError(&self.provider_error, self.opts.model_name, &self.env)) |e| return e;
         const prepared = try self.prepareMessagesForApi(alloc, messages);
         var body: std.json.ObjectMap = .empty;
         try body.put(alloc, "model", .{ .string = litellm.apiModelName(self.opts.model_name) });

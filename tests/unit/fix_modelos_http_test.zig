@@ -595,10 +595,11 @@ const Step = struct {
 const SeqTransport = struct {
     steps: []const Step,
     calls: usize = 0,
+    last: ?litellm.Request = null,
 
     fn call(ctx: *anyopaque, alloc: std.mem.Allocator, req: litellm.Request) anyerror!litellm.Response {
-        _ = req;
         const self: *SeqTransport = @ptrCast(@alignCast(ctx));
+        self.last = .{ .url = try alloc.dupe(u8, req.url), .body = try alloc.dupe(u8, req.body) };
         const step = self.steps[@min(self.calls, self.steps.len - 1)];
         self.calls += 1;
         if (step.err) |e| return e;
@@ -743,14 +744,16 @@ test "errores-proveedor-mal-atribuidos: Model.errorContext sigue la ruta y la cl
     const opus = try models.getModel(a, "claude-opus-5-5", &empty, &no_keys, .{});
     try testing.expect(opus.errorContext().gateway);
 
-    // OpenAI genérico, y Kimi con la clave que authHeaders manda de verdad.
+    // OpenAI genérico, y Kimi SIEMPRE con KIMI_API_KEY (decisión del dueño,
+    // opción A de ruteo-proveedor-y-clave: sin fallback a OPENAI_API_KEY).
     var oai = try helpers.makeEnv(a, &.{.{ "OPENAI_API_KEY", "k" }});
     const fake = try models.getModel(a, "openai/fake", &empty, &oai, .{});
     try testing.expectEqualStrings("OPENAI_API_KEY", fake.errorContext().key_env);
     try testing.expectEqualStrings("OpenAI", fake.errorContext().provider_label);
     try testing.expect(!fake.errorContext().gateway);
     const kimi = try models.getModel(a, "kimi-k3", &empty, &oai, .{});
-    try testing.expectEqualStrings("OPENAI_API_KEY", kimi.errorContext().key_env);
+    try testing.expectEqualStrings("KIMI_API_KEY", kimi.errorContext().key_env);
+    try testing.expect(!kimi.errorContext().key_present);
     var kimi_env = try helpers.makeEnv(a, &.{ .{ "OPENAI_API_KEY", "k" }, .{ "KIMI_API_KEY", "k" } });
     try testing.expectEqualStrings("KIMI_API_KEY", (try models.getModel(a, "kimi-k3", &empty, &kimi_env, .{})).errorContext().key_env);
 
@@ -770,4 +773,132 @@ test "errores-proveedor-mal-atribuidos: Model.errorContext sigue la ruta y la cl
     const dctx = det.errorContext();
     try testing.expect(dctx.gateway);
     try testing.expectEqualStrings("", dctx.key_env);
+}
+
+// =====================================================================
+// ruteo-proveedor-y-clave
+// =====================================================================
+
+const routes = models.provider_routes;
+
+test "ruteo-proveedor-y-clave: cada prefijo resuelve base, override, clave y estilo" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = [_]struct { name: []const u8, base_env: []const u8, default_base: []const u8, key_env: []const u8, auth: routes.AuthStyle }{
+        .{ .name = "gemini/gemini-x", .base_env = "GEMINI_API_BASE", .default_base = "https://generativelanguage.googleapis.com/v1beta/openai", .key_env = "GEMINI_API_KEY", .auth = .bearer },
+        .{ .name = "deepseek/r1", .base_env = "DEEPSEEK_API_BASE", .default_base = "https://api.deepseek.com/v1", .key_env = "DEEPSEEK_API_KEY", .auth = .bearer },
+        .{ .name = "groq/llama-4", .base_env = "GROQ_API_BASE", .default_base = "https://api.groq.com/openai/v1", .key_env = "GROQ_API_KEY", .auth = .bearer },
+        .{ .name = "mistral/large", .base_env = "MISTRAL_API_BASE", .default_base = "https://api.mistral.ai/v1", .key_env = "MISTRAL_API_KEY", .auth = .bearer },
+        .{ .name = "xai/grok-5", .base_env = "XAI_API_BASE", .default_base = "https://api.x.ai/v1", .key_env = "XAI_API_KEY", .auth = .bearer },
+        .{ .name = "moonshotai/x1.5", .base_env = "MOONSHOT_API_BASE", .default_base = "https://api.moonshot.ai/v1", .key_env = "MOONSHOT_API_KEY", .auth = .bearer },
+        .{ .name = "openai/gpt-5", .base_env = "OPENAI_API_BASE", .default_base = "https://api.openai.com/v1", .key_env = "OPENAI_API_KEY", .auth = .bearer },
+    };
+    for (cases) |c| {
+        var env = try helpers.makeEnv(a, &.{});
+        const r = routes.resolve(c.name, &env);
+        try testing.expectEqualStrings(c.default_base, r.base);
+        try testing.expect(!r.base_overridden);
+        try testing.expectEqualStrings(c.key_env, r.key_env);
+        try testing.expectEqual(c.auth, r.auth);
+
+        // El *_API_BASE re-apunta la ruta (y quita el corte por clave).
+        var over = try helpers.makeEnv(a, &.{ .{ c.base_env, "http://127.0.0.1:9/v1" } });
+        const r2 = routes.resolve(c.name, &over);
+        try testing.expectEqualStrings("http://127.0.0.1:9/v1", r2.base);
+        try testing.expect(r2.base_overridden);
+    }
+
+    // anthropic sin env override (como siempre) y con x-api-key. (El id pelado
+    // de un modelo del catálogo ganaría antes: la ruta cliproxy manda.)
+    var ant = try helpers.makeEnv(a, &.{.{ "ANTHROPIC_API_KEY", "sk-ant" }});
+    const ar = routes.resolve("anthropic/claude-sonnet-4-5", &ant);
+    try testing.expectEqualStrings("https://api.anthropic.com/v1", ar.base);
+    try testing.expectEqualStrings("ANTHROPIC_API_KEY", ar.key_env);
+    try testing.expectEqual(routes.AuthStyle.x_api_key, ar.auth);
+    const h = try litellm.authHeaders(a, "anthropic/claude-sonnet-4-5", &ant);
+    var saw_key = false;
+    var saw_version = false;
+    for (h) |hdr| {
+        if (std.mem.eql(u8, hdr.name, "x-api-key")) {
+            try testing.expectEqualStrings("sk-ant", hdr.value);
+            saw_key = true;
+        }
+        if (std.mem.eql(u8, hdr.name, "anthropic-version")) saw_version = true;
+    }
+    try testing.expect(saw_key and saw_version);
+}
+
+test "ruteo-proveedor-y-clave: gemini sin clave corta ANTES de enviar; con base propia no" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const msgs = try userMessages(a);
+    var ib = exceptions.InterruptBuffer{};
+
+    // Sin GEMINI_API_KEY ni GEMINI_API_BASE: corte sin tocar el transporte.
+    var no_key = try helpers.makeEnv(a, &.{});
+    var ft = SeqTransport{ .steps = &.{.{ .status = 200, .body = VALID_CHAT }} };
+    const m = try litellm.LitellmModel.init(a, .{ .model_name = "gemini/gemini-x", .cost_tracking = "ignore_errors", .search_tool = .bash }, &no_key, ft.runtime());
+    try testing.expectError(error.MissingApiKey, m.query(a, msgs, &ib));
+    try testing.expectEqual(@as(usize, 0), ft.calls);
+    try testing.expect(std.mem.indexOf(u8, m.lastProviderErrorText(), "GEMINI_API_KEY") != null);
+    const line = try registry.apiErrorLineFor(a, "MissingApiKey", m.lastProviderErrorText(), litellm.errorContextFor(m.opts.model_name, &m.env));
+    try testing.expectEqualStrings("API: MissingApiKey · falta GEMINI_API_KEY para Gemini — el turno se cerró", line);
+
+    // Con GEMINI_API_BASE propio el corte no aplica (endpoint del usuario).
+    var with_base = try helpers.makeEnv(a, &.{.{ "GEMINI_API_BASE", "http://127.0.0.1:9/v1" }});
+    var ft2 = SeqTransport{ .steps = &.{.{ .status = 200, .body = VALID_CHAT }} };
+    const m2 = try litellm.LitellmModel.init(a, .{ .model_name = "gemini/gemini-x", .cost_tracking = "ignore_errors", .search_tool = .bash }, &with_base, ft2.runtime());
+    _ = try m2.query(a, msgs, &ib);
+    try testing.expectEqual(@as(usize, 1), ft2.calls);
+    try testing.expectEqualStrings("http://127.0.0.1:9/v1/chat/completions", ft2.last.?.url);
+
+    // azure/: sin ruta en esta clase, sin transporte.
+    var ft3 = SeqTransport{ .steps = &.{.{ .status = 200, .body = VALID_CHAT }} };
+    const m3 = try litellm.LitellmModel.init(a, .{ .model_name = "azure/gpt-deploy", .cost_tracking = "ignore_errors", .search_tool = .bash }, &no_key, ft3.runtime());
+    try testing.expectError(error.UnroutableModel, m3.query(a, msgs, &ib));
+    try testing.expectEqual(@as(usize, 0), ft3.calls);
+    try testing.expect(std.mem.indexOf(u8, m3.lastProviderErrorText(), "azure/") != null);
+
+    // El fallback OpenAI de toda la vida sigue sin cortar («test/x»).
+    var ft4 = SeqTransport{ .steps = &.{.{ .status = 200, .body = VALID_CHAT }} };
+    const m4 = try litellm.LitellmModel.init(a, .{ .model_name = "test/x", .cost_tracking = "ignore_errors", .search_tool = .bash }, &no_key, ft4.runtime());
+    _ = try m4.query(a, msgs, &ib);
+    try testing.expectEqual(@as(usize, 1), ft4.calls);
+}
+
+test "ruteo-proveedor-y-clave: kimi ya no cae a OPENAI_API_KEY (opción A del dueño)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const msgs = try userMessages(a);
+    var ib = exceptions.InterruptBuffer{};
+
+    // k3 del catálogo con SOLO la clave de OpenAI: corta nombrando KIMI_API_KEY.
+    var oai_only = try helpers.makeEnv(a, &.{.{ "OPENAI_API_KEY", "sk-openai" }});
+    var ft = SeqTransport{ .steps = &.{.{ .status = 200, .body = VALID_CHAT }} };
+    const m = try litellm.LitellmModel.init(a, .{ .model_name = "k3", .cost_tracking = "ignore_errors", .search_tool = .bash }, &oai_only, ft.runtime());
+    try testing.expectError(error.MissingApiKey, m.query(a, msgs, &ib));
+    try testing.expectEqual(@as(usize, 0), ft.calls);
+    try testing.expectEqualStrings("falta KIMI_API_KEY para Kimi", m.lastProviderErrorText());
+    const line = try registry.apiErrorLineFor(a, "MissingApiKey", m.lastProviderErrorText(), litellm.errorContextFor(m.opts.model_name, &m.env));
+    try testing.expectEqualStrings("API: MissingApiKey · falta KIMI_API_KEY para Kimi — el turno se cerró", line);
+
+    // Con KIMI_API_KEY el request sale con esa clave (Bearer kimi-key) a la
+    // base del catálogo.
+    var kimi_env = try helpers.makeEnv(a, &.{ .{ "OPENAI_API_KEY", "sk-openai" }, .{ "KIMI_API_KEY", "kimi-key" } });
+    var ft2 = SeqTransport{ .steps = &.{.{ .status = 200, .body = VALID_CHAT }} };
+    const m2 = try litellm.LitellmModel.init(a, .{ .model_name = "k3", .cost_tracking = "ignore_errors", .search_tool = .bash }, &kimi_env, ft2.runtime());
+    _ = try m2.query(a, msgs, &ib);
+    try testing.expectEqual(@as(usize, 1), ft2.calls);
+    try testing.expectEqualStrings(models.model_registry.kimi_default_base ++ "/chat/completions", ft2.last.?.url);
+    try testing.expect(std.mem.indexOf(u8, ft2.last.?.body, "k3") != null);
+
+    // authHeaders de openrouter/ manda la de OpenRouter, nunca la de OpenAI.
+    var or_env = try helpers.makeEnv(a, &.{ .{ "OPENAI_API_KEY", "sk-openai" }, .{ "OPENROUTER_API_KEY", "or-key" } });
+    const or_h = try litellm.authHeaders(a, "openrouter/qwen/qwq", &or_env);
+    try testing.expectEqual(@as(usize, 1), or_h.len);
+    try testing.expectEqualStrings("authorization", or_h[0].name);
+    try testing.expectEqualStrings("Bearer or-key", or_h[0].value);
 }
