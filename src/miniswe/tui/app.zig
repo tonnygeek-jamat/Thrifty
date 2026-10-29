@@ -116,6 +116,10 @@ pub const Options = struct {
     cols: u16 = 80,
     model: ?root.Model = null,
     frame_sink: ?FrameSink = null,
+    /// Ctrl-Z en reposo: el binario real inyecta el ciclo TSTP/CONT. Los
+    /// contratos lo dejan en null y el byte 0x1a conserva el comportamiento
+    /// de hoy (no hace nada).
+    job_control: ?JobControl = null,
     /// Etiqueta del modelo para la fila de estado del footer fx.
     model_label: []const u8 = "thrifty",
     /// Fábrica de modelos para el cambio en caliente (/model, /effort): el
@@ -178,6 +182,11 @@ pub const Options = struct {
 };
 
 pub const ToolRowsMode = enum { fx_compact, detailed };
+
+pub const JobControl = struct {
+    ctx: *anyopaque,
+    suspend_now: *const fn (ctx: *anyopaque) void,
+};
 
 pub const FrameSink = struct {
     ctx: *anyopaque,
@@ -1695,6 +1704,7 @@ pub const ThriftyApp = struct {
                 _ = self.composer.deletionState(null).delete(self.alloc, .character_left, .clear);
                 self.postEditReconcile();
             },
+            0x1a => try self.suspendToShell(),
             else => if (byte >= 0x20) {
                 self.resetSessionSelection();
                 self.resetModelSelection();
@@ -1706,6 +1716,19 @@ pub const ThriftyApp = struct {
                 }
             },
         }
+    }
+
+    /// Suspender sólo en reposo (decisión de producto): durante un turno el
+    /// comando en vuelo quedaría sin dueño y sin su timeout real.
+    fn suspendToShell(self: *ThriftyApp) anyerror!void {
+        const jc = self.opts.job_control orelse return;
+        if (self.stream.active) return;
+        self.prepareInlineExit();
+        jc.suspend_now(jc.ctx);
+        self.probeAndApplyTerminalSize();
+        self.inline_pending_reconcile = true;
+        self.invalidateFrameRowsCache();
+        try self.paintFrame();
     }
 
     /// Resultados del menú slash para el composer actual (comandos + skills;

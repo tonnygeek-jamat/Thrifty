@@ -9,6 +9,7 @@
 //! pantalla alterna) y mata los grupos de procesos vivos de procrun.
 const std = @import("std");
 const terminal = @import("terminal.zig");
+const shell_runtime = @import("../shell_runtime.zig");
 const procrun = @import("../../procrun.zig");
 
 /// Limpieza final de fx (emitShutdownCleanupAndResume): SGR reset, autowrap
@@ -23,10 +24,32 @@ pub const exit_cleanup_sequence = "\x1b[0m\x1b[?7h\x1b[?25h";
 /// `?7h` queda siempre después del último `?7l` de la sesión.
 pub const inline_exit_full_restore = terminal.inline_exit_restore_sequence ++ exit_cleanup_sequence;
 
+/// Prefijo común de la salida normal inline. La rama tmux corta aquí y sólo
+/// apaga modifyOtherKeys: tmux no reenvía el pop kitty (`CSI < u`) y fx lo
+/// omite a propósito para no dejar un byte extra en el panel.
+const inline_restore_prefix = terminal.theme_notification_disable_sequence ++
+    "\x1b[?2026l" ++
+    "\x1b[?1000l\x1b[?1002l\x1b[?1004l\x1b[?1006l" ++
+    "\x1b[?1l\x1b>" ++
+    "\x1b[4l\x1b[?6l" ++
+    "\x1b[?2004l" ++
+    "\x1b]7501;state=clear\x1b\\";
+
+/// Restauración normal dentro de tmux: sin `CSI < u`.
+pub const tmux_inline_exit_full_restore = inline_restore_prefix ++ "\x1b[>4;0m" ++ exit_cleanup_sequence;
+
+pub fn normalExitRestoreSequence(tmux: bool) []const u8 {
+    return if (tmux) tmux_inline_exit_full_restore else inline_exit_full_restore;
+}
+
 /// Restauración cuando el arranque falla con el terminal ya armado (modos
 /// del teclado, bracketed paste, ?7l): la misma de la salida normal y un
 /// salto de línea para que el «Error: …» quede al principio de su fila.
 pub const startup_abort_restore = inline_exit_full_restore ++ "\r\n";
+
+pub fn startupAbortRestoreSequence(tmux: bool) []const u8 {
+    return if (tmux) tmux_inline_exit_full_restore ++ "\r\n" else startup_abort_restore;
+}
 
 // ---------- señales fatales (fx abnormalExitHandlerWithRestore) ----------
 //
@@ -45,6 +68,7 @@ var band_top = std.atomic.Value(u16).init(0);
 var alt_screen = std.atomic.Value(bool).init(false);
 var frozen_flag = std.atomic.Value(bool).init(false);
 var seq_written = std.atomic.Value(bool).init(false);
+var tmux_active = std.atomic.Value(bool).init(false);
 
 /// Termios original del tty (captureOriginalTermios) y su fd: el handler lo
 /// repone si el raw mode sigue activo.
@@ -61,9 +85,14 @@ pub fn noteRawMode(active: bool) void {
 /// Los modos interactivos (kitty keyboard, modifyOtherKeys, bracketed
 /// paste, ?7l) quedaron armados sobre `fd`.
 pub fn armModes(fd: std.posix.fd_t) void {
+    armModesFor(fd, false);
+}
+
+pub fn armModesFor(fd: std.posix.fd_t, tmux: bool) void {
     out_fd.store(fd, .release);
     seq_written.store(false, .release);
     modes_active.store(true, .release);
+    tmux_active.store(tmux, .release);
 }
 
 /// La salida (normal o de arranque fallido) ya restauró el terminal: una
@@ -101,12 +130,14 @@ pub fn resetForTesting() void {
     alt_screen.store(false, .release);
     frozen_flag.store(false, .release);
     seq_written.store(false, .release);
+    tmux_active.store(false, .release);
 }
 
 pub const Snapshot = struct {
     modes: bool,
     alt_screen: bool = false,
     band_top: u16 = 0,
+    tmux: bool = false,
 };
 
 pub fn snapshot() Snapshot {
@@ -114,6 +145,7 @@ pub fn snapshot() Snapshot {
         .modes = modes_active.load(.acquire),
         .alt_screen = alt_screen.load(.acquire),
         .band_top = band_top.load(.acquire),
+        .tmux = tmux_active.load(.acquire),
     };
 }
 
@@ -129,8 +161,30 @@ pub fn buildAbnormalRestore(buf: []u8, s: Snapshot) []const u8 {
     if (s.alt_screen) w.writeAll(terminal.alternate_screen_leave_sequence) catch return "";
     if (s.band_top > 0) w.print("\x1b[{d};1H\x1b[0J", .{s.band_top}) catch return "";
     w.writeAll("\r\n") catch return "";
-    w.writeAll(inline_exit_full_restore) catch return "";
+    w.writeAll(normalExitRestoreSequence(s.tmux)) catch return "";
     return w.buffered();
+}
+
+/// Ciclo Ctrl-Z del proceso: deja el terminal en modo cocido, entrega TSTP al
+/// proceso (o al stub del test), y al volver con CONT relee el termios,
+/// rearma raw + los modos interactivos y marca el frame para reconciliar.
+pub fn suspendCycle(
+    state: *shell_runtime.TerminalState,
+    out: anytype,
+    tmux: ?[]const u8,
+    stop: *const fn () void,
+) void {
+    out.write(normalExitRestoreSequence(tmux != null));
+    noteNormalRestoreDone();
+    state.disableRawMode();
+    noteRawMode(false);
+    stop();
+
+    state.captureOriginalTermios() catch {};
+    state.enableRawMode() catch {};
+    noteRawMode(state.raw_enabled);
+    out.write(terminal.interactiveModeEnableSequence(tmux));
+    armModesFor(1, tmux != null);
 }
 
 fn writeAllFd(fd: std.posix.fd_t, bytes: []const u8) void {

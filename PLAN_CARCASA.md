@@ -673,7 +673,22 @@ del feature, no originales).
 5. Estrategia C5-transcript: ¿tallado agresivo del runtime de fx con feed
    propio, o shim mínimo de los stores que consume?
 
-## 6. Reglas de verificación por fase
+## 6. Bitácora terminal (2026-10-29)
+
+**tmux.** Si `TMUX` está definido, el arranque usa la secuencia interactiva
+sin `CSI > 1 u`: tmux no reenvía esa negociación al terminal final. La salida
+normal tiene la misma rama (`normalExitRestoreSequence(true)`) y tampoco emite
+`CSI < u`; sólo apaga modifyOtherKeys y deja autowrap/cursor restaurados.
+
+**Ctrl-Z (decisión adoptada: sólo en reposo).** El byte `0x1a` llama a un
+`JobControl` inyectado por el binario. El ciclo restaura los modos y deja el
+termios cocido antes de `raise(TSTP)`; al volver con `CONT` recapture el
+termios, rearma raw y los modos interactivos, relee `TIOCGWINSZ` y reconstruye
+el frame inline. Durante un turno en vuelo se ignora: no dejamos un comando
+corriendo sin dueño ni congelamos su timeout real. Los contratos que no
+inyectan `job_control` conservan el comportamiento anterior.
+
+## 7. Reglas de verificación por fase
 
 1. Contratos NUEVOS en rojo primero (compilan contra módulos inexistentes,
    como el resto del repo).

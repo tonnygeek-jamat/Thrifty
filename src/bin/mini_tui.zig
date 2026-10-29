@@ -249,6 +249,7 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     // ejecuciones no interactivas (ej. echo hola | thrifty) salgan de inmediato
     // sin alterar el sistema ni crear índices.
     var state: tui.shell_runtime.TerminalState = .{ .stdin_fd = 0 };
+    const tmux_env = env.get("TMUX");
     state.ensureInteractive() catch |e| {
         if (e == error.NotATerminal) {
             std.debug.print("Error: NotATerminal (mini-tui requiere un TTY en stdin)\n", .{});
@@ -488,13 +489,13 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
 
     // Layout del terminal real (mismo tipo types.Layout en ambas ramas).
     const layout = state.queryLayout(4) catch tui.terminal.layoutFromSize(24, 80, 4) catch unreachable;
-    io.write(tui.terminal.interactiveModeEnableSequence(null));
-    tui.exit_guard.armModes(1);
+    io.write(tui.terminal.interactiveModeEnableSequence(tmux_env));
+    tui.exit_guard.armModesFor(1, tmux_env != null);
     // Lo que todavía puede fallar con el terminal armado (ThriftyApp.init, el
     // primer frame) sale restaurándolo. Corre antes que el defer de termios
     // (LIFO); después del event loop no quedan returns de error.
     errdefer {
-        io.write(tui.exit_guard.startup_abort_restore);
+        io.write(tui.exit_guard.startupAbortRestoreSequence(tmux_env != null));
         tui.exit_guard.noteNormalRestoreDone();
     }
     // MODELO INLINE de fx (FIX POST-ENTREGA 25): la sesión vive en el buffer
@@ -551,6 +552,23 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     };
     var size_probe = SizeProbe{ .state = &state };
     var frame_writer = FrameWriter{ .io = io };
+    const JobCtl = struct {
+        state: *tui.shell_runtime.TerminalState,
+        io: *cli.CliIo,
+        tmux: ?[]const u8,
+
+        fn suspendNow(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            tui.exit_guard.suspendCycle(self.state, self.io, self.tmux, productionStop);
+        }
+
+        fn productionStop() void {
+            // La señal tiene disposición de shell (los handlers de
+            // exit_guard no tocan TSTP): el proceso se detiene aquí.
+            std.posix.raise(.TSTP) catch {};
+        }
+    };
+    var job_ctl = JobCtl{ .state = &state, .io = io, .tmux = tmux_env };
     // Fábrica de modelos para /model y /effort: reconstruye el Model del
     // arnés con el nombre y el reasoning effort elegidos (model_kwargs).
     const ModelFactoryCtx = struct {
@@ -606,6 +624,7 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         .model_factory = .{ .ctx = &factory_ctx, .make = ModelFactory.make },
         .context_window = context_window,
         .explicit_context_window = explicit_context_window,
+        .job_control = .{ .ctx = &job_ctl, .suspend_now = JobCtl.suspendNow },
         .size_probe = .{ .ctx = &size_probe, .read = SizeProbe.read },
         .frame_sink = .{ .ctx = &frame_writer, .write = FrameWriter.write },
         // Historial de sesiones con candado entre terminales.
@@ -656,7 +675,7 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     // limpieza final de fx (SGR 0, ?7h, ?25h): sin ella el shell queda sin
     // autowrap tras /quit o Ctrl+C.
     app.prepareInlineExit();
-    io.write(tui.exit_guard.inline_exit_full_restore);
+    io.write(tui.exit_guard.normalExitRestoreSequence(tmux_env != null));
     tui.exit_guard.noteNormalRestoreDone();
     io.write("\n");
     if (loop_err) |err| {

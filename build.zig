@@ -62,6 +62,7 @@ const contracts = [_]Contract{
     .{ .name = "inspector-cli", .path = "tests/unit/inspector_cli_test.zig", .kind = .unit },
     .{ .name = "bubblewrap-env", .path = "tests/unit/bubblewrap_env_test.zig", .kind = .unit },
     .{ .name = "tui-shell", .path = "tests/unit/tui_shell_test.zig", .kind = .unit },
+    .{ .name = "tui-job-control-tmux", .path = "tests/unit/tui_job_control_tmux_test.zig", .kind = .unit },
     .{ .name = "tui-input", .path = "tests/unit/tui_input_test.zig", .kind = .unit },
     .{ .name = "tui-render", .path = "tests/unit/tui_render_test.zig", .kind = .unit },
     .{ .name = "tui-hosting", .path = "tests/unit/tui_hosting_test.zig", .kind = .unit },
@@ -143,6 +144,7 @@ const contracts = [_]Contract{
     .{ .name = "fix-utf8-plantillas", .path = "tests/integration/fix_utf8_plantillas_test.zig", .kind = .integration },
     .{ .name = "tui-teclas-kitty", .path = "tests/integration/tui_teclas_kitty_test.zig", .kind = .integration },
     .{ .name = "fix-terminal-salida", .path = "tests/integration/fix_terminal_salida_test.zig", .kind = .integration },
+    .{ .name = "tui-job-control-tmux", .path = "tests/integration/tui_job_control_tmux_test.zig", .kind = .integration },
     // auditoría modelos-http con ThriftyApp y transporte HTTP real
     .{ .name = "fix-modelos-http", .path = "tests/integration/fix_modelos_http_test.zig", .kind = .integration },
     // ---- e2e ----
@@ -170,6 +172,7 @@ const contracts = [_]Contract{
     .{ .name = "fix-utf8-plantillas", .path = "tests/e2e/fix_utf8_plantillas_test.zig", .kind = .e2e },
     .{ .name = "tui-teclas-kitty", .path = "tests/e2e/tui_teclas_kitty_test.zig", .kind = .e2e },
     .{ .name = "fix-terminal-salida", .path = "tests/e2e/fix_terminal_salida_test.zig", .kind = .e2e },
+    .{ .name = "tui-job-control-tmux", .path = "tests/e2e/tui_job_control_tmux_test.zig", .kind = .e2e },
     // auditoría modelos-http en el binario real (PTY + servidor falso)
     .{ .name = "fix-modelos-http", .path = "tests/e2e/fix_modelos_http_test.zig", .kind = .e2e },
 };
