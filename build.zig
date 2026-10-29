@@ -91,6 +91,7 @@ const contracts = [_]Contract{
     // radio obligatorio (codegraph impact) tras editar una definición
     .{ .name = "edit-radius", .path = "tests/unit/edit_radius_test.zig", .kind = .unit },
     .{ .name = "session-history", .path = "tests/unit/session_history_test.zig", .kind = .unit },
+    .{ .name = "session-prune", .path = "tests/unit/session_prune_test.zig", .kind = .unit },
     .{ .name = "tui-model-filter", .path = "tests/unit/tui_model_filter_test.zig", .kind = .unit },
     .{ .name = "cache-hit-review", .path = "tests/unit/cache_hit_review_test.zig", .kind = .unit },
     .{ .name = "tui-geometry", .path = "tests/unit/tui_geometry_test.zig", .kind = .unit },
@@ -141,6 +142,7 @@ const contracts = [_]Contract{
     // radio obligatorio tras editar una firma, con transporte y shell reales
     .{ .name = "edit-radius", .path = "tests/integration/edit_radius_test.zig", .kind = .integration },
     .{ .name = "session-resume", .path = "tests/integration/session_resume_test.zig", .kind = .integration },
+    .{ .name = "session-prune", .path = "tests/integration/session_prune_test.zig", .kind = .integration },
     .{ .name = "tui-model-filter", .path = "tests/integration/tui_model_filter_test.zig", .kind = .integration },
     .{ .name = "cache-call-config", .path = "tests/integration/cache_call_config_test.zig", .kind = .integration },
     .{ .name = "tui-doc-cap", .path = "tests/integration/tui_doc_cap_test.zig", .kind = .integration },
@@ -172,6 +174,7 @@ const contracts = [_]Contract{
     // radio obligatorio con el binario y el codegraph reales (PTY)
     .{ .name = "edit-radius", .path = "tests/e2e/edit_radius_test.zig", .kind = .e2e },
     .{ .name = "tui-sessions", .path = "tests/e2e/tui_sessions_test.zig", .kind = .e2e },
+    .{ .name = "session-prune", .path = "tests/e2e/session_prune_test.zig", .kind = .e2e },
     .{ .name = "tui-model-filter", .path = "tests/e2e/tui_model_filter_test.zig", .kind = .e2e },
     .{ .name = "tui-doc-cap", .path = "tests/e2e/tui_doc_cap_test.zig", .kind = .e2e },
     .{ .name = "tui-retoques", .path = "tests/e2e/tui_retoques_test.zig", .kind = .e2e },

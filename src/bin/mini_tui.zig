@@ -10,6 +10,8 @@ const litellm = miniswe.models.litellm;
 const HELP =
     "Usage: thrifty [OPTIONS]   (binario: mini-tui)\n" ++
     "       thrifty sessions [--all] [-n N]\n" ++
+    "       thrifty sessions rm <id|prefijo>\n" ++
+    "       thrifty sessions prune [--all] [--days N] [--keep N] [--dry-run]\n" ++
     "\n" ++
     "  Thrifty: cascarón TUI (fx) con el agente de mini-swe-agent.\n" ++
     "  Requiere un TTY real en stdin.\n" ++
@@ -25,6 +27,11 @@ const HELP =
     "  sessions             Lista las sesiones de este directorio (id, edad, turnos, título)\n" ++
     "    --all, -a          ...de todos los directorios\n" ++
     "    -n, --limit N      Cuántas mostrar (default 20)\n" ++
+    "  sessions rm          Borra una sesión (respeta el candado si está abierta)\n" ++
+    "  sessions prune       Borra por edad y/o conserva las N más recientes\n" ++
+    "    --days N           Solo sesiones sin actualizar hace N días o más\n" ++
+    "    --keep N           Conserva las N más recientes del scope\n" ++
+    "    --dry-run          Solo reporta lo que borraría\n" ++
     "\n" ++
     "  Cada sesión se guarda paso a paso en ~/.thrifty/sessions/sessions.db\n" ++
     "  (THRIFTY_SESSIONS_DIR la cambia de lugar).\n";
@@ -40,8 +47,31 @@ fn sessionsDir(a: std.mem.Allocator, env: anytype) !?[]const u8 {
     return try std.fmt.allocPrint(a, "{s}/.thrifty/sessions", .{home});
 }
 
-/// `thrifty sessions [--all] [-n N]`: imprime las sesiones guardadas y sale.
+/// `thrifty sessions ...`: lista, borra o poda el historial; sale sin TUI.
 fn runSessionsCommand(a: std.mem.Allocator, io: *cli.CliIo, env: anytype, args: []const []const u8) !u8 {
+    if (args.len > 0 and (std.mem.eql(u8, args[0], "rm") or std.mem.eql(u8, args[0], "remove"))) {
+        return runSessionsRemove(a, io, env, args[1..]);
+    }
+    if (args.len > 0 and std.mem.eql(u8, args[0], "prune")) {
+        return runSessionsPrune(a, io, env, args[1..]);
+    }
+    return runSessionsList(a, io, env, args);
+}
+
+fn openSessionsStore(a: std.mem.Allocator, env: anytype) !?tui.session_history.Store {
+    const dir = (try sessionsDir(a, env)) orelse {
+        std.debug.print("Error: sin HOME ni THRIFTY_SESSIONS_DIR no hay historial de sesiones\n", .{});
+        return null;
+    };
+    var store = tui.session_history.Store.open(a, dir) catch |err| {
+        std.debug.print("Error: no se pudo abrir el historial de sesiones ({s})\n", .{@errorName(err)});
+        return null;
+    };
+    _ = store.importLegacyJson(a) catch 0;
+    return store;
+}
+
+fn runSessionsList(a: std.mem.Allocator, io: *cli.CliIo, env: anytype, args: []const []const u8) !u8 {
     var all = false;
     var limit: usize = 20;
     var i: usize = 0;
@@ -61,16 +91,10 @@ fn runSessionsCommand(a: std.mem.Allocator, io: *cli.CliIo, env: anytype, args: 
             return 2;
         }
     }
-    const dir = (try sessionsDir(a, env)) orelse {
-        std.debug.print("Error: sin HOME ni THRIFTY_SESSIONS_DIR no hay historial de sesiones\n", .{});
-        return 1;
-    };
-    var store = tui.session_history.Store.open(a, dir) catch |err| {
-        std.debug.print("Error: no se pudo abrir el historial de sesiones ({s})\n", .{@errorName(err)});
-        return 1;
-    };
+    var maybe_store = try openSessionsStore(a, env);
+    if (maybe_store == null) return 1;
+    var store = &maybe_store.?;
     defer store.close(a);
-    _ = store.importLegacyJson(a) catch 0;
     const cwd = try miniswe.fsutil.getCwd(a);
     const scope: ?[]const u8 = if (all) null else cwd;
     const metas = try store.listRecent(a, .{ .cwd = scope, .limit = limit });
@@ -82,6 +106,95 @@ fn runSessionsCommand(a: std.mem.Allocator, io: *cli.CliIo, env: anytype, args: 
         .home = env.get("HOME"),
     });
     io.write(text);
+    return 0;
+}
+
+fn runSessionsRemove(a: std.mem.Allocator, io: *cli.CliIo, env: anytype, args: []const []const u8) !u8 {
+    if (args.len != 1 or args[0].len == 0) {
+        std.debug.print("Usage: thrifty sessions rm <id|prefijo>\n", .{});
+        return 2;
+    }
+    var maybe_store = try openSessionsStore(a, env);
+    if (maybe_store == null) return 1;
+    var store = &maybe_store.?;
+    defer store.close(a);
+    const id = switch (try store.resolve(a, args[0])) {
+        .found => |found| found,
+        .none => {
+            std.debug.print("Error: no hay ninguna sesión «{s}».\n", .{args[0]});
+            return 1;
+        },
+        .ambiguous => |n| {
+            std.debug.print("Error: «{s}» coincide con {d} sesiones; escribe más caracteres del id.\n", .{ args[0], n });
+            return 1;
+        },
+    };
+    defer a.free(id);
+    store.remove(a, id) catch |err| {
+        if (err == error.SessionLocked) {
+            std.debug.print("Error: la sesión {s} está abierta en otra terminal; ciérrala antes de borrarla.\n", .{id});
+        } else {
+            std.debug.print("Error: no se pudo borrar la sesión {s} ({s}).\n", .{ id, @errorName(err) });
+        }
+        return 1;
+    };
+    io.print("Sesión {s} borrada.\n", .{id});
+    return 0;
+}
+
+fn runSessionsPrune(a: std.mem.Allocator, io: *cli.CliIo, env: anytype, args: []const []const u8) !u8 {
+    var all = false;
+    var days: ?u32 = null;
+    var keep: ?usize = null;
+    var dry_run = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--all") or std.mem.eql(u8, arg, "-a")) {
+            all = true;
+        } else if (std.mem.eql(u8, arg, "--dry-run")) {
+            dry_run = true;
+        } else if (std.mem.eql(u8, arg, "--days")) {
+            if (i + 1 >= args.len) return 2;
+            i += 1;
+            days = std.fmt.parseInt(u32, args[i], 10) catch {
+                std.debug.print("Error: --days espera un número: {s}\n", .{args[i]});
+                return 2;
+            };
+        } else if (std.mem.eql(u8, arg, "--keep")) {
+            if (i + 1 >= args.len) return 2;
+            i += 1;
+            keep = std.fmt.parseInt(usize, args[i], 10) catch {
+                std.debug.print("Error: --keep espera un número: {s}\n", .{args[i]});
+                return 2;
+            };
+        } else {
+            std.debug.print("Error: No such option: {s}\n", .{arg});
+            return 2;
+        }
+    }
+    if (days == null and keep == null) {
+        std.debug.print("Error: prune necesita --days N y/o --keep N.\n", .{});
+        return 2;
+    }
+    var maybe_store = try openSessionsStore(a, env);
+    if (maybe_store == null) return 1;
+    var store = &maybe_store.?;
+    defer store.close(a);
+    const cwd = try miniswe.fsutil.getCwd(a);
+    const report = store.prune(a, .{
+        .cwd = if (all) null else cwd,
+        .older_than_days = days,
+        .keep = keep,
+        .dry_run = dry_run,
+    }) catch |err| {
+        std.debug.print("Error: no se pudo podar el historial ({s}).\n", .{@errorName(err)});
+        return 1;
+    };
+    io.print(
+        "Sesiones {s}: {d} consideradas, {d} {s}, {d} abiertas y sin tocar.\n",
+        .{ if (all) "de todos los directorios" else "de este directorio", report.considered, report.removed, if (dry_run) "a borrar" else "borradas", report.skipped_locked },
+    );
     return 0;
 }
 

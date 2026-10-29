@@ -382,7 +382,7 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 *Parte 2*
 
-- [pendiente] `sesiones-sin-poda` — No se pueden borrar ni podar sesiones y sessions.db crece sin límite con datos duplicados · bajo, gap, esfuerzo L
+- [hecho] `sesiones-sin-poda` — No se pueden borrar ni podar sesiones y sessions.db crece sin límite con datos duplicados · bajo, gap, esfuerzo L
 - [pendiente] `guardado-bloquea-ui` — Guardar en el hilo de la UI con busy_timeout de 5 s congela la TUI si otra terminal tiene la base · bajo, issue, esfuerzo M
 - [pendiente] `resume-n-alcance` — /resume <n> busca siempre en «este directorio» aunque el picker haya caído a «todos», y el picker no numera · bajo, bug, esfuerzo S
 
@@ -564,11 +564,11 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 ## 6. Estado al escribir este documento
 
-- **Hechos (77):** integrados en `fix/auditoria-integracion`, con contrato
+- **Hechos (78):** integrados en `fix/auditoria-integracion`, con contrato
   propio o regresión existente; la suite completa y los cruces a Linux
   x86_64/aarch64 (musl, compilación) pasaron el 28-oct.
 - **En curso (0):** nada abierto ahora mismo.
-- **Pendientes (116):** oleadas 2 a 7.
+- **Pendientes (115):** oleadas 2 a 7.
 - La rama de integración todavía no se mezcla a `main` ni se sube.
 
 ## 7. Dónde viven los datos completos

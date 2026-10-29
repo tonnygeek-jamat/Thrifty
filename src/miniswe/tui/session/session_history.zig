@@ -135,6 +135,22 @@ pub const Write = struct {
     compaction: ?[]const u8 = null,
 };
 
+pub const PruneOptions = struct {
+    cwd: ?[]const u8 = null,
+    older_than_days: ?u32 = null,
+    keep: ?usize = null,
+    dry_run: bool = false,
+    now_ms: i64 = 0,
+};
+
+pub const PruneReport = struct {
+    considered: usize = 0,
+    removed: usize = 0,
+    skipped_locked: usize = 0,
+};
+
+const PruneCandidate = struct { id: []u8, updated_at_ms: i64 };
+
 pub const Store = struct {
     db: sqlite.Db,
     /// Directorio de la base (dueño), también hogar de los candados.
@@ -326,6 +342,88 @@ pub const Store = struct {
         try stmt.bindText(1, id);
         while (try stmt.step()) try bodies.append(alloc, try alloc.dupe(u8, stmt.columnText(0)));
         return .{ .meta = meta, .bodies = try bodies.toOwnedSlice(alloc), .compaction = compaction };
+    }
+
+    /// Borra una sesión y sus mensajes. El candado se toma primero: una
+    /// terminal con esa sesión abierta gana y el rm falla sin tocar la base.
+    pub fn remove(self: *Store, alloc: Allocator, id: []const u8) !void {
+        var lock = (try tryLock(alloc, self.dir, id)) orelse return error.SessionLocked;
+        defer lock.release();
+        try self.db.begin();
+        errdefer self.db.rollback();
+        var stmt = try self.db.prepare("DELETE FROM sessions WHERE id=?1");
+        defer stmt.deinit();
+        try stmt.bindText(1, id);
+        try stmt.run();
+        try self.db.commit();
+        try self.deleteLockFile(alloc, id);
+    }
+
+    /// Poda sesiones por edad y/o conservando las más recientes. Solo mira el
+    /// scope pedido (cwd actual con --all ausente), nunca una sesión candada y
+    /// no toca la base en dry-run.
+    pub fn prune(self: *Store, alloc: Allocator, opts: PruneOptions) !PruneReport {
+        if (opts.older_than_days == null and opts.keep == null) return error.PruneCriteriaRequired;
+        const now_ms = if (opts.now_ms == 0) io_mod.milliTimestamp() else opts.now_ms;
+        const cutoff = if (opts.older_than_days) |days|
+            now_ms -| @as(i64, days) * std.time.ms_per_day
+        else
+            std.math.maxInt(i64);
+
+        const sql = "SELECT id, updated_at_ms FROM sessions";
+        var stmt = if (opts.cwd != null)
+            try self.db.prepare(sql ++ " WHERE cwd=?1 ORDER BY updated_at_ms DESC")
+        else
+            try self.db.prepare(sql ++ " ORDER BY updated_at_ms DESC");
+        defer stmt.deinit();
+        if (opts.cwd) |cwd| try stmt.bindText(1, cwd);
+
+        var candidates: std.ArrayList(PruneCandidate) = .empty;
+        defer {
+            for (candidates.items) |candidate| alloc.free(candidate.id);
+            candidates.deinit(alloc);
+        }
+        while (try stmt.step()) {
+            try candidates.append(alloc, .{
+                .id = try alloc.dupe(u8, stmt.columnText(0)),
+                .updated_at_ms = stmt.columnInt(1),
+            });
+        }
+
+        var report = PruneReport{ .considered = candidates.items.len };
+        for (candidates.items, 0..) |candidate, index| {
+            const keep_limit = opts.keep orelse 0;
+            if (index < keep_limit) continue;
+            if (candidate.updated_at_ms > cutoff) continue;
+            if (opts.dry_run) {
+                if (try tryLock(alloc, self.dir, candidate.id)) |lock| {
+                    var held = lock;
+                    held.release();
+                } else {
+                    report.skipped_locked += 1;
+                    continue;
+                }
+                report.removed += 1;
+                continue;
+            }
+            self.remove(alloc, candidate.id) catch |err| {
+                if (err == error.SessionLocked) {
+                    report.skipped_locked += 1;
+                    continue;
+                }
+                return err;
+            };
+            report.removed += 1;
+        }
+        if (report.removed > 0 and !opts.dry_run) self.db.exec("VACUUM") catch {};
+        return report;
+    }
+
+    fn deleteLockFile(self: *Store, alloc: Allocator, id: []const u8) !void {
+        const io = io_mod.getIo();
+        const name = try std.fmt.allocPrint(alloc, "{s}/locks/{s}.lock", .{ self.dir, id });
+        defer alloc.free(name);
+        std.Io.Dir.cwd().deleteFile(io, name) catch {};
     }
 
     /// Un id nuevo que la base todavía no tiene.

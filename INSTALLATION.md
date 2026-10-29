@@ -138,6 +138,11 @@ Las sesiones se guardan en `~/.thrifty/sessions/sessions.db`:
 thrifty sessions        # las de este directorio (--all: todas)
 thrifty -c              # retoma la última de este directorio
 thrifty -r <id>         # retoma una por id (basta un prefijo); sin id, elige de la lista
+thrifty sessions rm <id>          # borra una sesión (falla si sigue abierta)
+thrifty sessions prune --days 30 --keep 20
+                                   # poda las viejas conservando las 20 más recientes
+thrifty sessions prune --days 30 --dry-run
+                                   # muestra lo que borraría, sin tocar la base
 ```
 
 ## Tests
