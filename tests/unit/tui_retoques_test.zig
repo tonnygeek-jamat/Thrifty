@@ -159,6 +159,18 @@ test "/img es alias de /image" {
     try testing.expect(std.mem.indexOf(u8, t2, "/images todavía no está cableado") != null);
 }
 
+test "rutas absolutas como /tmp o /Users no se rechazan como comandos no cableados" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const app = try app_mod.ThriftyApp.init(alloc, .{ .replies = &.{"respuesta"} });
+    defer app.deinit();
+    try typeText(app, "/tmp es un directorio temporal");
+    try app.ingestByte('\r');
+    const t = try app.transcriptTextForTesting(alloc);
+    try testing.expect(std.mem.indexOf(u8, t, "todavía no está cableado") == null);
+}
+
 // ---------- aire encima de "• Thinking" ----------
 
 test "Thinking lleva una fila en blanco encima del último párrafo" {

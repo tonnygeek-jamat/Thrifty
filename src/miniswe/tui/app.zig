@@ -400,6 +400,14 @@ fn textAfterImagePlaceholders(text: []const u8) []const u8 {
     return s;
 }
 
+fn isFilesystemPath(alloc: std.mem.Allocator, token: []const u8) bool {
+    if (token.len == 0 or token[0] != '/') return false;
+    // Rutas con subdirectorios (/tmp/foo, /var/log, /Users/dev) nunca son comandos slash.
+    if (std.mem.indexOfScalar(u8, token[1..], '/') != null) return true;
+    // Directorios o archivos existentes en el sistema (/tmp, /etc, /var, /Users, etc.).
+    return fsutil.fileExists(alloc, token);
+}
+
 fn looksLikeSlashToken(token: []const u8) bool {
     if (token.len < 2 or token[0] != '/') return false;
     if (!std.ascii.isAlphabetic(token[1])) return false;
@@ -2492,7 +2500,8 @@ pub const ThriftyApp = struct {
 
         // El menú slash solo ofrece lo cableado (thrifty_commands); un slash
         // escrito a mano que no existe NO se envía al modelo: aviso explícito.
-        if (looksLikeSlashToken(slash_token) and !is_command) {
+        // Rutas del sistema (/tmp, /Users, etc.) no son comandos slash.
+        if (looksLikeSlashToken(slash_token) and !isFilesystemPath(self.alloc, slash_token) and !is_command) {
             const notice = try std.fmt.allocPrint(self.alloc, "{s}{s} todavía no está cableado en esta TUI · /help lista los comandos{s}\n", .{
                 ui_render.warning_style,
                 candidate_cmd_text,
@@ -2966,7 +2975,7 @@ pub const ThriftyApp = struct {
         var i: usize = 0;
         while (i < self.steering_queue.items.len) {
             const text = self.steering_queue.items[i];
-            if (!steersModel(text)) {
+            if (!steersModel(self.alloc, text)) {
                 i += 1;
                 continue;
             }
@@ -3011,17 +3020,19 @@ pub const ThriftyApp = struct {
 
     /// Un mensaje de la cola es para el modelo salvo que esté vacío o sea un
     /// slash command (esos se ejecutan al cerrar el turno y no cortan nada).
-    fn steersModel(text: []const u8) bool {
+    fn steersModel(alloc: std.mem.Allocator, text: []const u8) bool {
         const trimmed = std.mem.trim(u8, text, " \t\r\n");
         if (trimmed.len == 0) return false;
         if (trimmed[0] != '/') return true;
         const token_end = std.mem.indexOfAny(u8, trimmed, " \t\r\n") orelse trimmed.len;
-        return !looksLikeSlashToken(trimmed[0..token_end]);
+        const token = trimmed[0..token_end];
+        if (isFilesystemPath(alloc, token)) return true;
+        return !looksLikeSlashToken(token);
     }
 
     fn hasSteeringForModel(self: *const ThriftyApp) bool {
         for (self.steering_queue.items) |text| {
-            if (steersModel(text)) return true;
+            if (steersModel(self.alloc, text)) return true;
         }
         return false;
     }
@@ -3397,17 +3408,16 @@ pub const ThriftyApp = struct {
 
     fn confirmCommand(self: *ThriftyApp, cmd: []const u8) !bool {
         if (self.opts.confirm_hook) |hook| {
-            if (self.opts.confirm_ctx) |ctx| {
-                const approved = hook(ctx, cmd);
-                try self.ensureBlankLineBefore();
-                const res_str = if (approved)
-                    try std.fmt.allocPrint(self.alloc, "{s}✔ Approved{s}\n", .{ ui_render.green_style, ui_render.reset_style })
-                else
-                    try std.fmt.allocPrint(self.alloc, "{s}✖ Rejected by user{s}\n", .{ ui_render.red_style, ui_render.reset_style });
-                defer self.alloc.free(res_str);
-                try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, res_str, true, .welcome);
-                return approved;
-            }
+            const ctx = self.opts.confirm_ctx orelse @as(*anyopaque, @ptrCast(self));
+            const approved = hook(ctx, cmd);
+            try self.ensureBlankLineBefore();
+            const res_str = if (approved)
+                try std.fmt.allocPrint(self.alloc, "{s}✔ Approved{s}\n", .{ ui_render.green_style, ui_render.reset_style })
+            else
+                try std.fmt.allocPrint(self.alloc, "{s}✖ Rejected by user{s}\n", .{ ui_render.red_style, ui_render.reset_style });
+            defer self.alloc.free(res_str);
+            try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, res_str, true, .welcome);
+            return approved;
         }
 
         if (std.c.isatty(0) == 0) return true;

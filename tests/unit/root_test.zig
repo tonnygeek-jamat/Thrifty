@@ -127,4 +127,5 @@ test "re-exports de módulos núcleo disponibles en la raíz" {
     _ = miniswe.run.config;
     _ = miniswe.models.actions_toolcall_response;
     _ = miniswe.models.providers;
+    _ = miniswe.utf8safe;
 }
