@@ -384,3 +384,28 @@ justificación. Esta firma NO ratifica cambios anteriores: esos siguen
   proyectos.
 - **Autorización:** orden directa del 2026-10-29 («continua con todos los
   puntos pendientes»).
+
+## #40 — guardado de sesión en worker de fondo (`guardado-bloquea-ui`)
+
+- **Archivos:** `src/miniswe/tui/app.zig`
+  (`PersistJob`, `drainPersistJob`, `finishPersistJob`,
+  `commitPersistedState`, `retryPersistWithFreshId`, `persistSession`,
+  `persistOnExit`, `deinit`) y
+  `tests/unit/tui_ux_parity_test.zig`.
+- **Cambio:** `syncSession` ya NO escribe la sesión de forma síncrona: arma
+  un snapshot (deepCopy + sanitizado + JSON) en un arena propio y lo manda a
+  un worker (`std.Thread`) que hace el `store.write` en SQLite. El hilo UI
+  nunca espera al commit por paso; solo drena (`drainPersistJob`) antes del
+  siguiente persist, en `/clear`, `/new`, `/resume`, `/rename`, el picker de
+  sesiones, `syncComposerHistory` y `persistOnExit`/`deinit`. El resultado
+  del worker (creación, candado, `session_persisted`, `SessionIdTaken` con
+  `freshId`, errores) se hace cargo el hilo UI en el drain, así el aviso
+  «sesión guardada» de la salida sigue siendo verdad. La conexión SQLite ya
+  abre con `SQLITE_OPEN_FULLMUTEX`; `busy_timeout` queda en 250 ms. Ventana
+  de pérdida en kill -9: el paso en curso más el commit en vuelo (antes: solo
+  el paso en curso).
+- **Justificación:** cluster `guardado-bloquea-ui` — guardar en el hilo de
+  la UI congelaba la TUI hasta `busy_timeout` cuando otra terminal retiene
+  la base.
+- **Autorización:** orden directa del 2026-10-29 («termina lo pendiente» /
+  «el que queda ese uno solo hazlo»).
