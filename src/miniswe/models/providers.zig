@@ -201,6 +201,7 @@ pub const Options = struct {
     litellm_model_name_override: ?[]const u8 = null,
     format_error_template: []const u8 = "{{ error }}",
     action_regex: ?[]const u8 = null,
+    multitask: bool = true,
 };
 
 pub const ProviderModel = struct {
@@ -521,6 +522,9 @@ pub const ProviderModel = struct {
                 var tools = std.json.Array.init(alloc);
                 try tools.append(try actions_toolcall.bashTool(alloc));
                 try body.put(alloc, "tools", .{ .array = tools });
+                if (self.opts.multitask) {
+                    try body.put(alloc, "parallel_tool_calls", .{ .bool = true });
+                }
             }
         }
         if (self.spec.usage_include) {

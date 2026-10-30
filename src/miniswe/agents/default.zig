@@ -39,6 +39,8 @@ pub const AgentConfig = struct {
     /// Format error propio de la TUI (`tui/config/format_error.zig`); sin él
     /// la TUI usa el de fábrica. El flujo batch sigue con el del modelo.
     tui_format_error_template: ?[]const u8 = null,
+    /// Ejecución paralela de comandos de lectura (MULTITASK).
+    multitask: ?bool = null,
 
     pub fn fromValue(alloc: std.mem.Allocator, v: Value) !AgentConfig {
         if (v != .object) return .{};
@@ -77,6 +79,7 @@ pub const AgentConfig = struct {
                 try alloc.dupe(u8, litellm.strOf(o.get("tui_format_error_template")))
             else
                 null,
+            .multitask = if (o.get("multitask")) |m| (if (m == .bool) m.bool else null) else null,
         };
     }
 

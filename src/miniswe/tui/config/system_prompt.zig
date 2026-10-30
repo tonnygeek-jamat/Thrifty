@@ -72,6 +72,10 @@ pub fn environmentNote(alloc: std.mem.Allocator, vars: std.json.Value) ![]const 
     if (std.mem.eql(u8, system, "Darwin")) {
         try note.appendSlice(alloc, " On macOS use sed -i ''.");
     }
+    const multitask = if (obj.get("multitask")) |m| (if (m == .bool) m.bool else true) else true;
+    if (multitask) {
+        try note.appendSlice(alloc, "\nYou can run multiple inspection/search tool calls in parallel within a single turn to save latency.");
+    }
     return note.toOwnedSlice(alloc);
 }
 

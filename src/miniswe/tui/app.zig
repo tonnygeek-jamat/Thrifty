@@ -61,6 +61,7 @@ const tool_rows = @import("output/tool_rows.zig");
 const edit_watch = @import("execution/edit_watch.zig");
 const edit_radius = @import("execution/edit_radius.zig");
 const undo_journal = @import("execution/undo_journal.zig");
+const parallel_execution = @import("execution/parallel_execution.zig");
 const user_message_card = @import("assistant/user_message_card.zig");
 const thrifty_commands = @import("slash_commands/thrifty_commands.zig");
 const command_specs = @import("slash_commands/command_specs.zig");
@@ -184,6 +185,8 @@ pub const Options = struct {
     /// `true` = pide confirmación interactiva al usuario antes de ejecutar cada comando.
     /// `false` = ejecuta directamente (modo YOLO). Por defecto false para tests.
     confirm_mode: bool = false,
+    /// Ejecución multitask de herramientas en paralelo (MULTITASK).
+    multitask: bool = true,
     /// Tema detectado del terminal en el arranque (`null` usa el default).
     initial_theme_light: ?bool = null,
     /// Hook de confirmación para pruebas automatizadas (finding #18).
@@ -1329,6 +1332,8 @@ pub const ThriftyApp = struct {
     show_tools: bool = true,
     /// Modo de confirmación para comandos bash (finding #18).
     confirm_mode: bool = false,
+    /// Ejecución multitask en paralelo (MULTITASK).
+    multitask: bool = true,
     /// Sesiones: directorio, id de esta sesión y catálogo de /resume.
     sessions_dir: []const u8 = "",
     session_id: []const u8 = "",
@@ -1452,6 +1457,7 @@ pub const ThriftyApp = struct {
             // quedaba siempre en su default y la opción se ignoraba.
             .format_error_limit = opts.format_error_limit,
             .confirm_mode = opts.confirm_mode,
+            .multitask = opts.multitask,
             .shell = .{ .layout = layout },
         };
         if (self.opts.explicit_context_window == null and self.opts.context_window != null) {
@@ -3193,40 +3199,322 @@ pub const ThriftyApp = struct {
         // fila de actividad (el bloque del transcript se compromete al
         // cerrar el paso, cuando ya se conocen los outcomes).
         try self.paintFrame();
-        for (actions) |action| {
+        var action_idx: usize = 0;
+        while (action_idx < actions.len) {
             if (self.pollCancelled()) {
                 try self.closeCancelledStep(m, msg, actions, &outputs, results.items);
                 return true;
             }
-            // El comando en sí se ejecuta tal cual viene del modelo (sin alterar).
-            const cmd = self.commandOf(action);
+
+            const remaining = actions[action_idx..];
+            const group = if (self.multitask)
+                parallel_execution.leadingParallelGroup(remaining)
+            else
+                parallel_execution.LeadingGroup{ .kind = .mutating, .len = 1 };
+
+            if (group.kind == .read_only and group.len > 1) {
+                const batch = remaining[0..group.len];
+                const should_exit = try self.runParallelActionBatch(m, msg, actions, batch, &outputs, &results, content);
+                if (should_exit) return true;
+                action_idx += group.len;
+            } else {
+                const action = actions[action_idx];
+                const should_exit = try self.runSingleAction(m, msg, actions, action, &outputs, &results, content);
+                if (should_exit) return true;
+                action_idx += 1;
+            }
+        }
+        try self.flushCommandStep(results.items);
+        // Vuelta a esperar al modelo: la fase deja de ser "Running" y la fila
+        // de actividad vuelve a decir Thinking con el comando ya limpio.
+        self.clearCurrentActivity();
+        self.stream.phase = .thinking;
+        try self.paintFrame();
+        _ = try self.appendObservationsOrFallback(m, msg, outputs.items);
+        return false;
+    }
+
+    fn runSingleAction(
+        self: *ThriftyApp,
+        m: root.Model,
+        msg: std.json.Value,
+        actions: []const std.json.Value,
+        action: std.json.Value,
+        outputs: *std.ArrayList(std.json.Value),
+        results: *std.ArrayList(StepCommandResult),
+        content: []const u8,
+    ) anyerror!bool {
+        // El comando en sí se ejecuta tal cual viene del modelo (sin alterar).
+        const cmd = self.commandOf(action);
+        const label = self.grepyLabelOf(action);
+        const title = if (self.opts.tool_rows == .detailed) descriptionOf(action) else null;
+        self.stream.command_count += 1;
+        // El footer pasa de "Running (2m31s)" a "Running · bash: <cmd>"
+        // (o "Running · Grepy: concept 'x'" si vino de Grepy). En modo
+        // detallado dice lo que el paso hace: "Running · Read the index".
+        if (label) |l| self.setCurrentActivityAs("Grepy", l) else if (title) |t| self.setCurrentActivityText(t) else self.setCurrentActivity(cmd);
+        // Foto de los archivos que el comando nombra: al terminar se sabe
+        // qué editó, se pinta su diff y, si cambió una firma, se corre su
+        // radio (las búsquedas de Grepy no editan).
+        var watch: ?edit_watch.Snapshot = if ((self.opts.tool_rows == .detailed or self.opts.edit_radius) and label == null)
+            edit_watch.capture(self.alloc, if (self.opts.cwd.len > 0) self.opts.cwd else ".", cmd) catch null
+        else
+            null;
+        defer if (watch) |*w| w.deinit(self.alloc);
+        // CRÍTICO: pintar ANTES de ejecutar. `execute` es bloqueante y en
+        // todo ese tiempo no hay otro frame, así que sin este paint el
+        // comando se quedaba invisible: se fijaba y se borraba sin que el
+        // terminal llegara a dibujarlo nunca.
+        try self.paintFrame();
+        // fx: el comando corre en el worker y la TUI sigue pintando. Aquí
+        // el equivalente es un hilo con su propia arena (el hilo del query
+        // del modelo ya usa el mismo patrón): el reloj del label, el blink
+        // y el teclado NO se congelan mientras el comando trabaja.
+        const executed = try self.executeCommandLive(cmd);
+        self.clearCurrentActivity();
+        if (executed.err) |err| {
+            try self.flushCommandStep(results.items);
+            try self.writeNotice(@errorName(err));
+            while (outputs.items.len < actions.len) {
+                var err_map: std.json.ObjectMap = .empty;
+                try err_map.put(self.alloc, "output", .{ .string = "" });
+                try err_map.put(self.alloc, "returncode", .{ .integer = -1 });
+                try err_map.put(self.alloc, "exception_info", .{ .string = @errorName(err) });
+                try outputs.append(self.alloc, .{ .object = err_map });
+            }
+            _ = try self.appendObservationsOrFallback(m, msg, outputs.items);
+            return true;
+        }
+        const out = executed.out.?;
+        const changes: []edit_watch.Change = if (watch) |*w| edit_watch.changes(self.alloc, w) catch &.{} else &.{};
+        self.undo.record(self.alloc, changes) catch {};
+        if (self.ib.take()) |interrupt| {
+            // El comando actual SÍ corrió (p. ej. el echo que dispara
+            // COMPLETE_TASK): su bloque se conserva antes de cerrar.
+            try results.append(self.alloc, .{ .cmd = cmd, .out = out, .label = label, .title = title, .changes = changes, .radius = &.{} });
+            try self.flushCommandStep(results.items);
+            if (interrupt.err == error.Submitted) {
+                // fx: la entrega del arnés ES la respuesta final.
+                const submission_raw = if (interrupt.messages.len > 0)
+                    self.assistantContentOf(interrupt.messages[0])
+                else
+                    "";
+                const submission = try repairMojibake(self.alloc, submission_raw);
+                var synth: std.json.ObjectMap = .empty;
+                try synth.put(self.alloc, "role", .{ .string = "assistant" });
+                try synth.put(self.alloc, "content", .{ .string = submission });
+                if (msg == .object) {
+                    if (msg.object.get("extra")) |x| try synth.put(self.alloc, "extra", x);
+                }
+                // La salida del echo trae su salto de línea: vacío es
+                // "solo espacios", no len == 0.
+                const ws = " \t\r\n";
+                if (std.mem.trim(u8, submission, ws).len == 0 and std.mem.trim(u8, content, ws).len == 0) {
+                    // Entrega VACÍA: ni texto ni nada tras el echo. El
+                    // usuario solo ve el mensaje final; cerrar aquí lo
+                    // dejaba sin saber qué pasó (sesión real: push no
+                    // hecho y nadie lo dijo). Se pide el resumen UNA vez.
+                    if (!self.empty_submit_retried) {
+                        self.empty_submit_retried = true;
+                        // Se parte de la salida REAL del echo: el template
+                        // de observación usa sus campos (exception_info...).
+                        var fb: std.json.ObjectMap = .empty;
+                        if (out == .object) {
+                            var it = out.object.iterator();
+                            while (it.next()) |e| try fb.put(self.alloc, e.key_ptr.*, e.value_ptr.*);
+                        }
+                        try fb.put(self.alloc, "output", .{ .string = empty_submit_feedback });
+                        try outputs.append(self.alloc, .{ .object = fb });
+                        self.clearCurrentActivity();
+                        self.stream.phase = .thinking;
+                        try self.paintFrame();
+                        _ = try self.appendObservationsOrFallback(m, msg, outputs.items);
+                        return false;
+                    }
+                    try self.writeNotice("el modelo terminó sin respuesta final (entregó vacío dos veces)");
+                    try self.writeTurnSummary(.{ .object = synth });
+                    return true;
+                }
+                if (submission.len > 0) {
+                    try outputs.append(self.alloc, out);
+                    _ = try self.appendObservationsOrFallback(m, msg, outputs.items);
+                    try self.messages.append(self.alloc, .{ .object = synth });
+                    try self.appendAssistant(.{ .object = synth });
+                } else if (content.len > 0) {
+                    try outputs.append(self.alloc, out);
+                    _ = try self.appendObservationsOrFallback(m, msg, outputs.items);
+                    try self.messages.append(self.alloc, .{ .object = synth });
+                    try self.renderAssistantMarkdown(content);
+                    try self.writeTurnSummary(.{ .object = synth });
+                } else {
+                    try outputs.append(self.alloc, out);
+                    _ = try self.appendObservationsOrFallback(m, msg, outputs.items);
+                    try self.messages.append(self.alloc, .{ .object = synth });
+                    try self.writeTurnSummary(.{ .object = synth });
+                }
+                return true;
+            }
+            if (interrupt.messages.len > 0) try self.appendAssistant(interrupt.messages[0]);
+            return true;
+        }
+        // Radio obligatorio: si el comando cambió una firma, sus callers
+        // viajan en la misma observación (el modelo no tiene que acordarse
+        // de pedirlo).
+        var out_v = out;
+        const radius: []RadiusNote = if (self.opts.edit_radius and changes.len > 0 and !self.cancel_requested)
+            try self.runEditRadius(changes)
+        else
+            &.{};
+        if (radius.len > 0 and out_v == .object) {
+            var note: std.ArrayList(u8) = .empty;
+            defer note.deinit(self.alloc);
+            try note.appendSlice(self.alloc, outputTextOf(out_v));
+            try note.appendSlice(self.alloc, "\n\n<edit_radius>");
+            for (radius) |r| {
+                try note.append(self.alloc, '\n');
+                try note.appendSlice(self.alloc, r.text);
+            }
+            try note.appendSlice(self.alloc, "\n</edit_radius>");
+            var obj = try out_v.object.clone(self.alloc);
+            try obj.put(self.alloc, "output", .{ .string = try self.alloc.dupe(u8, note.items) });
+            out_v = .{ .object = obj };
+        }
+        try outputs.append(self.alloc, out_v);
+        try results.append(self.alloc, .{ .cmd = cmd, .out = out, .label = label, .title = title, .changes = changes, .radius = radius });
+        // Esc durante el comando: ya se mató y su salida parcial viene
+        // marcada; el resto del paso no corre.
+        if (self.cancel_requested) {
+            try self.closeCancelledStep(m, msg, actions, outputs, results.items);
+            return true;
+        }
+        return false;
+    }
+
+    fn runParallelActionBatch(
+        self: *ThriftyApp,
+        m: root.Model,
+        msg: std.json.Value,
+        actions: []const std.json.Value,
+        batch: []const std.json.Value,
+        outputs: *std.ArrayList(std.json.Value),
+        results: *std.ArrayList(StepCommandResult),
+        content: []const u8,
+    ) anyerror!bool {
+        _ = content;
+        for (batch) |_| {
+            self.stream.command_count += 1;
+        }
+
+        const slots = try self.alloc.alloc(parallel_execution.ParallelWorkerSlot, batch.len);
+        defer self.alloc.free(slots);
+
+        for (slots, 0..) |*slot, i| {
+            slot.* = parallel_execution.ParallelWorkerSlot.init(self.commandOf(batch[i]), batch[i]);
+            slot.local_ib.abort.store(self.ib.abort.load(.acquire), .release);
+        }
+        defer {
+            for (slots) |*slot| {
+                slot.deinit();
+            }
+        }
+        errdefer {
+            for (slots) |*slot| {
+                slot.local_ib.abort.store(true, .release);
+            }
+        }
+
+        var state = parallel_execution.ParallelCompletionState{};
+        const env = self.opts.env orelse {
+            try self.writeNotice("NoEnvironment");
+            return true;
+        };
+
+        const initial_act = try std.fmt.allocPrint(self.alloc, "Running {d} commands in parallel", .{batch.len});
+        defer self.alloc.free(initial_act);
+        self.setCurrentActivityText(initial_act);
+        try self.paintFrame();
+
+        var started: usize = 0;
+        for (slots) |*slot| {
+            slot.thread = std.Thread.spawn(.{}, parallel_execution.parallelWorkerMain, .{
+                &state,
+                slot,
+                env,
+                self.opts.cwd,
+            }) catch |err| {
+                self.ib.abort.store(true, .release);
+                for (slots[0..started]) |*s| {
+                    s.local_ib.abort.store(true, .release);
+                    if (s.thread) |t| {
+                        t.join();
+                        s.thread = null;
+                    }
+                }
+                return err;
+            };
+            started += 1;
+        }
+
+        while (true) {
+            if (self.pollCancelled()) {
+                self.ib.abort.store(true, .release);
+                for (slots) |*slot| {
+                    slot.local_ib.abort.store(true, .release);
+                }
+            }
+
+            const completed = state.completed_count.load(.acquire);
+            if (completed >= started) break;
+
+            if (completed > 0) {
+                const act_str = try std.fmt.allocPrint(self.alloc, "Running {d} commands in parallel ({d}/{d} done)", .{ started, completed, started });
+                defer self.alloc.free(act_str);
+                self.setCurrentActivityText(act_str);
+            }
+
+            sleepMs(60);
+            try self.paintFrame();
+        }
+
+        for (slots) |*slot| {
+            if (slot.thread) |t| {
+                t.join();
+                slot.thread = null;
+            }
+        }
+        self.clearCurrentActivity();
+
+        if (self.cancel_requested) {
+            for (slots, 0..) |*slot, i| {
+                if (slot.result) |res| {
+                    const out = try serialize_mod.deepCopy(self.alloc, res);
+                    try outputs.append(self.alloc, out);
+                    try results.append(self.alloc, .{
+                        .cmd = slot.cmd,
+                        .out = out,
+                        .label = self.grepyLabelOf(batch[i]),
+                        .title = if (self.opts.tool_rows == .detailed) descriptionOf(batch[i]) else null,
+                        .changes = &.{},
+                        .radius = &.{},
+                    });
+                }
+            }
+            try self.closeCancelledStep(m, msg, actions, outputs, results.items);
+            return true;
+        }
+
+        // Ensamblado en orden síncrono estricto por índice original
+        for (slots, 0..) |*slot, i| {
+            const action = batch[i];
+            const cmd = slot.cmd;
             const label = self.grepyLabelOf(action);
             const title = if (self.opts.tool_rows == .detailed) descriptionOf(action) else null;
-            self.stream.command_count += 1;
-            // El footer pasa de "Running (2m31s)" a "Running · bash: <cmd>"
-            // (o "Running · Grepy: concept 'x'" si vino de Grepy). En modo
-            // detallado dice lo que el paso hace: "Running · Read the index".
-            if (label) |l| self.setCurrentActivityAs("Grepy", l) else if (title) |t| self.setCurrentActivityText(t) else self.setCurrentActivity(cmd);
-            // Foto de los archivos que el comando nombra: al terminar se sabe
-            // qué editó, se pinta su diff y, si cambió una firma, se corre su
-            // radio (las búsquedas de Grepy no editan).
-            var watch: ?edit_watch.Snapshot = if ((self.opts.tool_rows == .detailed or self.opts.edit_radius) and label == null)
-                edit_watch.capture(self.alloc, if (self.opts.cwd.len > 0) self.opts.cwd else ".", cmd) catch null
-            else
-                null;
-            defer if (watch) |*w| w.deinit(self.alloc);
-            // CRÍTICO: pintar ANTES de ejecutar. `execute` es bloqueante y en
-            // todo ese tiempo no hay otro frame, así que sin este paint el
-            // comando se quedaba invisible: se fijaba y se borraba sin que el
-            // terminal llegara a dibujarlo nunca.
-            try self.paintFrame();
-            // fx: el comando corre en el worker y la TUI sigue pintando. Aquí
-            // el equivalente es un hilo con su propia arena (el hilo del query
-            // del modelo ya usa el mismo patrón): el reloj del label, el blink
-            // y el teclado NO se congelan mientras el comando trabaja.
-            const executed = try self.executeCommandLive(cmd);
-            self.clearCurrentActivity();
-            if (executed.err) |err| {
+
+            if (slot.err) |err| {
+                if (err == error.UserInterruption or self.cancel_requested) {
+                    try self.closeCancelledStep(m, msg, actions, outputs, results.items);
+                    return true;
+                }
                 try self.flushCommandStep(results.items);
                 try self.writeNotice(@errorName(err));
                 while (outputs.items.len < actions.len) {
@@ -3239,16 +3527,13 @@ pub const ThriftyApp = struct {
                 _ = try self.appendObservationsOrFallback(m, msg, outputs.items);
                 return true;
             }
-            const out = executed.out.?;
-            const changes: []edit_watch.Change = if (watch) |*w| edit_watch.changes(self.alloc, w) catch &.{} else &.{};
-            self.undo.record(self.alloc, changes) catch {};
-            if (self.ib.take()) |interrupt| {
-                // El comando actual SÍ corrió (p. ej. el echo que dispara
-                // COMPLETE_TASK): su bloque se conserva antes de cerrar.
-                try results.append(self.alloc, .{ .cmd = cmd, .out = out, .label = label, .title = title, .changes = changes });
+
+            const out = try serialize_mod.deepCopy(self.alloc, slot.result.?);
+
+            if (slot.local_ib.take()) |interrupt| {
+                try results.append(self.alloc, .{ .cmd = cmd, .out = out, .label = label, .title = title, .changes = &.{}, .radius = &.{} });
                 try self.flushCommandStep(results.items);
                 if (interrupt.err == error.Submitted) {
-                    // fx: la entrega del arnés ES la respuesta final.
                     const submission_raw = if (interrupt.messages.len > 0)
                         self.assistantContentOf(interrupt.messages[0])
                     else
@@ -3260,95 +3545,25 @@ pub const ThriftyApp = struct {
                     if (msg == .object) {
                         if (msg.object.get("extra")) |x| try synth.put(self.alloc, "extra", x);
                     }
-                    // La salida del echo trae su salto de línea: vacío es
-                    // "solo espacios", no len == 0.
-                    const ws = " \t\r\n";
-                    if (std.mem.trim(u8, submission, ws).len == 0 and std.mem.trim(u8, content, ws).len == 0) {
-                        // Entrega VACÍA: ni texto ni nada tras el echo. El
-                        // usuario solo ve el mensaje final; cerrar aquí lo
-                        // dejaba sin saber qué pasó (sesión real: push no
-                        // hecho y nadie lo dijo). Se pide el resumen UNA vez.
-                        if (!self.empty_submit_retried) {
-                            self.empty_submit_retried = true;
-                            // Se parte de la salida REAL del echo: el template
-                            // de observación usa sus campos (exception_info...).
-                            var fb: std.json.ObjectMap = .empty;
-                            if (out == .object) {
-                                var it = out.object.iterator();
-                                while (it.next()) |e| try fb.put(self.alloc, e.key_ptr.*, e.value_ptr.*);
-                            }
-                            try fb.put(self.alloc, "output", .{ .string = empty_submit_feedback });
-                            try outputs.append(self.alloc, .{ .object = fb });
-                            self.clearCurrentActivity();
-                            self.stream.phase = .thinking;
-                            try self.paintFrame();
-                            _ = try self.appendObservationsOrFallback(m, msg, outputs.items);
-                            return false;
-                        }
-                        try self.writeNotice("el modelo terminó sin respuesta final (entregó vacío dos veces)");
-                        try self.writeTurnSummary(.{ .object = synth });
-                        return true;
-                    }
-                    if (submission.len > 0) {
-                        try outputs.append(self.alloc, out);
-                        _ = try self.appendObservationsOrFallback(m, msg, outputs.items);
-                        try self.messages.append(self.alloc, .{ .object = synth });
-                        try self.appendAssistant(.{ .object = synth });
-                    } else if (content.len > 0) {
-                        try outputs.append(self.alloc, out);
-                        _ = try self.appendObservationsOrFallback(m, msg, outputs.items);
-                        try self.messages.append(self.alloc, .{ .object = synth });
-                        try self.renderAssistantMarkdown(content);
-                        try self.writeTurnSummary(.{ .object = synth });
-                    } else {
-                        try outputs.append(self.alloc, out);
-                        _ = try self.appendObservationsOrFallback(m, msg, outputs.items);
-                        try self.messages.append(self.alloc, .{ .object = synth });
-                        try self.writeTurnSummary(.{ .object = synth });
-                    }
+                    try outputs.append(self.alloc, out);
+                    _ = try self.appendObservationsOrFallback(m, msg, outputs.items);
+                    try self.messages.append(self.alloc, .{ .object = synth });
+                    try self.appendAssistant(.{ .object = synth });
                     return true;
                 }
                 if (interrupt.messages.len > 0) try self.appendAssistant(interrupt.messages[0]);
                 return true;
             }
-            // Radio obligatorio: si el comando cambió una firma, sus callers
-            // viajan en la misma observación (el modelo no tiene que acordarse
-            // de pedirlo).
-            var out_v = out;
-            const radius: []RadiusNote = if (self.opts.edit_radius and changes.len > 0 and !self.cancel_requested)
-                try self.runEditRadius(changes)
-            else
-                &.{};
-            if (radius.len > 0 and out_v == .object) {
-                var note: std.ArrayList(u8) = .empty;
-                defer note.deinit(self.alloc);
-                try note.appendSlice(self.alloc, outputTextOf(out_v));
-                try note.appendSlice(self.alloc, "\n\n<edit_radius>");
-                for (radius) |r| {
-                    try note.append(self.alloc, '\n');
-                    try note.appendSlice(self.alloc, r.text);
-                }
-                try note.appendSlice(self.alloc, "\n</edit_radius>");
-                var obj = try out_v.object.clone(self.alloc);
-                try obj.put(self.alloc, "output", .{ .string = try self.alloc.dupe(u8, note.items) });
-                out_v = .{ .object = obj };
-            }
-            try outputs.append(self.alloc, out_v);
-            try results.append(self.alloc, .{ .cmd = cmd, .out = out, .label = label, .title = title, .changes = changes, .radius = radius });
-            // Esc durante el comando: ya se mató y su salida parcial viene
-            // marcada; el resto del paso no corre.
+
+            try outputs.append(self.alloc, out);
+            try results.append(self.alloc, .{ .cmd = cmd, .out = out, .label = label, .title = title, .changes = &.{}, .radius = &.{} });
+
             if (self.cancel_requested) {
-                try self.closeCancelledStep(m, msg, actions, &outputs, results.items);
+                try self.closeCancelledStep(m, msg, actions, outputs, results.items);
                 return true;
             }
         }
-        try self.flushCommandStep(results.items);
-        // Vuelta a esperar al modelo: la fase deja de ser "Running" y la fila
-        // de actividad vuelve a decir Thinking con el comando ya limpio.
-        self.clearCurrentActivity();
-        self.stream.phase = .thinking;
-        try self.paintFrame();
-        _ = try self.appendObservationsOrFallback(m, msg, outputs.items);
+
         return false;
     }
 

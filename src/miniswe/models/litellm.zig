@@ -620,6 +620,8 @@ pub const Options = struct {
     /// paso). También se enciende con THRIFTY_DESCRIBE_COMMANDS=1; apagado,
     /// el tool es el BASH_TOOL de siempre.
     describe_commands: bool = false,
+    /// Multitask / llamadas paralelas de herramientas al modelo.
+    multitask: bool = true,
 };
 
 /// Que buscador ve el modelo. El default mantiene el arnes de un solo tool.
@@ -918,6 +920,9 @@ pub const LitellmModel = struct {
             try tools.append(try actions_toolcall.grepyTool(alloc));
         }
         try body.put(alloc, "tools", .{ .array = tools });
+        if (self.opts.multitask) {
+            try body.put(alloc, "parallel_tool_calls", .{ .bool = true });
+        }
         if (self.opts.model_kwargs == .object) {
             var it = self.opts.model_kwargs.object.iterator();
             while (it.next()) |e| {

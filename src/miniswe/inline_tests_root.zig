@@ -29,6 +29,7 @@ test {
     _ = @import("tui/config/model_provider.zig");
     _ = @import("tui/config/settings_catalog.zig");
     _ = @import("tui/event_loop.zig");
+    _ = @import("tui/execution/parallel_execution.zig");
     _ = @import("tui/footer/approval_ui.zig");
     _ = @import("tui/footer/compact_command_menu_presentation.zig");
     _ = @import("tui/footer/fork_menu_presentation.zig");

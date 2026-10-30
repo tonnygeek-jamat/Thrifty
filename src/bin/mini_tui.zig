@@ -493,12 +493,26 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     var model_name: ?[]const u8 = null;
     var resume_request: ?tui.app.ResumeRequest = null;
     var yolo_override = false;
+    var multitask_override: ?bool = null;
+    if (env.get("THRIFTY_MULTITASK")) |v| {
+        multitask_override = std.mem.eql(u8, v, "1") or std.ascii.eqlIgnoreCase(v, "true") or std.ascii.eqlIgnoreCase(v, "on");
+    } else if (env.get("MULTITASK")) |v| {
+        multitask_override = std.mem.eql(u8, v, "1") or std.ascii.eqlIgnoreCase(v, "true") or std.ascii.eqlIgnoreCase(v, "on");
+    }
     var initial_prompt: ?[]const u8 = null;
     var i: usize = 1;
     while (i < argv.len) : (i += 1) {
         const s = argv[i];
         if (std.mem.eql(u8, s, "--yolo")) {
             yolo_override = true;
+            continue;
+        }
+        if (std.mem.eql(u8, s, "--multitask")) {
+            multitask_override = true;
+            continue;
+        }
+        if (std.mem.eql(u8, s, "--no-multitask")) {
+            multitask_override = false;
             continue;
         }
         if (std.mem.eql(u8, s, "--version") or std.mem.eql(u8, s, "-v")) {
@@ -754,7 +768,18 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         if (resolved) |name| break :blk miniswe.models.context_windows.lookup(name);
         break :blk null;
     };
-    const model = miniswe.models.getModel(a, model_name, &model_cfg, &env, .{}) catch |err| {
+    const agent_cfg = if (config == .object) config.object.get("agent") orelse empty_obj else empty_obj;
+    const agent_conf = miniswe.agents.default.AgentConfig.fromValue(a, agent_cfg) catch |err| {
+        std.debug.print("Error: la sección agent de {s} es inválida ({s})\n", .{ config_spec, @errorName(err) });
+        return 1;
+    };
+    const effective_multitask: bool = if (multitask_override) |m|
+        m
+    else if (agent_conf.multitask) |m|
+        m
+    else
+        true;
+    const model = miniswe.models.getModel(a, model_name, &model_cfg, &env, .{ .multitask = effective_multitask }) catch |err| {
         std.debug.print("Error: no se pudo construir el modelo {s} ({s}) · revisa provider, ruta y mini.yaml\n", .{ model_name orelse "(default)", @errorName(err) });
         return 1;
     };
@@ -784,11 +809,6 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     // Thrifty UX (post-entrega 6): loop del agente con estatus visible —
     // entorno local (bash del arnés) + system prompt para que el modelo use
     // tool calls de verdad.
-    const agent_cfg = if (config == .object) config.object.get("agent") orelse empty_obj else empty_obj;
-    const agent_conf = miniswe.agents.default.AgentConfig.fromValue(a, agent_cfg) catch |err| {
-        std.debug.print("Error: la sección agent de {s} es inválida ({s})\n", .{ config_spec, @errorName(err) });
-        return 1;
-    };
     const effective_format_error = tui.format_error.resolve(agent_conf.tui_format_error_template);
     validateTemplate(
         a,
@@ -866,6 +886,7 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     try template_vars.object.put(a, "model_cost", .{ .float = 0 });
     try template_vars.object.put(a, "elapsed_seconds", .{ .integer = 0 });
     try template_vars.object.put(a, "model_name", .{ .string = model_label });
+    try template_vars.object.put(a, "multitask", .{ .bool = effective_multitask });
     // El prompt de la TUI (charla vs trabajo, entorno, cierre del turno), no
     // el system_template batch de mini-swe-agent.
     var system_prompt = try tui.system_prompt.render(a, agent_conf.tui_system_template, template_vars);
@@ -985,15 +1006,22 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         /// /model, /effort y el resume que cambia de modelo no vuelven al
         /// format error batch del YAML.
         format_error_template: []const u8,
+        multitask: bool,
     };
-    var factory_ctx = ModelFactoryCtx{ .alloc = a, .model_cfg = &model_cfg, .env = &env, .format_error_template = format_error_template };
+    var factory_ctx = ModelFactoryCtx{
+        .alloc = a,
+        .model_cfg = &model_cfg,
+        .env = &env,
+        .format_error_template = format_error_template,
+        .multitask = effective_multitask,
+    };
     const ModelFactory = struct {
         fn make(ctx_ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8, effort: []const u8) anyerror!miniswe.models.Model {
             const ctx: *ModelFactoryCtx = @ptrCast(@alignCast(ctx_ptr));
             // El effort va en model_kwargs (lo que viaja en el request); la
             // config compartida no se toca.
             const cfg = try miniswe.models.configWithReasoningEffort(alloc, ctx.model_cfg.*, effort);
-            const rebuilt = try miniswe.models.getModel(alloc, name, &cfg, ctx.env, .{});
+            const rebuilt = try miniswe.models.getModel(alloc, name, &cfg, ctx.env, .{ .multitask = ctx.multitask });
             switch (rebuilt) {
                 .litellm => |m| m.runtime = litellm.defaultRuntime(),
                 .litellm_textbased => |m| m.inner.runtime = litellm.defaultRuntime(),
@@ -1012,6 +1040,7 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         // Guard destructivo: solo rm -r, sudo, curl|sh y similares piden
         // aprobación. `mode: confirm` ya no frena los comandos benignos.
         .confirm_mode = agent_conf.guard_destructive and !yolo_override,
+        .multitask = effective_multitask,
         // Con Grepy codegraph está listo (preflight): tras editar una firma
         // el arnés corre su radio sin esperar a que el modelo lo pida.
         .edit_radius = search_tool == .grepy,

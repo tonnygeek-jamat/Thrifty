@@ -311,7 +311,9 @@ pub fn configWithReasoningEffort(alloc: std.mem.Allocator, cfg: Value, effort: [
 
 // ---------- get_model ----------
 
-pub const GetModelOptions = struct {};
+pub const GetModelOptions = struct {
+    multitask: bool = true,
+};
 
 pub fn getModel(
     alloc: std.mem.Allocator,
@@ -320,7 +322,6 @@ pub fn getModel(
     env: ?*const EnvMap,
     opts: GetModelOptions,
 ) anyerror!Model {
-    _ = opts;
     var class_str: []const u8 = "";
     if (config.* == .object) {
         if (config.object.get("model_class")) |c| {
@@ -350,6 +351,10 @@ pub fn getModel(
     }
     const kv = Value{ .object = kwargs };
     const runtime = litellm.defaultRuntime();
+    const multitask_flag = if (kv.object.get("multitask")) |mt|
+        (if (mt == .bool) mt.bool else opts.multitask)
+    else
+        opts.multitask;
 
     switch (kind) {
         .litellm => {
@@ -363,6 +368,7 @@ pub fn getModel(
                 .format_error_template = if (litellm.strOf(kv.object.get("format_error_template")).len > 0) litellm.strOf(kv.object.get("format_error_template")) else litellm.DEFAULT_FORMAT_ERROR_TEMPLATE,
                 .observation_template = if (litellm.strOf(kv.object.get("observation_template")).len > 0) litellm.strOf(kv.object.get("observation_template")) else litellm.DEFAULT_OBSERVATION_TEMPLATE,
                 .multimodal_regex = litellm.strOf(kv.object.get("multimodal_regex")),
+                .multitask = multitask_flag,
             }, env, runtime);
             return .{ .litellm = m };
         },
@@ -401,6 +407,7 @@ pub fn getModel(
                 .model_kwargs = kv.object.get("model_kwargs") orelse Value{ .object = std.json.ObjectMap.empty },
                 .provider = if (kv.object.get("provider")) |p| (if (p == .string) p.string else null) else null,
                 .litellm_model_name_override = if (kv.object.get("litellm_model_name_override")) |o| (if (o == .string) o.string else null) else null,
+                .multitask = multitask_flag,
             }, env, runtime);
             return .{ .provider = m };
         },
