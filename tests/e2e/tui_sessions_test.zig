@@ -214,7 +214,11 @@ const Tty = struct {
     }
 
     fn deinit(self: *Tty) void {
-        if (!self.exited) self.child.kill(self.world.threaded.io());
+        // Salida anormal del test (fallo antes de /exit): sin drenar la PTY,
+        // el SIGTERM+wait4 clásico cuelga `zig build test`.
+        if (!self.exited) {
+            helpers.killChildDraining(self.world.alloc, self.world.threaded.io(), &self.child, self.master, &self.captured);
+        }
         closeFd(self.world.threaded, self.slave);
         closeFd(self.world.threaded, self.master);
     }

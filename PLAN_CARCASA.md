@@ -1,5 +1,9 @@
 # PLAN_CARCASA v1 — la carcasa TUI de fx con el arnés de Thrifty
 
+> **Estado (29-oct-2026): plan HISTÓRICO cerrado.** El estado actual y los
+> contratos posteriores viven en `PLAN_ARREGLOS_AUDITORIA.md`; este documento
+> conserva la trazabilidad de C1–C6 y las decisiones de producto originales.
+
 **Estado: COMPLETA (26-oct, 13 rondas). C1–C6 ejecutadas; `zig build`
 146/146 pasos verdes (~5,900 tests: ~5,300 in-file de fx corriendo contra el
 espejo + contratos Thrifty). Cambios a contratos ejecutados según lo

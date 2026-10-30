@@ -81,6 +81,8 @@ const Sent = struct {
     dir: []const u8,
     /// Contenido del mensaje system del primer request.
     system: []const u8,
+    /// Contenido del primer mensaje user (con la nota de entorno del arnés).
+    user: []const u8,
 };
 
 /// Corre el binario con `config` como mini.yaml propio, teclea un saludo y
@@ -150,7 +152,7 @@ fn runGreeting(alloc: std.mem.Allocator, threaded: *std.Io.Threaded, tmp: *std.t
         .stdout = .{ .file = slave_file },
         .stderr = .{ .file = slave_file },
     });
-    defer child.kill(io);
+    defer helpers.killChildDraining(alloc, io, &child, master_fd, null);
 
     const greeting = "kiovole\r";
     _ = c.write(master_fd, greeting.ptr, greeting.len);
@@ -177,9 +179,14 @@ fn runGreeting(alloc: std.mem.Allocator, threaded: *std.Io.Threaded, tmp: *std.t
     const body = try helpers.parseJson(alloc, first_line);
     const msgs = body.object.get("messages").?.array.items;
     try std.testing.expectEqualStrings("system", helpers.str(msgs[0].object.get("role").?));
+    try std.testing.expectEqualStrings("user", helpers.str(msgs[1].object.get("role").?));
     // Un saludo: una sola llamada.
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, std.mem.trimEnd(u8, raw, "\n"), "\n") + 1);
-    return .{ .dir = dir, .system = helpers.str(msgs[0].object.get("content").?) };
+    return .{
+        .dir = dir,
+        .system = helpers.str(msgs[0].object.get("content").?),
+        .user = helpers.str(msgs[1].object.get("content").?),
+    };
 }
 
 fn expectContains(haystack: []const u8, needle: []const u8) !void {
@@ -200,10 +207,13 @@ test "e2e: con un mini.yaml propio viaja el prompt de la TUI rendido con el ento
     defer tmp.cleanup();
 
     const sent = try runGreeting(alloc, &threaded, &tmp, 18795, USER_STYLE_CONFIG);
-    try std.testing.expect(std.mem.startsWith(u8, sent.system, "You are Thrifty, a coding agent in the user's terminal, working in "));
-    try expectContains(sent.system, try std.fmt.allocPrint(alloc, "working in {s} (", .{sent.dir}));
-    try expectContains(sent.system, "user locale es_MX).");
-    try expectContains(sent.system, "killed after 30 s.");
+    // El system prompt es agnóstico del proyecto: el cwd NO viaja ahí.
+    try std.testing.expect(std.mem.startsWith(u8, sent.system, "You are Thrifty, a coding agent in the user's terminal.\n"));
+    try std.testing.expect(std.mem.indexOf(u8, sent.system, sent.dir) == null);
+    // El entorno real viaja como nota de harness del primer turno.
+    try expectContains(sent.user, try std.fmt.allocPrint(alloc, "Working directory: {s} (system: ", .{sent.dir}));
+    try expectContains(sent.user, "user locale es_MX");
+    try expectContains(sent.user, "killed after 30 s.");
     try expectContains(sent.system, "A reply without tool calls ends your turn");
     try std.testing.expect(std.mem.indexOf(u8, sent.system, "helpful assistant") == null);
 }

@@ -76,7 +76,7 @@ const Snapshot = struct {
     skill_tokens: std.ArrayList(registered_entities.SkillTokenSpan) = .empty,
     owns_image_snapshots: bool = false,
 
-    fn view(self: *const Snapshot) EntryView {
+    pub fn view(self: *const Snapshot) EntryView {
         return .{
             .text = self.text.items,
             .pasted_blocks = self.pasted_blocks.items,

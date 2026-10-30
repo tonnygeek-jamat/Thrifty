@@ -64,6 +64,24 @@ test "corte: se hace en un mensaje de usuario y no parte el par tool_call/result
     try testing.expectEqual(@as(usize, 3), plan.dropped_messages);
 }
 
+test "corte: compactar sólo la cabeza política y el primer turno es no-op" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var items: std.ArrayList(std.json.Value) = .empty;
+    try items.append(a, try message(a, "system", "REGLAS DEL ARNÉS"));
+    try items.append(a, try message(a, "user", "primer turno"));
+    try testing.expect(compaction.slice.plan(items.items, 0) == null);
+}
+
+test "directivo: el resumen debe pedir handles M#/T#" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const directive = try compaction.summary.buildDirective(arena.allocator(), "", null);
+    try testing.expect(std.mem.indexOf(u8, directive, "M#") != null);
+    try testing.expect(std.mem.indexOf(u8, directive, "T#") != null);
+}
+
 test "corte: un recorte menor al 20% no compensa romper el cache" {
     try testing.expect(!compaction.slice.worthCompacting(.{
         .first_kept = 1,

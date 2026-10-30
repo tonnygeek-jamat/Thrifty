@@ -201,7 +201,7 @@ test "e2e: sin MSWEA_SEARCH_TOOL el binario arranca en Grepy y ejecuta el tool" 
         .stdout = .{ .file = slave_file },
         .stderr = .{ .file = slave_file },
     });
-    defer child.kill(io);
+    defer helpers.killChildDraining(alloc, io, &child, master_fd, null);
 
     var captured: std.ArrayList(u8) = .empty;
     if (!try readUntil(alloc, io, master_fd, &captured, "/help")) return error.TuiNotReady;

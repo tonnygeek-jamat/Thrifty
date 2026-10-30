@@ -649,7 +649,8 @@ test "markdown link is blue and underlined inside its OSC 8 scope" {
     var expected_buf: [256]u8 = undefined;
     const expected = try std.mem.print(
         &expected_buf,
-        "see \x1b]8;id=tx-{d};https://example.com\x1b\\\x1b[38;5;75m\x1b[4mdocs\x1b[24m\x1b[39m\x1b]8;;\x1b\\ please\n",
+        "see \x1b]8;id=tx-{d};https://example.com\x1b\\\x1b[38;5;75m\x1b[4mdocs\x1b[24m\x1b[39m\x1b]8;;\x1b\\" ++
+            "\x1b[38;5;245m (https://example.com)\x1b[0m please\n",
         .{id_before},
     );
     try std.testing.expectEqualStrings(expected, out.items);
@@ -668,7 +669,8 @@ test "markdown link destination keeps balanced parentheses" {
     var expected_buf: [256]u8 = undefined;
     const expected = try std.mem.print(
         &expected_buf,
-        "\x1b]8;id=tx-{d};https://en.wikipedia.org/wiki/Foo_(bar)\x1b\\\x1b[38;5;75m\x1b[4mw\x1b[24m\x1b[39m\x1b]8;;\x1b\\ tail\n",
+        "\x1b]8;id=tx-{d};https://en.wikipedia.org/wiki/Foo_(bar)\x1b\\\x1b[38;5;75m\x1b[4mw\x1b[24m\x1b[39m\x1b]8;;\x1b\\" ++
+            "\x1b[38;5;245m (https://en.wikipedia.org/wiki/Foo_(bar))\x1b[0m tail\n",
         .{id_before},
     );
     try std.testing.expectEqualStrings(expected, out.items);
@@ -691,9 +693,12 @@ test "markdown link drops its title and unwraps angle destinations" {
     var expected_buf: [512]u8 = undefined;
     const expected = try std.mem.print(
         &expected_buf,
-        "\x1b]8;id=tx-{d};https://example.com\x1b\\\x1b[38;5;75m\x1b[4mt\x1b[24m\x1b[39m\x1b]8;;\x1b\\ " ++
-            "\x1b]8;id=tx-{d};https://example.com/s\x1b\\\x1b[38;5;75m\x1b[4ms\x1b[24m\x1b[39m\x1b]8;;\x1b\\ " ++
-            "\x1b]8;id=tx-{d};https://example.com/a b\x1b\\\x1b[38;5;75m\x1b[4ma\x1b[24m\x1b[39m\x1b]8;;\x1b\\\n",
+        "\x1b]8;id=tx-{d};https://example.com\x1b\\\x1b[38;5;75m\x1b[4mt\x1b[24m\x1b[39m\x1b]8;;\x1b\\" ++
+            "\x1b[38;5;245m (https://example.com)\x1b[0m " ++
+            "\x1b]8;id=tx-{d};https://example.com/s\x1b\\\x1b[38;5;75m\x1b[4ms\x1b[24m\x1b[39m\x1b]8;;\x1b\\" ++
+            "\x1b[38;5;245m (https://example.com/s)\x1b[0m " ++
+            "\x1b]8;id=tx-{d};https://example.com/a b\x1b\\\x1b[38;5;75m\x1b[4ma\x1b[24m\x1b[39m\x1b]8;;\x1b\\" ++
+            "\x1b[38;5;245m (https://example.com/a b)\x1b[0m\n",
         .{ id_before, id_before + 1, id_before + 2 },
     );
     try std.testing.expectEqualStrings(expected, out.items);
@@ -1162,7 +1167,8 @@ test "heading underline resumes after a link closes its local underline" {
     var expected_buf: [512]u8 = undefined;
     const expected = try std.mem.print(
         &expected_buf,
-        "\x1b[4mbefore \x1b]8;id=tx-{d};https://example.com\x1b\\\x1b[38;5;75m\x1b[4mlink\x1b[24m\x1b[39m\x1b]8;;\x1b\\\x1b[4m after\x1b[24m\nbody\n",
+        "\x1b[4mbefore \x1b]8;id=tx-{d};https://example.com\x1b\\\x1b[38;5;75m\x1b[4mlink\x1b[24m\x1b[39m\x1b]8;;\x1b\\" ++
+            "\x1b[38;5;245m (https://example.com)\x1b[0m\x1b[4m after\x1b[24m\nbody\n",
         .{id_before},
     );
     try std.testing.expectEqualStrings(expected, out.items);
@@ -1390,7 +1396,8 @@ test "link labels unescape visible punctuation" {
     var expected_buf: [256]u8 = undefined;
     const expected = try std.mem.print(
         &expected_buf,
-        "\x1b]8;id=tx-{d};https://example.com\x1b\\\x1b[38;5;75m\x1b[4mdocs *literal*\x1b[24m\x1b[39m\x1b]8;;\x1b\\\n",
+        "\x1b]8;id=tx-{d};https://example.com\x1b\\\x1b[38;5;75m\x1b[4mdocs *literal*\x1b[24m\x1b[39m\x1b]8;;\x1b\\" ++
+            "\x1b[38;5;245m (https://example.com)\x1b[0m\n",
         .{id_before},
     );
     try std.testing.expectEqualStrings(expected, out.items);

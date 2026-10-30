@@ -195,7 +195,7 @@ fn runScenario(
         .stdout = .{ .file = slave_file },
         .stderr = .{ .file = slave_file },
     });
-    defer child.kill(io);
+    defer helpers.killChildDraining(alloc, io, &child, master_fd, null);
 
     var captured: std.ArrayList(u8) = .empty;
     var mark: usize = 0;

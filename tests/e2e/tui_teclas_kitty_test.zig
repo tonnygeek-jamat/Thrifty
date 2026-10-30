@@ -34,7 +34,9 @@ const SERVER_SCRIPT =
     \\    def do_POST(self):
     \\        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
     \\        with open(log, "a") as f: f.write(json.dumps(body) + "\n")
-    \\        text = body["messages"][-1].get("content", "")
+        \\        text = body["messages"][-1].get("content", "")
+        \\        prefix = "</harness_note>\n\n"
+        \\        if prefix in text: text = text[text.rindex(prefix) + len(prefix):]
     \\        resp = {"id":"x","object":"chat.completion","created":0,"model":"fake",
     \\                "choices":[{"index":0,"message":{"role":"assistant","content":"OK-" + text},"finish_reason":"stop"}],
     \\                "usage":{"prompt_tokens":10,"completion_tokens":5}}
@@ -151,7 +153,7 @@ test "e2e: Ctrl+A y Ctrl+Enter kitty editan y envían en el binario real" {
         .stdout = .{ .file = slave_file },
         .stderr = .{ .file = slave_file },
     });
-    defer child.kill(io);
+    defer helpers.killChildDraining(alloc, io, &child, master, null);
 
     var captured: std.ArrayList(u8) = .empty;
     try waitFor(alloc, io, master, &captured, "/help");
@@ -167,5 +169,13 @@ test "e2e: Ctrl+A y Ctrl+Enter kitty editan y envían en el binario real" {
     const first_line = lines.next() orelse return error.NoRequestBody;
     const body = try helpers.parseJson(alloc, first_line);
     const messages = body.object.get("messages").?.array.items;
-    try std.testing.expectEqualStrings("Xabc", helpers.str(messages[messages.len - 1].object.get("content").?));
+    // El primer turno viaja con la nota de entorno del arnés; el texto
+    // compuesto por las teclas kitty va DESPUÉS de la nota.
+    const content = helpers.str(messages[messages.len - 1].object.get("content").?);
+    const note_end = "</harness_note>\n\n";
+    const text = if (std.mem.lastIndexOf(u8, content, note_end)) |at|
+        content[at + note_end.len ..]
+    else
+        content;
+    try std.testing.expectEqualStrings("Xabc", text);
 }

@@ -64,6 +64,61 @@ test "ida y vuelta: metadatos, mensajes en orden y compactación" {
     try testing.expect((try store.load(alloc, "zzzz9999")) == null);
 }
 
+test "historial de prompts y preferencias globales sobreviven en meta" {
+    const alloc = testing.allocator;
+    const dir = try tmpDir(alloc, "preferences");
+    defer alloc.free(dir);
+    {
+        var store = try history.Store.open(alloc, dir);
+        defer store.close(alloc);
+        try store.write(.{
+            .meta = meta("hist1234", "/w", 1, 1, 1),
+            .create = true,
+            .from = 0,
+            .roles = &.{"user"},
+            .bodies = &.{"\"hola\""},
+        });
+        try store.setPromptHistory(alloc, "hist1234", &.{ "hola", "/usage" });
+        try store.setSetting("theme", "light");
+        try store.setSetting("verbose", "on");
+    }
+
+    var store = try history.Store.open(alloc, dir);
+    defer store.close(alloc);
+    const prompts = try store.promptHistory(alloc, "hist1234");
+    defer {
+        for (prompts) |prompt| alloc.free(prompt);
+        alloc.free(prompts);
+    }
+    try testing.expectEqual(@as(usize, 2), prompts.len);
+    try testing.expectEqualStrings("hola", prompts[0]);
+    try testing.expectEqualStrings("/usage", prompts[1]);
+
+    const theme = (try store.getSetting(alloc, "theme")).?;
+    defer alloc.free(theme);
+    try testing.expectEqualStrings("light", theme);
+    const verbose = (try store.getSetting(alloc, "verbose")).?;
+    defer alloc.free(verbose);
+    try testing.expectEqualStrings("on", verbose);
+}
+
+test "el directorio actual incluye sesiones de subdirectorios" {
+    const alloc = testing.allocator;
+    const dir = try tmpDir(alloc, "descendants");
+    defer alloc.free(dir);
+    var store = try history.Store.open(alloc, dir);
+    defer store.close(alloc);
+    try store.write(.{ .meta = meta("root1234", "/repo", 3, 1, 1), .create = true, .from = 0, .roles = &.{"user"}, .bodies = &.{"\"r\""} });
+    try store.write(.{ .meta = meta("child123", "/repo/packages/a", 2, 1, 1), .create = true, .from = 0, .roles = &.{"user"}, .bodies = &.{"\"c\""} });
+    try store.write(.{ .meta = meta("other123", "/otro", 1, 1, 1), .create = true, .from = 0, .roles = &.{"user"}, .bodies = &.{"\"o\""} });
+
+    const metas = try store.listRecent(alloc, .{ .cwd = "/repo", .limit = 10 });
+    defer history.freeMetas(alloc, metas);
+    try testing.expectEqual(@as(usize, 2), metas.len);
+    try testing.expectEqualStrings("root1234", metas[0].id);
+    try testing.expectEqual(@as(usize, 2), try store.count("/repo"));
+}
+
 test "la base y su directorio quedan privados (0600/0700)" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;

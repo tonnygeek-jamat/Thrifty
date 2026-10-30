@@ -158,6 +158,8 @@ thrifty sessions        # las de este directorio (--all: todas)
 thrifty -c              # retoma la última de este directorio
 thrifty -r <id>         # retoma una por id (basta un prefijo); sin id, elige de la lista
 thrifty sessions rm <id>          # borra una sesión (falla si sigue abierta)
+thrifty sessions export <id>      # markdown seguro por stdout
+thrifty sessions export <id> --json sesion.json
 thrifty sessions prune --days 30 --keep 20
                                    # poda las viejas conservando las 20 más recientes
 thrifty sessions prune --days 30 --dry-run
@@ -169,6 +171,14 @@ thrifty /revert                  # dentro de la TUI, deshace los archivos editad
 (máximo 24 por comando y 1 MiB por archivo), conserva hasta 10 turnos y no
 revierte un archivo que tú hayas cambiado después del turno. No ve cambios de
 generadores ni formatters que el comando no nombró.
+
+Dentro de la TUI, `/theme light|dark`, `/verbose on|off` y `/tools on|off`
+persisten en la misma base privada y se restauran al arrancar. El tema se
+detecta del terminal (OSC 11 o `COLORFGBG`) antes de aplicar la preferencia
+guardada. `/paste` usa `osascript` en macOS y `wl-paste` o `xclip` en Linux;
+`/image` acepta rutas con espacios escapados, comillas y `~`. El turno admite
+hasta 8 imágenes y 6 MiB en conjunto; HEIC/HEIF/TIFF/BMP se convierten a PNG
+si el sistema tiene `sips`, `heif-convert`, ImageMagick o `ffmpeg`.
 
 ## Tests
 

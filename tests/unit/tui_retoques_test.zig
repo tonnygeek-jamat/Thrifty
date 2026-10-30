@@ -222,6 +222,26 @@ test "al cerrar el turno la fila de aire se va con el label" {
     try testing.expectEqual(top_idle, app.inlineOwnedTopForTesting());
 }
 
+test "una banda asentada que encoge borra sus filas vacías con DL" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const app = try app_mod.ThriftyApp.init(alloc, .{ .rows = 12, .cols = 80, .start_row = 11 });
+    defer app.deinit();
+    try commitOnce(app);
+
+    app.thinking = true;
+    try commitOnce(app);
+    const top_with_thinking = app.inlineOwnedTopForTesting();
+    app.thinking = false;
+    try commitOnce(app);
+
+    // La fila liberada se elimina en pantalla; no se suelta al scrollback.
+    const delta = app.lastDeltaBytesForTesting();
+    try testing.expect(std.mem.indexOf(u8, delta, "\x1b[M") != null);
+    try testing.expect(app.inlineOwnedTopForTesting() > top_with_thinking);
+}
+
 // ---------- header con el robot ----------
 
 test "welcome_art: el robot y a su lado título, modelo, cwd con ~ y ayuda" {

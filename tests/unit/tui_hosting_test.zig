@@ -122,7 +122,7 @@ test "ThriftyApp: /exit termina la sesión con requested_exit" {
     try std.testing.expect(std.mem.indexOf(u8, text, "una respuesta") != null);
 }
 
-test "ThriftyApp: Ctrl+C limpia el borrador y el segundo sale en reposo" {
+test "ThriftyApp: Ctrl+C preserva el borrador y el segundo sale en reposo" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -141,11 +141,12 @@ test "ThriftyApp: Ctrl+C limpia el borrador y el segundo sale en reposo" {
     try cb.handle_byte(cb.ctx, 0x03);
     try std.testing.expect(!app.exitRequested());
     try std.testing.expect(!should_exit);
-    try std.testing.expectEqualStrings("", app.composerTextForTesting());
+    try std.testing.expectEqualStrings("a", app.composerTextForTesting());
 
     try cb.handle_byte(cb.ctx, 0x03);
     try std.testing.expect(app.exitRequested());
     try std.testing.expect(should_exit);
+    try std.testing.expectEqualStrings("", app.composerTextForTesting());
 }
 
 test "Options: defaults pineados (step_limit=10, model y frame_sink null)" {

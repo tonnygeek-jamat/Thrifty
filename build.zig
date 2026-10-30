@@ -230,7 +230,8 @@ pub fn build(b: *std.Build) void {
     b.default_step = contracts_step;
     contracts_step.dependOn(test_step);
 
-    // Módulo raíz del clon (no existe todavía: por eso falla la compilación).
+    // Módulo raíz del clon. Los contratos importan `miniswe` como módulo
+    // explícito para que build.zig siga siendo la única firma de superficie.
     const miniswe_mod = b.createModule(.{
         .root_source_file = b.path("src/miniswe.zig"),
         .target = target,

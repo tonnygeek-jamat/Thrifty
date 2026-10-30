@@ -252,6 +252,20 @@ test "overflow: sólo se reintenta una vez por turno" {
     try testing.expect(!app.overflowRetried());
 }
 
+test "overflow sin ventana conocida recupera con el piso conservador" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var app = try newApp(a, null);
+    defer app.deinit();
+    try buildHistory(a, app);
+    const changed = try app.runCompactionMode(null, null, .overflow);
+    try testing.expect(changed);
+    try testing.expect(app.compactionGenerations() == 1);
+    const sent = try app.queryMessagesJsonForTesting(a);
+    try testing.expect(std.mem.indexOf(u8, sent, "Contexto compactado") != null);
+}
+
 // ---------- Fase 4: handles y verificación ----------
 
 test "records: la compactación deja evidencia auditable con handles" {

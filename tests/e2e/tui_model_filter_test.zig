@@ -161,7 +161,7 @@ test "e2e: /model filtrado tecleando elige modelo y effort, y el request los lle
         .stdout = .{ .file = slave_file },
         .stderr = .{ .file = slave_file },
     });
-    defer child.kill(io);
+    defer helpers.killChildDraining(alloc, io, &child, master, null);
 
     var captured: std.ArrayList(u8) = .empty;
     try waitFor(alloc, io, master, &captured, "/help");

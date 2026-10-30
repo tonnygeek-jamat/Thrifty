@@ -4,6 +4,7 @@
 //! (stdout/stderr redirigidos a archivos) y json con ObjectMap unmanaged /
 //! Array managed. Los contratos SOLO usan estas funciones, nunca std directo.
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub const EnvMap = std.process.Environ.Map;
 
@@ -204,6 +205,161 @@ pub fn runChildWithStdin(
     stdin_data: []const u8,
 ) !ChildResult {
     return runChildImpl(alloc, argv, env, stdin_data);
+}
+
+// ---------- PTY compartida: nunca terminar con SIGTERM + wait4 sin drenar ----------
+
+const pty_c = struct {
+    extern "c" fn posix_openpt(flags: c_int) c_int;
+    extern "c" fn grantpt(fd: c_int) c_int;
+    extern "c" fn unlockpt(fd: c_int) c_int;
+    extern "c" fn ptsname(fd: c_int) ?[*:0]u8;
+};
+
+const pty_o_rdwr: c_int = 0x2;
+const pty_tiocswinsz: c_int = switch (builtin.target.os.tag) {
+    .macos => @bitCast(@as(u32, 0x80087467)),
+    .linux => @intCast(std.os.linux.T.IOCSWINSZ),
+    else => 0,
+};
+
+pub const Pty = struct {
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    master: std.posix.fd_t,
+    slave: std.posix.fd_t,
+    child: std.process.Child,
+    captured: std.ArrayList(u8) = .empty,
+
+    pub fn send(self: *Pty, text: []const u8) void {
+        _ = std.posix.write(self.master, text) catch 0;
+    }
+
+    pub fn pump(self: *Pty, wait_ms: i32) !void {
+        var fds = [_]std.posix.pollfd{.{ .fd = self.master, .events = std.posix.POLL.IN, .revents = 0 }};
+        const n = std.posix.poll(&fds, wait_ms) catch return;
+        if (n == 0) return;
+        var buf: [8192]u8 = undefined;
+        const got = std.posix.read(self.master, &buf) catch 0;
+        if (got > 0) try self.captured.appendSlice(self.alloc, buf[0..got]);
+    }
+
+    pub fn deinit(self: *Pty) void {
+        self.terminateAndDrain();
+        (std.Io.File{ .handle = self.slave, .flags = .{ .nonblocking = false } }).close(self.io);
+        (std.Io.File{ .handle = self.master, .flags = .{ .nonblocking = false } }).close(self.io);
+        self.captured.deinit(self.alloc);
+    }
+
+    fn terminateAndDrain(self: *Pty) void {
+        if (self.child.id == null) return;
+        const pid = self.child.id.?;
+        std.posix.kill(pid, .TERM) catch {};
+        const deadline = @divFloor(std.Io.Timestamp.now(self.io, .real).nanoseconds, 1_000_000) + 2_000;
+        var exited = false;
+        while (@divFloor(std.Io.Timestamp.now(self.io, .real).nanoseconds, 1_000_000) < deadline) {
+            self.pump(20) catch {};
+            var status: c_int = 0;
+            const reaped = std.c.waitpid(pid, &status, std.posix.W.NOHANG);
+            if (reaped == pid) {
+                exited = true;
+                break;
+            }
+            if (reaped < 0) break;
+            std.Io.sleep(
+                self.io,
+                std.Io.Duration.fromMilliseconds(10),
+                .awake,
+            ) catch {};
+        }
+        // Drena el último eco/salida pendiente antes de esperar al hijo.
+        self.pump(20) catch {};
+        if (exited) {
+            self.child.id = null;
+        } else {
+            self.child.kill(self.io);
+        }
+    }
+};
+
+/// Termina un hijo de PTY sin el cuelgue clásico SIGTERM+wait4: primero manda
+/// TERM, drena el master mientras el hijo baja y sólo entonces espera (KILL si
+/// no salió en 2 s). Se puede usar desde contratos con su propio harness PTY.
+pub fn killChildDraining(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    child: *std.process.Child,
+    master: std.posix.fd_t,
+    captured: ?*std.ArrayList(u8),
+) void {
+    if (child.id == null) return;
+    const pid = child.id.?;
+    std.posix.kill(pid, .TERM) catch {};
+    const deadline = @divFloor(std.Io.Timestamp.now(io, .real).nanoseconds, 1_000_000) + 2_000;
+    var exited = false;
+    while (@divFloor(std.Io.Timestamp.now(io, .real).nanoseconds, 1_000_000) < deadline) {
+        drainPtyOnce(alloc, master, captured) catch {};
+        var status: c_int = 0;
+        const reaped = std.c.waitpid(pid, &status, std.posix.W.NOHANG);
+        if (reaped == pid) {
+            exited = true;
+            break;
+        }
+        if (reaped < 0) break;
+        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(10), .awake) catch {};
+    }
+    drainPtyOnce(alloc, master, captured) catch {};
+    if (exited) child.id = null else child.kill(io);
+}
+
+fn drainPtyOnce(alloc: std.mem.Allocator, master: std.posix.fd_t, captured: ?*std.ArrayList(u8)) !void {
+    var fds = [_]std.posix.pollfd{.{ .fd = master, .events = std.posix.POLL.IN, .revents = 0 }};
+    const n = std.posix.poll(&fds, 20) catch return;
+    if (n == 0) return;
+    var buf: [8192]u8 = undefined;
+    const got = std.posix.read(master, &buf) catch 0;
+    if (got > 0) {
+        if (captured) |out| try out.appendSlice(alloc, buf[0..got]);
+    }
+}
+
+pub fn spawnPty(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    argv: []const []const u8,
+    env: *EnvMap,
+    cwd: []const u8,
+    rows: u16,
+    cols: u16,
+) !Pty {
+    if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.PtyUnsupported;
+    const master = pty_c.posix_openpt(pty_o_rdwr);
+    if (master < 0) return error.PtyOpenFailed;
+    if (pty_c.grantpt(master) != 0 or pty_c.unlockpt(master) != 0) {
+        (std.Io.File{ .handle = master, .flags = .{ .nonblocking = false } }).close(io);
+        return error.PtyPrepareFailed;
+    }
+    const slave_name = pty_c.ptsname(master) orelse {
+        (std.Io.File{ .handle = master, .flags = .{ .nonblocking = false } }).close(io);
+        return error.PtsnameFailed;
+    };
+    const slave = try std.posix.openatZ(std.posix.AT.FDCWD, slave_name, .{
+        .ACCMODE = .RDWR,
+        .NOCTTY = true,
+        .CLOEXEC = true,
+    }, 0);
+    var ws: std.posix.winsize = .{ .row = rows, .col = cols, .xpixel = 0, .ypixel = 0 };
+    _ = std.c.ioctl(master, pty_tiocswinsz, &ws);
+    const slave_file = std.Io.File{ .handle = slave, .flags = .{ .nonblocking = false } };
+    const child = try std.process.spawn(io, .{
+        .argv = argv,
+        .environ_map = env,
+        .cwd = .{ .path = cwd },
+        .stdin = .{ .file = slave_file },
+        .stdout = .{ .file = slave_file },
+        .stderr = .{ .file = slave_file },
+    });
+    return .{ .alloc = alloc, .io = io, .master = master, .slave = slave, .child = child };
 }
 
 fn runChildImpl(alloc: std.mem.Allocator, argv: []const []const u8, env: ?*EnvMap, stdin_data: ?[]const u8) !ChildResult {

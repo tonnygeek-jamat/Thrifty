@@ -173,7 +173,9 @@ pub const Store = struct {
         std.Io.Dir.cwd().setFilePermissions(io, dir, private_dir, .{}) catch {};
         const path = try std.fs.path.joinZ(alloc, &.{ dir, db_file_name });
         defer alloc.free(path);
-        var db = try sqlite.Db.open(path, 1000);
+        // 250 ms basta para el writer vivo normal; si otra terminal retiene la
+        // base, la UI no puede quedarse cinco segundos congelada por un paso.
+        var db = try sqlite.Db.open(path, 250);
         errdefer db.close();
         // WAL: los lectores no bloquean al que escribe. FULL: cada commit se
         // sincroniza al disco antes de volver (sobrevive a un apagón).
@@ -264,13 +266,21 @@ pub const Store = struct {
     pub fn listRecent(self: *Store, alloc: Allocator, opts: ListOptions) ![]Meta {
         const base = "SELECT " ++ meta_columns ++ " FROM sessions WHERE user_turns > 0 AND id <> ?1";
         var stmt = if (opts.cwd != null)
-            try self.db.prepare(base ++ " AND cwd = ?3 ORDER BY updated_at_ms DESC LIMIT ?2")
+            try self.db.prepare(base ++ " AND (cwd = ?3 OR cwd LIKE ?4) ORDER BY updated_at_ms DESC LIMIT ?2")
         else
             try self.db.prepare(base ++ " ORDER BY updated_at_ms DESC LIMIT ?2");
         defer stmt.deinit();
         try stmt.bindText(1, opts.exclude_id orelse "");
         try stmt.bindInt(2, @intCast(@min(opts.limit, std.math.maxInt(i32))));
-        if (opts.cwd) |cwd| try stmt.bindText(3, cwd);
+        if (opts.cwd) |cwd| {
+            var end = cwd.len;
+            while (end > 0 and cwd[end - 1] == '/') end -= 1;
+            const trimmed = cwd[0..end];
+            const descendant_prefix = try std.fmt.allocPrint(alloc, "{s}/%", .{trimmed});
+            defer alloc.free(descendant_prefix);
+            try stmt.bindText(3, cwd);
+            try stmt.bindText(4, descendant_prefix);
+        }
         var out: std.ArrayList(Meta) = .empty;
         errdefer {
             for (out.items) |*m| m.deinit(alloc);
@@ -283,11 +293,21 @@ pub const Store = struct {
     /// Cuántas sesiones con turnos hay (en `cwd`, o en total).
     pub fn count(self: *Store, cwd: ?[]const u8) !usize {
         var stmt = if (cwd != null)
-            try self.db.prepare("SELECT count(*) FROM sessions WHERE user_turns > 0 AND cwd = ?1")
+            try self.db.prepare("SELECT count(*) FROM sessions WHERE user_turns > 0 AND (cwd = ?1 OR cwd LIKE ?2)")
         else
             try self.db.prepare("SELECT count(*) FROM sessions WHERE user_turns > 0");
         defer stmt.deinit();
-        if (cwd) |d| try stmt.bindText(1, d);
+        if (cwd) |d| {
+            // `count` no tiene allocator: el prefijo máximo es PATH_MAX, un
+            // buffer local basta y evita cambiar la firma pública.
+            var prefix_buf: [std.fs.max_path_bytes + 2]u8 = undefined;
+            var end = d.len;
+            while (end > 0 and d[end - 1] == '/') end -= 1;
+            const trimmed = d[0..end];
+            const prefix = std.fmt.bufPrint(&prefix_buf, "{s}/%", .{trimmed}) catch return error.PathTooLong;
+            try stmt.bindText(1, d);
+            try stmt.bindText(2, prefix);
+        }
         if (!try stmt.step()) return 0;
         return @intCast(stmt.columnInt(0));
     }
@@ -335,6 +355,49 @@ pub const Store = struct {
         try stmt.bindText(1, id);
         if (!try stmt.step()) return null;
         return try readMeta(alloc, &stmt);
+    }
+
+    /// Historial de prompts de la sesión (texto plano; incluye slash).
+    /// Se guarda en `meta`, sin cambiar el esquema ni el contrato de mensajes.
+    pub fn promptHistory(self: *Store, alloc: Allocator, id: []const u8) ![][]u8 {
+        const key = try std.fmt.allocPrint(alloc, "prompt_history:{s}", .{id});
+        defer alloc.free(key);
+        const json_text = (try self.metaValue(alloc, key)) orelse return &.{};
+        defer alloc.free(json_text);
+        var parse_arena = std.heap.ArenaAllocator.init(alloc);
+        defer parse_arena.deinit();
+        const parsed = std.json.parseFromSliceLeaky(
+            std.json.Value,
+            parse_arena.allocator(),
+            json_text,
+            .{},
+        ) catch return &.{};
+        if (parsed != .array) return &.{};
+        var out: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (out.items) |entry| alloc.free(entry);
+            out.deinit(alloc);
+        }
+        for (parsed.array.items) |item| {
+            if (item != .string or item.string.len == 0) continue;
+            try out.append(alloc, try alloc.dupe(u8, item.string));
+        }
+        return out.toOwnedSlice(alloc);
+    }
+
+    pub fn setPromptHistory(self: *Store, alloc: Allocator, id: []const u8, entries: []const []const u8) !void {
+        const key = try std.fmt.allocPrint(alloc, "prompt_history:{s}", .{id});
+        defer alloc.free(key);
+        const values = try alloc.alloc(std.json.Value, entries.len);
+        defer alloc.free(values);
+        for (entries, values) |entry, *value| value.* = .{ .string = entry };
+        const json_text = try std.json.Stringify.valueAlloc(alloc, values, .{});
+        defer alloc.free(json_text);
+        var stmt = try self.db.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)");
+        defer stmt.deinit();
+        try stmt.bindText(1, key);
+        try stmt.bindText(2, json_text);
+        try stmt.run();
     }
 
     /// La sesión completa: metadatos, mensajes en orden y compactación.
@@ -543,6 +606,25 @@ pub const Store = struct {
         var buf: [24]u8 = undefined;
         try stmt.bindText(1, key);
         try stmt.bindText(2, std.fmt.bufPrint(&buf, "{d}", .{value}) catch "0");
+        try stmt.run();
+    }
+
+    /// Preferencias globales de la TUI (tema, verbose, tools) en `meta`.
+    /// No pertenecen a una sesión, pero comparten su almacenamiento privado.
+    pub fn getSetting(self: *Store, alloc: Allocator, key: []const u8) !?[]u8 {
+        const prefixed = try std.fmt.allocPrint(alloc, "setting:{s}", .{key});
+        defer alloc.free(prefixed);
+        return self.metaValue(alloc, prefixed);
+    }
+
+    pub fn setSetting(self: *Store, key: []const u8, value: []const u8) !void {
+        const alloc = std.heap.page_allocator;
+        const prefixed = try std.fmt.allocPrint(alloc, "setting:{s}", .{key});
+        defer alloc.free(prefixed);
+        var stmt = try self.db.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)");
+        defer stmt.deinit();
+        try stmt.bindText(1, prefixed);
+        try stmt.bindText(2, value);
         try stmt.run();
     }
 };

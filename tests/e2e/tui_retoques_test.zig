@@ -183,10 +183,7 @@ test "e2e: robot en el header, aire sobre Thinking y /q cierra el binario" {
         .stderr = .{ .file = slave_file },
     });
     var exited = false;
-    defer if (!exited) child.kill(io);
-    defer if (!exited) {
-        if (child.id) |pid| std.posix.kill(pid, .KILL) catch {};
-    };
+    defer if (!exited) helpers.killChildDraining(alloc, io, &child, master, null);
 
     var captured: std.ArrayList(u8) = .empty;
     // Header: el robot, y la línea de ayuda que esperan los demás e2e.

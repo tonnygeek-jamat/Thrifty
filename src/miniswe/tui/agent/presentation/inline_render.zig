@@ -528,6 +528,7 @@ const InlineLink = struct {
     end: usize,
     destination_prefix: []const u8 = "",
     label_mode: enum { escaped, literal } = .escaped,
+    show_url_after_label: bool = false,
 };
 
 fn emitInlineLink(
@@ -559,12 +560,24 @@ fn emitInlineLink(
     try out.appendSlice(alloc, ansi.underline_close);
     try out.appendSlice(alloc, shared_theme.closingFor(link_style));
     try out.appendSlice(alloc, "\x1b]8;;\x1b\\");
+    // OSC 8 sigue siendo el mejor UX cuando el terminal lo soporta, pero la
+    // URL también tiene que quedar seleccionable/copiable en terminales que lo
+    // ignoran. La mostramos junto al texto en lugar de esconderla.
+    if (link.show_url_after_label and !std.mem.eql(u8, visible_text, link.url)) {
+        try out.appendSlice(alloc, shared_theme.current().dim_style);
+        try out.appendSlice(alloc, " (");
+        try out.appendSlice(alloc, link.url);
+        try out.appendSlice(alloc, ")");
+        try out.appendSlice(alloc, "\x1b[0m");
+    }
     if (restore_underline_after_link) try out.appendSlice(alloc, ansi.underline_open);
 }
 
 /// Rejects control bytes so a URL cannot terminate its OSC 8 wrapper.
 fn parseInlineLink(text: []const u8, start: usize) ?InlineLink {
-    return parseInlineBracketDestination(text, start, false);
+    var link = parseInlineBracketDestination(text, start, false) orelse return null;
+    link.show_url_after_label = true;
+    return link;
 }
 
 fn parseInlineImage(text: []const u8, start: usize) ?InlineLink {

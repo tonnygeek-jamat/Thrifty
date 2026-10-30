@@ -216,9 +216,11 @@ pub fn summarizeWithChanges(alloc: Allocator, def: Definition, json_text: []cons
     const defs = field(root, "definitions") orelse return null;
     if (defs != .array or defs.array.items.len == 0) return null;
 
-    const Group = struct { file: []const u8, names: std.ArrayList(u8) };
+    const Group = struct { file: []const u8, updated_in_this_command: bool, names: std.ArrayList(u8) };
     var groups: std.ArrayList(Group) = .empty;
     var total: usize = 0;
+    var updated_total: usize = 0;
+    var old_group_count: usize = 0;
     var listed: usize = 0;
     var where: []const u8 = def.path;
     var located = false;
@@ -237,25 +239,41 @@ pub fn summarizeWithChanges(alloc: Allocator, def: Definition, json_text: []cons
         for (affected.array.items) |dep| {
             if (std.mem.eql(u8, strField(dep, "id"), id)) continue;
             const file = strField(dep, "filePath");
-            var still_uses_old = true;
+            var changed_in_command = false;
+            var old_name_absent = false;
             for (changes) |ch| {
                 if (std.mem.eql(u8, ch.path, file)) {
+                    changed_in_command = true;
                     if (ch.after) |after| {
                         if (std.mem.indexOf(u8, after, def.name) == null) {
-                            still_uses_old = false;
+                            old_name_absent = true;
                         }
                     }
                     break;
                 }
             }
-            if (!still_uses_old) continue;
+            if (changed_in_command and old_name_absent) {
+                updated_total += 1;
+                if (listed >= max_listed) continue;
+                listed += 1;
+                const updated_group = for (groups.items) |*g| {
+                    if (std.mem.eql(u8, g.file, file) and g.updated_in_this_command) break g;
+                } else blk: {
+                    try groups.append(a, .{ .file = file, .updated_in_this_command = true, .names = .empty });
+                    break :blk &groups.items[groups.items.len - 1];
+                };
+                if (updated_group.names.items.len > 0) try updated_group.names.appendSlice(a, ", ");
+                try updated_group.names.print(a, "{s}:{d}", .{ strField(dep, "name"), intField(dep, "startLine") });
+                continue;
+            }
             total += 1;
             if (listed >= max_listed) continue;
             listed += 1;
             const group = for (groups.items) |*g| {
-                if (std.mem.eql(u8, g.file, file)) break g;
+                if (std.mem.eql(u8, g.file, file) and !g.updated_in_this_command) break g;
             } else blk: {
-                try groups.append(a, .{ .file = file, .names = .empty });
+                try groups.append(a, .{ .file = file, .updated_in_this_command = false, .names = .empty });
+                    old_group_count += 1;
                 break :blk &groups.items[groups.items.len - 1];
             };
             if (group.names.items.len > 0) try group.names.appendSlice(a, ", ");
@@ -265,6 +283,17 @@ pub fn summarizeWithChanges(alloc: Allocator, def: Definition, json_text: []cons
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
+    if (total == 0 and updated_total > 0) {
+        try out.print(alloc, "This edit changed the definition of {s} ({s}). {d} direct dependent{s} {s} updated in the same command:", .{
+            def.name,
+            where,
+            updated_total,
+            if (updated_total == 1) "" else "s",
+            if (updated_total == 1) "was" else "were",
+        });
+        for (groups.items) |g| try out.print(alloc, "\n{s}: {s}", .{ g.file, g.names.items });
+        return try out.toOwnedSlice(alloc);
+    }
     if (total == 0) {
         try out.print(alloc, "This edit changed the definition of {s} ({s}). No other code calls it, so nothing else needs updating.", .{ def.name, where });
         return try out.toOwnedSlice(alloc);
@@ -272,10 +301,13 @@ pub fn summarizeWithChanges(alloc: Allocator, def: Definition, json_text: []cons
     try out.print(alloc, "This edit changed the definition of {s} ({s}). {d} direct dependent{s} in {d} file{s} still {s} the old definition; update the ones the change breaks:", .{
         def.name,                          where,
         total,                             if (total == 1) "" else "s",
-        groups.items.len,                  if (groups.items.len == 1) "" else "s",
+        old_group_count,                   if (old_group_count == 1) "" else "s",
         if (total == 1) "uses" else "use",
     });
     for (groups.items) |g| try out.print(alloc, "\n{s}: {s}", .{ g.file, g.names.items });
+    if (updated_total > 0) {
+        try out.print(alloc, "\nUpdated in the same command: {d} dependent{s}", .{ updated_total, if (updated_total == 1) "" else "s" });
+    }
     if (total > listed) try out.print(alloc, "\n... +{d} more (Grepy graph impact for the full list)", .{total - listed});
     return try out.toOwnedSlice(alloc);
 }

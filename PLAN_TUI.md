@@ -1,5 +1,11 @@
 # PLAN_TUI v2 — el cascarón TUI de fx, VERBATIM, alojando a Thrifty
 
+> **Estado (29-oct-2026): plan HISTÓRICO cerrado.** Las fases A–D ya se
+> ejecutaron y después llegaron las oleadas de auditoría/UX descritas en
+> `PLAN_ARREGLOS_AUDITORIA.md` (composer en turno, sesiones SQLite, compactación,
+> imágenes, Grepy, undo, exportación y saneo terminal). Este archivo conserva
+> las decisiones de porte verbatim y no debe leerse como lista de trabajo viva.
+
 **Regla maestra (decisión del usuario, 25-oct):** portar VERBATIM la TUI de
 `/Users/tonnydev/Documents/TonnyDev/fx` — el cascarón completo con su lógica
 real: event loop con sus invariantes, parser de escapes completo (CSI/SS3/kitty),

@@ -107,6 +107,31 @@ test "la banda sigue el borde vivo al arrancar (fila del probe CPR)" {
     try testing.expect(std.mem.indexOf(u8, app.frameBytes(), "Run /help") != null);
 }
 
+test "statusline: la rama git es del cwd, no de un padre ajeno" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/repo", .{tmp.sub_path[0..]});
+    const child = try std.fmt.allocPrint(alloc, "{s}/package", .{repo});
+    const git_dir = try std.fmt.allocPrint(alloc, "{s}/.git", .{repo});
+    var threaded = std.Io.Threaded.init(alloc, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    try std.Io.Dir.cwd().createDirPath(io, git_dir);
+    const head = try std.fmt.allocPrint(alloc, "{s}/HEAD", .{git_dir});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = head, .data = "ref: refs/heads/main\n" });
+
+    const in_child = try app_mod.ThriftyApp.init(alloc, .{ .cwd = child });
+    defer in_child.deinit();
+    try testing.expect(in_child.gitBranchForTesting() == null);
+
+    const in_repo = try app_mod.ThriftyApp.init(alloc, .{ .cwd = repo });
+    defer in_repo.deinit();
+    try testing.expectEqualStrings("main", in_repo.gitBranchForTesting().?);
+}
+
 test "desborde: los newlines de asiento scrollean y anclan la banda al fondo" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -547,7 +572,7 @@ test "ctrl+c durante el turno arma y el segundo cancela (fx)" {
     defer app.deinit();
     app.thinking = true;
     app.handleTurnInput("\x03");
-    try testing.expect(app.cancel_requested == false);
+    try testing.expect(app.cancel_requested);
     const t1 = try app.transcriptTextForTesting(alloc);
     try testing.expect(std.mem.indexOf(u8, t1, "press ctrl+c again") != null);
     app.handleTurnInput("\x03");

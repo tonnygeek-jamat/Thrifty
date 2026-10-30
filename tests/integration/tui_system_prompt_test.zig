@@ -144,12 +144,16 @@ fn setup(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir, port: u16) !Fixture
     });
     // Mismo armado que el binario: variables del entorno real → prompt.
     const prompt = try tui.system_prompt.render(alloc, null, try local_env.getTemplateVars(alloc));
+    // Mismo armado que el binario: el entorno real como nota del primer turno
+    // (el cwd vive FUERA del system prompt para no romper el cache).
+    const note = try tui.system_prompt.environmentNote(alloc, try local_env.getTemplateVars(alloc));
     const app = try tui.app.ThriftyApp.init(alloc, .{
         .model = model.interface(),
         .tool_rows = .detailed,
         .cwd = dir,
         .env = .{ .local = local_env },
         .system_prompt = prompt,
+        .initial_harness_note = note,
         .cols = 100,
     });
     return .{ .alloc = alloc, .threaded = threaded, .server = server, .dir = dir, .log = log, .prompt = prompt, .app = app };
@@ -214,9 +218,13 @@ test "el prompt real viaja con el schema del grafo y un saludo cierra en una lla
     try testing.expectEqualStrings("system", helpers.str(msgs[0].object.get("role").?));
     const sys = helpers.str(msgs[0].object.get("content").?);
     try testing.expectEqualStrings(fx.prompt, sys);
-    // Rendido con el entorno real: el directorio de trabajo verdadero.
-    try expectContains(sys, try std.fmt.allocPrint(alloc, "working in {s} (", .{fx.dir}));
-    try expectContains(sys, "killed after 30 s.");
+    // El system prompt ya no depende del proyecto: el cwd NO viaja ahí.
+    try testing.expect(std.mem.indexOf(u8, sys, fx.dir) == null);
+    // El entorno real viaja como nota de harness del primer turno del usuario.
+    try testing.expectEqualStrings("user", helpers.str(msgs[1].object.get("role").?));
+    const user = helpers.str(msgs[1].object.get("content").?);
+    try expectContains(user, try std.fmt.allocPrint(alloc, "Working directory: {s} (system: ", .{fx.dir}));
+    try expectContains(user, "killed after 30 s.");
     try expectContains(sys, "reply briefly and directly, without tools.");
     // El schema de Grepy que viajó explica el grafo.
     const grepy_fn = try grepyFunction(reqs[0]);

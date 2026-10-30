@@ -88,6 +88,17 @@ pub fn plan(messages: []const std.json.Value, keep_budget: usize) ?Plan {
     // Cortar en 0 significa "no se tira nada": el turno de resumen costaría
     // sin ahorrar un solo token.
     if (first_kept == 0) return null;
+    // Compactar la cabeza política (o el primer turno vivo) sólo gasta una
+    // llamada de resumen y produce "resumen + primera petición" pegados. Hace
+    // falta al menos un turno real en el tramo que se va a descartar.
+    var has_dropped_user = false;
+    for (messages[0..first_kept]) |msg| {
+        if (isRealUserTurn(msg)) {
+            has_dropped_user = true;
+            break;
+        }
+    }
+    if (!has_dropped_user) return null;
 
     var dropped_tokens: usize = 0;
     for (messages[0..first_kept]) |msg| dropped_tokens += budget.estimateMessageTokens(msg);

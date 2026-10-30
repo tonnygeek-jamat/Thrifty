@@ -120,6 +120,11 @@ fn formatError(
     try content_arr.append(.{ .object = content_item });
     var extra: std.json.ObjectMap = .empty;
     try extra.put(alloc, "interrupt_type", .{ .string = "FormatError" });
+    if (template_kwargs) |kw| {
+        if (kw == .object) {
+            if (kw.object.get("finish_reason")) |fr| try extra.put(alloc, "finish_reason", fr);
+        }
+    }
     var fe: std.json.ObjectMap = .empty;
     try fe.put(alloc, "type", .{ .string = "message" });
     try fe.put(alloc, "role", .{ .string = "user" });

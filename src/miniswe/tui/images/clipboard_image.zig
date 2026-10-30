@@ -60,6 +60,26 @@ pub fn clipboardErrorNotice(err: anyerror) []const u8 {
     };
 }
 
+fn captureCommandOutputAsImage(alloc: std.mem.Allocator, argv: []const []const u8) CaptureError!?Captured {
+    const result = procrun.runSession(alloc, argv, "", &[_]?[*:0]const u8{}, 10, false) catch return null;
+    if (result.returncode != 0 or result.timed_out) {
+        if (result.output.len > 0) alloc.free(result.output);
+        return null;
+    }
+    const media_type = image_data.detectMediaTypeFromBytes(result.output) orelse {
+        return .{ .bytes = result.output, .media_type = "", .path = try alloc.dupe(u8, "") };
+    };
+    if (result.output.len > max_bytes) {
+        alloc.free(result.output);
+        return error.ImageTooLarge;
+    }
+    return Captured{
+        .bytes = result.output,
+        .media_type = media_type,
+        .path = try alloc.dupe(u8, ""),
+    };
+}
+
 fn isConvertibleFormat(path: []const u8) bool {
     const exts = [_][]const u8{ ".heic", ".HEIC", ".heif", ".HEIF", ".tiff", ".TIFF", ".tif", ".TIF", ".bmp", ".BMP" };
     for (exts) |ext| {
@@ -81,23 +101,14 @@ pub fn loadImageFile(alloc: std.mem.Allocator, path: []const u8) CaptureError!Ca
     }
     var resolved_bytes = bytes;
     var resolved_media_type: ?[]const u8 = image_data.detectMediaTypeFromBytes(bytes);
-    if (resolved_media_type == null and builtin.os.tag == .macos and isConvertibleFormat(path)) {
+    if (resolved_media_type == null and isConvertibleFormat(path)) {
         var rand_bytes: [8]u8 = undefined;
         fsutil.randomBytes(&rand_bytes);
         const temp_png = std.fmt.allocPrint(alloc, "/tmp/thrifty-conv-{x}.png", .{&rand_bytes}) catch null;
         if (temp_png) |tmp| {
             defer alloc.free(tmp);
             defer fsutil.deleteFile(alloc, tmp) catch {};
-            const empty_env = [_]?[*:0]const u8{null};
-            const res = procrun.runSession(
-                alloc,
-                &[_][]const u8{ "/usr/bin/sips", "-s", "format", "png", path, "--out", tmp },
-                "",
-                &empty_env,
-                30,
-                false,
-            ) catch null;
-            if (res != null and res.?.returncode == 0) {
+            if (convertToPng(alloc, path, tmp)) {
                 if (fsutil.readFileAlloc(alloc, tmp)) |converted| {
                     if (converted.len > 0 and converted.len <= max_bytes) {
                         alloc.free(resolved_bytes);
@@ -124,6 +135,42 @@ pub fn loadImageFile(alloc: std.mem.Allocator, path: []const u8) CaptureError!Ca
     };
     downscaleForModel(alloc, &captured, default_max_edge_px);
     return captured;
+}
+
+fn convertToPng(alloc: std.mem.Allocator, source: []const u8, destination: []const u8) bool {
+    if (builtin.os.tag == .macos) {
+        const res = procrun.runSession(
+            alloc,
+            &[_][]const u8{ "/usr/bin/sips", "-s", "format", "png", source, "--out", destination },
+            "",
+            &[_]?[*:0]const u8{},
+            30,
+            false,
+        ) catch return false;
+        return res.returncode == 0;
+    }
+    if (builtin.os.tag == .linux) {
+        const candidates = [_][]const []const u8{
+            &.{ "/usr/bin/heif-convert", source, destination },
+            &.{ "/usr/bin/magick", source, destination },
+            &.{ "/usr/bin/convert", source, destination },
+            &.{ "/usr/bin/ffmpeg", "-y", "-i", source, destination },
+        };
+        for (candidates) |argv| {
+            const res = procrun.runSession(
+                alloc,
+                argv,
+                "",
+                &[_]?[*:0]const u8{},
+                30,
+                false,
+            ) catch continue;
+            const ok = res.returncode == 0 and fsutil.fileExists(alloc, destination);
+            if (res.output.len > 0) alloc.free(res.output);
+            if (ok) return true;
+        }
+    }
+    return false;
 }
 
 pub const Dimensions = struct { width: u32, height: u32 };
@@ -163,7 +210,6 @@ fn extensionFor(media_type: []const u8) []const u8 {
 /// usuario: trabaja sobre una copia temporal. Si algo falla, deja la imagen
 /// como estaba.
 fn downscaleForModel(alloc: std.mem.Allocator, captured: *Captured, max_edge: u32) void {
-    if (builtin.os.tag != .macos) return;
     if (captured.bytes.len == 0 or max_edge == 0) return;
 
     var rand_bytes: [8]u8 = undefined;
@@ -183,6 +229,7 @@ fn downscaleForModel(alloc: std.mem.Allocator, captured: *Captured, max_edge: u3
         false,
     ) catch return;
     const dimensions = parseSipsDimensions(probe.output) orelse return;
+    if (probe.output.len > 0) alloc.free(probe.output);
     if (@max(dimensions.width, dimensions.height) <= max_edge) return;
 
     const scaled_path = std.fmt.allocPrint(alloc, "/tmp/thrifty-img-small-{x}.{s}", .{ &rand_bytes, ext }) catch return;
@@ -190,14 +237,18 @@ fn downscaleForModel(alloc: std.mem.Allocator, captured: *Captured, max_edge: u3
     defer fsutil.deleteFile(alloc, scaled_path) catch {};
     const edge_arg = std.fmt.allocPrint(alloc, "{d}", .{max_edge}) catch return;
     defer alloc.free(edge_arg);
-    _ = procrun.runSession(
+    const scaled_result = procrun.runSession(
         alloc,
-        &[_][]const u8{ "/usr/bin/sips", "-Z", edge_arg, source_path, "--out", scaled_path },
+        if (builtin.os.tag == .macos)
+            &[_][]const u8{ "/usr/bin/sips", "-Z", edge_arg, source_path, "--out", scaled_path }
+        else
+            &[_][]const u8{ "/usr/bin/magick", source_path, "-auto-orient", "-resize", edge_arg, scaled_path },
         "",
         &[_]?[*:0]const u8{},
         30,
         false,
     ) catch return;
+    if (scaled_result.output.len > 0) alloc.free(scaled_result.output);
 
     const scaled = fsutil.readFileAlloc(alloc, scaled_path) catch return;
     if (scaled.len == 0 or scaled.len > max_bytes) {
@@ -216,6 +267,28 @@ fn downscaleForModel(alloc: std.mem.Allocator, captured: *Captured, max_edge: u3
 /// Captura la imagen del portapapeles (macOS). Devuelve `NoImageInClipboard`
 /// cuando el portapapeles tiene texto, archivos no-imagen o nada.
 pub fn captureFromClipboard(alloc: std.mem.Allocator) CaptureError!Captured {
+    if (builtin.os.tag == .linux) {
+        const commands = [_][]const []const u8{
+            &.{ "/usr/bin/wl-paste", "--type", "image/png" },
+            &.{ "/usr/bin/xclip", "-selection", "clipboard", "-t", "image/png", "-o" },
+        };
+        for (commands) |argv| {
+            const maybe = try captureCommandOutputAsImage(alloc, argv);
+            const candidate = maybe orelse continue;
+            if (candidate.media_type.len > 0) return candidate;
+            // xclip/wl-paste devuelven texto cuando no hay imagen: puede ser
+            // la ruta de un archivo copiado en el gestor de archivos.
+            const text = std.mem.trim(u8, candidate.bytes, " \t\r\n'\"");
+            defer alloc.free(candidate.bytes);
+            defer alloc.free(candidate.path);
+            if (text.len > 0 and std.mem.indexOfScalar(u8, text, '\n') == null) {
+                if (loadImageFile(alloc, text)) |from_file| {
+                    return from_file;
+                } else |_| {}
+            }
+        }
+        return error.NoImageInClipboard;
+    }
     if (builtin.os.tag != .macos) return error.ClipboardUnavailable;
 
     var rand_bytes: [8]u8 = undefined;

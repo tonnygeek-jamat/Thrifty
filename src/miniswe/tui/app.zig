@@ -103,6 +103,11 @@ pub const Options = struct {
     env: ?root.environments.Environment = null,
     /// System prompt del arnés (mini.yaml) para que el modelo use bash.
     system_prompt: []const u8 = "",
+    /// Nota de entorno del PRIMER turno (`<harness_note>`): cwd/sistema/
+    /// locale/timeout viven FUERA del system prompt para que el prefijo del
+    /// cache no dependa del proyecto. El binario la construye con
+    /// `system_prompt.environmentNote`; los contratos la omiten.
+    initial_harness_note: []const u8 = "",
     /// Límite de FormatError consecutivos por turno (mini-swe-agent).
     format_error_limit: usize = 3,
     /// Límite de costo del turno (default.py cost_limit; 0 = sin límite).
@@ -179,6 +184,8 @@ pub const Options = struct {
     /// `true` = pide confirmación interactiva al usuario antes de ejecutar cada comando.
     /// `false` = ejecuta directamente (modo YOLO). Por defecto false para tests.
     confirm_mode: bool = false,
+    /// Tema detectado del terminal en el arranque (`null` usa el default).
+    initial_theme_light: ?bool = null,
     /// Hook de confirmación para pruebas automatizadas (finding #18).
     confirm_hook: ?*const fn (ctx: *anyopaque, cmd: []const u8) bool = null,
     confirm_ctx: ?*anyopaque = null,
@@ -699,9 +706,11 @@ fn conversationalAnswerOf(msg: std.json.Value) ?[]const u8 {
     if (extra != .object) return null;
     const flag = extra.object.get("has_tool_calls") orelse return null;
     if (flag != .bool or flag.bool) return null;
-    if (extra.object.get("finish_reason")) |fr| {
-        if (fr == .string and !std.mem.eql(u8, fr.string, "stop")) return null;
-    }
+    // Un final conversacional exige una terminación explícita y sana. Los
+    // gateways truncados omiten `finish_reason`; `length` es texto cortado; y
+    // `tool_calls` es un preámbulo de una llamada que no llegó a formarse.
+    const fr = extra.object.get("finish_reason") orelse return null;
+    if (fr != .string or !std.mem.eql(u8, fr.string, "stop")) return null;
     const raw = extra.object.get("raw_content") orelse return null;
     if (raw != .string) return null;
     const trimmed = std.mem.trim(u8, raw.string, " \t\r\n");
@@ -718,6 +727,76 @@ fn contentHasImagePart(content: std.json.Value) bool {
         if (kind == .string and std.mem.eql(u8, kind.string, "image_url")) return true;
     }
     return false;
+}
+
+/// Reconstruye los adjuntos visuales desde las data URLs guardadas en el
+/// mensaje. No reenvían la imagen (la vista de query ya poda las viejas), pero
+/// la tarjeta restaurada vuelve a mostrar sus badges y continúa `[Image #N]`.
+fn restoredImagesFromContent(alloc: std.mem.Allocator, content: std.json.Value) ![]types.ImageAttachment {
+    if (content != .array) return &.{};
+    var out: std.ArrayList(types.ImageAttachment) = .empty;
+    errdefer out.deinit(alloc);
+    for (content.array.items) |part| {
+        if (part != .object) continue;
+        const kind = part.object.get("type") orelse continue;
+        if (kind != .string or !std.mem.eql(u8, kind.string, "image_url")) continue;
+        const image_url = part.object.get("image_url") orelse continue;
+        if (image_url != .object) continue;
+        const url_value = image_url.object.get("url") orelse continue;
+        if (url_value != .string) continue;
+        const url = url_value.string;
+        const marker = ";base64,";
+        const at = std.mem.indexOf(u8, url, marker) orelse continue;
+        var media_type = url[0..at];
+        if (std.mem.startsWith(u8, media_type, "data:")) media_type = media_type["data:".len..];
+        const encoded = url[at + marker.len ..];
+        const decoded_len = std.base64.standard.Decoder.calcSizeForSlice(encoded) catch continue;
+        const bytes = try alloc.alloc(u8, decoded_len);
+        std.base64.standard.Decoder.decode(bytes, encoded) catch {
+            alloc.free(bytes);
+            continue;
+        };
+        try out.append(alloc, .{
+            .id = 0,
+            .path = try alloc.dupe(u8, ""),
+            .media_type = try alloc.dupe(u8, media_type),
+            .inline_data = bytes,
+        });
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+/// El texto del modelo es DATO, no código de terminal. Sólo el renderer de
+/// Thrifty puede emitir SGR/OSC. Un ESC crudo se muestra como `\x1b` para que
+/// ni un OSC 52 ni un CSI 2J puedan escapar la conversación.
+fn sanitizeAssistantTerminalText(alloc: std.mem.Allocator, text: []const u8) ![]const u8 {
+    var needs_escape = false;
+    for (text) |byte| {
+        if (byte == 0x1b or byte == 0x7f or (byte < 0x20 and byte != '\n' and byte != '\t')) {
+            needs_escape = true;
+            break;
+        }
+    }
+    if (!needs_escape) return text;
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    for (text) |byte| {
+        switch (byte) {
+            0x1b => try out.appendSlice(alloc, "\\x1b"),
+            0x7f => try out.appendSlice(alloc, "\\x7f"),
+            '\n', '\t' => try out.append(alloc, byte),
+            else => {
+                if (byte < 0x20) {
+                    var buf: [4]u8 = undefined;
+                    try out.appendSlice(alloc, std.fmt.bufPrint(&buf, "\\x{x:0>2}", .{byte}) catch "?");
+                } else {
+                    try out.append(alloc, byte);
+                }
+            },
+        }
+    }
+    return out.toOwnedSlice(alloc);
 }
 
 /// Copia el mensaje sustituyendo sus content-parts de imagen por una nota de
@@ -1173,6 +1252,8 @@ pub const ThriftyApp = struct {
     steering_queue: std.ArrayList([]u8) = .empty,
     /// Armado de cancelación (fx "press ctrl+c again to exit").
     cancel_armed: bool = false,
+    /// Marca de tiempo del último Ctrl+C; la confirmación caduca.
+    cancel_armed_at_ms: ?i64 = null,
     /// Guarda contra turnos anidados: un Enter perdido por un camino antiguo
     /// se convierte en steering, nunca en un segundo submit.
     turn_in_flight: bool = false,
@@ -1238,9 +1319,8 @@ pub const ThriftyApp = struct {
     replaying: bool = false,
 
     fn findGitBranch(alloc: std.mem.Allocator, start_dir: []const u8) ?[]u8 {
-        var cur = start_dir;
-        var depth: usize = 0;
-        while (cur.len > 0 and depth < 32) : (depth += 1) {
+        const cur = start_dir;
+        while (cur.len > 0) {
             var head_path_buf: [std.fs.max_path_bytes]u8 = undefined;
             const direct_head = std.fmt.bufPrint(&head_path_buf, "{s}/.git/HEAD", .{cur}) catch break;
             var head_content = fsutil.readFileAlloc(alloc, direct_head) catch null;
@@ -1281,10 +1361,10 @@ pub const ThriftyApp = struct {
                 }
             }
 
-            if (std.fs.path.dirname(cur)) |parent| {
-                if (std.mem.eql(u8, parent, cur)) break;
-                cur = parent;
-            } else break;
+            // El statusline describe el proyecto abierto por el usuario. Si
+            // este directorio no es un worktree, no tomar la rama del padre:
+            // `/repo/subproyecto` mostraba la rama de otro proyecto.
+            break;
         }
         return null;
     }
@@ -1344,6 +1424,18 @@ pub const ThriftyApp = struct {
                 self.opts.explicit_context_window = self.opts.context_window;
             }
         }
+        // Historial y preferencias ANTES del primer render: el tema guardado
+        // tiene que pintar también el welcome header.
+        if (opts.sessions_dir.len > 0) {
+            self.sessions_dir = try alloc.dupe(u8, opts.sessions_dir);
+            if (session_history.Store.open(alloc, self.sessions_dir)) |store| {
+                self.history = store;
+            } else |err| {
+                self.history_error = err;
+            }
+        }
+        if (opts.initial_theme_light) |light| ui_render.initTheme(light, null);
+        self.loadInterfacePreferences();
         // Thrifty UX (post-entrega 6): system prompt del arnés como primer
         // mensaje de la conversación (protocolo mini-swe-agent: el modelo
         // responde con bash tool calls).
@@ -1352,6 +1444,9 @@ pub const ThriftyApp = struct {
             try sys_msg.put(alloc, "role", .{ .string = "system" });
             try sys_msg.put(alloc, "content", .{ .string = try alloc.dupe(u8, opts.system_prompt) });
             try self.messages.append(alloc, .{ .object = sys_msg });
+        }
+        if (opts.initial_harness_note.len > 0) {
+            self.pending_harness_note = try alloc.dupe(u8, opts.initial_harness_note);
         }
         // Thrifty UX (post-entrega 5): welcome header al estilo fx
         // (welcomeMessage): "𝒕hrifty vX · Run /help for commands" como
@@ -1384,17 +1479,6 @@ pub const ThriftyApp = struct {
         try self.buildModelCatalog();
         // Índice del workspace para el picker @ (sin red; walk del cwd).
         self.rebuildFileIndex() catch {};
-        // Sesiones (/resume): historial en SQLite e id corto de esta sesión.
-        // La fila se crea con la primera petición del usuario (abrir y
-        // cerrar sin escribir no deja sesiones vacías).
-        if (opts.sessions_dir.len > 0) {
-            self.sessions_dir = try alloc.dupe(u8, opts.sessions_dir);
-            if (session_history.Store.open(alloc, self.sessions_dir)) |store| {
-                self.history = store;
-            } else |err| {
-                self.history_error = err;
-            }
-        }
         var id_buf: [session_history.id_len]u8 = undefined;
         session_history.newId(&id_buf);
         self.session_id = try alloc.dupe(u8, &id_buf);
@@ -1497,6 +1581,18 @@ pub const ThriftyApp = struct {
         return self.composer.edit_state.input.items;
     }
 
+    pub fn verboseForTesting(self: *const ThriftyApp) bool {
+        return self.verbose;
+    }
+
+    pub fn showToolsForTesting(self: *const ThriftyApp) bool {
+        return self.show_tools;
+    }
+
+    pub fn gitBranchForTesting(self: *const ThriftyApp) ?[]const u8 {
+        return self.git_branch;
+    }
+
     /// Contenido del último mensaje de usuario serializado: distingue texto
     /// plano de content-parts con imágenes (contratos del flujo multimodal).
     pub fn lastUserContentJsonForTesting(self: *const ThriftyApp, alloc: std.mem.Allocator) ![]const u8 {
@@ -1532,6 +1628,16 @@ pub const ThriftyApp = struct {
     /// Contrato de la reparación de mojibake (texto truncado sin panic).
     pub fn repairMojibakeForTesting(alloc: std.mem.Allocator, text: []const u8) ![]const u8 {
         return repairMojibake(alloc, text);
+    }
+
+    /// Contrato del saneo terminal del texto del modelo.
+    pub fn sanitizeAssistantTerminalTextForTesting(alloc: std.mem.Allocator, text: []const u8) ![]const u8 {
+        return sanitizeAssistantTerminalText(alloc, text);
+    }
+
+    /// Contrato del replay visual de imágenes guardadas.
+    pub fn restoredImagesFromContentForTesting(alloc: std.mem.Allocator, content: std.json.Value) ![]types.ImageAttachment {
+        return restoredImagesFromContent(alloc, content);
     }
 
     /// Contrato del recorte de la observación que va al modelo.
@@ -1645,11 +1751,25 @@ pub const ThriftyApp = struct {
             self.closeModelPicker();
         } else if (self.slashMenuActive()) {
             self.composer.picker.dismissInlinePicker(.slash);
-        } else if (self.composer.edit_state.input.items.len > 0) {
-            self.composer.edit_state.setText(self.alloc, "") catch {};
-            self.postEditReconcile();
-        } else {
+        } else if (self.composer.edit_state.input.items.len == 0) {
             self.requestExit();
+        } else {
+            const now = io_mod.milliTimestamp();
+            const armed_at = self.cancel_armed_at_ms orelse now - 100_000;
+            if (self.cancel_armed and now - armed_at <= 3_000) {
+                self.composer.edit_state.setText(self.alloc, "") catch {};
+                self.postEditReconcile();
+                self.requestExit();
+                return;
+            }
+            self.cancel_armed = true;
+            self.cancel_armed_at_ms = now;
+            const row = std.fmt.allocPrint(
+                self.alloc,
+                "{s}press ctrl+c again to exit (the draft stays until you exit){s}\n",
+                .{ ui_render.dim_style, ui_render.reset_style },
+            ) catch return;
+            self.shell.writeTranscriptClassified(self.alloc, &self.metrics, row, true, .turn_cancellation) catch {};
         }
     }
 
@@ -1836,6 +1956,8 @@ pub const ThriftyApp = struct {
             // fx: ctrl+o (control byte 15 → toggle_full_transcript) abre el
             // detalle completo del último comando.
             .toggle_full_transcript => try self.toggleCommandDetail(),
+            .open_all_sessions => try self.openSessionPicker(),
+            .open_model_catalog => try self.openModelPicker(),
             .paste_start => self.paste.begin(
                 .composer,
                 paste_framing.default_input_limits.forOwner(.composer),
@@ -1949,6 +2071,11 @@ pub const ThriftyApp = struct {
                 self.postEditReconcile();
             },
             .history_next => self.navigateVertical(1) catch {},
+            .redraw => {
+                self.invalidateFrameRowsCache();
+                self.inline_pending_reconcile = true;
+                try self.paintFrame();
+            },
             .insert_newline => try self.composer.insertionState().insertSlice(self.alloc, "\n", .clear),
             else => {},
         }
@@ -2118,6 +2245,21 @@ pub const ThriftyApp = struct {
             is_compact or is_records or is_model or is_effort or is_verbose or is_resume or
             is_rename or is_tools or is_paste or is_image or is_revert;
 
+        // Los slash también son prompts del usuario: se recuerdan con ↑/↓ y
+        // se siembran al restaurar la sesión, aunque no viajen al modelo.
+        if (is_command and text.len > 0) {
+            self.composer.composer_history.record(
+                self.alloc,
+                100,
+                text,
+                &.{},
+                &.{},
+                &.{},
+                &.{},
+            ) catch {};
+            self.syncComposerHistory();
+        }
+
         // /compact [instrucción]: resume los turnos viejos y libera la ventana.
         // Entra por el MISMO camino que la compactación automática.
         if (is_compact) {
@@ -2208,6 +2350,7 @@ pub const ThriftyApp = struct {
                 ui_render.reset_style,
             });
             defer self.alloc.free(msg);
+            self.persistInterfaceSetting("verbose", if (self.verbose) "on" else "off");
             try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, msg, true, .welcome);
             try self.paintFrame();
             return;
@@ -2292,6 +2435,7 @@ pub const ThriftyApp = struct {
                 ui_render.reset_style,
             });
             defer self.alloc.free(msg);
+            self.persistInterfaceSetting("tools", if (self.show_tools) "on" else "off");
             try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, msg, true, .welcome);
             try self.paintFrame();
             return;
@@ -2394,9 +2538,9 @@ pub const ThriftyApp = struct {
             // terminal se cierra a media respuesta, la sesión ya existe.
             self.syncSession();
         }
-        // Historial del composer (fx composer_history): todo submit no
-        // vacío queda grabado para recall con ↑/↓.
-        if (text.len > 0 and !is_command) {
+        // Historial del composer (fx composer_history): todo submit no vacío
+        // queda grabado para recall, incluidos los slash.
+        if (!is_command and text.len > 0) {
             self.composer.composer_history.record(
                 self.alloc,
                 100,
@@ -2406,6 +2550,7 @@ pub const ThriftyApp = struct {
                 &.{},
                 &.{},
             ) catch {};
+            self.syncComposerHistory();
         }
         if (is_exit) {
             self.requestExit();
@@ -2595,6 +2740,7 @@ pub const ThriftyApp = struct {
             const theme_arg = if (arg.len > 0) arg else std.mem.trim(u8, text["/theme".len..], " ");
             if (std.mem.eql(u8, theme_arg, "light") or std.mem.eql(u8, theme_arg, "dark")) {
                 ui_render.initTheme(std.mem.eql(u8, theme_arg, "light"), null);
+                self.persistInterfaceSetting("theme", theme_arg);
                 self.invalidateFrameRowsCache();
                 const card = try std.fmt.allocPrint(
                     self.alloc,
@@ -2645,6 +2791,7 @@ pub const ThriftyApp = struct {
             .phase = .thinking,
         };
         self.cancel_armed = false;
+        self.cancel_armed_at_ms = null;
         // Un Esc del turno anterior no debe cancelar este.
         self.cancel_requested = false;
         self.ib.abort.store(false, .release);
@@ -2814,6 +2961,7 @@ pub const ThriftyApp = struct {
             try user_msg.put(self.alloc, "content", try self.buildUserContent(wrapped, send_images));
             try self.messages.append(self.alloc, .{ .object = user_msg });
             self.composer.composer_history.record(self.alloc, 100, text, &.{}, &.{}, &.{}, &.{}) catch {};
+            self.syncComposerHistory();
         }
         self.syncSession();
         try self.paintFrame();
@@ -4200,6 +4348,63 @@ pub const ThriftyApp = struct {
         self.writeNotice(notice) catch {};
     }
 
+    /// Historial de prompts junto a la sesión (meta de SQLite): `/resume`
+    /// siembra ↑/↓ con lo que esa conversación ya usó.
+    fn syncComposerHistory(self: *ThriftyApp) void {
+        const store = if (self.history) |*s| s else return;
+        if (!self.session_created) return;
+        var arena_state = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const entries = self.composer.composer_history.entries.items;
+        const texts = arena.alloc([]const u8, entries.len) catch return;
+        for (entries, texts) |*entry, *text| text.* = entry.view().text;
+        store.setPromptHistory(arena, self.session_id, texts) catch {};
+    }
+
+    fn restoreComposerHistory(self: *ThriftyApp, id: []const u8) void {
+        const store = if (self.history) |*s| s else return;
+        const entries = store.promptHistory(self.alloc, id) catch return;
+        self.composer.composer_history.installTextEntries(self.alloc, entries) catch {
+            for (entries) |entry| self.alloc.free(entry);
+            self.alloc.free(entries);
+            return;
+        };
+        for (entries) |entry| self.alloc.free(entry);
+        self.alloc.free(entries);
+    }
+
+    fn loadInterfacePreferences(self: *ThriftyApp) void {
+        const store = if (self.history) |*s| s else return;
+        if (store.getSetting(self.alloc, "theme")) |maybe| {
+            if (maybe) |value| {
+                defer self.alloc.free(value);
+                if (std.mem.eql(u8, value, "light")) {
+                    ui_render.initTheme(true, null);
+                } else if (std.mem.eql(u8, value, "dark")) {
+                    ui_render.initTheme(false, null);
+                }
+            }
+        } else |_| {}
+        if (store.getSetting(self.alloc, "verbose")) |maybe| {
+            if (maybe) |value| {
+                defer self.alloc.free(value);
+                self.verbose = std.mem.eql(u8, value, "on");
+            }
+        } else |_| {}
+        if (store.getSetting(self.alloc, "tools")) |maybe| {
+            if (maybe) |value| {
+                defer self.alloc.free(value);
+                self.show_tools = std.mem.eql(u8, value, "on");
+            }
+        } else |_| {}
+    }
+
+    fn persistInterfaceSetting(self: *ThriftyApp, key: []const u8, value: []const u8) void {
+        const store = if (self.history) |*s| s else return;
+        store.setSetting(key, value) catch {};
+    }
+
     fn persistSession(self: *ThriftyApp, force: bool) !void {
         const store = if (self.history) |*s| s else return;
         const items = self.messages.items;
@@ -4337,6 +4542,9 @@ pub const ThriftyApp = struct {
     fn startNewSession(self: *ThriftyApp) void {
         if (self.pending_harness_note) |note| self.alloc.free(note);
         self.pending_harness_note = null;
+        // La conversación nueva vuelve a empezar sin contexto: la nota de
+        // entorno del primer turno es lo que le dice al modelo dónde está.
+        self.reseedEnvironmentNote();
         self.undo.clear(self.alloc);
         if (self.session_lock) |*lock| lock.release();
         self.session_lock = null;
@@ -4355,6 +4563,15 @@ pub const ThriftyApp = struct {
         if (self.session_title) |title| self.alloc.free(title);
         self.session_title = null;
         self.applySessionCacheKey(self.model) catch {};
+    }
+
+    /// Vuelve a sembrar la nota de entorno del primer turno si el arnés la
+    /// trae (`initial_harness_note`). Idempotente: pending queda exactamente
+    /// con la nota del proceso vigente.
+    fn reseedEnvironmentNote(self: *ThriftyApp) void {
+        if (self.opts.initial_harness_note.len == 0) return;
+        if (self.pending_harness_note) |note| self.alloc.free(note);
+        self.pending_harness_note = self.alloc.dupe(u8, self.opts.initial_harness_note) catch null;
     }
 
     /// `thrifty-<id de sesión>` como clave de prompt cache del modelo.
@@ -4502,6 +4719,10 @@ pub const ThriftyApp = struct {
         self.releaseQueryArenas();
         if (self.pending_harness_note) |note| self.alloc.free(note);
         self.pending_harness_note = null;
+        // El entorno del proceso vigente viaja en el próximo turno: la sesión
+        // restaurada puede venir de otro directorio y su nota dice el cwd de
+        // entonces (correcto para esos turnos; el nuevo turno actualiza).
+        self.reseedEnvironmentNote();
         self.undo.clear(self.alloc);
 
         // Mensajes: el system prompt es el de ESTE proceso (directorio,
@@ -4580,6 +4801,7 @@ pub const ThriftyApp = struct {
         // vigente reemplaza al guardado).
         self.session_persisted = 0;
         try self.applySessionCacheKey(self.model);
+        self.restoreComposerHistory(id);
 
         const old_effort = self.effort;
         const old_model_name = self.current_model_name;
@@ -4713,12 +4935,16 @@ pub const ThriftyApp = struct {
                 if (!session_history.isUserTurn(msg)) continue;
                 const text = try replayUserText(arena, msg);
                 if (text.len == 0) continue;
+                    const restored_images = try restoredImagesFromContent(arena, msg.object.get("content") orelse .null);
+                    for (restored_images) |*image| {
+                        image.id = image_attachments.allocateImageId(&self.image_counter);
+                    }
                 const owned = try self.alloc.dupe(u8, text);
                 try self.ensureBlankLineBefore();
                 self.last_user_entry = self.shell.writeUserPromptCard(
                     self.alloc,
                     &self.metrics,
-                    .{ .text = owned, .images = &.{} },
+                        .{ .text = owned, .images = restored_images },
                     i > 0,
                     &.{},
                 ) catch |err| {
@@ -5524,13 +5750,10 @@ pub const ThriftyApp = struct {
         for (self.attached_images.items) |existing| {
             if (existing.inline_data) |d| total_attached_bytes += d.len;
         }
-        if (total_attached_bytes > 20 * 1024 * 1024) {
-            try self.writeNotice("el tamaño total de imágenes excede el límite del turno (20 MB)");
+        if (total_attached_bytes > image_attachments.max_libtx_prompt_images_bytes) {
+            try self.writeNotice("el tamaño total de imágenes excede el límite del turno (6 MB)");
             try self.paintFrame();
             return;
-        }
-        if (builtin.os.tag != .macos and captured.bytes.len > 5 * 1024 * 1024) {
-            try self.writeInfo("aviso: fuera de macOS las imágenes no se reducen automáticamente");
         }
         const id = image_attachments.allocateImageId(&self.image_counter);
         const media_type = try self.alloc.dupe(u8, captured.media_type);
@@ -5725,15 +5948,26 @@ pub const ThriftyApp = struct {
     }
 
     fn turnCtrlC(self: *ThriftyApp) void {
+        // El primer Ctrl+C corta el trabajo en vuelo; sólo el segundo (dentro
+        // de la ventana) cierra Thrifty. Antes el primero quedaba en un aviso
+        // falso y no cancelaba nada.
+        const now = io_mod.milliTimestamp();
+        const armed_at = self.cancel_armed_at_ms orelse now - 100_000;
         if (!self.cancel_armed) {
             self.cancel_armed = true;
+            self.cancel_armed_at_ms = now;
+            self.requestAbort();
             const row = std.fmt.allocPrint(
                 self.alloc,
-                "{s}press ctrl+c again to exit{s}\n",
+                "{s}cancelled · press ctrl+c again to exit Thrifty{s}\n",
                 .{ ui_render.dim_style, ui_render.reset_style },
             ) catch return;
             self.shell.writeTranscriptClassified(self.alloc, &self.metrics, row, true, .turn_cancellation) catch {};
+        } else if (now - armed_at <= 3_000) {
+            self.requestAbort();
+            self.requestExit();
         } else {
+            self.cancel_armed_at_ms = now;
             self.requestAbort();
         }
     }
@@ -6181,17 +6415,22 @@ pub const ThriftyApp = struct {
             ThriftyApp.nowMillisForTesting(),
         );
 
-        const window: usize = if (self.opts.context_window) |w| w else {
+        if (self.opts.context_window == null and mode != .overflow) {
             try self.writeCompactionNotice("compactar: ventana de contexto desconocida para este modelo");
             return false;
-        };
-        const threshold = compaction.budget.thresholdFor(window) orelse {
+        }
+        const window: usize = self.opts.context_window orelse 0;
+        const threshold = compaction.budget.thresholdFor(window) orelse blk: {
+            if (mode == .overflow) break :blk 0;
             try self.writeCompactionNotice("compactar: ventana demasiado chica para que compense");
             return false;
         };
         const keep = switch (mode) {
             .normal => compaction.budget.keepBudgetFor(window, threshold),
-            .overflow => @max(window / 10, compaction.budget.min_keep_tokens),
+            .overflow => if (window == 0)
+                compaction.budget.min_keep_tokens
+            else
+                @max(window / 10, compaction.budget.min_keep_tokens),
         };
         // Recompactar siempre avanza: nunca deshace un corte anterior.
         const base: usize = if (self.compaction_state.active()) self.compaction_state.first_kept else 0;
@@ -6398,10 +6637,15 @@ pub const ThriftyApp = struct {
             if (worker.result) |reply| {
                 self.registerMsgCost(reply);
                 if (reply == .object) {
-                    if (reply.object.get("content")) |content| {
-                        if (content == .string and content.string.len > 0) {
-                            return .{ .text = try alloc.dupe(u8, content.string), .ledger = ledger };
-                        }
+                        // Una respuesta con acción NO es un resumen: su texto
+                        // suele ser preámbulo ("voy a revisar...") y guardarlo
+                        // como compactación perdía la conversación real.
+                        if (root.models.litellm.actionsOf(reply).len == 0) {
+                            if (reply.object.get("content")) |content| {
+                                if (content == .string and content.string.len > 0) {
+                                    return .{ .text = try alloc.dupe(u8, content.string), .ledger = ledger };
+                                }
+                            }
                     }
                 }
                 if (conversationalAnswerOf(reply)) |answer| {
@@ -6439,9 +6683,11 @@ pub const ThriftyApp = struct {
         const reply = worker.result orelse return .{ .text = "", .ledger = ledger };
         self.registerMsgCost(reply);
         if (reply == .object) {
-            if (reply.object.get("content")) |content| {
-                if (content == .string and content.string.len > 0) {
-                    return .{ .text = try alloc.dupe(u8, content.string), .ledger = ledger };
+            if (root.models.litellm.actionsOf(reply).len == 0) {
+                if (reply.object.get("content")) |content| {
+                    if (content == .string and content.string.len > 0) {
+                        return .{ .text = try alloc.dupe(u8, content.string), .ledger = ledger };
+                    }
                 }
             }
         }
@@ -6680,9 +6926,11 @@ pub const ThriftyApp = struct {
     /// el gutter de 2 columnas, la sangría colgante de las listas y respeta
     /// el ancho real del layout.
     fn renderAssistantMarkdown(self: *ThriftyApp, content: []const u8) !void {
+        const terminal_safe = try sanitizeAssistantTerminalText(self.alloc, content);
+        defer if (terminal_safe.ptr != content.ptr) self.alloc.free(terminal_safe);
         // Defensa contra mojibake del proveedor (doble codificación UTF-8).
-        const body = try repairMojibake(self.alloc, content);
-        defer if (body.ptr != content.ptr) self.alloc.free(body);
+        const body = try repairMojibake(self.alloc, terminal_safe);
+        defer if (body.ptr != terminal_safe.ptr) self.alloc.free(body);
         try self.answer_reflow_state.begin(
             self.alloc,
             body,
@@ -7003,7 +7251,13 @@ pub const ThriftyApp = struct {
                 // La ventana se mide contra la ÚLTIMA llamada (ocupación
                 // actual), no contra la suma de la sesión; y el denominador es
                 // el real del modelo, o ninguno (sin inventar 200k).
-                .context_used = self.contextTokens(),
+                // Sin compactar, la última medición es exacta. Tras compactar,
+                // esa medición describe un request que ya no viaja: se publica
+                // la próxima petición estimada.
+                .context_used = if (self.compaction_state.active())
+                    self.estimatedContextTokens()
+                else
+                    self.contextTokens(),
                 .context_total = self.opts.context_window,
                 // fx: `statusline_context` es preferencia y su default es
                 // FALSE (app_lifecycle.zig). El cascarón lo forzaba en true y
@@ -7178,7 +7432,28 @@ pub const ThriftyApp = struct {
             band_bottom = if (self.inline_seated) layout.rows else want;
             if (band_bottom > layout.rows) band_bottom = layout.rows;
             band_top = band_bottom - partial_rows - @as(u32, band_h) + 1;
-            if (self.inline_seated) self.inline_owned_top = @intCast(band_top);
+            if (self.inline_seated) {
+                // Al encoger la banda, las filas que quedaron libres no pueden
+                // soltarse al scrollback como líneas vacías: se borran con DL
+                // (la pantalla de abajo sube) antes de repintar el footer.
+                if (band_top > self.inline_owned_top) {
+                    var delete_head: [24]u8 = undefined;
+                    const cup_delete = std.fmt.bufPrint(
+                        &delete_head,
+                        "\x1b[{d};1H",
+                        .{self.inline_owned_top},
+                    ) catch "";
+                    if (cup_delete.len > 0) {
+                        try self.emitRawBoth(cup_delete);
+                        var released: u32 = 0;
+                        const released_rows = band_top - self.inline_owned_top;
+                        while (released < released_rows) : (released += 1) {
+                            try self.emitRawBoth("\x1b[M");
+                        }
+                    }
+                }
+                self.inline_owned_top = @intCast(band_top);
+            }
         }
 
         // Cola parcial del streaming: fila propia con wrap nativo (fx

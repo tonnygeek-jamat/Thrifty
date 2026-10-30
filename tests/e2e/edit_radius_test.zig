@@ -230,7 +230,7 @@ test "e2e: cambiar una firma corre codegraph impact real y los callers viajan al
         .stdout = .{ .file = slave_file },
         .stderr = .{ .file = slave_file },
     });
-    defer child.kill(io);
+    defer helpers.killChildDraining(alloc, io, &child, master_fd, null);
 
     var captured: std.ArrayList(u8) = .empty;
     // El preflight de Grepy indexa el proyecto antes de abrir la TUI.

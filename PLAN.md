@@ -1,5 +1,11 @@
 # Thrifty — clon de mini-swe-agent en Zig: contrato primero
 
+> **Estado (29-oct-2026): documento HISTÓRICO.** La implementación ya existe y
+> la suite completa está en verde. Las frases siguientes («sólo contratos»,
+> «src aún no existe», «build truena») describen el arranque contract-first
+> del proyecto, no el estado actual. Úsalo como mapa de contratos y fuentes;
+> el estado vivo de auditoría está en `PLAN_ARREGLOS_AUDITORIA.md`.
+
 Clon EXACTO de `mini-swe-agent` v2.4.6 (`/Users/tonnydev/Documents/TonnyDev/mini-swe-agent`) en Zig.
 **Este repo por ahora SOLO contiene contratos (tests).** La implementación vive en `src/` y aún no existe:
 la primera `zig build` truena en todos los contratos y se desbloquea contrato por contrato.

@@ -85,7 +85,7 @@ test "el picker @ del binario respeta .gitignore del workspace" {
         .stdout = .{ .file = slave_file },
         .stderr = .{ .file = slave_file },
     });
-    defer child.kill(io);
+    defer helpers.killChildDraining(alloc, io, &child, master, null);
 
     var captured: std.ArrayList(u8) = .empty;
     try wait(alloc, io, master, &captured, "Run /help", 10_000);
@@ -96,7 +96,7 @@ test "el picker @ del binario respeta .gitignore del workspace" {
     try std.testing.expect(std.mem.indexOf(u8, captured.items, "ignored-generated") == null);
     _ = c.write(master, "/quit\r", 6);
     std.Io.sleep(io, std.Io.Duration.fromMilliseconds(300), .awake) catch {};
-    child.kill(io);
+    helpers.killChildDraining(alloc, io, &child, master, null);
 }
 
 fn wait(

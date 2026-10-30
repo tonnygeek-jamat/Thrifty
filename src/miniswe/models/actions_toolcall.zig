@@ -241,6 +241,11 @@ fn formatError(
     const rendered = try template.render(alloc, format_error_template, .{ .object = vars });
     var extra: std.json.ObjectMap = .empty;
     try extra.put(alloc, "interrupt_type", .{ .string = "FormatError" });
+    if (template_kwargs) |kw| {
+        if (kw == .object) {
+            if (kw.object.get("finish_reason")) |fr| try extra.put(alloc, "finish_reason", fr);
+        }
+    }
     // La TUI distingue dos FormatError MUY distintos: "el modelo respondió
     // texto sin ninguna tool call" (respuesta conversacional: cerrar el turno)
     // y "la tool call vino malformada" (reintentar). Sin este flag, una simple

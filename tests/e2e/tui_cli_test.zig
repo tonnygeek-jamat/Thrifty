@@ -122,3 +122,52 @@ test "--version y los flags incompletos explican el error" {
     try std.testing.expectEqual(@as(u8, 1), inline_model.code);
     try std.testing.expect(std.mem.indexOf(u8, inline_model.stderr, "NotATerminal") != null);
 }
+
+test "sessions export produce markdown seguro y JSON completo" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    const sessions = try std.fmt.allocPrint(a, "{s}/sessions", .{dir});
+    const json_path = try std.fmt.allocPrint(a, "{s}/session.json", .{dir});
+
+    const tui = @import("miniswe").tui;
+    const history = tui.session_history;
+    var store = try history.Store.open(a, sessions);
+    defer store.close(a);
+    const body = "{\"role\":\"user\",\"content\":\"hola \\u001b[2J\"}";
+    try store.write(.{
+        .meta = .{
+            .id = "export12",
+            .cwd = dir,
+            .title = "export",
+            .model = "fake/model",
+            .effort = "auto",
+            .created_at_ms = 1,
+            .updated_at_ms = 2,
+            .message_count = 1,
+            .user_turns = 1,
+        },
+        .create = true,
+        .from = 0,
+        .roles = &.{"user"},
+        .bodies = &.{body},
+    });
+
+    var env = try helpers.processEnv(a);
+    try env.put("HOME", dir);
+    try env.put("THRIFTY_SESSIONS_DIR", sessions);
+    const markdown = try helpers.runChild(a, &.{ "zig-out/bin/mini-tui", "sessions", "export", "export12" }, &env);
+    try std.testing.expectEqual(@as(u8, 0), markdown.code);
+    try std.testing.expect(std.mem.indexOf(u8, markdown.stdout, "# Thrifty session export12") != null);
+    try std.testing.expect(std.mem.indexOf(u8, markdown.stdout, "hola \\x1b[2J") != null);
+    try std.testing.expect(std.mem.indexOf(u8, markdown.stdout, "\x1b[2J") == null);
+
+    const json = try helpers.runChild(a, &.{ "zig-out/bin/mini-tui", "sessions", "export", "export12", "--json", json_path }, &env);
+    try std.testing.expectEqual(@as(u8, 0), json.code);
+    const exported = try helpers.readFileAlloc(a, json_path);
+    try std.testing.expect(std.mem.indexOf(u8, exported, "\"id\":\"export12\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, exported, "\"user_turns\":1") != null);
+}

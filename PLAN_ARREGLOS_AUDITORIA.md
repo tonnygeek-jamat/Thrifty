@@ -208,7 +208,7 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 - [hecho] `e2e-cache-sin-binario` — Los e2e no incluyen en su caché el binario que prueban: tocar solo src/bin/*.zig da un verde falso · medio, bug, esfuerzo S
 - [hecho] `puerto-fijo` — unit:dataset y unit:turn-abort comparten el puerto fijo 18772 y chocan de forma intermitente · bajo, bug, esfuerzo S
-- [pendiente] `sigterm-wait4-cuelgue` — Siete e2e terminan con SIGTERM + wait4 sin vaciar la PTY: cuelgue latente de `zig build test` · bajo, issue, esfuerzo M
+- [hecho] `sigterm-wait4-cuelgue` — Siete e2e terminan con SIGTERM + wait4 sin vaciar la PTY: cuelgue latente de `zig build test` · bajo, issue, esfuerzo M
 - [hecho] `e2e-reinstala-binario` — Cualquier corrida e2e reinstala los binarios en zig-out/bin y reemplaza el `thrifty` vivo · medio, issue, esfuerzo M
 - [hecho] `tests-inline-sin-correr` — 54 tests in-file nunca se ejecutan (compaction, block_spacing, file_search, catálogo de modelos…) · medio, gap, esfuerzo S
 - [hecho] `contratos-sin-firma` — Hay contratos modificados sin entrada firmada en contratos_violados_autorizados.md · medio, gap, esfuerzo S
@@ -223,7 +223,7 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 *Parte 3*
 
-- [pendiente] `helpers-duplicados` — Helpers de PTY, kill, health check y servidor falso duplicados en ~20 tests y ya desincronizados · bajo, improvement, esfuerzo M
+- [hecho] `helpers-duplicados` — Helpers de PTY, kill, health check y servidor falso duplicados en ~20 tests y ya desincronizados · bajo, improvement, esfuerzo M
 - [hecho] `rutas-tmp-fijas` — Tests con rutas fijas en /tmp compartido y e2e que corren el binario con cwd en la raíz del repo · bajo, issue, esfuerzo S
 - [hecho] `integracion-modo-grepy` — Los contratos de integración corren en modo Grepy sin declararlo (search_tool null → grepy) · bajo, issue, esfuerzo S
 - [hecho] `e2e-413-reintento` — El e2e del 413 no distingue un reintento real de un repintado: todas las respuestas son iguales · bajo, gap, esfuerzo S
@@ -256,10 +256,10 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 *Parte 2*
 
-- [pendiente] `errores-sin-contexto` — Los errores de arranque salen como nombre de error sin contexto ni pista · bajo, gap, esfuerzo M
+- [hecho] `errores-sin-contexto` — Los errores de arranque salen como nombre de error sin contexto ni pista · bajo, gap, esfuerzo M
 - [hecho] `cli-flags` — CLI: -m o sessions -n sin valor salen con 2 en silencio; no hay --version, --opt=valor ni prompt inicial · bajo, gap, esfuerzo M
 - [hecho] `model-name-template` — La variable {{model_name}} del prompt vale siempre 'zai/glm-5.3-flash' si no se usa -m · bajo, bug, esfuerzo S
-- [pendiente] `cwd-en-system-prompt` — El cwd va en el system prompt y rompe el cache de prompt entre proyectos (ya conocido) · bajo, issue, esfuerzo S
+- [hecho] `cwd-en-system-prompt` — El cwd va en el system prompt y rompe el cache de prompt entre proyectos (ya conocido) · bajo, issue, esfuerzo S
 - [hecho] `format-errors-config` — max_consecutive_format_errors del config no llega a la TUI · bajo, gap, esfuerzo S
 
 ---
@@ -274,8 +274,8 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 - [hecho] `paste-con-cr-crudo` — Un paste multilínea en reposo conserva los '\r': el composer se sobrescribe y el modelo recibe CR · alto, bug, esfuerzo S
 - [hecho] `backspace-no-refresca-picker` — Backspace/Ctrl+H nunca llega a la rama 0x7f: los resultados del picker @ quedan viejos · medio, bug, esfuerzo S
 - [hecho] `flechas-composer-multilinea` — ↑/↓ en un composer multilínea reemplazan el borrador por el historial en vez de mover el cursor · medio, bug, esfuerzo S
-- [pendiente] `ctrl-c-semantica` — Ctrl+C: en reposo sale al primer toque y pierde el borrador; en turno deja un «again to exit» falso y fijo · medio, bug, esfuerzo M
-- [pendiente] `paste-cruza-fin-de-turno` — Un paste que cruza el fin del turno se trocea: envía un prompt parcial y el resto se vuelve steering · medio, bug, esfuerzo M
+- [hecho] `ctrl-c-semantica` — Ctrl+C: en reposo sale al primer toque y pierde el borrador; en turno deja un «again to exit» falso y fijo · medio, bug, esfuerzo M
+- [hecho] `paste-cruza-fin-de-turno` — Un paste que cruza el fin del turno se trocea: envía un prompt parcial y el resto se vuelve steering · medio, bug, esfuerzo M
 
 *Parte 2*
 
@@ -287,7 +287,7 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 *Parte 3*
 
-- [pendiente] `historial-composer` — Historial del composer: no persiste, no se siembra en /resume ni guarda slash; Ctrl+P y Ctrl+L no hacen nada · bajo, gap, esfuerzo M
+- [hecho] `historial-composer` — Historial del composer: no persiste, no se siembra en /resume ni guarda slash; Ctrl+P y Ctrl+L no hacen nada · bajo, gap, esfuerzo M
 - [hecho] `quit-durante-arranque` — Un /quit o Ctrl-C tecleado durante el arranque se pierde (puntero a una variable fuera de alcance) · bajo, bug, esfuerzo S
 
 #### Lote `turno-cancelacion` — contrato `fix-turno-cancelacion` · puertos 20280–20319 · rama `fix/turno-cancelacion`
@@ -295,14 +295,14 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 *Parte 1*
 
 - [hecho] `kitty-esc-ctrlc-turno` — Con el protocolo kitty que la TUI activa, Esc y Ctrl+C no cancelan el turno en vuelo · alto, bug, esfuerzo M
-- [pendiente] `respuesta-final-sin-finish-reason` — Se aceptan como respuesta final textos cortados (length), preámbulos (tool_calls sin llamadas) o en blanco · medio, bug, esfuerzo M
-- [pendiente] `formaterror-pintado-como-respuesta` — Tras 3 respuestas vacías se pinta el template interno de FormatError como si fuera la respuesta del modelo · medio, bug, esfuerzo M
+- [hecho] `respuesta-final-sin-finish-reason` — Se aceptan como respuesta final textos cortados (length), preámbulos (tool_calls sin llamadas) o en blanco · medio, bug, esfuerzo M
+- [hecho] `formaterror-pintado-como-respuesta` — Tras 3 respuestas vacías se pinta el template interno de FormatError como si fuera la respuesta del modelo · medio, bug, esfuerzo M
 
 *Parte 2*
 
-- [pendiente] `complete-task-tool-call-huerfano` — Tras COMPLETE_TASK (Submitted) o un error de ejecución, el historial queda con un tool_call sin respuesta · medio, bug, esfuerzo M
+- [hecho] `complete-task-tool-call-huerfano` — Tras COMPLETE_TASK (Submitted) o un error de ejecución, el historial queda con un tool_call sin respuesta · medio, bug, esfuerzo M
 - [hecho] `esc-durante-http-sin-registro` — Esc durante el request HTTP no queda en el historial: la orden cancelada sigue pendiente para el modelo · medio, bug, esfuerzo S
-- [pendiente] `pacer-no-lee-teclado` — El pacer de la respuesta final no lee el teclado: Esc no la corta y un Ctrl+C pendiente cierra Thrifty · medio, issue, esfuerzo M
+- [hecho] `pacer-no-lee-teclado` — El pacer de la respuesta final no lee el teclado: Esc no la corta y un Ctrl+C pendiente cierra Thrifty · medio, issue, esfuerzo M
 - [hecho] `marca-tx-en-cancelacion` — El aviso de cancelación dice «What can tx do differently?» (marca del fork de fx) · bajo, bug, esfuerzo S
 - [hecho] `observacion-esc-output-above` — La observación de Esc dice «the output above», pero con el template del usuario la salida va debajo · bajo, bug, esfuerzo S
 
@@ -313,7 +313,7 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 - [hecho] `ruta-absoluta-como-comando` — Un prompt que empieza con una ruta absoluta (/Users/…, /tmp/…) se rechaza como comando «no cableado» · alto, bug, esfuerzo S
 - [hecho] `deteccion-comandos-fragil` — Detección de comandos frágil: «/new » con espacio final, tabs, mayúsculas o espacio inicial no se reconocen · bajo, bug, esfuerzo M
 - [hecho] `menu-enter-prefijo-ambiguo` — Enter en el menú slash ejecuta /clear con prefijos ambiguos o coincidencias por subcadena («/a», «/c», «/le») · bajo, issue, esfuerzo S
-- [pendiente] `slash-durante-turno` — Un slash tecleado durante el turno se encola crudo: «/mo»+Enter no usa el menú y /quit espera al final · medio, bug, esfuerzo M
+- [hecho] `slash-durante-turno` — Un slash tecleado durante el turno se encola crudo: «/mo»+Enter no usa el menú y /quit espera al final · medio, bug, esfuerzo M
 - [hecho] `menu-sin-espacio-args` — Tab/Enter del menú no agregan espacio tras comandos con argumento: «/ren»+Enter ejecuta /rename vacío · bajo, improvement, esfuerzo S
 - [hecho] `model-arg-literal` — «/model <texto>» aplica el texto literal como id de modelo aunque /help promete <id-or-query> · medio, bug, esfuerzo S
 
@@ -332,12 +332,12 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 - [hecho] `cost-tracking-sin-registro` — Sin cost_tracking: ignore_errors, toda respuesta 200 falla con CostCalculationError (no hay tabla de costos) · alto, bug, esfuerzo S
 - [hecho] `limites-por-proceso` — cost_limit y step_limit cuentan para todo el proceso: al agotarse bloquean cada turno, incluso tras /new · medio, bug, esfuerzo M
-- [pendiente] `usage-descuadrado` — /usage cuenta solo llamadas con costo > 0, muestra $0.00 si el costo es desconocido y mezcla proceso y sesión · medio, bug, esfuerzo M
+- [hecho] `usage-descuadrado` — /usage cuenta solo llamadas con costo > 0, muestra $0.00 si el costo es desconocido y mezcla proceso y sesión · medio, bug, esfuerzo M
 - [hecho] `costo-ignora-cache` — El costo ignora los tokens servidos por cache · bajo, improvement, esfuerzo S
 
 *Parte 2*
 
-- [pendiente] `compactacion-sin-costo` — La llamada de resumen de la compactación no se suma a /usage, al badge ni a cost_limit · medio, gap, esfuerzo M
+- [hecho] `compactacion-sin-costo` — La llamada de resumen de la compactación no se suma a /usage, al badge ni a cost_limit · medio, gap, esfuerzo M
 
 #### Lote `compactacion-contexto` — contrato `fix-compactacion-contexto` · puertos 20400–20439 · rama `fix/compactacion-contexto`
 
@@ -345,27 +345,27 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 - [hecho] `compactacion-hilo-ui` — La compactación (/compact, automática y por overflow) consulta al modelo en el hilo de UI y congela la TUI · alto, issue, esfuerzo M
 - [hecho] `turno-largo-no-compacta` — Un turno largo (muchos pasos tras un solo user) nunca se compacta y el overflow reenvía el mismo request · alto, bug, esfuerzo L
-- [pendiente] `resumen-con-tool-call` — Si el modelo responde al pedido de resumen con texto + tool call, ese texto se guarda como resumen · medio, bug, esfuerzo S
+- [hecho] `resumen-con-tool-call` — Si el modelo responde al pedido de resumen con texto + tool call, ese texto se guarda como resumen · medio, bug, esfuerzo S
 
 *Parte 2*
 
-- [pendiente] `correccion-tras-compactar` — Tras compactar, la corrección medido/estimado se infla y dispara compactaciones espurias · medio, bug, esfuerzo S
-- [pendiente] `estimador-cuenta-extra` — El estimador de compactación cuenta `extra` (raw_output, response), que no viaja, y el base64 de imágenes · medio, issue, esfuerzo M
+- [hecho] `correccion-tras-compactar` — Tras compactar, la corrección medido/estimado se infla y dispara compactaciones espurias · medio, bug, esfuerzo S
+- [hecho] `estimador-cuenta-extra` — El estimador de compactación cuenta `extra` (raw_output, response), que no viaja, y el base64 de imágenes · medio, issue, esfuerzo M
 - [hecho] `usage-ausente-ceros` — Si el proveedor no manda `usage`, se guardan ceros como medición y la compactación automática nunca salta · medio, bug, esfuerzo S
-- [pendiente] `compact-temprano-system` — Un /compact temprano «compacta» solo el system prompt y pega un resumen basura al primer mensaje · medio, bug, esfuerzo S
-- [pendiente] `sin-ventana-no-compacta` — Sin ventana de contexto conocida, /compact se niega y el overflow no tiene recuperación · medio, gap, esfuerzo M
+- [hecho] `compact-temprano-system` — Un /compact temprano «compacta» solo el system prompt y pega un resumen basura al primer mensaje · medio, bug, esfuerzo S
+- [hecho] `sin-ventana-no-compacta` — Sin ventana de contexto conocida, /compact se niega y el overflow no tiene recuperación · medio, gap, esfuerzo M
 
 *Parte 3*
 
-- [pendiente] `handles-no-pedidos` — Los handles M#/T# nunca se piden al modelo: el lint y «N handles» no aportan nada · bajo, gap, esfuerzo M
-- [pendiente] `records-conteo` — /records dice «hay más líneas» en falso y cuenta entradas multilínea como turnos o tool calls · bajo, bug, esfuerzo S
-- [pendiente] `footer-tras-compactar` — Tras compactar, el ctx del footer y las cifras del aviso no reflejan lo que se va a enviar · bajo, improvement, esfuerzo M
-- [pendiente] `detector-overflow` — El detector de overflow por subcadenas falla en ambos sentidos y no reconoce el 1261 «Prompt too long» de Z.AI · medio, bug, esfuerzo S
+- [hecho] `handles-no-pedidos` — Los handles M#/T# nunca se piden al modelo: el lint y «N handles» no aportan nada · bajo, gap, esfuerzo M
+- [hecho] `records-conteo` — /records dice «hay más líneas» en falso y cuenta entradas multilínea como turnos o tool calls · bajo, bug, esfuerzo S
+- [hecho] `footer-tras-compactar` — Tras compactar, el ctx del footer y las cifras del aviso no reflejan lo que se va a enviar · bajo, improvement, esfuerzo M
+- [hecho] `detector-overflow` — El detector de overflow por subcadenas falla en ambos sentidos y no reconoce el 1261 «Prompt too long» de Z.AI · medio, bug, esfuerzo S
 
 *Parte 4*
 
-- [pendiente] `ventana-no-sigue-modelo` — La ventana de contexto no sigue al modelo: /model, /effort y /resume heredan o pisan la anterior · medio, bug, esfuerzo M
-- [pendiente] `resumen-determinista-format-errors` — El resumen determinista lista los format errors como «Peticiones del usuario» y pierde el texto del steering · bajo, bug, esfuerzo S
+- [hecho] `ventana-no-sigue-modelo` — La ventana de contexto no sigue al modelo: /model, /effort y /resume heredan o pisan la anterior · medio, bug, esfuerzo M
+- [hecho] `resumen-determinista-format-errors` — El resumen determinista lista los format errors como «Peticiones del usuario» y pierde el texto del steering · bajo, bug, esfuerzo S
 
 #### Lote `sesiones` — contrato `fix-sesiones` · puertos 20440–20479 · rama `fix/sesiones`
 
@@ -373,23 +373,23 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 - [hecho] `effort-restaurado-no-viaja` — Al restaurar con el mismo modelo (o con -m), el effort solo cambia el footer: el request lleva el anterior · alto, bug, esfuerzo S
 - [hecho] `titulo-corte-bytes` — El título de sesión se corta por bytes (80/120) y puede partir un carácter UTF-8 · bajo, bug, esfuerzo S
-- [pendiente] `guardado-falso-al-salir` — Al salir dice «sesión X guardada» aunque los últimos turnos no llegaron a la base · medio, bug, esfuerzo M
-- [pendiente] `resume-sin-separador` — /resume a mitad de conversación pega la sesión restaurada debajo de la vieja sin separador · medio, bug, esfuerzo S
+- [hecho] `guardado-falso-al-salir` — Al salir dice «sesión X guardada» aunque los últimos turnos no llegaron a la base · medio, bug, esfuerzo M
+- [hecho] `resume-sin-separador` — /resume a mitad de conversación pega la sesión restaurada debajo de la vieja sin separador · medio, bug, esfuerzo S
 
 *Parte 2*
 
 - [hecho] `sesiones-sin-poda` — No se pueden borrar ni podar sesiones y sessions.db crece sin límite con datos duplicados · bajo, gap, esfuerzo L
-- [pendiente] `guardado-bloquea-ui` — Guardar en el hilo de la UI con busy_timeout de 5 s congela la TUI si otra terminal tiene la base · bajo, issue, esfuerzo M
-- [pendiente] `resume-n-alcance` — /resume <n> busca siempre en «este directorio» aunque el picker haya caído a «todos», y el picker no numera · bajo, bug, esfuerzo S
+- [pendiente] `guardado-bloquea-ui` — Guardar en el hilo de la UI congela la TUI hasta busy_timeout (250 ms desde 5 s) si otra terminal tiene la base; el worker de fondo con snapshot y coordinación de salida queda como debe conocido · bajo, issue, esfuerzo L
+- [hecho] `resume-n-alcance` — /resume <n> busca siempre en «este directorio» aunque el picker haya caído a «todos», y el picker no numera · bajo, bug, esfuerzo S
 
 *Parte 3*
 
-- [pendiente] `carrera-candado` — Carrera entre cargar y tomar el candado: el primer guardado tras restaurar puede borrar pasos de otra terminal · bajo, bug, esfuerzo S
-- [pendiente] `model-effort-no-guardados` — /model y /effort sin otro turno no se guardan: al restaurar vuelve el modelo o effort anterior · bajo, bug, esfuerzo S
-- [pendiente] `narracion-cierre-no-guardada` — La narración de cierre al agotar format_error_limit no se guarda y no aparece al restaurar · bajo, bug, esfuerzo S
+- [hecho] `carrera-candado` — Carrera entre cargar y tomar el candado: el primer guardado tras restaurar puede borrar pasos de otra terminal · bajo, bug, esfuerzo S
+- [hecho] `model-effort-no-guardados` — /model y /effort sin otro turno no se guardan: al restaurar vuelve el modelo o effort anterior · bajo, bug, esfuerzo S
+- [hecho] `narracion-cierre-no-guardada` — La narración de cierre al agotar format_error_limit no se guarda y no aparece al restaurar · bajo, bug, esfuerzo S
 - [hecho] `fullfsync` — La promesa de «sobrevive a un apagón» no se cumple en macOS sin PRAGMA fullfsync · bajo, issue, esfuerzo S
-- [pendiente] `restaurar-imagenes` — Restaurar no repinta las imágenes ni reanuda el contador [Image #N] · bajo, gap, esfuerzo M
-- [pendiente] `cwd-exacto` — -c y el filtro por directorio exigen el cwd exacto y el cwd de la sesión no se actualiza · bajo, improvement, esfuerzo M
+- [hecho] `restaurar-imagenes` — Restaurar no repinta las imágenes ni reanuda el contador [Image #N] · bajo, gap, esfuerzo M
+- [hecho] `cwd-exacto` — -c y el filtro por directorio exigen el cwd exacto y el cwd de la sesión no se actualiza · bajo, improvement, esfuerzo M
 
 *Parte 4*
 
@@ -403,8 +403,8 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 *Parte 1*
 
-- [pendiente] `rama-git-padre` — La rama git del statusline se lee del directorio padre del cwd · medio, bug, esfuerzo S
-- [pendiente] `banda-filas-blanco` — Con la banda asentada al fondo, cada vez que encoge deja filas en blanco permanentes en la conversación · medio, bug, esfuerzo M
+- [hecho] `rama-git-padre` — La rama git del statusline se lee del directorio padre del cwd · medio, bug, esfuerzo S
+- [hecho] `banda-filas-blanco` — Con la banda asentada al fondo, cada vez que encoge deja filas en blanco permanentes en la conversación · medio, bug, esfuerzo M
 - [hecho] `resize-durante-turno` — Un resize durante el turno no se aplica hasta que termina: banda con geometría vieja y respuesta mal envuelta · medio, bug, esfuerzo S
 - [hecho] `resize-visor-ctrl-o` — Un resize con el visor ctrl+o abierto no se reconcilia al cerrarlo · bajo, bug, esfuerzo S
 - [hecho] `terminal-pequena` — Con terminales de 4 filas o menos se pinta con un layout 24x80 inventado y el resize a ≤4 filas se ignora · bajo, issue, esfuerzo S
@@ -429,7 +429,7 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 - [hecho] `bloques-codigo-sin-resaltado` — Bloques de código sin resaltado ni etiqueta de lenguaje, indistinguibles de una cita · medio, gap, esfuerzo S
 - [hecho] `regla-horizontal-60` — La regla horizontal (---) mide 60 columnas fijas y se parte en dos filas con menos de 62 · bajo, bug, esfuerzo S
 - [hecho] `tablas-block-spacing` — block_spacing no reconoce tablas: el párrafo queda pegado y un '|' previo deja la tabla cruda · bajo, improvement, esfuerzo S
-- [pendiente] `links-osc8` — Los links markdown esconden la URL tras OSC 8: sin soporte del terminal no se ve ni se puede copiar · bajo, gap, esfuerzo M
+- [hecho] `links-osc8` — Los links markdown esconden la URL tras OSC 8: sin soporte del terminal no se ve ni se puede copiar · bajo, gap, esfuerzo M
 
 #### Lote `imagenes-picker` — contrato `fix-imagenes-picker` · puertos 20560–20599 · rama `fix/imagenes-picker`
 
@@ -442,14 +442,14 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 *Parte 2*
 
-- [pendiente] `slash-tras-imagen` — Tras adjuntar una imagen, el siguiente /image, /paste o cualquier comando slash se envía al modelo · medio, bug, esfuerzo M
-- [pendiente] `image-rutas` — /image no acepta rutas con espacios escapados, comillas o ~, y pegar o arrastrar una ruta no adjunta nada · medio, gap, esfuerzo M
-- [pendiente] `imagenes-tope-heic` — Imágenes: sin tope codificado ni agregado, sin reducción fuera de macOS y sin HEIC · bajo, issue, esfuerzo M
+- [hecho] `slash-tras-imagen` — Tras adjuntar una imagen, el siguiente /image, /paste o cualquier comando slash se envía al modelo · medio, bug, esfuerzo M
+- [hecho] `image-rutas` — /image no acepta rutas con espacios escapados, comillas o ~, y pegar o arrastrar una ruta no adjunta nada · medio, gap, esfuerzo M
+- [hecho] `imagenes-tope-heic` — Imágenes: sin tope codificado ni agregado, sin reducción fuera de macOS y sin HEIC · bajo, issue, esfuerzo M
 - [hecho] `aviso-sin-vision` — Con un modelo sin visión, el aviso llega tarde, una vez por sesión, en inglés y con un motivo engañoso · bajo, improvement, esfuerzo S
 
 *Parte 3*
 
-- [pendiente] `imagen-perdida-format-error` — Un format error o un steering a mitad de turno quita la imagen del prompt en curso · medio, bug, esfuerzo S
+- [hecho] `imagen-perdida-format-error` — Un format error o un steering a mitad de turno quita la imagen del prompt en curso · medio, bug, esfuerzo S
 
 ---
 
@@ -473,7 +473,7 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 *Parte 1*
 
 - [hecho] `modo-confirm-ignorado` — La TUI ignora `agent.mode: confirm` y corre cualquier comando (rm -rf, git push --force) sin aprobación · alto, gap, esfuerzo L
-- [pendiente] `secuencias-escape-sin-sanear` — Las secuencias de escape del modelo y de las salidas llegan crudas al terminal (OSC 52, título, CSI 2J) · medio, issue, esfuerzo M
+- [hecho] `secuencias-escape-sin-sanear` — Las secuencias de escape del modelo y de las salidas llegan crudas al terminal (OSC 52, título, CSI 2J) · medio, issue, esfuerzo M
 - [hecho] `permisos-sessions-db` — sessions.db, -wal y -shm quedan 0644 y ~/.thrifty 0755: otros usuarios locales pueden leer las conversaciones · medio, issue, esfuerzo S
 
 *Parte 2*
@@ -489,7 +489,7 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 - [hecho] `zvec-sin-gitignore` — El índice .zvec-grep/ (varios MB) queda sin ignorar en git y aparece en el picker @ · medio, issue, esfuerzo S
 - [hecho] `grepy-default-otros-binarios` — mini, swebench y programbench activan Grepy y el veto de grep por defecto, sin preflight ni prompt de Grepy · alto, bug, esfuerzo S
 - [hecho] `radio-homonimos` — El radio de edición reporta callers de otra función homónima (ignora filteredOut de codegraph) · medio, bug, esfuerzo S
-- [pendiente] `radio-rename-callers` — Renombrar y actualizar los callers en el mismo comando produce un radio falso · medio, bug, esfuerzo M
+- [hecho] `radio-rename-callers` — Renombrar y actualizar los callers en el mismo comando produce un radio falso · medio, bug, esfuerzo M
 - [hecho] `exact-sin-coincidencias-rojo` — Grepy exact sin coincidencias se pinta en rojo como «Exited 1» en vez de «No matches» · medio, bug, esfuerzo S
 
 *Parte 2*
@@ -512,7 +512,7 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 *Parte 4*
 
 - [hecho] `carpeta-vacia-no-arranca` — Con Grepy por defecto, Thrifty no arranca en una carpeta vacía, sin código o de solo lectura · medio, gap, esfuerzo M
-- [pendiente] `radios-juntos-al-restaurar` — Al restaurar sesión, varios radios se juntan en una sola fila y el resumen dice «1 dependent … still use» · bajo, bug, esfuerzo S
+- [hecho] `radios-juntos-al-restaurar` — Al restaurar sesión, varios radios se juntan en una sola fila y el resumen dice «1 dependent … still use» · bajo, bug, esfuerzo S
 - [hecho] `descripcion-radio-promete` — La descripción del tool promete el radio en todo cambio de firma y su ausencia es ambigua · bajo, improvement, esfuerzo S
 - [hecho] `preflight-antes-tty` — El preflight de Grepy (npm install -g e índice) corre antes de comprobar el TTY · medio, issue, esfuerzo S
 - [hecho] `veto-texto-exact` — El texto del veto de Grepy manda los nombres a exact, justo la guía que la descripción del tool corrigió · bajo, issue, esfuerzo S
@@ -528,7 +528,7 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 
 - [hecho] `linux-no-compila` — Thrifty no compila en Linux (posix_spawn de Darwin, flags O_*, arc4random) y nada lo verifica · medio, bug, esfuerzo L
 - [hecho] `bin-sh-dash` — El tool se anuncia como «bash» pero LocalEnvironment ejecuta con /bin/sh, que en Debian/Ubuntu es dash · medio, bug, esfuerzo S
-- [pendiente] `paste-solo-macos` — /paste solo funciona en macOS (falta wl-paste/xclip en Linux) · bajo, gap, esfuerzo M
+- [hecho] `paste-solo-macos` — /paste solo funciona en macOS (falta wl-paste/xclip en Linux) · bajo, gap, esfuerzo M
 
 *Parte 2*
 
@@ -539,32 +539,43 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 *Parte 1*
 
 - [hecho] `ayuda-teclas` — No hay ayuda de teclas: /help solo lista slash commands y el footer nunca dice «esc to interrupt» · medio, gap, esfuerzo S
-- [pendiente] `tema-persistencia` — El tema no se detecta al arrancar ni persiste; /verbose y /tools tampoco · bajo, gap, esfuerzo M
+- [hecho] `tema-persistencia` — El tema no se detecta al arrancar ni persiste; /verbose y /tools tampoco · bajo, gap, esfuerzo M
 - [hecho] `ctrl-o-solo-ultimo` — ctrl+o solo abre el último bloque: no se puede ver la salida de comandos anteriores · medio, gap, esfuerzo M
 
 *Parte 2*
 
 - [hecho] `undo` — /undo de la última edición del agente reutilizando las fotos de edit_watch · bajo, improvement, esfuerzo L
 - [hecho] `notificacion-fin-turno` — Notificación al terminar un turno largo (BEL, OSC 9 o el estado 7501 de fx) · bajo, improvement, esfuerzo S
-- [pendiente] `exportar-sesion` — Exportar una sesión (markdown o JSON) desde sessions.db · bajo, improvement, esfuerzo M
+- [hecho] `exportar-sesion` — Exportar una sesión (markdown o JSON) desde sessions.db · bajo, improvement, esfuerzo M
 
 #### Lote `docs` — contrato `fix-docs` · puertos 20800–20839 · rama `fix/docs`
 
 *Parte 1*
 
 - [hecho] `binario-modo-produccion` — La guía compila el binario diario en Debug y build.zig recomienda ReleaseFast, que vuelve UB los panics · medio, gap, esfuerzo S
-- [pendiente] `docs-desactualizados` — Documentación desactualizada: PLAN.md, build.zig, documentos de cache y planes viejos sin marcar · bajo, issue, esfuerzo M
+- [hecho] `docs-desactualizados` — Documentación desactualizada: PLAN.md, build.zig, documentos de cache y planes viejos sin marcar · bajo, issue, esfuerzo M
 - [hecho] `scripts-depuracion-raiz` — Scripts de depuración contra la API real versionados en la raíz (glmgen.zig, glmreq.zig) · bajo, issue, esfuerzo S
 
 ---
 
 ## 6. Estado al escribir este documento
 
-- **Hechos (146):** integrados en `fix/auditoria-integracion`, con contrato
-  propio o regresión existente; la suite completa y los cruces a Linux
-  x86_64/aarch64 (musl, compilación) pasaron el 28-oct.
+- **Hechos (193):** integrados en `fix/auditoria-integracion`, con contrato
+  propio o regresión existente. El cierre del 29-oct resolvió los 47
+  pendientes restantes de las oleadas 2 a 7 (respuesta/finish reason,
+  compactación y costos, sesiones, UX/render, imágenes, Grepy radio, Linux,
+  docs y la auditoría de tests); `cwd-en-system-prompt` se resolvió sacando
+  el entorno real del system prompt hacia la nota de harness del primer turno
+  (contrato #39 del ledger). Los e2e restantes que mataban su PTY sin drenar
+  usan el helper canónico (`killChildDraining`), y el estimador de
+  compactación ya no cuenta `extra` ni el base64 de imágenes.
 - **En curso (0):** nada abierto ahora mismo.
-- **Pendientes (48):** oleadas 2 a 7.
+- **Pendientes (1):** `guardado-bloquea-ui` queda como debe conocido, ya
+  acotado: `busy_timeout` bajó de 5 s a 250 ms, así el peor caso congela la
+  UI una fracción de segundo por escritura en vez de colgarse. El fix completo
+  (worker de fondo con snapshot, conexión propia de SQLite y coordinación de
+  salida con `persistOnExit`) es un cambio L con riesgo de pérdida de datos;
+  se difiere explícitamente.
 - La rama de integración todavía no se mezcla a `main` ni se sube.
 
 ## 7. Dónde viven los datos completos

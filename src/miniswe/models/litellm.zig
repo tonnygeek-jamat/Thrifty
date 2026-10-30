@@ -310,6 +310,7 @@ pub fn bodyMentionsContextOverflow(body: []const u8) bool {
         "maximum context",
         "too many tokens",
         "prompt is too long",
+        "prompt too long",
         "input is too long",
         "exceeds the maximum",
         "max_model_len",
@@ -325,6 +326,7 @@ test "overflow: reconoce el cuerpo de un 400 por tamaño de contexto" {
     try std.testing.expect(bodyMentionsContextOverflow("{\"error\":{\"code\":\"context_length_exceeded\"}}"));
     try std.testing.expect(bodyMentionsContextOverflow("This model's maximum context length is 131072 tokens"));
     try std.testing.expect(bodyMentionsContextOverflow("prompt is too long: 210000 tokens > 200000 maximum"));
+    try std.testing.expect(bodyMentionsContextOverflow("{\"error\":{\"code\":\"1261\",\"message\":\"Prompt too long\"}}"));
     try std.testing.expect(bodyMentionsContextOverflow("Maximum Context Length Exceeded"));
     try std.testing.expect(!bodyMentionsContextOverflow("{\"error\":{\"message\":\"invalid api key\"}}"));
     try std.testing.expect(!bodyMentionsContextOverflow(""));

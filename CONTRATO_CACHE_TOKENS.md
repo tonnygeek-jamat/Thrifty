@@ -11,6 +11,12 @@ por llamada) tienen su propio registro en
 [`PORT_CACHE_HIT_DSH.md`](PORT_CACHE_HIT_DSH.md). Este documento cubre sólo la
 facturación.
 
+**Actualización de precios (29-oct-2026):** si el registro declara
+`cache_input_cost_per_token`, la lectura de cache se cobra a ese precio. Si no
+lo declara, se cobra al precio de input fresco: subestimar el gasto es peor
+que ser conservador. La llamada de resumen de compactación también se registra
+en `/usage`, el badge y `cost_limit`.
+
 - **Maka** (`apps/desktop/src/renderer/application/contracts/session-inspector/session-inspector-overview-model.ts`,
   `usageTokenSplit`): bandas `cacheRead` / `cacheMiss` / `output`; el total es
   la suma de las filas dibujadas ("the legend and its total cannot disagree");

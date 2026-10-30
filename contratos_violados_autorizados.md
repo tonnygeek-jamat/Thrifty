@@ -338,3 +338,49 @@ justificación. Esta firma NO ratifica cambios anteriores: esos siguen
 - **Justificación:** clusters `menu-enter-prefijo-ambiguo`,
   `menu-sin-espacio-args` y `marca-tx-en-cancelacion`.
 - **Autorización:** orden directa del 2026-10-29.
+
+## #38 — cierre de los clusters restantes de la auditoría
+
+- **Archivos:** `src/miniswe/tui/app.zig`, `src/miniswe/tui/session/session_history.zig`,
+  `src/miniswe/tui/compaction/*`, `src/miniswe/tui/execution/edit_radius.zig`,
+  `src/miniswe/tui/images/clipboard_image.zig`, `src/miniswe/models/*`,
+  `src/bin/mini_tui.zig`, `tests/helpers.zig`, e2e/unit/integration citados en
+  `PLAN_ARREGLOS_AUDITORIA.md`.
+- **Cambio (aditivo o endurecimiento):** el cierre conversacional exige
+  `finish_reason=stop`; el resumen con tool call no se guarda como texto; la
+  compactación no resume la cabeza política y el overflow sin ventana usa el
+  piso conservador; el footer usa la próxima petición estimada. Sesiones ganan
+  scope por subdirectorio, historial de prompts y preferencias globales en
+  `meta`; se restauran imágenes visualmente y se exporta markdown/JSON. El
+  texto del modelo se sanea antes del terminal, los links muestran su URL, la
+  banda asentada borra filas vacías con DL y el statusline no hereda la rama
+  del padre. Imágenes pasa a 8/6 MiB con conversores HEIC/TIFF/BMP y
+  portapapeles Linux. El radio distingue callers actualizados en el mismo
+  comando. Los e2e terminan hijos de PTY drenando el master antes de esperar.
+  Algunos contratos exactos se actualizan para pinnear estas semánticas.
+- **Justificación:** clusters restantes de la auditoría del 2026-10-28/29
+  (`PLAN_ARREGLOS_AUDITORIA.md`): respuesta final, compactación/costos,
+  sesiones, imágenes/render/seguridad, Grepy radio, Linux/UX y tests.
+- **Autorización:** cubierta por la orden directa del 2026-10-29
+  («cierra con lo que falta»).
+
+## #39 — el entorno real sale del system prompt (cache entre proyectos)
+
+- **Archivos:** `src/miniswe/tui/config/system_prompt.zig`,
+  `src/bin/mini_tui.zig`, `src/miniswe/tui/app.zig` y los contratos
+  `unit:tui-system-prompt`, `integration:tui-system-prompt`,
+  `e2e:tui-system-prompt`, `e2e:tui-teclas-kitty`.
+- **Cambio:** el system prompt de fábrica ya no incrusta `{{cwd}}`,
+  `{{system}}`, `{{locale}}` ni `{{timeout}}`: queda byte-idéntico entre
+  proyectos y el prefijo del cache de prompt del proveedor se reusa entre
+  sesiones. Esas variables viajan como `<harness_note>` en el PRIMER turno
+  del usuario (`system_prompt.environmentNote`, sembrada por el binario vía
+  `initial_harness_note`), con re-siembra en `/clear`, `/new` y `/resume` (la
+  sesión restaurada conserva la nota de sus turnos históricos). Los templates
+  propios del YAML (`agent.tui_system_template`) siguen recibiendo las
+  mismas variables.
+- **Justificación:** cluster `cwd-en-system-prompt` (conocido de la
+  auditoría): el cwd dentro del prefijo rompía el cache de prompt entre
+  proyectos.
+- **Autorización:** orden directa del 2026-10-29 («continua con todos los
+  puntos pendientes»).

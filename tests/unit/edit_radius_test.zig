@@ -249,8 +249,27 @@ test "resumen: caller actualizado en changes se descarta y 1 dependiente usa 'us
         .{ .path = @constCast("src/caller1.rs"), .before = @constCast("old_name()"), .after = @constCast("new_name()") },
     };
     const text = (try er.summarizeWithChanges(a, .{ .name = "old_name", .path = "src/def.rs" }, json, &chs)) orelse return error.TestExpectedSummary;
-    // caller1 fue descartado, queda solo caller2 -> 1 direct dependent in 1 file still uses
+    // caller2 sigue usando la firma vieja; caller1 ya se actualizó y se
+    // reporta por separado para no afirmar que todavía está roto.
     try testing.expect(std.mem.indexOf(u8, text, "1 direct dependent in 1 file still uses the old definition") != null);
     try testing.expect(std.mem.indexOf(u8, text, "src/caller2.rs: caller2:20") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "caller1") == null);
+    try testing.expect(std.mem.indexOf(u8, text, "Updated in the same command: 1 dependent") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "src/caller1.rs: caller1:10") != null);
+}
+
+test "resumen: renombrar y actualizar todos los callers no dice que siguen rotos" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const json =
+        \\{"definitions": [{"definition": {"name": "old_name", "filePath": "src/def.rs", "startLine": 1, "id": "d"}, "affected": [
+        \\  {"id": "c1", "name": "caller1", "filePath": "src/caller1.rs", "startLine": 10}
+        \\]}]}
+    ;
+    const chs = [_]edit_watch.Change{
+        .{ .path = @constCast("src/caller1.rs"), .before = @constCast("old_name()"), .after = @constCast("new_name()") },
+    };
+    const text = (try er.summarizeWithChanges(a, .{ .name = "old_name", .path = "src/def.rs" }, json, &chs)) orelse return error.TestExpectedSummary;
+    try testing.expect(std.mem.indexOf(u8, text, "1 direct dependent was updated in the same command") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "still use the old definition") == null);
 }

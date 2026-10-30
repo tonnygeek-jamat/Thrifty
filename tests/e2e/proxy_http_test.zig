@@ -175,7 +175,7 @@ fn runScenario(alloc: std.mem.Allocator, s: Scenario) ![]const u8 {
         .stdout = .{ .file = slave_file },
         .stderr = .{ .file = slave_file },
     });
-    defer child.kill(io);
+    defer helpers.killChildDraining(alloc, io, &child, master_fd, null);
 
     // Un turno: "hola" + Enter crudo (el PTY lo bufferea hasta que la TUI
     // entra en raw mode; el probe CPR reinyecta lo que llegue antes).

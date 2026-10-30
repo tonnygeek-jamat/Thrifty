@@ -25,6 +25,7 @@ const ledger_mod = @import("ledger.zig");
 pub const prompt_prefix =
     "Resume la conversación anterior para que otra sesión pueda continuarla sin verla.\n" ++
     "No uses herramientas. No hagas preguntas. Responde sólo con el resumen.\n" ++
+    "Cita la evidencia con los handles M# (peticiones) y T# (tool calls) que aparecen en la transcripción.\n" ++
     "Formato exacto, en markdown, máximo 40 líneas:\n" ++
     "## Objetivo\n## Decisiones\n## Archivos y comandos tocados\n## Estado actual\n## Pendientes\n";
 

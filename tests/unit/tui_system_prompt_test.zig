@@ -1,13 +1,14 @@
 //! CONTRATO unit:tui-system-prompt — el system prompt de la TUI.
 //!
 //! La TUI no usa el instance_template de mini-swe-agent, así que su system
-//! prompt es todo lo que el modelo sabe del arnés: dónde está, que del otro
-//! lado hay una persona, cuándo actuar y cuándo solo contestar, y qué cierra
-//! su turno. Sin eso un saludo se volvía una exploración del repo.
+//! prompt es todo lo que el modelo sabe del arnés: que del otro lado hay una
+//! persona, cuándo actuar y cuándo solo contestar, y qué cierra su turno. Sin
+//! eso un saludo se volvía una exploración del repo.
 //!
-//! El texto de fábrica se midió contra el modelo real con el request de la
-//! TUI; este contrato fija lo que cada línea promete y que se rinda con los
-//! datos reales del entorno, byte-estable para el cache.
+//! El entorno real (cwd, sistema, locale, timeout) NO va en el system prompt:
+//! va como `environmentNote` en la nota de harness del primer turno del
+//! usuario. Con el cwd dentro del prefijo, dos proyectos distintos rompían el
+//! cache de prompt del proveedor; sin él, el prefijo es byte-idéntico siempre.
 const std = @import("std");
 const miniswe = @import("miniswe");
 const sp = miniswe.tui.system_prompt;
@@ -34,7 +35,7 @@ fn expectMissing(haystack: []const u8, needle: []const u8) !void {
     }
 }
 
-test "de fábrica: dónde está, sistema, locale y timeout reales" {
+test "de fábrica: el prefijo no depende del proyecto (cache entre sesiones)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -43,12 +44,31 @@ test "de fábrica: dónde está, sistema, locale y timeout reales" {
         .{ "system", "Darwin" },
         .{ "LANG", "es_MX.UTF-8" },
     }, 30));
-    try testing.expect(std.mem.startsWith(u8, out, "You are Thrifty, a coding agent in the user's terminal, working in /Users/dev/oxi-gui (Darwin, user locale es_MX).\n"));
-    try expectContains(out, "(cd doesn't persist) and is killed after 30 s.");
-    try expectContains(out, "On macOS use sed -i ''.");
+    try testing.expect(std.mem.startsWith(u8, out, "You are Thrifty, a coding agent in the user's terminal.\n"));
+    // Nada que varíe por proyecto o máquina dentro del prefijo del cache.
+    try expectMissing(out, "/Users/dev/oxi-gui");
+    try expectMissing(out, "working in");
+    try expectMissing(out, "user locale");
+    try expectMissing(out, "sed -i");
+    try expectMissing(out, "killed after");
     // Sin plantilla a medias.
     try expectMissing(out, "{{");
     try expectMissing(out, "{%");
+}
+
+test "environmentNote: cwd, sistema, locale y timeout del primer turno" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const note = try sp.environmentNote(a, try vars(a, &.{
+        .{ "cwd", "/Users/dev/oxi-gui" },
+        .{ "system", "Darwin" },
+        .{ "LANG", "es_MX.UTF-8" },
+    }, 30));
+    try testing.expect(std.mem.startsWith(u8, note, "Working directory: /Users/dev/oxi-gui (system: Darwin, user locale es_MX).\n"));
+    try expectContains(note, "(cd doesn't persist) and is killed after 30 s.");
+    try expectContains(note, "On macOS use sed -i ''.");
+    try expectMissing(note, "{{");
 }
 
 test "de fábrica: separa charla de trabajo y dice qué cierra el turno" {
@@ -68,20 +88,20 @@ test "de fábrica: separa charla de trabajo y dice qué cierra el turno" {
     try expectContains(out, "in the user's language.");
 }
 
-test "Linux, locale C y sin timeout: no promete lo que no aplica" {
+test "Linux, locale C y sin timeout: la nota no promete lo que no aplica" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const out = try sp.render(a, null, try vars(a, &.{
+    const note = try sp.environmentNote(a, try vars(a, &.{
         .{ "cwd", "/srv/app" },
         .{ "system", "Linux" },
         .{ "LANG", "C.UTF-8" },
     }, 0));
-    try expectContains(out, "working in /srv/app (Linux).\n");
-    try expectMissing(out, "user locale");
-    try expectMissing(out, "sed -i ''");
-    try expectMissing(out, "killed after");
-    try expectContains(out, "(cd doesn't persist). Read files by line range");
+    try expectContains(note, "Working directory: /srv/app (system: Linux).\n");
+    try expectMissing(note, "user locale");
+    try expectMissing(note, "sed -i ''");
+    try expectMissing(note, "killed after");
+    try expectContains(note, "(cd doesn't persist). Read files by line range");
 }
 
 test "locale: LC_ALL > LC_MESSAGES > LANG; C y POSIX no cuentan" {
@@ -158,8 +178,8 @@ test "con las variables del entorno local real (cwd, uname, timeout)" {
     defer arena.deinit();
     const a = arena.allocator();
     const env = try miniswe.environments.local.LocalEnvironment.init(a, .{ .cwd = "/tmp/proyecto", .timeout = 45 });
-    const out = try sp.render(a, null, try env.getTemplateVars(a));
-    try expectContains(out, "working in /tmp/proyecto (");
-    try expectContains(out, "killed after 45 s.");
-    try expectMissing(out, "{{");
+    const note = try sp.environmentNote(a, try env.getTemplateVars(a));
+    try expectContains(note, "Working directory: /tmp/proyecto (");
+    try expectContains(note, "killed after 45 s.");
+    try expectMissing(note, "{{");
 }

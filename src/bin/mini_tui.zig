@@ -12,6 +12,7 @@ const HELP =
     "       thrifty [OPTIONS] [PROMPT]\n" ++
     "       thrifty sessions [--all] [-n N]\n" ++
     "       thrifty sessions rm <id|prefijo>\n" ++
+    "       thrifty sessions export <id|prefijo> [--json] [RUTA]\n" ++
     "       thrifty sessions prune [--all] [--days N] [--keep N] [--dry-run]\n" ++
     "\n" ++
     "  Thrifty: cascarón TUI (fx) con el agente de mini-swe-agent.\n" ++
@@ -31,6 +32,7 @@ const HELP =
     "    --all, -a          ...de todos los directorios\n" ++
     "    -n, --limit N      Cuántas mostrar (default 20)\n" ++
     "  sessions rm          Borra una sesión (respeta el candado si está abierta)\n" ++
+    "  sessions export      Exporta una sesión como markdown (o --json) a RUTA/stdout\n" ++
     "  sessions prune       Borra por edad y/o conserva las N más recientes\n" ++
     "    --days N           Solo sesiones sin actualizar hace N días o más\n" ++
     "    --keep N           Conserva las N más recientes del scope\n" ++
@@ -57,6 +59,9 @@ fn runSessionsCommand(a: std.mem.Allocator, io: *cli.CliIo, env: anytype, args: 
     }
     if (args.len > 0 and std.mem.eql(u8, args[0], "prune")) {
         return runSessionsPrune(a, io, env, args[1..]);
+    }
+    if (args.len > 0 and std.mem.eql(u8, args[0], "export")) {
+        return runSessionsExport(a, io, env, args[1..]);
     }
     return runSessionsList(a, io, env, args);
 }
@@ -208,6 +213,157 @@ fn runSessionsPrune(a: std.mem.Allocator, io: *cli.CliIo, env: anytype, args: []
         .{ if (all) "de todos los directorios" else "de este directorio", report.considered, report.removed, if (dry_run) "a borrar" else "borradas", report.skipped_locked },
     );
     return 0;
+}
+
+fn safeExportText(alloc: std.mem.Allocator, text: []const u8) ![]const u8 {
+    var needs = false;
+    for (text) |byte| needs = needs or byte == 0x1b or (byte < 0x20 and byte != '\n' and byte != '\t') or byte == 0x7f;
+    if (!needs) return text;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    for (text) |byte| {
+        if (byte == 0x1b) {
+            try out.appendSlice(alloc, "\\x1b");
+        } else if (byte == 0x7f) {
+            try out.appendSlice(alloc, "\\x7f");
+        } else if (byte < 0x20 and byte != '\n' and byte != '\t') {
+            var buf: [4]u8 = undefined;
+            try out.appendSlice(alloc, std.fmt.bufPrint(&buf, "\\x{x:0>2}", .{byte}) catch "?");
+        } else {
+            try out.append(alloc, byte);
+        }
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+fn runSessionsExport(a: std.mem.Allocator, io: *cli.CliIo, env: anytype, args: []const []const u8) !u8 {
+    var as_json = false;
+    var positional: std.ArrayList([]const u8) = .empty;
+    defer positional.deinit(a);
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "--json")) {
+            as_json = true;
+        } else if (arg.len > 0 and arg[0] == '-') {
+            std.debug.print("Error: opción desconocida para sessions export: {s}\n", .{arg});
+            return 2;
+        } else {
+            try positional.append(a, arg);
+        }
+    }
+    if (positional.items.len < 1 or positional.items.len > 2) {
+        std.debug.print("Usage: thrifty sessions export <id|prefijo> [--json] [RUTA]\n", .{});
+        return 2;
+    }
+
+    var maybe_store = try openSessionsStore(a, env);
+    if (maybe_store == null) return 1;
+    var store = &maybe_store.?;
+    defer store.close(a);
+    const id = switch (try store.resolve(a, positional.items[0])) {
+        .found => |found| found,
+        .none => {
+            std.debug.print("Error: no hay ninguna sesión «{s}».\n", .{positional.items[0]});
+            return 1;
+        },
+        .ambiguous => |n| {
+            std.debug.print("Error: «{s}» coincide con {d} sesiones; escribe más caracteres del id.\n", .{ positional.items[0], n });
+            return 1;
+        },
+    };
+    defer a.free(id);
+    var loaded = (try store.load(a, id)) orelse {
+        std.debug.print("Error: la sesión {s} desapareció al exportarla.\n", .{id});
+        return 1;
+    };
+    defer loaded.deinit(a);
+
+    const bytes = if (as_json) try sessionJsonExport(a, loaded) else try sessionMarkdownExport(a, loaded);
+    defer a.free(bytes);
+    if (positional.items.len == 2) {
+        miniswe.fsutil.writeFile(a, positional.items[1], bytes) catch |err| {
+            std.debug.print("Error: no se pudo escribir {s} ({s}).\n", .{ positional.items[1], @errorName(err) });
+            return 1;
+        };
+    } else {
+        io.write(bytes);
+    }
+    return 0;
+}
+
+fn sessionJsonExport(a: std.mem.Allocator, loaded: tui.session_history.Loaded) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    const w = &out.writer;
+    try w.writeAll("{\"id\":");
+    try std.json.Stringify.encodeJsonString(loaded.meta.id, .{}, w);
+    try w.writeAll(",\"cwd\":");
+    try std.json.Stringify.encodeJsonString(loaded.meta.cwd, .{}, w);
+    if (loaded.meta.title) |title| {
+        try w.writeAll(",\"title\":");
+        try std.json.Stringify.encodeJsonString(title, .{}, w);
+    }
+    try w.writeAll(",\"model\":");
+    try std.json.Stringify.encodeJsonString(loaded.meta.model, .{}, w);
+    try w.writeAll(",\"effort\":");
+    try std.json.Stringify.encodeJsonString(loaded.meta.effort, .{}, w);
+    try w.print(",\"created_at_ms\":{d},\"updated_at_ms\":{d},\"message_count\":{d},\"user_turns\":{d}", .{
+        loaded.meta.created_at_ms,
+        loaded.meta.updated_at_ms,
+        loaded.meta.message_count,
+        loaded.meta.user_turns,
+    });
+    if (loaded.compaction) |compaction| {
+        try w.writeAll(",\"compaction\":");
+        try std.json.Stringify.encodeJsonString(compaction, .{}, w);
+    }
+    try w.writeAll(",\"messages\":[");
+    for (loaded.bodies, 0..) |body, index| {
+        if (index > 0) try w.writeAll(",");
+        try w.writeAll(body);
+    }
+    try w.writeAll("]}\n");
+    return out.toOwnedSlice();
+}
+
+fn sessionMarkdownExport(a: std.mem.Allocator, loaded: tui.session_history.Loaded) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    try out.print(a, "# Thrifty session {s}\n\n- workspace: `{s}`\n- model: `{s}`\n- effort: `{s}`\n- turns: {d}\n\n", .{
+        loaded.meta.id,
+        loaded.meta.cwd,
+        loaded.meta.model,
+        loaded.meta.effort,
+        loaded.meta.user_turns,
+    });
+    if (loaded.compaction) |compaction| {
+        try out.appendSlice(a, "## Contexto compactado\n\n```json\n");
+        try out.appendSlice(a, compaction);
+        try out.appendSlice(a, "\n```\n\n");
+    }
+    for (loaded.bodies) |body| {
+        const value = std.json.parseFromSliceLeaky(std.json.Value, a, body, .{}) catch {
+            try out.appendSlice(a, "```json\n");
+            try out.appendSlice(a, body);
+            try out.appendSlice(a, "\n```\n\n");
+            continue;
+        };
+        const role_value = if (value == .object) value.object.get("role") else null;
+        const role = if (role_value) |role| (if (role == .string) role.string else "message") else "message";
+        const content_value = if (value == .object) value.object.get("content") else null;
+        const content = content_value orelse @as(std.json.Value, .null);
+        try out.print(a, "## {s}\n\n", .{role});
+        if (content == .string) {
+            const safe = try safeExportText(a, content.string);
+            defer if (safe.ptr != content.string.ptr) a.free(safe);
+            try out.appendSlice(a, safe);
+            try out.appendSlice(a, "\n\n");
+        } else {
+            try out.appendSlice(a, "```json\n");
+            try out.appendSlice(a, body);
+            try out.appendSlice(a, "\n```\n\n");
+        }
+    }
+    return out.toOwnedSlice(a);
 }
 
 pub fn panic(msg: []const u8, error_return_trace: ?*std.builtin.StackTrace, ret_addr: ?usize) noreturn {
@@ -445,7 +601,10 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         }
     }
     var search_tool = miniswe.models.litellm.parseSearchTool(env.get("MSWEA_SEARCH_TOOL") orelse "grepy");
-    const config = try miniswe.config.getConfigFromSpec(a, config_spec, &env);
+    const config = miniswe.config.getConfigFromSpec(a, config_spec, &env) catch |err| {
+        std.debug.print("Error: no se pudo cargar la configuración {s} ({s}) · revisa el YAML y MSWEA_CONFIG_DIR\n", .{ config_spec, @errorName(err) });
+        return 1;
+    };
     const empty_obj = std.json.Value{ .object = std.json.ObjectMap.empty };
     var model_cfg = if (config == .object) config.object.get("model") orelse empty_obj else empty_obj;
     if (model_cfg != .object) model_cfg = empty_obj;
@@ -503,7 +662,6 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         }
         return e;
     };
-
     // Gate de Grepy (MSWEA_SEARCH_TOOL): o el buscador puede trabajar en
     // este proyecto, o el proceso no arranca.
     if (search_tool == .grepy) {
@@ -596,7 +754,10 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         if (resolved) |name| break :blk miniswe.models.context_windows.lookup(name);
         break :blk null;
     };
-    const model = try miniswe.models.getModel(a, model_name, &model_cfg, &env, .{});
+    const model = miniswe.models.getModel(a, model_name, &model_cfg, &env, .{}) catch |err| {
+        std.debug.print("Error: no se pudo construir el modelo {s} ({s}) · revisa provider, ruta y mini.yaml\n", .{ model_name orelse "(default)", @errorName(err) });
+        return 1;
+    };
     switch (model) {
         .litellm => |m| m.runtime = litellm.defaultRuntime(),
         .litellm_textbased => |m| m.inner.runtime = litellm.defaultRuntime(),
@@ -624,7 +785,10 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     // entorno local (bash del arnés) + system prompt para que el modelo use
     // tool calls de verdad.
     const agent_cfg = if (config == .object) config.object.get("agent") orelse empty_obj else empty_obj;
-    const agent_conf = try miniswe.agents.default.AgentConfig.fromValue(a, agent_cfg);
+    const agent_conf = miniswe.agents.default.AgentConfig.fromValue(a, agent_cfg) catch |err| {
+        std.debug.print("Error: la sección agent de {s} es inválida ({s})\n", .{ config_spec, @errorName(err) });
+        return 1;
+    };
     const effective_format_error = tui.format_error.resolve(agent_conf.tui_format_error_template);
     validateTemplate(
         a,
@@ -686,7 +850,10 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
             }
         }
     }
-    const local_env = try miniswe.environments.local.LocalEnvironment.init(a, env_opts);
+    const local_env = miniswe.environments.local.LocalEnvironment.init(a, env_opts) catch |err| {
+        std.debug.print("Error: no se pudo preparar el entorno local ({s}) · revisa environment.cwd y permisos\n", .{@errorName(err)});
+        return 1;
+    };
     // El format error de la TUI, no el batch del YAML («Every response needs
     // a bash tool call… COMPLETE_TASK»): ese contradice el system prompt.
     const format_error_template = tui.format_error.resolve(agent_conf.tui_format_error_template);
@@ -702,6 +869,10 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     // El prompt de la TUI (charla vs trabajo, entorno, cierre del turno), no
     // el system_template batch de mini-swe-agent.
     var system_prompt = try tui.system_prompt.render(a, agent_conf.tui_system_template, template_vars);
+    // El entorno real (cwd, sistema, locale, timeout) va como nota de harness
+    // del PRIMER turno, no dentro del system prompt: así el prefijo del cache
+    // no depende del proyecto y el proveedor lo reusa entre sesiones.
+    const environment_note = try tui.system_prompt.environmentNote(a, template_vars);
     // Con Grepy encendido el prompt explica el unico buscador permitido.
     if (search_tool == .grepy) {
         if (agent_conf.search_template) |search_block| {
@@ -736,6 +907,10 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     // inferior. El probe CPR pregunta dónde dejó el shell el cursor (y
     // rescata las teclas que lleguen mientras tanto).
     const probe = tui.startup_probe.probeLiveRow(io, 0, tui.startup_probe.fallback_row_after_clear);
+    // Tema del terminal: OSC 11/COLORFGBG con valla DA y timeout corto. Se
+    // pregunta DESPUÉS del probe CPR para no comerse prompt/teclas iniciales;
+    // la preferencia guardada por /theme puede sobreescribirla en App.init.
+    const detected_theme = tui.render.detectTheme(a, &state);
     // Arranque limpio estilo fx (startup_scrollback): las filas del shell se
     // EMPUJAN al scrollback con saltos de línea y el welcome cae en la fila
     // 1. Nada se borra: el historial del shell, el banner y los avisos de
@@ -843,6 +1018,7 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         .model = model,
         .env = .{ .local = local_env },
         .system_prompt = system_prompt,
+        .initial_harness_note = environment_note,
         // Semántica del original: 0 = SIN límite (default.py step_limit=0).
         .step_limit = if (agent_conf.step_limit > 0) @intCast(agent_conf.step_limit) else 0,
         // max_consecutive_format_errors llega del mini.yaml. Como en el
@@ -873,6 +1049,7 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         // El header con el robot de Thrifty y el cwd con `~`.
         .welcome_art = true,
         .home = env.get("HOME") orelse "",
+        .initial_theme_light = detected_theme.light,
     });
     defer app.deinit();
 

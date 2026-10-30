@@ -177,7 +177,7 @@ test "e2e: el binario pasa el tope del documento sin panic ni líneas perdidas" 
         .stdout = .{ .file = slave_file },
         .stderr = .{ .file = slave_file },
     });
-    defer child.kill(io);
+    defer helpers.killChildDraining(alloc, io, &child, master, null);
     // Al terminar nadie lee la PTY: el binario se queda en write() con el
     // buffer lleno y el SIGTERM de child.kill no lo saca de ahí. SIGKILL
     // primero (los defer corren al revés); child.kill solo lo cosecha.

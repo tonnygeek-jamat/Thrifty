@@ -886,6 +886,27 @@ test "una imagen adjunta viaja al modelo como content-part base64" {
     try testing.expect(std.mem.indexOf(u8, content, "\"type\": \"text\"") != null);
 }
 
+test "/image acepta rutas con espacios escapados" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const image_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/mi imagen.png", .{tmp.sub_path[0..]});
+    try helpers.writeFile(alloc, image_path, "\x89PNG\r\n\x1a\n");
+
+    var app = try app_mod.ThriftyApp.init(alloc, .{});
+    defer app.deinit();
+    var escaped: std.ArrayList(u8) = .empty;
+    try escaped.appendSlice(alloc, "/image ");
+    for (image_path) |byte| {
+        if (byte == ' ') try escaped.appendSlice(alloc, "\\ ") else try escaped.append(alloc, byte);
+    }
+    for (escaped.items) |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+    try testing.expect(std.mem.indexOf(u8, app.composerTextForTesting(), "[Image #1]") != null);
+}
+
 test "sin imágenes el mensaje de usuario sigue siendo texto plano" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -1135,6 +1156,7 @@ test "una respuesta sin tool calls se cierra como respuesta, sin reintento" {
     var good_extra: std.json.ObjectMap = .empty;
     var good_it = fe_extra_src.iterator();
     while (good_it.next()) |entry| try good_extra.put(alloc, entry.key_ptr.*, entry.value_ptr.*);
+    try good_extra.put(alloc, "finish_reason", .{ .string = "stop" });
     try good_extra.put(alloc, "raw_content", .{ .string = "¡Hola! ¿En qué te ayudo?" });
     var good_msg: std.json.ObjectMap = .empty;
     try good_msg.put(alloc, "role", .{ .string = "user" });
@@ -1143,6 +1165,20 @@ test "una respuesta sin tool calls se cierra como respuesta, sin reintento" {
     const answer = app_mod.ThriftyApp.conversationalAnswerForTesting(.{ .object = good_msg });
     try testing.expect(answer != null);
     try testing.expectEqualStrings("¡Hola! ¿En qué te ayudo?", answer.?);
+
+    // Un gateway incompleto no puede convertir texto truncado en final.
+    for ([_]?[]const u8{ null, "length", "tool_calls" }) |finish_reason| {
+        var extra: std.json.ObjectMap = .empty;
+        var it = fe_extra_src.iterator();
+        while (it.next()) |entry| try extra.put(alloc, entry.key_ptr.*, entry.value_ptr.*);
+        if (finish_reason) |reason| try extra.put(alloc, "finish_reason", .{ .string = reason });
+        try extra.put(alloc, "raw_content", .{ .string = "texto peligroso" });
+        var msg: std.json.ObjectMap = .empty;
+        try msg.put(alloc, "role", .{ .string = "user" });
+        try msg.put(alloc, "content", fe.object.get("content").?);
+        try msg.put(alloc, "extra", .{ .object = extra });
+        try testing.expect(app_mod.ThriftyApp.conversationalAnswerForTesting(.{ .object = msg }) == null);
+    }
 
     // Tool call malformada (bash sin "command"): has_tool_calls = true, así que
     // NO se acepta como respuesta y sigue el camino de reintento del arnés.
@@ -1394,4 +1430,65 @@ test "entrega vacía dos veces: el turno cierra con aviso, nunca en silencio" {
     try testing.expect(std.mem.indexOf(u8, plain_t, "sin respuesta final") != null);
     try testing.expect(std.mem.indexOf(u8, plain_t, "esto NO debe consumirse") == null);
     try testing.expectEqual(@as(usize, 2), app.stepsUsed());
+}
+
+test "preferencias e historial del composer se restauran con la sesión" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const sessions = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/sessions", .{tmp.sub_path[0..]});
+
+    var saved_id: []const u8 = "";
+    {
+        const app = try app_mod.ThriftyApp.init(alloc, .{ .sessions_dir = sessions });
+        defer app.deinit();
+        for ("hola") |b| try app.ingestByte(b);
+        try app.ingestByte('\r');
+        for ("/verbose on") |b| try app.ingestByte(b);
+        try app.ingestByte('\r');
+        for ("/tools off") |b| try app.ingestByte(b);
+        try app.ingestByte('\r');
+        for ("/theme light") |b| try app.ingestByte(b);
+        try app.ingestByte('\r');
+        saved_id = try alloc.dupe(u8, app.savedSessionId().?);
+    }
+
+    const app = try app_mod.ThriftyApp.init(alloc, .{ .sessions_dir = sessions });
+    defer app.deinit();
+    try testing.expect(app.verboseForTesting());
+    try testing.expect(!app.showToolsForTesting());
+    try testing.expect(tui.render.is_light);
+    _ = try app.resumeSession(saved_id, true);
+    try testing.expect(app.composer.composer_history.count() >= 4);
+    const first = app.composer.composer_history.entryText(0).?;
+    try testing.expectEqualStrings("hola", first);
+    tui.render.initTheme(false, null);
+}
+
+test "las imágenes guardadas se reconstruyen para el replay visual" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const content = try helpers.parseJson(
+        alloc,
+        "[{\"type\":\"text\",\"text\":\"mira\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,iVBORw0KGgo=\"}}]",
+    );
+    const restored = try app_mod.ThriftyApp.restoredImagesFromContentForTesting(alloc, content);
+    try testing.expectEqual(@as(usize, 1), restored.len);
+    try testing.expectEqualStrings("image/png", restored[0].media_type);
+    try testing.expect(restored[0].inline_data != null);
+    try testing.expectEqualStrings("\x89PNG\r\n\x1a\n", restored[0].inline_data.?);
+}
+
+test "el texto del modelo no puede emitir secuencias de terminal" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const safe = try app_mod.ThriftyApp.sanitizeAssistantTerminalTextForTesting(
+        alloc,
+        "a\x1b]52;c;ssh\x1b\\b\x1b[2Jc",
+    );
+    try testing.expectEqualStrings("a\\x1b]52;c;ssh\\x1b\\b\\x1b[2Jc", safe);
 }
