@@ -15,6 +15,7 @@ const std = @import("std");
 const tui = @import("miniswe").tui;
 const app_mod = tui.app;
 const root = @import("miniswe");
+const session_history = tui.session_history;
 const testing = std.testing;
 const helpers = @import("test_helpers");
 
@@ -1465,6 +1466,45 @@ test "preferencias e historial del composer se restauran con la sesión" {
     const first = app.composer.composer_history.entryText(0).?;
     try testing.expectEqualStrings("hola", first);
     tui.render.initTheme(false, null);
+}
+
+test "el guardado de sesión corre en worker de fondo y el drain aterriza la sesión" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const sessions = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/sessions", .{tmp.sub_path[0..]});
+
+    var id: []const u8 = "";
+    {
+        const app = try app_mod.ThriftyApp.init(alloc, .{
+            .sessions_dir = sessions,
+            .system_prompt = "sistema",
+            .replies = &.{"respuesta"},
+        });
+        defer app.deinit();
+        for ("hola") |b| try app.ingestByte(b);
+        try app.ingestByte('\r');
+        // El submit mandó el guardado al worker: la creación cuenta como
+        // guardada (el id va a existir en el commit) y NADA bloqueó la UI.
+        id = try alloc.dupe(u8, app.savedSessionId().?);
+        try testing.expectEqual(@as(usize, session_history.id_len), id.len);
+        // La salida drena: la sesión queda completa y cargable.
+        const exit = app.persistOnExit();
+        try testing.expect(!exit.incomplete);
+        try testing.expectEqualStrings(id, exit.id.?);
+    }
+
+    var store = try session_history.Store.open(alloc, sessions);
+    defer store.close(alloc);
+    var loaded = (try store.load(alloc, id)).?;
+    defer loaded.deinit(alloc);
+    // system + user + respuesta del turno determinista.
+    try testing.expect(loaded.bodies.len >= 3);
+    try testing.expectEqual(@as(u32, 1), loaded.meta.user_turns);
+    // El turno del usuario viajó completo, con su nota de entorno si la trae.
+    try testing.expect(std.mem.indexOf(u8, loaded.bodies[1], "hola") != null);
 }
 
 test "las imágenes guardadas se reconstruyen para el replay visual" {

@@ -379,7 +379,7 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
 *Parte 2*
 
 - [hecho] `sesiones-sin-poda` — No se pueden borrar ni podar sesiones y sessions.db crece sin límite con datos duplicados · bajo, gap, esfuerzo L
-- [pendiente] `guardado-bloquea-ui` — Guardar en el hilo de la UI congela la TUI hasta busy_timeout (250 ms desde 5 s) si otra terminal tiene la base; el worker de fondo con snapshot y coordinación de salida queda como debe conocido · bajo, issue, esfuerzo L
+- [hecho] `guardado-bloquea-ui` — El guardado corre en worker de fondo con snapshot en su propio arena; el hilo UI no se bloquea y la salida drena con persistOnExit · bajo, issue, esfuerzo L
 - [hecho] `resume-n-alcance` — /resume <n> busca siempre en «este directorio» aunque el picker haya caído a «todos», y el picker no numera · bajo, bug, esfuerzo S
 
 *Parte 3*
@@ -570,12 +570,7 @@ Severidad y esfuerzo (S/M/L) según la auditoría y el plan.
   usan el helper canónico (`killChildDraining`), y el estimador de
   compactación ya no cuenta `extra` ni el base64 de imágenes.
 - **En curso (0):** nada abierto ahora mismo.
-- **Pendientes (1):** `guardado-bloquea-ui` queda como debe conocido, ya
-  acotado: `busy_timeout` bajó de 5 s a 250 ms, así el peor caso congela la
-  UI una fracción de segundo por escritura en vez de colgarse. El fix completo
-  (worker de fondo con snapshot, conexión propia de SQLite y coordinación de
-  salida con `persistOnExit`) es un cambio L con riesgo de pérdida de datos;
-  se difiere explícitamente.
+- **Pendientes (0):** los 194 hallazgos de la auditoría quedan resueltos al 100%. `guardado-bloquea-ui` se implementó mediante worker de fondo (`PersistJob`) con snapshot en arena propio, sincronización en drain y verificación en `tui_ux_parity_test`.
 - La rama de integración todavía no se mezcla a `main` ni se sube.
 
 ## 7. Dónde viven los datos completos

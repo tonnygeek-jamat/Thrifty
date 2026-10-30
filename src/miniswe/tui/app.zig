@@ -1130,6 +1130,29 @@ pub const ResumeRequest = union(enum) {
     id: []const u8,
 };
 
+/// Guardado de sesión en vuelo. El snapshot (cuerpos JSON, roles,
+/// compactación y metadatos) vive en un ARENA PROPIO del job: el hilo UI
+/// puede seguir mutando `messages` y el composer mientras el worker hace el
+/// commit en SQLite. El worker SOLO llama a `store.write` — toda mutación de
+/// estado de la app (session_created, session_persisted, candado, freshId)
+/// queda en el hilo UI, en `drainPersistJob`. La conexión abre con
+/// SQLITE_OPEN_FULLMUTEX, así el handle es seguro entre hilos.
+const PersistJob = struct {
+    arena_state: std.heap.ArenaAllocator,
+    store: *session_history.Store,
+    write: session_history.Write,
+    /// `messages.items.len` al armar el snapshot: lo que quedará en la base.
+    items_len: usize,
+    err: ?anyerror = null,
+    thread: ?std.Thread = null,
+
+    fn run(self: *PersistJob) void {
+        self.store.write(self.write) catch |err| {
+            self.err = err;
+        };
+    }
+};
+
 pub const ThriftyApp = struct {
     alloc: std.mem.Allocator,
     opts: Options,
@@ -1313,6 +1336,10 @@ pub const ThriftyApp = struct {
     /// Mensajes de `messages` que ya están en la base (los siguientes son
     /// los que el próximo guardado agrega).
     session_persisted: usize = 0,
+    /// Guardado en vuelo (worker de fondo). Solo toca el store; todo su
+    /// snapshot vive en su propio arena y el hilo UI puede seguir trabajando
+    /// mientras SQLite hace el commit. NULO = nada pendiente.
+    persist_job: ?*PersistJob = null,
     session_created_at_ms: i64 = 0,
     session_lock: ?session_history.Lock = null,
     /// Repintando una sesión restaurada: sin pacer ni frames intermedios.
@@ -1493,6 +1520,9 @@ pub const ThriftyApp = struct {
     }
 
     pub fn deinit(self: *ThriftyApp) void {
+        // El worker referencia el store y el snapshot: se drena ANTES de
+        // soltar cualquier memoria de la app.
+        self.drainPersistJob();
         self.messages.deinit(self.alloc);
         self.shell.deinit(self.alloc);
         self.composer.deinit(self.alloc);
@@ -2404,6 +2434,8 @@ pub const ThriftyApp = struct {
         }
         // /rename <título>: el nombre con el que la sesión sale en /resume.
         if (is_rename) {
+            // El snapshot en vuelo lleva el puntero al título viejo.
+            self.drainPersistJob();
             if (arg.len == 0) {
                 try self.writeNotice("usa /rename <título>");
             } else {
@@ -2905,8 +2937,10 @@ pub const ThriftyApp = struct {
                             break :agent_loop;
                         }
                         if (try self.runActions(m, msg, actions, content)) break :agent_loop;
-                        // Cada paso queda en disco al cerrarse: un kill o un
-                        // apagón a media tarea pierden como mucho el paso en curso.
+                        // Cada paso se manda a disco sin bloquear el turno
+                        // (worker de fondo; el siguiente sync drena el
+                        // anterior). Un kill o un apagón a media tarea pierden
+                        // como mucho el paso en curso y el commit en vuelo.
                         self.syncSession();
                         try self.paintFrame();
                     },
@@ -4235,6 +4269,8 @@ pub const ThriftyApp = struct {
     /// Carga el catálogo del historial (más recientes primero) en el alcance
     /// del picker. La sesión viva no se ofrece a sí misma.
     fn loadSessionSummaries(self: *ThriftyApp) !void {
+        // Lista lo que ya está en disco, no lo que está en vuelo.
+        self.drainPersistJob();
         self.clearSessionSummaries();
         const store = if (self.history) |*s| s else return;
         const metas = try store.listRecent(self.alloc, .{
@@ -4352,6 +4388,7 @@ pub const ThriftyApp = struct {
     /// siembra ↑/↓ con lo que esa conversación ya usó.
     fn syncComposerHistory(self: *ThriftyApp) void {
         const store = if (self.history) |*s| s else return;
+        self.drainPersistJob();
         if (!self.session_created) return;
         var arena_state = std.heap.ArenaAllocator.init(self.alloc);
         defer arena_state.deinit();
@@ -4407,15 +4444,28 @@ pub const ThriftyApp = struct {
 
     fn persistSession(self: *ThriftyApp, force: bool) !void {
         const store = if (self.history) |*s| s else return;
+        // Un guardado en vuelo: se espera (serializa el store y hace suyos
+        // session_created/session_persisted) antes de armar el siguiente
+        // snapshot. Es la única espera del hilo UI, y solo si hay uno vivo.
+        self.drainPersistJob();
         const items = self.messages.items;
         // Sin una sola petición del usuario no hay sesión que guardar.
         const turns = self.countUserTurns();
         if (turns == 0) return;
         if (!force and self.session_created and items.len == self.session_persisted) return;
 
-        var arena_state = std.heap.ArenaAllocator.init(self.alloc);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
+        // El snapshot vive en el arena del job: el worker lo necesita MIENTRAS
+        // el hilo UI sigue con su vida. Se libera en el drain.
+        const job = try self.alloc.create(PersistJob);
+        errdefer self.alloc.destroy(job);
+        errdefer job.arena_state.deinit();
+        job.* = .{
+            .arena_state = std.heap.ArenaAllocator.init(self.alloc),
+            .store = store,
+            .write = undefined,
+            .items_len = items.len,
+        };
+        const arena = job.arena_state.allocator();
         const from = @min(self.session_persisted, items.len);
         const bodies = try arena.alloc([]const u8, items.len - from);
         const roles = try arena.alloc([]const u8, items.len - from);
@@ -4437,7 +4487,7 @@ pub const ThriftyApp = struct {
             }, .{})
         else
             null;
-        var write: session_history.Write = .{
+        const write: session_history.Write = .{
             .meta = .{
                 .id = self.session_id,
                 .cwd = self.sessionCwd(),
@@ -4455,24 +4505,63 @@ pub const ThriftyApp = struct {
             .bodies = bodies,
             .compaction = compaction_json,
         };
-        if (!self.session_created) {
-            store.write(write) catch |err| {
-                if (err != error.SessionIdTaken) return err;
-                // Choque de id (1 en ~10^12): otro id y otra vez.
-                const fresh = try store.freshId(self.alloc);
-                self.alloc.free(self.session_id);
-                self.session_id = fresh;
-                write.meta.id = fresh;
-                try store.write(write);
-            };
+        job.write = write;
+        // Sin hilos disponibles (host raro): síncrono, igual que antes.
+        if (std.Thread.spawn(.{}, PersistJob.run, .{job})) |thread| {
+            job.thread = thread;
+            self.persist_job = job;
+        } else |_| {
+            PersistJob.run(job);
+            self.finishPersistJob(job);
+            job.arena_state.deinit();
+            self.alloc.destroy(job);
+        }
+    }
+
+    /// Espera al guardado en vuelo (si hay) y hace suyos los resultados:
+    /// sesión creada, candado, mensajes persistidos o error reportado.
+    /// Todo acceso al store desde el hilo UI pasa por aquí primero: los
+    /// errores del worker salen por la misma vía que los síncronos.
+    fn drainPersistJob(self: *ThriftyApp) void {
+        const job = self.persist_job orelse return;
+        self.persist_job = null;
+        if (job.thread) |thread| thread.join();
+        self.finishPersistJob(job);
+        job.arena_state.deinit();
+        self.alloc.destroy(job);
+    }
+
+    fn finishPersistJob(self: *ThriftyApp, job: *PersistJob) void {
+        const err = job.err orelse {
+            self.commitPersistedState(job.write.create, job.items_len);
+            return;
+        };
+        if (err == error.SessionIdTaken) {
+            // Choque de id (1 en ~10^12): otro id y otra vez, síncrono.
+            self.retryPersistWithFreshId(job) catch |e| self.noteHistoryFailure(e);
+            return;
+        }
+        self.noteHistoryFailure(err);
+    }
+
+    fn commitPersistedState(self: *ThriftyApp, was_create: bool, items_len: usize) void {
+        if (was_create and !self.session_created) {
             self.session_created = true;
             if (self.opts.lock_sessions and self.session_lock == null) {
                 self.session_lock = session_history.tryLock(self.alloc, self.sessions_dir, self.session_id) catch null;
             }
-        } else {
-            try store.write(write);
         }
-        self.session_persisted = items.len;
+        self.session_persisted = items_len;
+    }
+
+    fn retryPersistWithFreshId(self: *ThriftyApp, job: *PersistJob) !void {
+        const fresh = try job.store.freshId(self.alloc);
+        self.alloc.free(self.session_id);
+        self.session_id = fresh;
+        var write = job.write;
+        write.meta.id = self.session_id;
+        try job.store.write(write);
+        self.commitPersistedState(write.create, job.items_len);
     }
 
     fn messageRole(msg: std.json.Value) []const u8 {
@@ -4540,6 +4629,8 @@ pub const ThriftyApp = struct {
     /// Conversación nueva (/clear, /new): id nuevo y la anterior queda en el
     /// historial tal como estaba.
     fn startNewSession(self: *ThriftyApp) void {
+        // El job en vuelo referencia el id/título que se van a liberar.
+        self.drainPersistJob();
         if (self.pending_harness_note) |note| self.alloc.free(note);
         self.pending_harness_note = null;
         // La conversación nueva vuelve a empezar sin contexto: la nota de
@@ -4585,7 +4676,13 @@ pub const ThriftyApp = struct {
 
     /// Id de la sesión si quedó guardada (para el aviso de salida del binario).
     pub fn savedSessionId(self: *const ThriftyApp) ?[]const u8 {
-        return if (self.session_created) self.session_id else null;
+        if (self.session_created) return self.session_id;
+        // Creación en vuelo: el id va a existir en cuanto el worker haga
+        // commit; `persistOnExit` drena antes del aviso definitivo.
+        if (self.persist_job) |job| {
+            if (job.write.create) return self.session_id;
+        }
+        return null;
     }
 
     pub const ExitPersistResult = struct {
@@ -4595,6 +4692,10 @@ pub const ThriftyApp = struct {
     };
 
     pub fn persistOnExit(self: *ThriftyApp) ExitPersistResult {
+        // El aviso «sesión guardada» solo es verdad si lo que está en vuelo
+        // ya aterrizó: se drena y de ahí en adelante el guardado final es
+        // síncrono (aquí no importa bloquear, es la salida).
+        self.drainPersistJob();
         if (!self.session_created and self.countUserTurns() == 0) {
             return .{ .id = null, .incomplete = false, .err_msg = null };
         }
@@ -4676,6 +4777,9 @@ pub const ThriftyApp = struct {
     /// pasos siguientes se guardan en la MISMA sesión. Si otra terminal la
     /// tiene abierta, se continúa en una copia con id nuevo.
     pub fn resumeSession(self: *ThriftyApp, query: []const u8, restore_model: bool) !bool {
+        // El job en vuelo pertenece a la sesión actual: aterriza antes de
+        // tocar el store y de liberar el id/título que va a reemplazar.
+        self.drainPersistJob();
         const store = if (self.history) |*s| s else {
             try self.writeNotice("el historial de sesiones está apagado");
             return false;
