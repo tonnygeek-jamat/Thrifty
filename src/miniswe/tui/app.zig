@@ -111,6 +111,7 @@ const grepy_mod = @import("../grepy.zig");
 const grepy_shape = @import("../grepy_shape.zig");
 const grepy_runtime = @import("../grepy_runtime.zig");
 const grepy_cbm = @import("../grepy_cbm.zig");
+const grepy_read = @import("../grepy_read.zig");
 const utf8safe = @import("../utf8safe.zig");
 const serialize_mod = @import("../serialize.zig");
 const ui_render = @import("render.zig");
@@ -218,6 +219,11 @@ pub const Options = struct {
     /// el arnés corre `codegraph impact` sobre la firma vieja y anexa los
     /// dependientes a la observación. Requiere codegraph listo (Grepy).
     edit_radius: bool = false,
+    /// Grepy en la lectura (grepy_read): las lecturas con bash no repiten lo
+    /// que ya está en el contexto, se cortan en líneas enteras con el mapa
+    /// de lo omitido y adjuntan una vez el mapa de un archivo largo; exact
+    /// lleva sus pistas. `MSWEA_GREPY_READS=0` lo apaga.
+    grepy_reads: bool = false,
     /// Despierta al indexador de fondo de Grepy cuando un comando escribió
     /// (lo arma mini_tui con su runtime; null = sin indexador).
     grepy_kick: ?GrepyKick = null,
@@ -1278,6 +1284,16 @@ pub const ThriftyApp = struct {
     thinking_preview_peak: u16 = 0,
     /// Ejecución multitask en paralelo (MULTITASK).
     multitask: bool = true,
+    /// Grepy en la lectura: qué líneas de qué archivos (y qué mapas) ya están
+    /// en el contexto, por llamada. Cada llamada se valida contra el
+    /// historial antes de omitir algo (una compactación o un rewind la sacan).
+    read_ledger: grepy_read.Ledger = .{},
+    /// Llamadas del paso en curso (su observación aún no está en el
+    /// historial, pero llega en el mismo lote).
+    read_step_calls: std.ArrayList([]const u8) = .empty,
+    /// Pistas de exact ya dadas en esta sesión (una de cada tipo).
+    read_hint_definition: bool = false,
+    read_hint_concept: bool = false,
     /// Sesiones: directorio, id de esta sesión y catálogo de /resume.
     sessions_dir: []const u8 = "",
     session_id: []const u8 = "",
@@ -1531,6 +1547,9 @@ pub const ThriftyApp = struct {
         if (self.session_title) |title| self.alloc.free(title);
         self.clearSessionSummaries();
         self.session_summaries.deinit(self.alloc);
+        self.read_ledger.deinit(self.alloc);
+        for (self.read_step_calls.items) |c| self.alloc.free(c);
+        self.read_step_calls.deinit(self.alloc);
         self.alloc.destroy(self);
     }
 
@@ -3123,6 +3142,9 @@ pub const ThriftyApp = struct {
         content: []const u8,
     ) anyerror!bool {
         self.stream.phase = .running;
+        // Grepy en la lectura: las llamadas del paso anterior ya están (o
+        // no) en el historial; el ledger las valida desde ahí.
+        self.clearStepCalls();
         // El contenido intermedio del assistant (el que acompaña a un tool
         // call) NO es una respuesta: solo se pinta en dim si /verbose está
         // activo, y nunca en el paso que hace submit (esa es la respuesta).
@@ -3411,6 +3433,26 @@ pub const ThriftyApp = struct {
             }
         }
 
+        // 2a. El mapa de un archivo (graph node con una ruta, grepy_read): el
+        //     del motor si describe el contenido actual; si no lo conoce o
+        //     quedó viejo, el nativo (del contenido, sin índice).
+        var map_key: ?[]const u8 = null;
+        if (plan.shape == .file_map) {
+            const base = self.sessionDirAlloc(a) catch "";
+            if (std.fs.path.resolve(a, &.{ base, query })) |key| {
+                if (fsutil.readFileAlloc(a, key)) |content| {
+                    if (content.len <= grepy_read.max_file_bytes) {
+                        const fl = try grepy_read.splitFileLines(a, content);
+                        const map = try grepy_read.fileMapFor(a, engine, text, key, fl.lines);
+                        text = try grepy_read.formatFullMap(a, query, @intCast(fl.lines.len), map);
+                        rc = 0;
+                        map_key = key;
+                        engine = @tagName(map.source);
+                    }
+                } else |_| {}
+            } else |_| {}
+        }
+
         // 2b. codegraph no conoce el símbolo (su PRIMERA línea lo dice) y
         //     cbm sí indexó el proyecto: se le pregunta a cbm.
         var answered_by_cbm = false;
@@ -3472,6 +3514,12 @@ pub const ThriftyApp = struct {
 
         // Toda salida de graph cabe bajo los cortes, en líneas enteras.
         if (plan.budget_graph) text = try grepy_shape.budgetPlain(a, text, grepy_shape.budget_cp);
+        // Grepy en la lectura: el código de `graph node` que ya está en el
+        // contexto sin cambios no se repite (la traza sí).
+        if (self.opts.grepy_reads and std.mem.eql(u8, mode, "graph") and std.mem.eql(u8, op, "node")) {
+            const valid = try self.readLedgerValid(a);
+            if (try grepy_read.dedupeNodeSource(a, text, if (rt) |r| r.root else try self.sessionDirAlloc(a), &self.read_ledger, valid)) |t| text = t;
+        }
 
         // 4. Frescura: el grafo (y zg) no ven lo que cambió después de su
         //    índice; semble se refresca al consultar.
@@ -3484,9 +3532,30 @@ pub const ThriftyApp = struct {
             }
         }
 
+        // 5. Pistas de exact (Grepy en la lectura), una de cada tipo por
+        //    sesión: buscar una definición conocida → graph node; adivinar
+        //    palabras → concept.
+        if (self.opts.grepy_reads and std.mem.eql(u8, mode, "exact")) {
+            if (rt) |r| {
+                if (!self.read_hint_definition and (r.isReady(.codegraph) or r.isReady(.cbm))) {
+                    if (grepy_read.definitionSearchName(query)) |name| {
+                        try notes.append(a, try std.fmt.allocPrint(a, grepy_read.hint_definition_fmt, .{name}));
+                        self.read_hint_definition = true;
+                    }
+                }
+                if (!self.read_hint_concept and !r.conceptUnavailable() and
+                    (grepy_read.guessingWords(query) or (rc == 1 and grepy_read.plainPhrase(query))))
+                {
+                    try notes.append(a, grepy_read.hint_concept);
+                    self.read_hint_concept = true;
+                }
+            }
+        }
+
         const head_note = metaStr(meta, "note");
         if (notes.items.len == 0 and head_note == null and std.mem.eql(u8, text, original) and rc == outputReturnCodeOf(out)) {
             self.logGrepyUsage(a, action, meta, engine, rc, original, original);
+            self.recordGrepyShown(a, action, mode, op, original, map_key);
             return out;
         }
         var body: std.ArrayList(u8) = .empty;
@@ -3494,6 +3563,7 @@ pub const ThriftyApp = struct {
         try body.appendSlice(a, text);
         for (notes.items) |n| try body.print(a, "\n{s}", .{n});
         self.logGrepyUsage(a, action, meta, engine, rc, original, body.items);
+        self.recordGrepyShown(a, action, mode, op, body.items, map_key);
         var obj = try out.object.clone(self.alloc);
         try obj.put(self.alloc, "output", .{ .string = try self.alloc.dupe(u8, body.items) });
         try obj.put(self.alloc, "returncode", .{ .integer = rc });
@@ -3527,6 +3597,183 @@ pub const ThriftyApp = struct {
             .multiline = metaBool(meta, "multiline"),
             .kinds = kinds,
             .waited_s = waited,
+        }) catch return;
+        fsutil.appendFile(a, self.opts.grepy_usage_path, line, grepy_usage_max_bytes) catch {};
+    }
+
+    // ---------------------------------------------------------------------
+    // Grepy en la lectura (grepy_read, 2026-11-01). Las lecturas con bash
+    // eran el 58 % de la salida de herramientas de una sesión real.
+    // ---------------------------------------------------------------------
+
+    fn sessionDirAlloc(self: *ThriftyApp, a: std.mem.Allocator) ![]const u8 {
+        if (self.opts.cwd.len > 0) return self.opts.cwd;
+        return fsutil.getCwd(a);
+    }
+
+    fn callIdOf(action: std.json.Value) []const u8 {
+        if (action != .object) return "";
+        const v = action.object.get("tool_call_id") orelse return "";
+        return if (v == .string) v.string else "";
+    }
+
+    /// ¿La observación de cada llamada del ledger sigue en el contexto? Está
+    /// en lo que el PRÓXIMO request manda (la vista de compactación: lo
+    /// compactado sigue en `messages` pero el modelo ya no lo ve), sin el
+    /// corte a ciegas de la plantilla, o es de este mismo paso (llega en el
+    /// mismo lote de observaciones).
+    fn readLedgerValid(self: *ThriftyApp, a: std.mem.Allocator) ![]bool {
+        const calls = self.read_ledger.calls.items;
+        const valid = try a.alloc(bool, calls.len);
+        @memset(valid, false);
+        if (calls.len == 0) return valid;
+        var present: std.StringHashMapUnmanaged(void) = .empty;
+        const view = self.prunedMessagesForQuery(a) catch return valid;
+        for (view) |msg| {
+            if (msg != .object) continue;
+            const role = msg.object.get("role") orelse continue;
+            if (role != .string or !std.mem.eql(u8, role.string, "tool")) continue;
+            const id = msg.object.get("tool_call_id") orelse continue;
+            if (id != .string) continue;
+            if (msg.object.get("content")) |c| {
+                if (c == .string and std.mem.indexOf(u8, c.string, "<elided_chars>") != null) continue;
+            }
+            try present.put(a, id.string, {});
+        }
+        for (self.read_step_calls.items) |id| try present.put(a, id, {});
+        for (calls, 0..) |c, i| valid[i] = present.contains(c);
+        return valid;
+    }
+
+    fn noteStepCall(self: *ThriftyApp, call_id: []const u8) void {
+        const copy = self.alloc.dupe(u8, call_id) catch return;
+        self.read_step_calls.append(self.alloc, copy) catch self.alloc.free(copy);
+    }
+
+    fn clearStepCalls(self: *ThriftyApp) void {
+        for (self.read_step_calls.items) |c| self.alloc.free(c);
+        self.read_step_calls.clearRetainingCapacity();
+    }
+
+    /// Lo que muestra una salida de Grepy entra al ledger: las líneas de
+    /// exact y de graph node, y el mapa de un archivo.
+    fn recordGrepyShown(self: *ThriftyApp, a: std.mem.Allocator, action: std.json.Value, mode: []const u8, op: []const u8, final: []const u8, map_key: ?[]const u8) void {
+        if (!self.opts.grepy_reads) return;
+        const call_id = callIdOf(action);
+        if (call_id.len == 0) return;
+        self.recordGrepyShownInner(a, call_id, mode, op, final, map_key) catch {};
+    }
+
+    fn recordGrepyShownInner(self: *ThriftyApp, a: std.mem.Allocator, call_id: []const u8, mode: []const u8, op: []const u8, final: []const u8, map_key: ?[]const u8) !void {
+        const base = try self.sessionDirAlloc(a);
+        const idx_root = if (grepy_runtime.current) |r| r.root else base;
+        const lines: []const grepy_read.GrepyLine = if (std.mem.eql(u8, mode, "exact"))
+            try grepy_read.exactShownLines(a, final)
+        else if (std.mem.eql(u8, mode, "graph") and std.mem.eql(u8, op, "node"))
+            try grepy_read.nodeShownLines(a, final)
+        else
+            &.{};
+        if (lines.len == 0 and map_key == null) return;
+        const ci = try self.read_ledger.callIndex(self.alloc, call_id);
+        // exact imprime rutas relativas al cwd; codegraph, a la raíz.
+        const rel_base = if (std.mem.eql(u8, mode, "exact")) base else idx_root;
+        for (lines) |l| {
+            const key = try std.fs.path.resolve(a, &.{ rel_base, l.path });
+            try self.read_ledger.record(self.alloc, key, l.line, l.text, ci);
+        }
+        if (map_key) |k| try self.read_ledger.recordMap(self.alloc, k, ci);
+        self.noteStepCall(call_id);
+    }
+
+    /// Mapa de un archivo para una lectura: codegraph si lo conoce y
+    /// describe su contenido actual (~0,3 s), si no el nativo (instantáneo).
+    /// cbm no: su consulta tarda ~2 s y la lectura no la pidió.
+    fn readMapFor(self: *ThriftyApp, a: std.mem.Allocator, key: []const u8, lines: []const []const u8) !?grepy_read.FileMap {
+        if (!grepy_read.nativeMapSupported(key)) return null;
+        if (grepy_runtime.current) |r| {
+            if (r.isReady(.codegraph) and !self.cancel_requested) {
+                const opts = r.buildOptions();
+                const args: grepy_mod.Args = .{ .query = key, .mode = .graph, .graph_op = .node };
+                if (grepy_mod.isFileMap(args) and grepy_mod.fileMapEngineFor(args, opts) == .codegraph) {
+                    const text = try self.grepyFollowup(try grepy_mod.buildCommandWith(a, args, opts));
+                    if (try grepy_read.parseCodegraphSymbols(a, text)) |m| {
+                        if (grepy_read.mapMatchesContent(m, lines)) return m;
+                    }
+                }
+            }
+        }
+        return try grepy_read.nativeSymbols(a, key, lines);
+    }
+
+    /// Una lectura pura con bash (`sed -n`, `head`, `tail`, `cat`, `nl -ba`,
+    /// `awk 'NR..'`): sin repetir lo que ya está en el contexto, cortada en
+    /// líneas enteras con el mapa de lo omitido, y con el mapa de lo que
+    /// falta leer de un archivo largo (una vez). Si la salida real no es la
+    /// que el arnés reconstruye byte a byte, queda tal cual.
+    fn finishReadOutput(self: *ThriftyApp, action: std.json.Value, cmd: []const u8, out: std.json.Value) !std.json.Value {
+        if (!self.opts.grepy_reads or out != .object) return out;
+        const call_id = callIdOf(action);
+        if (call_id.len == 0 or outputReturnCodeOf(out) != 0) return out;
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const rc = (grepy_read.parseReadCommand(a, cmd) catch return out) orelse return out;
+        const base = self.sessionDirAlloc(a) catch return out;
+        const files = try a.alloc(?grepy_read.FileLines, rc.pieces.len);
+        const infos = try a.alloc(?grepy_read.FileInfo, rc.pieces.len);
+        var op: []const u8 = "";
+        for (rc.pieces, 0..) |p, i| {
+            files[i] = null;
+            infos[i] = null;
+            if (p != .file) continue;
+            if (op.len == 0) op = if (p.file.numbered) "numbered" else @tagName(p.file.read);
+            const key = std.fs.path.resolve(a, &.{ base, rc.dir, p.file.path }) catch return out;
+            const content = fsutil.readFileAlloc(a, key) catch return out;
+            if (content.len > grepy_read.max_file_bytes) return out;
+            const fl = try grepy_read.splitFileLines(a, content);
+            files[i] = fl;
+            infos[i] = .{ .key = key, .shown_path = p.file.path, .lines = fl.lines };
+        }
+        const rec = (grepy_read.reconstruct(a, rc, files) catch return out) orelse return out;
+        const actual = outputTextOf(out);
+        if (!grepy_read.sameOutput(actual, rec.text)) return out;
+        const valid = try self.readLedgerValid(a);
+        var map_source: []const u8 = "";
+        for (infos) |*maybe| {
+            if (maybe.*) |*info| {
+                if (!grepy_read.wantsMap(info.*, rec.text.len, &self.read_ledger, valid)) continue;
+                info.map = self.readMapFor(a, info.key, info.lines) catch null;
+                if (info.map) |m| map_source = @tagName(m.source);
+            }
+        }
+        const p = try grepy_read.plan(a, .{ .rc = rc, .rec = rec, .files = infos, .ledger = &self.read_ledger, .valid = valid });
+        const ci = try self.read_ledger.callIndex(self.alloc, call_id);
+        for (p.shown) |s| try self.read_ledger.record(self.alloc, s.key, s.line, s.text, ci);
+        for (p.maps) |k| try self.read_ledger.recordMap(self.alloc, k, ci);
+        self.noteStepCall(call_id);
+        const final = p.text orelse actual;
+        self.logReadUsage(a, call_id, op, if (p.maps.len > 0) map_source else "", actual.len, final.len, p.kinds);
+        const text = p.text orelse return out;
+        var obj = try out.object.clone(self.alloc);
+        try obj.put(self.alloc, "output", .{ .string = try self.alloc.dupe(u8, text) });
+        return .{ .object = obj };
+    }
+
+    /// Una línea por lectura pura en el registro local de uso (modo `read`):
+    /// tamaños y lo que hizo el arnés, sin rutas ni contenido.
+    fn logReadUsage(self: *ThriftyApp, a: std.mem.Allocator, call_id: []const u8, op: []const u8, engine: []const u8, raw: usize, final: usize, kinds: []const []const u8) void {
+        if (self.opts.grepy_usage_path.len == 0) return;
+        const line = grepy_shape.usageLine(a, .{
+            .ts = fsutil.nowF64(),
+            .session = self.session_id,
+            .call_id = call_id,
+            .mode = "read",
+            .op = op,
+            .engine = engine,
+            .rc = 0,
+            .chars_raw = raw,
+            .chars_out = final,
+            .kinds = kinds,
         }) catch return;
         fsutil.appendFile(a, self.opts.grepy_usage_path, line, grepy_usage_max_bytes) catch {};
     }
@@ -3596,7 +3843,7 @@ pub const ThriftyApp = struct {
             try outputs.append(self.alloc, try self.execErrorOutput(err));
             return self.concludeExecutionError(m, msg, actions, outputs, results, err);
         }
-        const out = if (label != null) try self.finishGrepyOutput(action, cmd, executed.out.?) else executed.out.?;
+        const out = if (label != null) try self.finishGrepyOutput(action, cmd, executed.out.?) else try self.finishReadOutput(action, cmd, executed.out.?);
         const changes: []edit_watch.Change = if (watch) |*w| edit_watch.changes(self.alloc, w) catch &.{} else &.{};
         self.undo.record(self.alloc, changes) catch {};
         // Lo que el comando escribió deja viejos los índices de Grepy para
@@ -3706,7 +3953,7 @@ pub const ThriftyApp = struct {
             const decided = first_error != null or first_interrupt != null;
             switch (try group.attempt(self.alloc, i)) {
                 .completed => |done| {
-                    const out = if (label != null) try self.finishGrepyOutput(action, cmd, done.out) else done.out;
+                    const out = if (label != null) try self.finishGrepyOutput(action, cmd, done.out) else try self.finishReadOutput(action, cmd, done.out);
                     try outputs.append(self.alloc, out);
                     try results.append(self.alloc, .{ .cmd = cmd, .out = out, .label = label, .title = title });
                     if (done.interrupt) |interrupt| {

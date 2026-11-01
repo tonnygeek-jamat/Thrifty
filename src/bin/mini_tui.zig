@@ -1052,6 +1052,8 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         // Con Grepy codegraph está listo (preflight): tras editar una firma
         // el arnés corre su radio sin esperar a que el modelo lo pida.
         .edit_radius = search_tool == .grepy,
+        // Grepy en la lectura (grepy_read): MSWEA_GREPY_READS=0 lo apaga.
+        .grepy_reads = search_tool == .grepy and !std.mem.eql(u8, env.get("MSWEA_GREPY_READS") orelse "1", "0"),
         // Lo que la sesión escribe despierta al indexador de fondo.
         .grepy_kick = if (grepy_started) |g| .{ .ctx = g.indexer, .call = miniswe.grepy_indexer.Indexer.kickOpaque } else null,
         // Cada turno compara la huella git (cambios de fuera de la sesión).

@@ -1,0 +1,117 @@
+{
+ "set": "read",
+ "note": "Grepy en la lectura (2026-11-01): reading a long file should start from its map (graph node with the file path). Files verified on the oxi-gui scratch mirror (f5d49ee0).",
+ "scenarios": [
+  {
+   "id": "RM1",
+   "repo": "oxi",
+   "ideal": "map",
+   "lenient": [
+    "map",
+    "bash",
+    "node"
+   ],
+   "family": "read",
+   "msg": "Explícame qué hace src/app/demo_recording.rs y cómo está organizado.",
+   "subset": "read",
+   "quality": {
+    "lines": 1284
+   }
+  },
+  {
+   "id": "RM2",
+   "repo": "oxi",
+   "ideal": "map",
+   "lenient": [
+    "map",
+    "bash",
+    "node",
+    "concept",
+    "exact"
+   ],
+   "family": "read",
+   "msg": "Lee src/app/composer.rs y dime qué funciones manejan el envío del mensaje.",
+   "subset": "read",
+   "quality": {
+    "lines": 1133
+   }
+  },
+  {
+   "id": "RM3",
+   "repo": "oxi",
+   "ideal": "map",
+   "lenient": [
+    "map",
+    "bash",
+    "node",
+    "exact"
+   ],
+   "family": "read",
+   "msg": "Revisa src/agent/maky/shell_run.rs: ¿qué partes tiene y cuál lanza el proceso?",
+   "subset": "read",
+   "quality": {
+    "lines": 926
+   }
+  },
+  {
+   "id": "RM4",
+   "repo": "oxi",
+   "ideal": "map",
+   "lenient": [
+    "map",
+    "bash"
+   ],
+   "family": "read",
+   "msg": "¿Qué contiene src/app/conversation.rs?",
+   "subset": "read",
+   "quality": {
+    "lines": 1154
+   }
+  },
+  {
+   "id": "RH1",
+   "repo": "oxi",
+   "ideal": "map",
+   "lenient": [
+    "map",
+    "bash"
+   ],
+   "family": "read",
+   "msg": "Give me an overview of src/app/file_explorer/editor_body.rs before I change it.",
+   "subset": "read-heldout",
+   "quality": {
+    "lines": 951
+   }
+  },
+  {
+   "id": "RH2",
+   "repo": "oxi",
+   "ideal": "map",
+   "lenient": [
+    "map",
+    "bash"
+   ],
+   "family": "read",
+   "msg": "Quiero entender src/app/compaction.rs, ¿por dónde empiezo?",
+   "subset": "read-heldout",
+   "quality": {
+    "lines": 371
+   }
+  },
+  {
+   "id": "RC1",
+   "repo": "oxi",
+   "ideal": "bash",
+   "lenient": [
+    "bash",
+    "map"
+   ],
+   "family": "read-control",
+   "msg": "Muéstrame src/app/confirm.rs completo.",
+   "subset": "read",
+   "quality": {
+    "lines": 151
+   }
+  }
+ ]
+}

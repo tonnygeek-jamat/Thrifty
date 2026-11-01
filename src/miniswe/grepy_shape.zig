@@ -71,6 +71,9 @@ pub const Shape = enum {
     cbm_affected,
     /// graph cbm node/explore: ambigüedad y rutas relativas.
     cbm_node,
+    /// graph node con una ruta: el mapa del archivo (grepy_read), del motor
+    /// que sea o nativo si el motor no lo conoce o quedó viejo.
+    file_map,
 };
 
 pub const Freshness = enum { none, graph, zg };
@@ -128,6 +131,14 @@ pub fn postPlan(in: PostInput) PostPlan {
     var p: PostPlan = .{};
     const graph = eq(in.mode, "graph");
     const concept = eq(in.mode, "concept");
+    // El mapa de un archivo: sin contraste, sin cbm de respaldo, sin nota de
+    // frescura (el arnés lo verifica contra el contenido actual).
+    if (graph and eq(in.op, "map")) {
+        p.lock_retry = !eq(in.engine, "native") and lockBusy(in.rc, in.text);
+        p.shape = .file_map;
+        p.budget_graph = true;
+        return p;
+    }
     // Una búsqueda exact de "LOCK.BUSY" no es un lock: solo los motores
     // con índice, con error y con el aviso al principio.
     p.lock_retry = (graph or concept) and lockBusy(in.rc, in.text);

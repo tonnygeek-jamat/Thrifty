@@ -28,6 +28,11 @@ Ops de `graph`:
   tests aparte y un aviso si el archivo trae sus propios tests.
 - `explore`: volcado amplio. Fuera del schema desde v6d; el parser lo sigue
   aceptando.
+- `node` con la **ruta de un archivo** como query (o sin op): el **mapa** del
+  archivo, con sus símbolos y la línea de cada uno (~5 % del archivo). codegraph
+  trae las firmas; cbm (Zig) da inicio y fin; sin índice para ese archivo, o
+  con un índice viejo, sale el mapa nativo del contenido actual. Se pinta como
+  `Grepy(graph map '<ruta>')`.
 
 Motores: `MSWEA_GREPY_ENGINES=classic` deja solo zg + codegraph, como antes
 del 2026-10-31.
@@ -36,6 +41,8 @@ Otras variables:
 - `MSWEA_GREPY_SHADOW=0|1|auto` controla el rebuild en sombra de codegraph
   tras un pull grande. `auto`, el default, lo usa con al menos 1 500
   pendientes y 6 GB libres.
+- `MSWEA_GREPY_READS=0` apaga Grepy en la lectura (ver «Grepy en la
+  lectura» abajo).
 - `MSWEA_GREPY_USAGE_LOG=0` apaga el registro local de uso
   (`~/.thrifty/cache/grepy/usage.jsonl`), que lee
   `tools/grepy-eval/usage/analyze.py`.
@@ -175,6 +182,15 @@ puede buscar:
 - `git grep` con una revisión (`HEAD~3`, un hash, `origin/main`);
 - greps cuyas rutas caen todas fuera del proyecto (`/tmp/x.log`).
 
+`sed -n`, `awk` y `perl -n` con un **patrón** (`/re/p`, `/re/`, `print if
+/re/`) sobre **varios archivos o un glob** también son buscar en el repo y se
+vetan (2026-11-01, hallazgo 4). Pasan:
+- un solo archivo, que es una lectura estructural (`sed -n '/^\[features\]/,/^\[/p' Cargo.toml`);
+- las ediciones en el lugar (`sed -i`, `perl -pi`);
+- los rangos por número (`1,40p`);
+- filtrar la salida de otro comando;
+- archivos que caen todos fuera de la raíz.
+
 Fuera de esos casos, el modelo recibe un FormatError que le indica usar Grepy. Filtrar la salida de otro comando (`cmd | grep x`) sigue permitido. El texto entre comillas y los heredocs cuentan como datos, no como búsquedas.
 
 En la TUI ese FormatError llega dentro del template propio (`src/miniswe/tui/config/format_error.zig`): «Your tool call could not be run: <error>…call the Grepy tool instead…</error> Fix the call and try again.», sin la guía batch del `format_error_template` del YAML («Every response needs to use the 'bash' tool… COMPLETE_TASK»). `agent.tui_format_error_template` lo reemplaza; el flujo batch sigue con el del YAML.
@@ -198,6 +214,7 @@ Search and map the code: the ONLY way to search files or code (never rg, grep, a
 3. Part of a file or directory name: filename.
 4. A behaviour described in words, even with technical terms: concept (top matches only). Write the query in English, in the code's words, whatever the user's language.
 History (when or why something changed): git log -S / -L in bash.
+Before reading a file over ~200 lines with sed or cat, get its map: mode graph, query = the file path, no graph_op (its symbols with their line numbers, about 5% of the file); then read only the lines you need.
 After a signature edit the harness appends graph impact to that command's output.
 ```
 <!-- grepy-description:end -->
@@ -250,6 +267,50 @@ Lenguajes en los que detecta definiciones:
 
 `edit_watch` busca primero un archivo que ya exista en el cwd **o en la carpeta de un `cd`** del comando, y solo después da un archivo por nuevo (relativo a la base efectiva). Antes, con `cd src-tauri && … src/x.rs` y un `src/` del frontend, se vigilaba un `src/x.rs` "nuevo" que no existía.
 
+### Grepy en la lectura (`grepy_read.zig` + `finishReadOutput` en `app.zig`)
+
+En la sesión real de TonnyShop las lecturas con bash fueron el 58 % de la
+salida de herramientas (150 k caracteres contra 96 k de Grepy). El 11 % de las
+líneas de código entró dos veces al contexto, y la forma de cada archivo se
+descubría leyéndolo por pedazos de 100–230 líneas. Grepy ahora ayuda a leer:
+
+- **Lectura pura.** El arnés reconoce `sed -n 'A,Bp' f` (varios rangos,
+  `$`), `head`, `tail` (`-n N`, `-n +K`), `cat`, `nl -ba`, `cat -n f | sed
+  -n`, `awk 'NR>=A && NR<=B'`, con `cd dir &&` y separadores `echo`. Lee los
+  archivos y reconstruye la salida esperada; solo la toca si coincide byte a
+  byte con la real. Cualquier otra cosa queda tal cual.
+- **Sin repetir.** Un bloque de 12 o más líneas que ya está en el contexto
+  con el mismo texto se cambia por `[lines A-B of f unchanged since you read
+  them above; not repeated]`. El registro («ledger») guarda línea y hash por
+  llamada. Cada llamada se valida contra el historial antes de omitir nada:
+  una compactación, un rewind o la plantilla que cortó a ciegas la sacan.
+  Las del mismo paso cuentan, porque llegan en el mismo lote. Lo editado se
+  vuelve a mostrar. Lo que muestran exact y `graph node` también entra al
+  registro, y el código de `graph node` ya leído no se repite (la traza sí).
+- **Corte en líneas enteras.** Una lectura que no cabe se corta antes del
+  límite de 10 000 caracteres de la plantilla, que cortaba a ciegas a media
+  línea. Lleva una nota con el rango que no se mostró y el mapa de esa parte.
+- **Mapa de lo que falta.** La primera lectura de un archivo de 250 líneas o
+  más, con menos del 70 % visto, lleva el mapa de los símbolos que todavía no
+  leyó: hasta 40 entradas, una sola vez por archivo. Sale de codegraph si lo
+  conoce y describe el contenido actual (~0,3 s); si no, el nativo
+  (instantáneo).
+- **Pistas de exact**, una de cada tipo por sesión:
+  - una búsqueda de definición conocida (`fn foo`, `(fn|def) foo`,
+    `class Foo`) sugiere `graph node`;
+  - adivinar palabras (`retry|backoff|reintento`) o 0 resultados con una
+    frase en prosa sugieren concept.
+- **Registro de uso.** Una fila `mode: read` por lectura pura, con op,
+  tamaños y lo que hizo el arnés (`dedupe`, `cut`, `map`), sin rutas ni
+  contenido. Los mapas pedidos llevan `op: map`.
+
+Por qué no «`node` en lugar de `sed -n`» (la idea vieja): en TonnyShop las
+funciones que rodean a los hits suman ~2,6 veces lo que el modelo leyó de
+ellas (1 524 líneas leídas; 2 743 más de esas funciones sin leer). Mandarlo a
+`graph node` subía los tokens. Lo que se repetía era la **estructura**: el 27 %
+de las líneas leídas estaba en rangos de 3 o más símbolos, y otro 20 % en
+inicios de archivo.
+
 ### Contratos
 
 | contrato | qué fija |
@@ -269,6 +330,9 @@ Lenguajes en los que detecta definiciones:
 | unit `grepy-radius` | métodos TS/JS y arrows (líneas reales de las sesiones), miembros de interface y abstractos con `;`, arrows de clase sin modificador, `#privados`, arrows con parámetros en varias líneas, negativos, base efectiva del `cd` |
 | unit `grepy-lifecycle` | `codegraph status --json` (fresco, 4 384 pendientes, init matado, sync matado, corrupto), planificador y su partición (lo que falta bloquea en un repo chico, lo viejo va al fondo), huella, estampas, clave de semble, lenguajes, aviso, runtime, instaladores, exclusiones git, tabla de limpieza de procrun con 20 comandos vivos |
 | integration `grepy-v2` | veto parcial, exact enorme bajo 9 500, contraste del grafo, brg, nota de frescura, ruta fuera del proyecto, cbm (callers, node ambiguo, respaldo, lock, kick, radio de Rust, `affected` con tests propios y archivo desconocido) (ThriftyApp + HTTP + shell reales, fakes) |
+| unit `grepy-read` | lectura pura y su salida reconstruida (sed con varios rangos, head, tail, cat, nl, awk NR, separadores; sin `\n` final), ledger, bloques repetidos, corte en líneas enteras con mapa de lo omitido, mapa del resto una vez, mapas reales de codegraph 1.6.x y cbm 0.12.1, nativo (Zig, Rust, TS, Python, Markdown, YAML, TOML), mapa viejo → nativo, `graph node` con ruta (motor, label, postPlan), código de `node` ya leído, pistas de exact, veto de sed/awk/perl |
+| integration `grepy-read` | ThriftyApp + HTTP + shell reales: releer no repite y el mapa llega una vez, archivo que no cabe cortado en líneas enteras, dos lecturas en paralelo, editado entre lecturas, apagado = sin cambios |
+| e2e `grepy-read` | binario real + codegraph real: mapa del resto con firmas, la 2ª lectura no repite, `graph map` del archivo entero, filas `read` en el registro de uso sin rutas |
 | e2e `grepy-lifecycle` | binario real: primer build de un repo grande sin bloquear la TUI, índice viejo que se sincroniza en segundo plano con DO_NOT_TRACK en sesión y con la nota de frescura en lo que recibe el modelo, repo Zig que arranca, base de codegraph corrupta que se mueve a un lado y se reconstruye, repo Zig con codebase-memory-mcp real (callers y `affected`; se salta si cbm no está en `~/.thrifty/tools` ni en `THRIFTY_E2E_CBM`) |
 
 Suite completa al cerrar el 2026-10-28, con caché nueva: unit 4987/4987, integración 68/68, e2e 41/41.
@@ -610,6 +674,77 @@ Suite completa: 383 de 383 pasos, 3 973 de 3 975 tests (2 omitidos: el de
 siempre y la e2e de cbm real sin cbm en el HOME) y exit 0. Con
 `THRIFTY_E2E_CBM`, `e2e:grepy-lifecycle` da 7 de 7.
 
+### 2026-11-01 — Grepy en la lectura
+
+Orden: «Haz todas las optimizaciones de todos los hallazgos que encontraste,
+tiene que solucionar de raíz: lo que más cuesta en una sesión real es leer
+código, y ahí Grepy todavía no ayuda».
+
+- **Los datos.** En la sesión real de TonnyShop (Opus):
+  - lecturas con bash: el 58 % de la salida de herramientas;
+  - el 11 % de las líneas de código entró dos veces al contexto;
+  - el 27 % de lo leído estaba en rangos de 3 o más símbolos y el 20 % en
+    inicios de archivo;
+  - las funciones que rodean a los hits suman 2,6 veces lo leído de ellas.
+
+  Por eso no se mandó al modelo a `graph node` para leer: se le dio el mapa.
+- **Construido** (ver «Grepy en la lectura» arriba):
+  - el mapa de archivo (`graph node` con una ruta, sin op), con codegraph,
+    cbm o nativo y verificado contra el contenido actual;
+  - lecturas sin repetir, cortadas en líneas enteras con el mapa de lo
+    omitido, y el mapa de lo que falta en archivos largos;
+  - el código de `graph node` ya leído no se repite;
+  - el registro de lo visto se valida contra lo que el próximo request manda
+    (lo compactado sigue en `messages`, pero el modelo ya no lo ve);
+  - pistas de exact (definición → `graph node`; palabras adivinadas → concept);
+  - veto de sed/awk/perl con un patrón sobre varios archivos;
+  - filas `read` en el registro de uso, que `usage/analyze.py` reporta.
+- **La línea de la descripción, medida con el request real** (first_call,
+  6 muestras, 48 escenarios; 7 nuevos de lectura en
+  `scenarios/scen_read_new.json`):
+  - la primera redacción («graph, graph_op node, query = the file path»)
+    llevó el mapa a la primera llamada en 21/36 con GLM. Pero GLM empezó a
+    pedir `impact` donde iba `node` (escenarios con `node` ideal: 14/18 →
+    7/18): mencionar `node` junto a los archivos interfería;
+  - la elegida, **v7c** («mode graph, query = the file path, no
+    graph_op»):
+    - GLM: el mapa como primera llamada pasa de 0/36 a 33/36; graph queda
+      igual (74/96 contra 73/96) y `node` sube a 16/18; el resto de las
+      familias sin cambio significativo (|z| ≤ 1,02);
+    - DeepSeek: el mapa como primera llamada en 12/36 (z = +3,8) y en la
+      primera respuesta en 33/36 (abre con `ls`); las familias viejas,
+      173/246 contra 166/246.
+  - Arms en `variants.json`: `v6r_pre_read`, `v6r_read_v1`, `v7a`, `v7c`;
+    `v6r` es la del código (contrato `grepy-eval-sync`).
+- **En vivo, con GLM** (8 + 8 sesiones reales con el `mini.yaml` del usuario,
+  4 tareas de lectura × 2 en clones de oxi-gui y Thrifty; `eeb850c` contra
+  este cambio):
+
+  | | eeb850c | Grepy en la lectura |
+  |---|---|---|
+  | tokens de entrada (suma) | 844 856 | **564 225 (−33 %)** |
+  | requests | 82 | 62 (−24 %) |
+  | caracteres de lecturas con bash | 348 479 | 238 073 (−32 %) |
+  | salida de herramientas | 406 150 | 333 648 (−18 %) |
+  | tiempo | 644 s | 549 s (−15 %) |
+  | cortes a ciegas de la plantilla | 3 | 1 |
+
+  - Los tokens bajan en 7 de 8 pares (mediana 0,68).
+  - Respuestas de la misma calidad y largo (−5 %).
+  - Hubo 12 mapas pedidos, 9 adjuntados, 8 cortes con mapa, 2 bloques no
+    repetidos y 4 pistas.
+- **El radio, en uso real** (hallazgo 3; dos sesiones de GLM que cambian
+  una firma):
+  - Zig por cbm: `summarizeWithChanges` → el caller pendiente en `app.zig`,
+    los 3 que el comando ya había corregido y un nivel más;
+  - Rust: `redact_json` → los 2 tests rotos, que el modelo arregló en el
+    paso siguiente.
+- **Contratos nuevos:** unit, integration y e2e `grepy-read` (con codegraph
+  real). Ningún contrato existente se tocó.
+
+Suite completa con caché limpia: 389 de 389 pasos, 8 269 de 8 270 tests (1
+omitido: la e2e de cbm real, sin cbm en el HOME) y exit 0.
+
 ## Pendientes
 
 Ninguno abierto (2026-11-01). Así se cerró cada uno; el detalle y las
@@ -670,9 +805,10 @@ mediciones están en PLAN §9.7 y §9.8:
 ## Optimizaciones futuras (ideas)
 
 - **Radio también para métodos de interfaces y traits:** cambiar la firma de un `trait` o `interface` rompe a todos los implementadores, no solo a los callers.
-- **`node` en lugar de `sed -n`:** si el modelo intenta leer una función conocida con `cat`/`sed` sobre su archivo, se le podría sugerir `graph node`, con menos tokens y la traza incluida. Requiere detectar la lectura y ver si conviene.
 - **Resumen de radio aún más corto** para símbolos con muchos dependientes: agrupar por directorio en lugar de listar cada símbolo.
 - **`affected` después del radio:** sugerir los tests a correr junto con los callers, en lenguajes donde sea accionable.
+- **concept con el score de semble:** semble devuelve un `score` por resultado y Grepy lo descarta. Un umbral calibrado con `tools/grepy-eval/concept` podría decir «nada coincide de verdad» en vez de mostrar el mejor de los malos (el `exists` de las recetas de TypeSafe, sin red).
+- **Contexto de exact ya visto:** exact no repite bloques de lecturas, pero sus líneas de contexto (`-C`) sí pueden repetir lo ya leído; los hits se quedan porque son la respuesta.
 - **Forzar el radio después de cada búsqueda:** descartado por ahora (ver bitácora del 2026-10-28). Reabrir solo si la métrica de uso real (pendiente 3) muestra que el modelo edita funciones con callers sin mirarlos, y el radio post-edición no alcanza.
 
 ---

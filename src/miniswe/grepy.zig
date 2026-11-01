@@ -11,6 +11,7 @@
 //! modo es una pregunta de grafo: nadie pide "callers" de una búsqueda exacta.
 const std = @import("std");
 const cbm_query = @import("grepy_cbm.zig");
+const grepy_read = @import("grepy_read.zig");
 const shell_lex = @import("tui/execution/shell_lex.zig");
 
 pub const Mode = enum { exact, filename, concept, graph, auto, unknown };
@@ -763,6 +764,50 @@ pub fn graphEngineFor(args: Args, opts: BuildOptions) GraphEngine {
     return .none;
 }
 
+/// Motor del mapa de un archivo (`graph node` con una ruta, Grepy en la
+/// lectura): codegraph trae firmas, cbm inicio y fin (Zig), el nativo sale
+/// del contenido actual cuando no hay índice para ese archivo.
+pub const FileMapEngine = enum { codegraph, cbm, native };
+
+/// Lo que codegraph 1.6.x indexa (en TonnyShop: Swift, Kotlin, Rust, TS,
+/// TSX, JS, Python y Java).
+const codegraph_map_exts = [_][]const u8{
+    ".ts",   ".tsx", ".js",    ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".vue", ".py",    ".go",   ".rs", ".java",
+    ".kt",   ".kts", ".swift", ".c",   ".h",   ".cc",  ".cpp", ".hpp", ".cs",  ".php", ".rb", ".scala", ".dart",
+};
+
+/// `graph node` (u op omitida) con la ruta de un archivo como query: el
+/// mapa de ese archivo en vez del de un símbolo.
+pub fn isFileMap(args: Args) bool {
+    if (resolveMode(args) != .graph) return false;
+    if (args.graph_op) |op| if (op != .node) return false;
+    return grepy_read.looksLikeFilePath(args.query);
+}
+
+pub fn fileMapEngineFor(args: Args, opts: BuildOptions) FileMapEngine {
+    const q = std.mem.trim(u8, args.query, " ");
+    if (opts.codegraph_ready and hasExt(q, &codegraph_map_exts)) return .codegraph;
+    if (opts.cbm_ready and hasExt(q, &cbm_exts)) return .cbm;
+    return .native;
+}
+
+fn buildFileMap(alloc: std.mem.Allocator, out: *std.ArrayList(u8), args: Args, opts: BuildOptions) !void {
+    const q = std.mem.trim(u8, args.query, " ");
+    switch (fileMapEngineFor(args, opts)) {
+        .codegraph => {
+            try out.appendSlice(alloc, "codegraph node --file ");
+            try out.appendSlice(alloc, try quoted(alloc, try rootRelative(alloc, q, opts)));
+            try out.appendSlice(alloc, " --symbols-only");
+        },
+        .cbm => try cbm_query.buildFileSymbols(alloc, out, q, opts),
+        // Sin índice: el arnés arma el mapa del contenido (grepy_read).
+        .native => {
+            try out.appendSlice(alloc, "cat -- ");
+            try out.appendSlice(alloc, try quoted(alloc, q));
+        },
+    }
+}
+
 fn buildGraphCodegraph(alloc: std.mem.Allocator, out: *std.ArrayList(u8), args: Args, opts: BuildOptions) !void {
     const op = graphOpOf(args);
     try out.appendSlice(alloc, "codegraph ");
@@ -823,7 +868,7 @@ pub fn buildCommandWith(alloc: std.mem.Allocator, args: Args, opts: BuildOptions
             .zg => try buildConceptZg(alloc, &out, args, opts),
             .semble => try buildConceptSemble(alloc, &out, args, opts),
         },
-        .graph => switch (graphEngineFor(args, opts)) {
+        .graph => if (isFileMap(args)) try buildFileMap(alloc, &out, args, opts) else switch (graphEngineFor(args, opts)) {
             .codegraph => try buildGraphCodegraph(alloc, &out, args, opts),
             .cbm => try cbm_query.build(alloc, &out, args, opts),
             .none => try out.appendSlice(alloc, if (opts.graph_building)
@@ -1274,7 +1319,10 @@ pub fn displayLabel(alloc: std.mem.Allocator, args: Args) ![]const u8 {
     const mode = resolveMode(args);
     const q = try quoted(alloc, args.query);
     const base = switch (mode) {
-        .graph => try std.fmt.allocPrint(alloc, "graph {s} {s}", .{ opName(graphOpOf(args)), q }),
+        .graph => if (isFileMap(args))
+            try std.fmt.allocPrint(alloc, "graph map {s}", .{q})
+        else
+            try std.fmt.allocPrint(alloc, "graph {s} {s}", .{ opName(graphOpOf(args)), q }),
         .exact => try std.fmt.allocPrint(alloc, "exact {s}", .{q}),
         .filename => try std.fmt.allocPrint(alloc, "filename {s}", .{q}),
         .concept => try std.fmt.allocPrint(alloc, "concept {s}", .{q}),
@@ -1715,6 +1763,98 @@ fn exemptSearch(alloc: std.mem.Allocator, words: []const shell_lex.Word, start: 
     return true;
 }
 
+const scan_bins = [_][]const u8{ "sed", "gsed", "awk", "gawk", "mawk", "nawk", "perl" };
+
+fn isGlobWord(w: shell_lex.Word) bool {
+    return !w.quoted and std.mem.indexOfAny(u8, w.text, "*?[") != null;
+}
+
+/// El script de sed/awk/perl filtra por un patrón (`/re/p`, `/a/,/b/p`,
+/// `$0 ~ /re/`, `print if /re/`), no por números de línea (`1,40p`) ni
+/// sustituye (`s/a/b/`).
+fn scriptHasPattern(tool: []const u8, script: []const u8) bool {
+    const t = std.mem.trim(u8, script, " \t");
+    if (t.len == 0) return false;
+    if (std.mem.eql(u8, tool, "perl")) return std.mem.indexOf(u8, t, "=~") != null or std.mem.indexOfScalar(u8, t, '/') != null;
+    if (std.mem.startsWith(u8, tool, "sed") or std.mem.eql(u8, tool, "gsed")) {
+        if (t[0] == 's' or t[0] == 'y') return false;
+        return std.mem.indexOfScalar(u8, t, '/') != null or std.mem.indexOf(u8, t, "\\|") != null;
+    }
+    return std.mem.indexOfScalar(u8, t, '/') != null or std.mem.indexOfScalar(u8, t, '~') != null;
+}
+
+/// `sed -n '/x/p' *.yml`, `awk '/re/' a.rs b.rs`, `perl -ne 'print if /x/' src/*`:
+/// un patrón sobre VARIOS archivos (o un glob) es buscar en el repo. Sobre un
+/// solo archivo es una lectura estructural y pasa; filtrar la salida de
+/// otro comando (`a | sed -n '/x/p'`) también, y si todos los archivos caen
+/// fuera de la raíz (logs en /tmp), Grepy no los cubre.
+fn patternScanViolation(alloc: std.mem.Allocator, parsed: shell_lex.Command, root: []const u8) !?[]const u8 {
+    for (parsed.simples, 0..) |simple, k| {
+        const after_pipe = k > 0 and (parsed.ops[k - 1] == .pipe or parsed.ops[k - 1] == .pipe_all);
+        if (after_pipe) continue;
+        const ci = commandWordIndex(simple.words) orelse continue;
+        const ws = simple.words;
+        const w0 = ws[ci].text;
+        const base = if (std.mem.lastIndexOfScalar(u8, w0, '/')) |s| w0[s + 1 ..] else w0;
+        const tool = for (scan_bins) |b| {
+            if (std.mem.eql(u8, base, b)) break b;
+        } else continue;
+        var script: ?[]const u8 = null;
+        var operands: std.ArrayList(shell_lex.Word) = .empty;
+        var i = ci + 1;
+        var script_file = false;
+        // sed y perl solo buscan con `-n` (imprimir lo que coincide); `-i`
+        // y `-p` editan o transforman, no buscan.
+        var flag_n = false;
+        var edits = false;
+        while (i < ws.len) : (i += 1) {
+            const t = ws[i].text;
+            if (script == null and !ws[i].quoted and t.len > 1 and t[0] == '-') {
+                if (std.mem.startsWith(u8, t, "--in-place") or std.mem.startsWith(u8, t, "-i")) edits = true;
+                if (t[1] != '-') {
+                    for (t[1..]) |c| {
+                        if (c == 'n') flag_n = true;
+                        if (std.mem.eql(u8, tool, "perl") and (c == 'i' or c == 'p')) edits = true;
+                    }
+                }
+                // Opciones que llevan valor: el script en `-e`, separador, var.
+                if (std.mem.eql(u8, t, "-e") or (std.mem.eql(u8, tool, "perl") and t[t.len - 1] == 'e')) {
+                    if (i + 1 < ws.len) script = ws[i + 1].text;
+                    i += 1;
+                } else if (std.mem.eql(u8, t, "-F") or std.mem.eql(u8, t, "-v")) {
+                    i += 1;
+                } else if (std.mem.eql(u8, t, "-f")) {
+                    script_file = true;
+                    i += 1;
+                }
+                continue;
+            }
+            if (script == null and !script_file) {
+                script = t;
+                continue;
+            }
+            try operands.append(alloc, ws[i]);
+        }
+        const s = script orelse continue;
+        if (edits) continue;
+        const needs_n = !std.mem.endsWith(u8, tool, "awk");
+        if (needs_n and !flag_n) continue;
+        if (!scriptHasPattern(tool, s)) continue;
+        var many = operands.items.len >= 2;
+        for (operands.items) |o| {
+            if (isGlobWord(o)) many = true;
+        }
+        if (!many) continue;
+        var all_outside = root.len > 0;
+        for (operands.items) |o| {
+            if (!try outsideRoot(alloc, o.text, root)) all_outside = false;
+        }
+        if (all_outside) continue;
+        return tool;
+    }
+    return null;
+}
+
 fn shellJoin(alloc: std.mem.Allocator, words: []const shell_lex.Word) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     for (words, 0..) |w, k| {
@@ -1729,7 +1869,12 @@ fn shellJoin(alloc: std.mem.Allocator, words: []const shell_lex.Word) ![]const u
 /// Lo que el lexer no analiza con seguridad (sustituciones, heredocs) sigue
 /// el veredicto de siempre.
 pub fn bashSearchViolationIn(alloc: std.mem.Allocator, cmd: []const u8, root: []const u8) !?[]const u8 {
-    const bin = bashSearchViolation(cmd) orelse return null;
+    const bin = bashSearchViolation(cmd) orelse {
+        // Hallazgo 4 (Grepy en la lectura): `sed`/`awk`/`perl` con un patrón
+        // sobre varios archivos o un glob son un grep que no pasaba por Grepy.
+        const parsed = (try shell_lex.parse(alloc, cmd)) orelse return null;
+        return try patternScanViolation(alloc, parsed, root);
+    };
     const parsed = (try shell_lex.parse(alloc, cmd)) orelse return bin;
     var exempt_any = false;
     for (parsed.simples, 0..) |simple, k| {

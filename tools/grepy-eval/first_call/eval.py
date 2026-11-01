@@ -137,8 +137,24 @@ def classify_grepy(args):
             detail[k] = args[k]
     if eff == "graph":
         detail["qualified"] = bool(QUALIFIED.fullmatch(q.strip()))
+        # graph node (u op omitida) con una ruta: el mapa del archivo
+        # (Grepy en la lectura, 2026-11-01; grepy.isFileMap en el código).
+        if op in (None, "node") and looks_like_file(q):
+            return "map", detail
         return (op or "impact"), detail
     return eff, detail
+
+
+FILE_EXT = re.compile(r"\.(zig|rs|go|py|ts|tsx|js|jsx|mjs|cjs|mts|cts|vue|svelte|kt|kts|java|cs|swift|rb|c|h|cc|cpp|hpp|m|mm|php|"
+                      r"scala|dart|lua|md|mdx|yml|yaml|toml|json|sql|sh|css|scss|html|xml|gradle|proto|graphql)$")
+
+
+def looks_like_file(q):
+    """Same rule as grepy_read.looksLikeFilePath: a file path, not a symbol."""
+    q = q.strip()
+    if not q or q.startswith("-") or "::" in q or re.search(r"[\s()\[\]{}|*?<>,;'\"`$]", q):
+        return False
+    return bool(FILE_EXT.search(os.path.basename(q)))
 
 
 SEARCH_BINS = {"grep", "egrep", "fgrep", "rg", "ag", "ack", "zg", "codegraph", "semble"}

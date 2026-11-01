@@ -109,6 +109,7 @@ pub const grepy_description = "Search and map the code: the ONLY way to search f
     "3. Part of a file or directory name: filename.\n" ++
     "4. A behaviour described in words, even with technical terms: concept (top matches only). Write the query in English, in the code's words, whatever the user's language.\n" ++
     "History (when or why something changed): git log -S / -L in bash.\n" ++
+    "Before reading a file over ~200 lines with sed or cat, get its map: mode graph, query = the file path, no graph_op (its symbols with their line numbers, about 5% of the file); then read only the lines you need.\n" ++
     "After a signature edit the harness appends graph impact to that command's output.";
 pub const ParseOptions = struct {
     /// Con Grepy activo: bash no puede buscar en archivos (grep, rg, ...).
@@ -408,14 +409,16 @@ fn grepyMeta(alloc: std.mem.Allocator, parsed: GrepyParsed, opts: grepy_mod.Buil
     const mode = grepy_mod.resolveMode(a);
     var m: std.json.ObjectMap = .empty;
     try m.put(alloc, "mode", .{ .string = @tagName(mode) });
+    const file_map = grepy_mod.isFileMap(a);
     const engine: []const u8 = switch (mode) {
         .exact, .filename => "rg",
         .concept => @tagName(opts.concept),
-        .graph => @tagName(grepy_mod.graphEngineFor(a, opts)),
+        .graph => if (file_map) @tagName(grepy_mod.fileMapEngineFor(a, opts)) else @tagName(grepy_mod.graphEngineFor(a, opts)),
         .auto, .unknown => "",
     };
     try m.put(alloc, "engine", .{ .string = engine });
-    if (mode == .graph) try m.put(alloc, "op", .{ .string = @tagName(a.graph_op orelse grepy_mod.default_graph_op) });
+    // `map`: graph node con una ruta (el mapa del archivo, grepy_read).
+    if (mode == .graph) try m.put(alloc, "op", .{ .string = if (file_map) "map" else @tagName(a.graph_op orelse grepy_mod.default_graph_op) });
     try m.put(alloc, "query", .{ .string = a.query });
     if (a.path) |p| try m.put(alloc, "path", .{ .string = p });
     if (a.file_type) |t| try m.put(alloc, "file_type", .{ .string = t });

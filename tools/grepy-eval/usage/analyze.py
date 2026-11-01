@@ -96,7 +96,27 @@ def analyze(usage, con):
                         after[k][c] += 1
                 stats["chars_out_total"] += u.get("chars_out", 0)
         per_session.append({"session": sid, "steps": len(steps), "actions": sum(len(s) for s in steps), "grepy": n_grepy})
+    # Grepy en la lectura (2026-11-01): una fila `read` por lectura pura con
+    # bash (sed -n, head, tail, cat, nl -ba, awk NR): lo que devolvió el shell,
+    # lo que vio el modelo y qué hizo el arnés (dedupe, cut, map).
+    reads = collections.Counter()
+    read_kinds = collections.Counter()
+    read_ops = collections.Counter()
+    for u in usage:
+        if u.get("mode") != "read":
+            continue
+        reads["rows"] += 1
+        reads["chars_raw"] += u.get("chars_raw", 0)
+        reads["chars_out"] += u.get("chars_out", 0)
+        read_ops[u.get("op") or "-"] += 1
+        for k in (u.get("kinds") or ["plain"]):
+            read_kinds[k] += 1
+    maps_requested = sum(1 for u in usage if u.get("mode") == "graph" and u.get("op") == "map")
     return {
+        "reads": dict(reads),
+        "read_ops": dict(read_ops),
+        "read_kinds": dict(read_kinds),
+        "file_maps_requested": maps_requested,
         "sessions": len(sessions),
         "per_session": per_session,
         "totals": dict(stats),
@@ -129,7 +149,11 @@ def selftest():
         con.execute("insert into messages values ('s1', ?, ?, ?)", (i, role, json.dumps(body)))
     usage = [{"session": "s1", "call_id": "c1", "mode": "exact", "op": "", "engine": "rg", "rc": 0,
               "chars_raw": 8, "chars_out": 8, "kinds": ["cut"]}]
+    usage.append({"session": "s1", "call_id": "c2", "mode": "read", "op": "sed", "engine": "", "rc": 0,
+                  "chars_raw": 900, "chars_out": 120, "kinds": ["dedupe"]})
     r = analyze(usage, con)
+    assert r["reads"] == {"rows": 1, "chars_raw": 900, "chars_out": 120}, r
+    assert r["read_kinds"] == {"dedupe": 1}, r
     assert r["sessions"] == 1, r
     assert r["grepy_calls_by_mode"] == {"grepy:exact": 1}, r
     assert r["engines"] == {"exact/rg": 1}, r

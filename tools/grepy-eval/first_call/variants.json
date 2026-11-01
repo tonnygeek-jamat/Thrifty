@@ -39,7 +39,7 @@
   }
  },
  "v6r": {
-  "description": "Search and map the code: the ONLY way to search files or code (never rg, grep, ag or find -name in bash). Always set mode. Decide in this order:\n1. The user names a function, method, class or type by its identifier (as written in code): graph. One call returns its code and relations; don't look for a definition with exact or filename. graph_op:\n   - node: read or explain it (source, callers, callees).\n   - impact: what breaks; also before renaming, deleting or changing its signature or return type (add node if you need the code too).\n   - callers: who calls it. callees: what it calls, to follow a flow.\n   - affected: test files that cover a changed file (query = its path).\n   Methods as Type::method or Type.method; if several symbols share the name, path = the file that defines yours. 0 callers for an exported or pub symbol: confirm with exact (macros, trait objects, interfaces and auto-imports are invisible to graph).\n2. Literal text (an error or UI message as the whole phrase, a config/env key, a regex, every occurrence): exact; fixed: true for text with ( ) . [ ] ?. Code a formatter may wrap over several lines: multiline: true and \\s* between tokens. Put the whole condition in the regex (e.g. foo\\(\\s*[^,()]+,\\s*\" for calls whose 2nd argument is a string) so the matches are the answer: exact output is cut to about 9,000 characters of whole lines plus a per-file count of the rest. With multiline: true each match prints as one line (path:line: the matched text) and context is ignored.\n3. Part of a file or directory name: filename.\n4. A behaviour described in words, even with technical terms: concept (top matches only). Write the query in English, in the code's words, whatever the user's language.\nHistory (when or why something changed): git log -S / -L in bash.\nAfter a signature edit the harness appends graph impact to that command's output.",
+  "description": "Search and map the code: the ONLY way to search files or code (never rg, grep, ag or find -name in bash). Always set mode. Decide in this order:\n1. The user names a function, method, class or type by its identifier (as written in code): graph. One call returns its code and relations; don't look for a definition with exact or filename. graph_op:\n   - node: read or explain it (source, callers, callees).\n   - impact: what breaks; also before renaming, deleting or changing its signature or return type (add node if you need the code too).\n   - callers: who calls it. callees: what it calls, to follow a flow.\n   - affected: test files that cover a changed file (query = its path).\n   Methods as Type::method or Type.method; if several symbols share the name, path = the file that defines yours. 0 callers for an exported or pub symbol: confirm with exact (macros, trait objects, interfaces and auto-imports are invisible to graph).\n2. Literal text (an error or UI message as the whole phrase, a config/env key, a regex, every occurrence): exact; fixed: true for text with ( ) . [ ] ?. Code a formatter may wrap over several lines: multiline: true and \\s* between tokens. Put the whole condition in the regex (e.g. foo\\(\\s*[^,()]+,\\s*\" for calls whose 2nd argument is a string) so the matches are the answer: exact output is cut to about 9,000 characters of whole lines plus a per-file count of the rest. With multiline: true each match prints as one line (path:line: the matched text) and context is ignored.\n3. Part of a file or directory name: filename.\n4. A behaviour described in words, even with technical terms: concept (top matches only). Write the query in English, in the code's words, whatever the user's language.\nHistory (when or why something changed): git log -S / -L in bash.\nBefore reading a file over ~200 lines with sed or cat, get its map: mode graph, query = the file path, no graph_op (its symbols with their line numbers, about 5% of the file); then read only the lines you need.\nAfter a signature edit the harness appends graph impact to that command's output.",
   "require_mode": true,
   "param_enums": {
    "graph_op": [
@@ -73,10 +73,10 @@
    "zero_callers": true,
    "history": true
   },
-  "note": "V6R: descripción y schema del binario final (2026-11-01), byte a byte"
+  "note": "V6R + file-map line v7c (Grepy en la lectura, 2026-11-01)"
  },
  "v6r_blk_old": {
-  "description": "Search and map the code: the ONLY way to search files or code (never rg, grep, ag or find -name in bash). Always set mode. Decide in this order:\n1. The user names a function, method, class or type by its identifier (as written in code): graph. One call returns its code and relations; don't look for a definition with exact or filename. graph_op:\n   - node: read or explain it (source, callers, callees).\n   - impact: what breaks; also before renaming, deleting or changing its signature or return type (add node if you need the code too).\n   - callers: who calls it. callees: what it calls, to follow a flow.\n   - affected: test files that cover a changed file (query = its path).\n   Methods as Type::method or Type.method; if several symbols share the name, path = the file that defines yours. 0 callers for an exported or pub symbol: confirm with exact (macros, trait objects, interfaces and auto-imports are invisible to graph).\n2. Literal text (an error or UI message as the whole phrase, a config/env key, a regex, every occurrence): exact; fixed: true for text with ( ) . [ ] ?. Code a formatter may wrap over several lines: multiline: true and \\s* between tokens. Put the whole condition in the regex (e.g. foo\\(\\s*[^,()]+,\\s*\" for calls whose 2nd argument is a string) so the matches are the answer: exact output is cut to about 9,000 characters of whole lines plus a per-file count of the rest. With multiline: true each match prints as one line (path:line: the matched text) and context is ignored.\n3. Part of a file or directory name: filename.\n4. A behaviour described in words, even with technical terms: concept (top matches only). Write the query in English, in the code's words, whatever the user's language.\nHistory (when or why something changed): git log -S / -L in bash.\nAfter a signature edit the harness appends graph impact to that command's output.",
+  "description": "Search and map the code: the ONLY way to search files or code (never rg, grep, ag or find -name in bash). Always set mode. Decide in this order:\n1. The user names a function, method, class or type by its identifier (as written in code): graph. One call returns its code and relations; don't look for a definition with exact or filename. graph_op:\n   - node: read or explain it (source, callers, callees).\n   - impact: what breaks; also before renaming, deleting or changing its signature or return type (add node if you need the code too).\n   - callers: who calls it. callees: what it calls, to follow a flow.\n   - affected: test files that cover a changed file (query = its path).\n   Methods as Type::method or Type.method; if several symbols share the name, path = the file that defines yours. 0 callers for an exported or pub symbol: confirm with exact (macros, trait objects, interfaces and auto-imports are invisible to graph).\n2. Literal text (an error or UI message as the whole phrase, a config/env key, a regex, every occurrence): exact; fixed: true for text with ( ) . [ ] ?. Code a formatter may wrap over several lines: multiline: true and \\s* between tokens. Put the whole condition in the regex (e.g. foo\\(\\s*[^,()]+,\\s*\" for calls whose 2nd argument is a string) so the matches are the answer: exact output is cut to about 9,000 characters of whole lines plus a per-file count of the rest. With multiline: true each match prints as one line (path:line: the matched text) and context is ignored.\n3. Part of a file or directory name: filename.\n4. A behaviour described in words, even with technical terms: concept (top matches only). Write the query in English, in the code's words, whatever the user's language.\nHistory (when or why something changed): git log -S / -L in bash.\nBefore reading a file over ~200 lines with sed or cat, get its map: mode graph, query = the file path, no graph_op (its symbols with their line numbers, about 5% of the file); then read only the lines you need.\nAfter a signature edit the harness appends graph impact to that command's output.",
   "require_mode": true,
   "param_enums": {
    "graph_op": [
@@ -114,7 +114,7 @@
   "system_append": "\nYou have two tools: bash and Grepy.\n\nGrepy is the ONLY way to search files or code. rg, grep, ag, find -name and\ncodegraph are forbidden in bash: Grepy already covers all of it. Pick the\nmode by what you bring:\n  exact   - you know the identifier, string or pattern.\n  concept - you don't know the name; ask about the idea in plain words.\n  graph   - you need relationships: who calls this, what changing it breaks.\n  auto    - unsure; the harness routes it.\ncount:true answers \"how many\" without dumping lines; files:true lists the files.\n\nbash is for everything else: tests, builds, git, listing and reading files.\n"
  },
  "v6r_blk_new": {
-  "description": "Search and map the code: the ONLY way to search files or code (never rg, grep, ag or find -name in bash). Always set mode. Decide in this order:\n1. The user names a function, method, class or type by its identifier (as written in code): graph. One call returns its code and relations; don't look for a definition with exact or filename. graph_op:\n   - node: read or explain it (source, callers, callees).\n   - impact: what breaks; also before renaming, deleting or changing its signature or return type (add node if you need the code too).\n   - callers: who calls it. callees: what it calls, to follow a flow.\n   - affected: test files that cover a changed file (query = its path).\n   Methods as Type::method or Type.method; if several symbols share the name, path = the file that defines yours. 0 callers for an exported or pub symbol: confirm with exact (macros, trait objects, interfaces and auto-imports are invisible to graph).\n2. Literal text (an error or UI message as the whole phrase, a config/env key, a regex, every occurrence): exact; fixed: true for text with ( ) . [ ] ?. Code a formatter may wrap over several lines: multiline: true and \\s* between tokens. Put the whole condition in the regex (e.g. foo\\(\\s*[^,()]+,\\s*\" for calls whose 2nd argument is a string) so the matches are the answer: exact output is cut to about 9,000 characters of whole lines plus a per-file count of the rest. With multiline: true each match prints as one line (path:line: the matched text) and context is ignored.\n3. Part of a file or directory name: filename.\n4. A behaviour described in words, even with technical terms: concept (top matches only). Write the query in English, in the code's words, whatever the user's language.\nHistory (when or why something changed): git log -S / -L in bash.\nAfter a signature edit the harness appends graph impact to that command's output.",
+  "description": "Search and map the code: the ONLY way to search files or code (never rg, grep, ag or find -name in bash). Always set mode. Decide in this order:\n1. The user names a function, method, class or type by its identifier (as written in code): graph. One call returns its code and relations; don't look for a definition with exact or filename. graph_op:\n   - node: read or explain it (source, callers, callees).\n   - impact: what breaks; also before renaming, deleting or changing its signature or return type (add node if you need the code too).\n   - callers: who calls it. callees: what it calls, to follow a flow.\n   - affected: test files that cover a changed file (query = its path).\n   Methods as Type::method or Type.method; if several symbols share the name, path = the file that defines yours. 0 callers for an exported or pub symbol: confirm with exact (macros, trait objects, interfaces and auto-imports are invisible to graph).\n2. Literal text (an error or UI message as the whole phrase, a config/env key, a regex, every occurrence): exact; fixed: true for text with ( ) . [ ] ?. Code a formatter may wrap over several lines: multiline: true and \\s* between tokens. Put the whole condition in the regex (e.g. foo\\(\\s*[^,()]+,\\s*\" for calls whose 2nd argument is a string) so the matches are the answer: exact output is cut to about 9,000 characters of whole lines plus a per-file count of the rest. With multiline: true each match prints as one line (path:line: the matched text) and context is ignored.\n3. Part of a file or directory name: filename.\n4. A behaviour described in words, even with technical terms: concept (top matches only). Write the query in English, in the code's words, whatever the user's language.\nHistory (when or why something changed): git log -S / -L in bash.\nBefore reading a file over ~200 lines with sed or cat, get its map: mode graph, query = the file path, no graph_op (its symbols with their line numbers, about 5% of the file); then read only the lines you need.\nAfter a signature edit the harness appends graph impact to that command's output.",
   "require_mode": true,
   "param_enums": {
    "graph_op": [
@@ -150,5 +150,153 @@
   },
   "note": "V6R + bloque search_template del mini.yaml builtin",
   "system_append": "\nYou have two tools: bash and Grepy.\n\nGrepy is the ONLY way to search files or code. rg, grep, ag, find -name and\ncodegraph are forbidden in bash: Grepy already covers all of it. Always set\nmode; the Grepy tool description says which one fits:\n  graph    - a function, method, class or type named by its identifier.\n  exact    - literal text, a regex, every occurrence.\n  filename - part of a file or directory name.\n  concept  - a behaviour described in words.\n  auto     - only if unsure; the harness routes it.\n\nbash is for everything else: tests, builds, git, listing and reading files.\n"
+ },
+ "v6r_pre_read": {
+  "description": "Search and map the code: the ONLY way to search files or code (never rg, grep, ag or find -name in bash). Always set mode. Decide in this order:\n1. The user names a function, method, class or type by its identifier (as written in code): graph. One call returns its code and relations; don't look for a definition with exact or filename. graph_op:\n   - node: read or explain it (source, callers, callees).\n   - impact: what breaks; also before renaming, deleting or changing its signature or return type (add node if you need the code too).\n   - callers: who calls it. callees: what it calls, to follow a flow.\n   - affected: test files that cover a changed file (query = its path).\n   Methods as Type::method or Type.method; if several symbols share the name, path = the file that defines yours. 0 callers for an exported or pub symbol: confirm with exact (macros, trait objects, interfaces and auto-imports are invisible to graph).\n2. Literal text (an error or UI message as the whole phrase, a config/env key, a regex, every occurrence): exact; fixed: true for text with ( ) . [ ] ?. Code a formatter may wrap over several lines: multiline: true and \\s* between tokens. Put the whole condition in the regex (e.g. foo\\(\\s*[^,()]+,\\s*\" for calls whose 2nd argument is a string) so the matches are the answer: exact output is cut to about 9,000 characters of whole lines plus a per-file count of the rest. With multiline: true each match prints as one line (path:line: the matched text) and context is ignored.\n3. Part of a file or directory name: filename.\n4. A behaviour described in words, even with technical terms: concept (top matches only). Write the query in English, in the code's words, whatever the user's language.\nHistory (when or why something changed): git log -S / -L in bash.\nAfter a signature edit the harness appends graph impact to that command's output.",
+  "require_mode": true,
+  "param_enums": {
+   "graph_op": [
+    "callers",
+    "callees",
+    "impact",
+    "node",
+    "affected"
+   ]
+  },
+  "param_descriptions": {
+   "mode": "exact | filename | concept | graph (see the tool description). auto only if unsure: one word or a regex goes to exact, any phrase to concept.",
+   "path": "Optional scope from the project root: a file or directory (exact, filename), a directory (concept), or the file that defines the symbol (graph, when several share its name; not for affected).",
+   "graph_op": "For graph (default impact): node, impact, callers, callees, affected (see the tool description).",
+   "query": "Regex or string for exact, filename substring for filename, plain-language question for concept, symbol name for graph (Type::method for a method; file path for affected)."
+  },
+  "param_add": [
+   {
+    "name": "multiline",
+    "after": "fixed",
+    "schema": {
+     "type": "boolean",
+     "description": "exact only: the regex may span lines."
+    }
+   }
+  ],
+  "flags": {
+   "multiline": true,
+   "file_type": false,
+   "disambig": true,
+   "zero_callers": true,
+   "history": true
+  },
+  "note": "V6R before Grepy-in-reading (2026-11-01): no file-map line."
+ },
+ "v7a": {
+  "description": "Search and map the code: the ONLY way to search files or code (never rg, grep, ag or find -name in bash). Always set mode. Decide in this order:\n1. The user names a function, method, class or type by its identifier (as written in code): graph. One call returns its code and relations; don't look for a definition with exact or filename. graph_op:\n   - node: read or explain it (source, callers, callees).\n   - impact: what breaks; also before renaming, deleting or changing its signature or return type (add node if you need the code too).\n   - callers: who calls it. callees: what it calls, to follow a flow.\n   - affected: test files that cover a changed file (query = its path).\n   Methods as Type::method or Type.method; if several symbols share the name, path = the file that defines yours. 0 callers for an exported or pub symbol: confirm with exact (macros, trait objects, interfaces and auto-imports are invisible to graph).\n2. Literal text (an error or UI message as the whole phrase, a config/env key, a regex, every occurrence): exact; fixed: true for text with ( ) . [ ] ?. Code a formatter may wrap over several lines: multiline: true and \\s* between tokens. Put the whole condition in the regex (e.g. foo\\(\\s*[^,()]+,\\s*\" for calls whose 2nd argument is a string) so the matches are the answer: exact output is cut to about 9,000 characters of whole lines plus a per-file count of the rest. With multiline: true each match prints as one line (path:line: the matched text) and context is ignored.\n3. Part of a file or directory name: filename.\n4. A behaviour described in words, even with technical terms: concept (top matches only). Write the query in English, in the code's words, whatever the user's language.\nHistory (when or why something changed): git log -S / -L in bash.\nReading a file over ~200 lines: get its map first (mode graph with the file path as query: its symbols with their line numbers, about 5% of the file), then sed -n only the lines you need.\nAfter a signature edit the harness appends graph impact to that command's output.",
+  "require_mode": true,
+  "param_enums": {
+   "graph_op": [
+    "callers",
+    "callees",
+    "impact",
+    "node",
+    "affected"
+   ]
+  },
+  "param_descriptions": {
+   "mode": "exact | filename | concept | graph (see the tool description). auto only if unsure: one word or a regex goes to exact, any phrase to concept.",
+   "path": "Optional scope from the project root: a file or directory (exact, filename), a directory (concept), or the file that defines the symbol (graph, when several share its name; not for affected).",
+   "graph_op": "For graph (default impact): node, impact, callers, callees, affected (see the tool description).",
+   "query": "Regex or string for exact, filename substring for filename, plain-language question for concept, symbol name for graph (Type::method for a method; file path for affected)."
+  },
+  "param_add": [
+   {
+    "name": "multiline",
+    "after": "fixed",
+    "schema": {
+     "type": "boolean",
+     "description": "exact only: the regex may span lines."
+    }
+   }
+  ],
+  "flags": {
+   "multiline": true,
+   "file_type": false,
+   "disambig": true,
+   "zero_callers": true,
+   "history": true
+  },
+  "note": "file-map line variant v7a (2026-11-01)"
+ },
+ "v7c": {
+  "description": "Search and map the code: the ONLY way to search files or code (never rg, grep, ag or find -name in bash). Always set mode. Decide in this order:\n1. The user names a function, method, class or type by its identifier (as written in code): graph. One call returns its code and relations; don't look for a definition with exact or filename. graph_op:\n   - node: read or explain it (source, callers, callees).\n   - impact: what breaks; also before renaming, deleting or changing its signature or return type (add node if you need the code too).\n   - callers: who calls it. callees: what it calls, to follow a flow.\n   - affected: test files that cover a changed file (query = its path).\n   Methods as Type::method or Type.method; if several symbols share the name, path = the file that defines yours. 0 callers for an exported or pub symbol: confirm with exact (macros, trait objects, interfaces and auto-imports are invisible to graph).\n2. Literal text (an error or UI message as the whole phrase, a config/env key, a regex, every occurrence): exact; fixed: true for text with ( ) . [ ] ?. Code a formatter may wrap over several lines: multiline: true and \\s* between tokens. Put the whole condition in the regex (e.g. foo\\(\\s*[^,()]+,\\s*\" for calls whose 2nd argument is a string) so the matches are the answer: exact output is cut to about 9,000 characters of whole lines plus a per-file count of the rest. With multiline: true each match prints as one line (path:line: the matched text) and context is ignored.\n3. Part of a file or directory name: filename.\n4. A behaviour described in words, even with technical terms: concept (top matches only). Write the query in English, in the code's words, whatever the user's language.\nHistory (when or why something changed): git log -S / -L in bash.\nBefore reading a file over ~200 lines with sed or cat, get its map: mode graph, query = the file path, no graph_op (its symbols with their line numbers, about 5% of the file); then read only the lines you need.\nAfter a signature edit the harness appends graph impact to that command's output.",
+  "require_mode": true,
+  "param_enums": {
+   "graph_op": [
+    "callers",
+    "callees",
+    "impact",
+    "node",
+    "affected"
+   ]
+  },
+  "param_descriptions": {
+   "mode": "exact | filename | concept | graph (see the tool description). auto only if unsure: one word or a regex goes to exact, any phrase to concept.",
+   "path": "Optional scope from the project root: a file or directory (exact, filename), a directory (concept), or the file that defines the symbol (graph, when several share its name; not for affected).",
+   "graph_op": "For graph (default impact): node, impact, callers, callees, affected (see the tool description).",
+   "query": "Regex or string for exact, filename substring for filename, plain-language question for concept, symbol name for graph (Type::method for a method; file path for affected)."
+  },
+  "param_add": [
+   {
+    "name": "multiline",
+    "after": "fixed",
+    "schema": {
+     "type": "boolean",
+     "description": "exact only: the regex may span lines."
+    }
+   }
+  ],
+  "flags": {
+   "multiline": true,
+   "file_type": false,
+   "disambig": true,
+   "zero_callers": true,
+   "history": true
+  },
+  "note": "file-map line variant v7c (2026-11-01)"
+ },
+ "v6r_read_v1": {
+  "description": "Search and map the code: the ONLY way to search files or code (never rg, grep, ag or find -name in bash). Always set mode. Decide in this order:\n1. The user names a function, method, class or type by its identifier (as written in code): graph. One call returns its code and relations; don't look for a definition with exact or filename. graph_op:\n   - node: read or explain it (source, callers, callees).\n   - impact: what breaks; also before renaming, deleting or changing its signature or return type (add node if you need the code too).\n   - callers: who calls it. callees: what it calls, to follow a flow.\n   - affected: test files that cover a changed file (query = its path).\n   Methods as Type::method or Type.method; if several symbols share the name, path = the file that defines yours. 0 callers for an exported or pub symbol: confirm with exact (macros, trait objects, interfaces and auto-imports are invisible to graph).\n2. Literal text (an error or UI message as the whole phrase, a config/env key, a regex, every occurrence): exact; fixed: true for text with ( ) . [ ] ?. Code a formatter may wrap over several lines: multiline: true and \\s* between tokens. Put the whole condition in the regex (e.g. foo\\(\\s*[^,()]+,\\s*\" for calls whose 2nd argument is a string) so the matches are the answer: exact output is cut to about 9,000 characters of whole lines plus a per-file count of the rest. With multiline: true each match prints as one line (path:line: the matched text) and context is ignored.\n3. Part of a file or directory name: filename.\n4. A behaviour described in words, even with technical terms: concept (top matches only). Write the query in English, in the code's words, whatever the user's language.\nHistory (when or why something changed): git log -S / -L in bash.\nReading a file over ~200 lines: get its map first (graph, graph_op node, query = the file path: its symbols with their line numbers, about 5% of the file), then sed -n only the lines you need.\nAfter a signature edit the harness appends graph impact to that command's output.",
+  "require_mode": true,
+  "param_enums": {
+   "graph_op": [
+    "callers",
+    "callees",
+    "impact",
+    "node",
+    "affected"
+   ]
+  },
+  "param_descriptions": {
+   "mode": "exact | filename | concept | graph (see the tool description). auto only if unsure: one word or a regex goes to exact, any phrase to concept.",
+   "path": "Optional scope from the project root: a file or directory (exact, filename), a directory (concept), or the file that defines the symbol (graph, when several share its name; not for affected).",
+   "graph_op": "For graph (default impact): node, impact, callers, callees, affected (see the tool description).",
+   "query": "Regex or string for exact, filename substring for filename, plain-language question for concept, symbol name for graph (Type::method for a method; file path for affected)."
+  },
+  "param_add": [
+   {
+    "name": "multiline",
+    "after": "fixed",
+    "schema": {
+     "type": "boolean",
+     "description": "exact only: the regex may span lines."
+    }
+   }
+  ],
+  "flags": {
+   "multiline": true,
+   "file_type": false,
+   "disambig": true,
+   "zero_callers": true,
+   "history": true
+  },
+  "note": "first file-map wording (graph_op node): GLM node->impact interference, 2026-11-01"
  }
 }

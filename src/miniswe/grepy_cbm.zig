@@ -126,6 +126,18 @@ fn relPath(alloc: Allocator, p0: []const u8, opts: grepy.BuildOptions) ![]const 
     return p;
 }
 
+/// Mapa de un archivo (Grepy en la lectura): sus símbolos con inicio y fin,
+/// en orden de línea. `grepy_read.parseCbmSymbols` lee la tabla.
+pub fn buildFileSymbols(alloc: Allocator, out: *std.ArrayList(u8), path: []const u8, opts: grepy.BuildOptions) !void {
+    try prefix(alloc, out, opts);
+    const rel = try relPath(alloc, path, opts);
+    const cy = try std.fmt.allocPrint(alloc, "MATCH (f) WHERE f.file_path = {s} RETURN f.label, f.name, f.start_line, f.end_line ORDER BY f.start_line", .{try cypherLiteral(alloc, rel)});
+    try out.appendSlice(alloc, "query_graph --project ");
+    try out.appendSlice(alloc, try quoted(alloc, opts.cbm.project));
+    try out.appendSlice(alloc, " --query ");
+    try out.appendSlice(alloc, try quoted(alloc, cy));
+}
+
 pub fn build(alloc: Allocator, out: *std.ArrayList(u8), args: grepy.Args, opts: grepy.BuildOptions) !void {
     const op = args.graph_op orelse grepy.default_graph_op;
     try prefix(alloc, out, opts);
