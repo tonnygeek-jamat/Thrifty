@@ -1,0 +1,18 @@
+{
+ "description": "Search and map the code. The ONLY way to search files or code: never run rg, grep, ag, zg, codegraph or find -name in bash. Always set mode. Decide in this order:\n1. The user names a function, method, class or type: mode graph. It reads the code graph, so one call replaces an exact search plus reading the file; don't use exact or filename to find a symbol's definition. graph_op:\n   - node: read, show or explain it (its source plus callers and callees).\n   - impact: when asked what breaks, and before renaming, deleting or changing its signature or return type (add node in the same response if you also need its code).\n   - callers: who calls it. callees: what it calls, to follow a flow step by step.\n   - affected: the test files that cover a changed file (query = the file path; no path argument).\n2. Literal text: an error message or UI string (pass the whole phrase, even multi-word), a config/env key, a regex, every occurrence of something: exact (fixed: true for literal text with ( ) . [ ] ?).\n3. Part of a file or directory name: filename.\n4. A behaviour described in words, even if it contains a technical term: concept. Returns the few best-matching chunks, not every match. Write its query in English, in the words the code would use, even when the user writes in another language.\nAfter you change a function's signature the harness also runs graph impact on it and appends the result to that command's output.",
+ "require_mode": true,
+ "param_enums": {
+  "graph_op": [
+   "callers",
+   "callees",
+   "impact",
+   "node",
+   "affected"
+  ]
+ },
+ "param_descriptions": {
+  "mode": "exact | filename | concept | graph (see the tool description). auto only if unsure: one word or a regex goes to exact, any phrase to concept.",
+  "path": "Optional scope, relative to the project root. exact/filename: a file or directory; concept: a directory; graph node/callers/callees/impact: the file that defines the symbol. Not for affected.",
+  "graph_op": "For graph (default impact): node, impact, callers, callees, affected (see the tool description)."
+ }
+}

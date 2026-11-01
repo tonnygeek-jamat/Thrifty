@@ -30,6 +30,23 @@ fn sleepMs(ms: u64) void {
     const io = threaded.io();
     std.Io.sleep(io, std.Io.Duration.fromNanoseconds(ms * std.time.ns_per_ms), .awake) catch {};
 }
+/// Tick de repintado mientras corre un grupo paralelo: la espera se corta
+/// antes si termina algún comando.
+const parallel_repaint_ms: u64 = 60;
+/// Tick de repintado mientras corre un comando solo.
+const command_repaint_ms: u64 = 90;
+/// Tick de repintado mientras el modelo piensa (reloj, vista previa del
+/// razonamiento, teclado). La espera se corta en cuanto llega la respuesta.
+const query_repaint_ms: u64 = 120;
+
+/// Duerme hasta que `word` deje de valer `seen` o pasen `ms`: el hilo que
+/// termina un comando incrementa la palabra y despierta a quien espera.
+fn waitWord(word: *std.atomic.Value(u32), seen: u32, ms: u64) void {
+    std.Io.futexWaitTimeout(io_mod.getIo(), u32, &word.raw, seen, .{ .duration = .{
+        .raw = std.Io.Duration.fromMilliseconds(@intCast(ms)),
+        .clock = .awake,
+    } }) catch {};
+}
 const event_loop = @import("event_loop.zig");
 const terminal_mod = @import("terminal/terminal.zig");
 const types = @import("shared/types.zig");
@@ -62,10 +79,13 @@ const edit_watch = @import("execution/edit_watch.zig");
 const edit_radius = @import("execution/edit_radius.zig");
 const undo_journal = @import("execution/undo_journal.zig");
 const parallel_execution = @import("execution/parallel_execution.zig");
+const command_guard = @import("execution/command_guard.zig");
+const isDestructiveCommand = command_guard.isDestructiveCommand;
 const user_message_card = @import("assistant/user_message_card.zig");
 const thrifty_commands = @import("slash_commands/thrifty_commands.zig");
 const command_specs = @import("slash_commands/command_specs.zig");
 const usage_series = @import("usage_series.zig");
+const cache_meter = @import("cache_meter.zig");
 const picker_presentation = @import("footer/picker_presentation.zig");
 const model_menu_presentation = @import("footer/model_menu_presentation.zig");
 const model_cache_runtime = @import("app/model_cache_runtime.zig");
@@ -82,17 +102,40 @@ const list_window = @import("shared/list_window.zig");
 const compaction = @import("compaction/root.zig");
 const resume_menu_presentation = @import("footer/resume_menu_presentation.zig");
 const activity_status = @import("output/activity_status.zig");
+const thinking_preview = @import("output/thinking_preview.zig");
+/// "  │ " delante de cada fila de vista previa del razonamiento.
+const thinking_preview_gutter_cols: usize = 4;
 const input_presentation = @import("footer/input_presentation.zig");
 const fsutil = @import("../fsutil.zig");
+const grepy_mod = @import("../grepy.zig");
+const grepy_shape = @import("../grepy_shape.zig");
+const grepy_runtime = @import("../grepy_runtime.zig");
+const grepy_cbm = @import("../grepy_cbm.zig");
 const utf8safe = @import("../utf8safe.zig");
 const serialize_mod = @import("../serialize.zig");
 const ui_render = @import("render.zig");
+const thrifty_theme = @import("shared/thrifty_theme.zig");
+
+/// El tema de la TUI: el de fx con color en la respuesta (código en línea,
+/// tareas, sintaxis). Lo usan el arranque, /theme y la preferencia guardada.
+fn applyThriftyTheme(light: bool) void {
+    ui_render.applyTheme(thrifty_theme.builtin(light), null);
+}
 const image_attachments = @import("images/image_attachments.zig");
 const clipboard_image = @import("images/clipboard_image.zig");
 const model_capabilities = @import("config/model_capabilities.zig");
 const build_options = @import("build_options.zig");
 const exit_guard = @import("terminal/exit_guard.zig");
 const root = @import("../../miniswe.zig");
+
+/// Señal al indexador de Grepy ("algo cambió en el workspace").
+/// Tope del registro local de uso de Grepy: al pasarlo se rota a `.1`.
+pub const grepy_usage_max_bytes: u64 = 8 * 1024 * 1024;
+
+pub const GrepyKick = struct {
+    ctx: *anyopaque,
+    call: *const fn (*anyopaque) void,
+};
 
 pub const Options = struct {
     replies: []const []const u8 = &.{},
@@ -175,6 +218,15 @@ pub const Options = struct {
     /// el arnés corre `codegraph impact` sobre la firma vieja y anexa los
     /// dependientes a la observación. Requiere codegraph listo (Grepy).
     edit_radius: bool = false,
+    /// Despierta al indexador de fondo de Grepy cuando un comando escribió
+    /// (lo arma mini_tui con su runtime; null = sin indexador).
+    grepy_kick: ?GrepyKick = null,
+    /// Avisa al indexador que empieza un turno del usuario (compara la
+    /// huella git antes de la primera consulta; null = sin indexador).
+    grepy_turn: ?GrepyKick = null,
+    /// Registro local de uso de Grepy (una línea JSON por llamada); "" = no
+    /// se registra (pendiente #1 de Grepy.md).
+    grepy_usage_path: []const u8 = "",
     /// Header de bienvenida con el robot de Thrifty (welcomeArtHeader). Lo
     /// enciende el binario; apagado, el header es la línea de fx que fijan
     /// los contratos de geometría (2 filas con la de aire).
@@ -185,6 +237,13 @@ pub const Options = struct {
     /// `true` = pide confirmación interactiva al usuario antes de ejecutar cada comando.
     /// `false` = ejecuta directamente (modo YOLO). Por defecto false para tests.
     confirm_mode: bool = false,
+    /// Full access (`thrifty --yolo`): ningún comando pide confirmación,
+    /// tampoco los destructivos, y el footer lo anuncia ("full access").
+    full_access: bool = false,
+    /// Vista previa del razonamiento bajo «• Thinking» (pide el request en
+    /// streaming). El binario la enciende según `agent.show_thinking`; los
+    /// contratos la piden explícita para no cambiar sus requests.
+    show_thinking: bool = false,
     /// Ejecución multitask de herramientas en paralelo (MULTITASK).
     multitask: bool = true,
     /// Tema detectado del terminal en el arranque (`null` usa el default).
@@ -430,197 +489,6 @@ fn truncateTitle(alloc: std.mem.Allocator, text: []const u8, max_width: usize) !
     return std.fmt.allocPrint(alloc, "{s}…", .{prefix});
 }
 
-const ShellWord = struct {
-    text: [512]u8 = undefined,
-    len: usize = 0,
-    quoted: bool = false,
-    starts_segment: bool = false,
-
-    fn view(self: *const ShellWord) []const u8 {
-        return self.text[0..self.len];
-    }
-};
-
-fn appendShellChar(word: *ShellWord, byte: u8, quoted: bool) bool {
-    if (word.len == word.text.len) return false;
-    word.text[word.len] = byte;
-    word.len += 1;
-    word.quoted = word.quoted or quoted;
-    return true;
-}
-
-/// Tokenizador conservador para clasificar un comando sin ejecutarlo.
-/// Los contenidos con comillas se conservan (un `"rm"` sigue siendo rm), pero
-/// la posición en el segmento evita que el argumento de `echo "rm -rf"` se
-/// tome por un comando.
-fn shellWords(cmd: []const u8, out: *[64]ShellWord) ?usize {
-    var count: usize = 0;
-    var pending_segment = true;
-    var word = ShellWord{};
-    var in_word = false;
-    var i: usize = 0;
-
-    while (i < cmd.len) {
-        const byte = cmd[i];
-        if (byte == '#') {
-            if (!in_word and word.len == 0) break;
-            if (!appendShellChar(&word, byte, false)) return null;
-            i += 1;
-            continue;
-        }
-        if (byte == '\'' or byte == '"') {
-            const quote = byte;
-            i += 1;
-            in_word = true;
-            while (i < cmd.len and cmd[i] != quote) : (i += 1) {
-                if (cmd[i] == '\\' and quote == '"' and i + 1 < cmd.len) {
-                    i += 1;
-                }
-                if (!appendShellChar(&word, cmd[i], true)) return null;
-            }
-            if (i == cmd.len) return null;
-            i += 1;
-            continue;
-        }
-        if (byte == '\\' and i + 1 < cmd.len) {
-            in_word = true;
-            if (!appendShellChar(&word, cmd[i + 1], false)) return null;
-            i += 2;
-            continue;
-        }
-        const operator = switch (byte) {
-            ' ', '\t', '\r', '\n', ';', '|', '&', '(', ')', '<', '>' => true,
-            else => false,
-        };
-        if (operator) {
-            if (in_word or word.len > 0) {
-                if (count == out.len) return null;
-                word.starts_segment = pending_segment;
-                out[count] = word;
-                count += 1;
-                word = .{};
-                in_word = false;
-                pending_segment = false;
-            }
-            if (byte != ' ' and byte != '\t' and byte != '\r' and byte != '<' and byte != '>') {
-                pending_segment = true;
-            }
-            i += 1;
-            continue;
-        }
-        in_word = true;
-        if (!appendShellChar(&word, byte, false)) return null;
-        i += 1;
-    }
-    if (in_word or word.len > 0) {
-        if (count == out.len) return null;
-        word.starts_segment = pending_segment;
-        out[count] = word;
-        count += 1;
-    }
-    return count;
-}
-
-fn commandBasename(word: []const u8) []const u8 {
-    return if (std.mem.lastIndexOfScalar(u8, word, '/')) |at| word[at + 1 ..] else word;
-}
-
-fn isRecursiveRmFlag(arg: []const u8) bool {
-    if (std.mem.eql(u8, arg, "--recursive")) return true;
-    if (arg.len < 2 or arg[0] != '-') return false;
-    var has_r = false;
-    for (arg[1..]) |c| switch (c) {
-        'r', 'R' => has_r = true,
-        'f', '-' => {},
-        else => return false,
-    };
-    return has_r;
-}
-
-fn isGitForceFlag(arg: []const u8) bool {
-    return std.mem.eql(u8, arg, "--force") or std.mem.eql(u8, arg, "--force-with-lease") or
-        std.mem.eql(u8, arg, "-f");
-}
-
-fn shellInterpreter(word: []const u8) bool {
-    const names = [_][]const u8{ "sh", "bash", "zsh", "python", "python3" };
-    for (names) |name| if (std.mem.eql(u8, word, name)) return true;
-    return false;
-}
-
-fn containsDestructiveScript(words: []const ShellWord) bool {
-    const needles = [_][]const u8{ "rm -r", "rm -f", "git reset --hard", "git push --force" };
-    for (words) |word| {
-        const text = word.view();
-        for (needles) |needle| if (std.mem.indexOf(u8, text, needle) != null) return true;
-    }
-    return false;
-}
-
-fn isDestructiveCommand(cmd: []const u8) bool {
-    var words_buf: [64]ShellWord = undefined;
-    const count = shellWords(cmd, &words_buf) orelse return false;
-    const words = words_buf[0..count];
-    if (count == 0) return false;
-
-    var download_source = false;
-    var interpreter_seen = false;
-    var i: usize = 0;
-    while (i < count) {
-        if (!words[i].starts_segment) {
-            i += 1;
-            continue;
-        }
-        var end = i + 1;
-        while (end < count and !words[end].starts_segment) : (end += 1) {}
-        var first = i;
-        while (first < end and std.mem.indexOfScalar(u8, words[first].view(), '=') != null) first += 1;
-        if (first >= end) {
-            i = end;
-            continue;
-        }
-        const command = commandBasename(words[first].view());
-        const args = words[first + 1 .. end];
-
-        if (std.mem.eql(u8, command, "sudo") or
-            std.mem.eql(u8, command, "eval") or
-            std.mem.eql(u8, command, "dd") or
-            std.mem.eql(u8, command, "shred") or
-            std.mem.startsWith(u8, command, "mkfs")) return true;
-        if (std.mem.eql(u8, command, "rm")) {
-            for (args) |arg| if (isRecursiveRmFlag(arg.view())) return true;
-        }
-        if (std.mem.eql(u8, command, "git") and args.len > 0) {
-            const subcommand = commandBasename(args[0].view());
-            if (std.mem.eql(u8, subcommand, "reset")) {
-                for (args[1..]) |arg| if (std.mem.eql(u8, arg.view(), "--hard")) return true;
-            } else if (std.mem.eql(u8, subcommand, "push")) {
-                for (args[1..]) |arg| if (isGitForceFlag(arg.view())) return true;
-            } else if (std.mem.eql(u8, subcommand, "clean")) {
-                var force = false;
-                for (args[1..]) |arg| {
-                    if (isGitForceFlag(arg.view())) force = true;
-                }
-                if (force) return true;
-            }
-        }
-        if (std.mem.eql(u8, command, "find")) {
-            for (args) |arg| if (std.mem.eql(u8, arg.view(), "-delete")) return true;
-        }
-        if (std.mem.eql(u8, command, "curl") or std.mem.eql(u8, command, "wget")) {
-            download_source = true;
-        }
-        if (shellInterpreter(command)) {
-            interpreter_seen = true;
-            for (args, 0..) |arg, index| {
-                if (std.mem.eql(u8, arg.view(), "-c") and containsDestructiveScript(args[index + 1 ..])) return true;
-            }
-        }
-        i = end;
-    }
-    return download_source and interpreter_seen;
-}
-
 /// El argumento de `cmd` (sin espacios alrededor) si `text` es ese comando,
 /// solo o seguido de espacio; null si es otro.
 fn slashArg(text: []const u8, cmd: []const u8) ?[]const u8 {
@@ -711,6 +579,39 @@ fn phraseAfterConnector(line: []const u8) []const u8 {
 /// tool call por respuesta), pero para la TUI es la respuesta final: no se
 /// realimenta el template ni se gasta otra llamada. Una tool call malformada
 /// llega con `has_tool_calls = true` y sigue el camino de reintento.
+/// `reasoning_content` del mensaje que devolvió el proveedor, guardado en
+/// `extra.response` del FormatError.
+fn responseReasoningOf(msg: std.json.Value) ?std.json.Value {
+    if (msg != .object) return null;
+    const extra = msg.object.get("extra") orelse return null;
+    if (extra != .object) return null;
+    const response = extra.object.get("response") orelse return null;
+    if (response != .object) return null;
+    const choices = response.object.get("choices") orelse return null;
+    if (choices != .array or choices.array.items.len == 0) return null;
+    const first = choices.array.items[0];
+    if (first != .object) return null;
+    const message = first.object.get("message") orelse return null;
+    if (message != .object) return null;
+    const rc = message.object.get("reasoning_content") orelse return null;
+    if (rc != .string or rc.string.len == 0) return null;
+    return rc;
+}
+
+/// `{id, model, created, usage}` de la respuesta: lo que el diagnóstico de
+/// cache necesita sin guardar dos veces el texto de la respuesta.
+fn responseSummaryOf(alloc: std.mem.Allocator, extra: std.json.Value) !?std.json.Value {
+    if (extra != .object) return null;
+    const response = extra.object.get("response") orelse return null;
+    if (response != .object) return null;
+    var out: std.json.ObjectMap = .empty;
+    for ([_][]const u8{ "id", "model", "created", "usage" }) |key| {
+        if (response.object.get(key)) |v| try out.put(alloc, key, v);
+    }
+    if (out.count() == 0) return null;
+    return .{ .object = out };
+}
+
 fn conversationalAnswerOf(msg: std.json.Value) ?[]const u8 {
     if (msg != .object) return null;
     const extra = msg.object.get("extra") orelse return null;
@@ -792,7 +693,10 @@ fn sanitizeAssistantTerminalText(alloc: std.mem.Allocator, text: []const u8) ![]
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
-    for (text) |byte| {
+    for (text, 0..) |byte, i| {
+        // CRLF es un fin de línea: el \r se descarta (escapado, dejaba un
+        // «\x0d» visible al final de cada renglón y partía las tablas).
+        if (byte == '\r' and i + 1 < text.len and text[i + 1] == '\n') continue;
         switch (byte) {
             0x1b => try out.appendSlice(alloc, "\\x1b"),
             0x7f => try out.appendSlice(alloc, "\\x7f"),
@@ -1043,6 +947,17 @@ const empty_submit_feedback =
     "so reply now with a plain-text summary for them: what you did, the results, and anything " ++
     "you could not do and why (failed steps, missing remote, skipped checks). Do not run more commands.";
 
+/// Qué sigue tras una acción (o un grupo paralelo) del paso.
+const StepFlow = enum {
+    /// La siguiente acción del paso.
+    next,
+    /// Las observaciones ya están en el historial: se vuelve al modelo sin
+    /// correr el resto del paso (el reintento de una entrega vacía).
+    requery,
+    /// El turno termina: entrega, Esc o error de ejecución.
+    end_turn,
+};
+
 const StepCommandResult = struct {
     cmd: []const u8,
     out: std.json.Value,
@@ -1189,6 +1104,10 @@ pub const ThriftyApp = struct {
     /// El proveedor ya rechazó una vez este turno por tamaño: se compacta
     /// agresivo y se reintenta UNA sola vez.
     overflow_retried: bool = false,
+    /// Ventana aprendida de un rechazo por tamaño del proveedor y el modelo
+    /// al que vale (PLAN_PARIDAD_CACHE_DSH B2). Solo baja la del registro.
+    learned_window: ?u32 = null,
+    learned_window_model: []const u8 = "",
     /// Herramienta en vuelo AHORA (`bash: pytest -q`), dueña de la memoria.
     /// Alimenta el segmento del footer para que el turno diga qué hace.
     current_activity: ?[]u8 = null,
@@ -1197,6 +1116,18 @@ pub const ThriftyApp = struct {
     compaction_progress: compaction_activity.State = .{},
     total_cost: f64 = 0,
     usage_turns: usize = 0,
+    /// Llamadas facturadas que no son mensajes del historial (resúmenes de
+    /// compactación) y llamadas abortadas sin uso conocido. Cada registro es
+    /// `{"kind", "at", "extra": {...}}`: `extra` con las mismas claves de uso
+    /// que un mensaje, así `usageOf` lo lee igual (PLAN_PARIDAD_CACHE_DSH
+    /// T5/T12). Se persiste en `sessions.aux_usage`.
+    aux_calls: std.ArrayList(std.json.Value) = .empty,
+    /// Hay registros auxiliares sin guardar.
+    aux_dirty: bool = false,
+    /// Primer mensaje y primer registro auxiliar del turno en curso: la línea
+    /// del turno suma TODAS sus llamadas, no solo la última (T3).
+    turn_msg_start: usize = 0,
+    turn_aux_start: usize = 0,
     last_user_entry: ?u32 = null,
     exit_flag: bool = false,
     /// Thrifty UX (post-entrega 4): true mientras el query del modelo está
@@ -1224,6 +1155,9 @@ pub const ThriftyApp = struct {
     cancel_requested: bool = false,
     /// Comunicación con el hilo del query: resultado pendiente.
     query_pending: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Queries terminados (palabra del futex): la espera del modelo despierta
+    /// con la respuesta, no al final de un tick fijo (fx: por evento).
+    query_done: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     query_result: ?std.json.Value = null,
     query_err: ?anyerror = null,
     should_exit: ?*bool = null,
@@ -1236,6 +1170,9 @@ pub const ThriftyApp = struct {
     /// Comando en vuelo (fx: worker de ejecución). El hilo del comando baja
     /// la bandera al terminar; el bucle principal pinta mientras tanto.
     command_pending: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Comandos terminados (palabra del futex): la espera de un comando
+    /// despierta apenas termina, no tras un sueño fijo.
+    command_done: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     command_result: ?std.json.Value = null,
     command_err: ?anyerror = null,
     /// Cache de filas del frame previo + reloj de frame (diff mínimo).
@@ -1332,6 +1269,13 @@ pub const ThriftyApp = struct {
     show_tools: bool = true,
     /// Modo de confirmación para comandos bash (finding #18).
     confirm_mode: bool = false,
+    /// Full access: /yolo y --yolo; manda sobre confirm_mode.
+    full_access: bool = false,
+    /// Vista previa del razonamiento: /thinking y `agent.show_thinking`.
+    show_thinking: bool = false,
+    /// Filas de vista previa ya pintadas en este query: la franja no encoge
+    /// mientras el modelo piensa (sin brincos si un reintento vacía el tap).
+    thinking_preview_peak: u16 = 0,
     /// Ejecución multitask en paralelo (MULTITASK).
     multitask: bool = true,
     /// Sesiones: directorio, id de esta sesión y catálogo de /resume.
@@ -1457,6 +1401,8 @@ pub const ThriftyApp = struct {
             // quedaba siempre en su default y la opción se ignoraba.
             .format_error_limit = opts.format_error_limit,
             .confirm_mode = opts.confirm_mode,
+            .full_access = opts.full_access,
+            .show_thinking = opts.show_thinking,
             .multitask = opts.multitask,
             .shell = .{ .layout = layout },
         };
@@ -1475,8 +1421,9 @@ pub const ThriftyApp = struct {
                 self.history_error = err;
             }
         }
-        if (opts.initial_theme_light) |light| ui_render.initTheme(light, null);
+        if (opts.initial_theme_light) |light| applyThriftyTheme(light);
         self.loadInterfacePreferences();
+        self.ib.reasoning.setListening(self.show_thinking);
         // Thrifty UX (post-entrega 6): system prompt del arnés como primer
         // mensaje de la conversación (protocolo mini-swe-agent: el modelo
         // responde con bash tool calls).
@@ -1538,6 +1485,8 @@ pub const ThriftyApp = struct {
         // soltar cualquier memoria de la app.
         self.drainPersistJob();
         self.messages.deinit(self.alloc);
+        self.aux_calls.deinit(self.alloc);
+        if (self.learned_window_model.len > 0) self.alloc.free(self.learned_window_model);
         self.shell.deinit(self.alloc);
         self.composer.deinit(self.alloc);
         self.frame.deinit(self.alloc);
@@ -2247,6 +2196,12 @@ pub const ThriftyApp = struct {
     }
 
     /// Un submit con texto: desde el composer o desde la cola de steering.
+    /// Envía `text` como si se hubiera tecleado y presionado Enter, sin pasar
+    /// byte a byte por el composer (contratos con mensajes enormes).
+    pub fn submitTextForTesting(self: *ThriftyApp, text: []const u8) anyerror!void {
+        return self.submitText(text);
+    }
+
     fn submitText(self: *ThriftyApp, text: []const u8) anyerror!void {
         const trimmed_text = std.mem.trim(u8, text, " \t\r\n");
         const candidate_cmd_text = textAfterImagePlaceholders(trimmed_text);
@@ -2274,6 +2229,7 @@ pub const ThriftyApp = struct {
         const is_clear = is_slash and (std.mem.eql(u8, cmd, "/clear") or std.mem.eql(u8, cmd, "/new"));
         const is_theme = is_slash and std.mem.eql(u8, cmd, "/theme");
         const is_yolo = is_slash and std.mem.eql(u8, cmd, "/yolo");
+        const is_thinking = is_slash and std.mem.eql(u8, cmd, "/thinking");
         const is_compact = is_slash and std.mem.eql(u8, cmd, "/compact");
         const is_records = is_slash and std.mem.eql(u8, cmd, "/records");
         const is_revert = is_slash and std.mem.eql(u8, cmd, "/revert");
@@ -2285,7 +2241,7 @@ pub const ThriftyApp = struct {
         const is_tools = is_slash and std.mem.eql(u8, cmd, "/tools");
         const is_paste = is_slash and std.mem.eql(u8, cmd, "/paste");
         const is_image = is_slash and (std.mem.eql(u8, cmd, "/image") or std.mem.eql(u8, cmd, "/img"));
-        const is_command = is_exit or is_help or is_usage or is_clear or is_theme or is_yolo or
+        const is_command = is_exit or is_help or is_usage or is_clear or is_theme or is_yolo or is_thinking or
             is_compact or is_records or is_model or is_effort or is_verbose or is_resume or
             is_rename or is_tools or is_paste or is_image or is_revert;
 
@@ -2399,25 +2355,58 @@ pub const ThriftyApp = struct {
             try self.paintFrame();
             return;
         }
-        // /yolo: alternar o fijar el modo de confirmación de comandos (finding #18).
+        // /yolo: alternar o fijar full access (finding #18). Sin argumento
+        // alterna según confirm_mode, como antes; full_access lo acompaña.
         if (is_yolo) {
-            if (arg.len == 0) {
-                self.confirm_mode = !self.confirm_mode;
-            } else if (std.mem.eql(u8, arg, "on")) {
-                self.confirm_mode = false;
-            } else if (std.mem.eql(u8, arg, "off")) {
-                self.confirm_mode = true;
-            } else {
+            const enable = if (arg.len == 0)
+                self.confirm_mode
+            else if (std.mem.eql(u8, arg, "on"))
+                true
+            else if (std.mem.eql(u8, arg, "off"))
+                false
+            else {
                 try self.writeNotice("usa /yolo [on|off]");
                 return;
-            }
-            const msg = try std.fmt.allocPrint(self.alloc, "{s}mode {s} (confirmation {s}){s}\n", .{
+            };
+            self.confirm_mode = !enable;
+            self.full_access = enable;
+            const msg = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}\n", .{
                 ui_render.dim_style,
-                if (!self.confirm_mode) "yolo" else "confirm",
-                if (self.confirm_mode) "enabled" else "disabled",
+                if (enable)
+                    "full access on · commands run without confirmation"
+                else
+                    "full access off · destructive commands ask first",
                 ui_render.reset_style,
             });
             defer self.alloc.free(msg);
+            try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, msg, true, .welcome);
+            try self.paintFrame();
+            return;
+        }
+        // /thinking: vista previa del razonamiento bajo «• Thinking». Apagada,
+        // el request vuelve a ser el de siempre (sin streaming).
+        if (is_thinking) {
+            if (arg.len == 0) {
+                self.show_thinking = !self.show_thinking;
+            } else if (std.mem.eql(u8, arg, "on")) {
+                self.show_thinking = true;
+            } else if (std.mem.eql(u8, arg, "off")) {
+                self.show_thinking = false;
+            } else {
+                try self.writeNotice("usa /thinking [on|off]");
+                return;
+            }
+            self.ib.reasoning.setListening(self.show_thinking);
+            const msg = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}\n", .{
+                ui_render.dim_style,
+                if (self.show_thinking)
+                    "thinking on · live preview of the model's reasoning"
+                else
+                    "thinking off",
+                ui_render.reset_style,
+            });
+            defer self.alloc.free(msg);
+            self.persistInterfaceSetting("thinking", if (self.show_thinking) "on" else "off");
             try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, msg, true, .welcome);
             try self.paintFrame();
             return;
@@ -2645,91 +2634,7 @@ pub const ThriftyApp = struct {
         // facturada. El badge del footer sólo promedia la sesión; después de
         // compactar hace falta ver si ESA petición pegó al cache.
         if (is_usage) {
-            const cum = self.cumulativeTokens();
-            const fresh = cum.uncached();
-            var in_buf: [16]u8 = undefined;
-            var out_buf: [16]u8 = undefined;
-            var cached_buf: [16]u8 = undefined;
-            var fresh_buf: [16]u8 = undefined;
-            var pct_buf: [8]u8 = undefined;
-            var last_prompt_buf: [16]u8 = undefined;
-            var last_completion_buf: [16]u8 = undefined;
-            var last_cached_buf: [16]u8 = undefined;
-            var last_pct_buf: [8]u8 = undefined;
-
-            var cache_line: []const u8 = "";
-            if (cum.cached + fresh > 0) {
-                cache_line = try std.fmt.allocPrint(self.alloc, "  cached {s} {s} · fresh {s}\n", .{
-                    ui_render.compactTokenCount(cum.cached, &cached_buf),
-                    percentText(&pct_buf, cum.hitPercent()),
-                    ui_render.compactTokenCount(fresh, &fresh_buf),
-                });
-            }
-            defer {
-                if (cache_line.len > 0) self.alloc.free(cache_line);
-            }
-
-            var last_line: []const u8 = "";
-            if (self.lastCallTokens()) |last| {
-                last_line = try std.fmt.allocPrint(self.alloc, "  last call ↑{s} ↓{s} · cached {s} {s}\n", .{
-                    ui_render.compactTokenCount(last.prompt, &last_prompt_buf),
-                    ui_render.compactTokenCount(last.completion, &last_completion_buf),
-                    ui_render.compactTokenCount(last.cached, &last_cached_buf),
-                    percentText(&last_pct_buf, last.hitPercent()),
-                });
-            }
-            defer {
-                if (last_line.len > 0) self.alloc.free(last_line);
-            }
-
-            // Serie historica: cuando empezo a pegar el cache y si se sostuvo.
-            // Se deriva del historial, no de una consulta nueva: cero riesgo
-            // de prefijo y cero llamadas de mas.
-            var series_line: []const u8 = "";
-            var pcts: std.ArrayList(u8) = .empty;
-            defer pcts.deinit(self.alloc);
-            try self.collectHitPercents(&pcts);
-            if (pcts.items.len > 0) {
-                const spark = try usage_series.sparkline(self.alloc, pcts.items, usage_series.max_samples_default);
-                defer if (spark.len > 0) self.alloc.free(spark);
-                var first_buf: [8]u8 = undefined;
-                var last_buf: [8]u8 = undefined;
-                const first = std.fmt.bufPrint(&first_buf, "{d}%", .{pcts.items[0]}) catch "?";
-                const last = std.fmt.bufPrint(&last_buf, "{d}%", .{pcts.items[pcts.items.len - 1]}) catch "?";
-                series_line = if (pcts.items[0] == pcts.items[pcts.items.len - 1])
-                    try std.fmt.allocPrint(self.alloc, "  cache hit {s} {s}\n", .{ spark, first })
-                else
-                    try std.fmt.allocPrint(self.alloc, "  cache hit {s} {s}→{s}\n", .{ spark, first, last });
-            }
-            defer {
-                if (series_line.len > 0) self.alloc.free(series_line);
-            }
-
-            const cost_str = if (self.total_cost > 0)
-                try std.fmt.allocPrint(self.alloc, "${d:.2}", .{self.total_cost})
-            else if (self.usage_turns > 0 and self.total_cost == 0)
-                try self.alloc.dupe(u8, "$ —")
-            else
-                try self.alloc.dupe(u8, "$0.00");
-            defer self.alloc.free(cost_str);
-
-            const card = try std.fmt.allocPrint(
-                self.alloc,
-                "{s}usage{s}\n  {d} calls · {s} · ↑{s} ↓{s}\n{s}  arenas {d}/{d} live\n{s}{s}\n",
-                .{
-                    ui_render.subtitle_style,
-                    ui_render.reset_style,
-                    self.usage_turns,
-                    cost_str,
-                    ui_render.compactTokenCount(cum.prompt, &in_buf),
-                    ui_render.compactTokenCount(cum.completion, &out_buf),
-                    cache_line,
-                    self.liveQueryArenaCount(),
-                    self.query_arenas_count,
-                    last_line,
-                    series_line,
-                },
-            );
+            const card = try self.usageCardText(self.alloc);
             defer self.alloc.free(card);
             try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, card, true, .welcome);
             try self.paintFrame();
@@ -2747,6 +2652,8 @@ pub const ThriftyApp = struct {
             self.usage_turns = 0;
             self.total_cost = 0;
             self.steps_used = 0;
+            self.aux_calls.clearRetainingCapacity();
+            self.aux_dirty = false;
             self.shell.transcript.clearRetainingCapacity();
             // Los adjuntos de imagen pertenecen a la conversación limpiada.
             for (self.attached_images.items) |image| types.freeImageAttachment(self.alloc, image);
@@ -2786,7 +2693,7 @@ pub const ThriftyApp = struct {
         if (is_theme) {
             const theme_arg = if (arg.len > 0) arg else std.mem.trim(u8, text["/theme".len..], " ");
             if (std.mem.eql(u8, theme_arg, "light") or std.mem.eql(u8, theme_arg, "dark")) {
-                ui_render.initTheme(std.mem.eql(u8, theme_arg, "light"), null);
+                applyThriftyTheme(std.mem.eql(u8, theme_arg, "light"));
                 self.persistInterfaceSetting("theme", theme_arg);
                 self.invalidateFrameRowsCache();
                 const card = try std.fmt.allocPrint(
@@ -2847,6 +2754,8 @@ pub const ThriftyApp = struct {
         const cum = self.cumulativeTokens();
         self.turn_tokens_in = @intCast(cum.prompt);
         self.turn_tokens_out = @intCast(cum.completion);
+        self.turn_msg_start = self.messages.items.len;
+        self.turn_aux_start = self.aux_calls.items.len;
         self.thinking = true;
         try self.paintFrame();
         if (self.model) |m| {
@@ -2916,6 +2825,9 @@ pub const ThriftyApp = struct {
     }
 
     fn runAgentTurn(self: *ThriftyApp, m: root.Model) anyerror!void {
+        // Lo que cambió fuera de la sesión (otra terminal, el IDE, un pull)
+        // se ve al empezar cada turno, no a los 30 s del poll.
+        if (self.opts.grepy_turn) |t| t.call(t.ctx);
         {
             // Thrifty UX (post-entrega 6): BUCLE DEL AGENTE del arnés con
             // estatus visible como fx: query (hilo + bullet parpadeante) →
@@ -3022,6 +2934,42 @@ pub const ThriftyApp = struct {
         } else {
             self.opts.context_window = root.models.context_windows.lookup(model_name);
         }
+        if (self.learned_window) |learned| {
+            if (std.mem.eql(u8, self.learned_window_model, model_name)) {
+                self.opts.context_window = if (self.opts.context_window) |w| @min(w, learned) else learned;
+            }
+        }
+    }
+
+    /// El proveedor rechazó el request por tamaño: su límite real es menor
+    /// que la ventana registrada. Se toma la cifra del error, o lo que se
+    /// mandaba, y la ventana efectiva baja a eso: así la compactación
+    /// automática corre ANTES del próximo overflow en vez de recortar la
+    /// vista en cada paso (muse-wonder: 223 llamadas al 56.5% de hit).
+    fn learnWindowFromOverflow(self: *ThriftyApp, error_text: []const u8) !void {
+        const sent = self.estimatedContextTokens();
+        const learned: u64 = root.models.context_windows.limitFromOverflowText(error_text) orelse sent;
+        if (learned < 1000) return;
+        const capped: u32 = @intCast(@min(learned, std.math.maxInt(u32)));
+        if (self.opts.context_window) |current| {
+            if (capped >= current) return;
+        }
+        const before = self.opts.context_window;
+        self.opts.context_window = capped;
+        self.learned_window = capped;
+        if (self.learned_window_model.len > 0) self.alloc.free(self.learned_window_model);
+        self.learned_window_model = try self.alloc.dupe(u8, self.current_model_name);
+        var now_buf: [16]u8 = undefined;
+        var was_buf: [16]u8 = undefined;
+        const note = if (before) |w|
+            try std.fmt.allocPrint(self.alloc, "ventana real ≈{s} (el proveedor rechazó por tamaño; el registro decía {s}) · se compacta antes", .{
+                ui_render.compactTokenCount(capped, &now_buf),
+                ui_render.compactTokenCount(w, &was_buf),
+            })
+        else
+            try std.fmt.allocPrint(self.alloc, "ventana real ≈{s} (el proveedor rechazó por tamaño) · se compacta antes", .{ui_render.compactTokenCount(capped, &now_buf)});
+        defer self.alloc.free(note);
+        try self.writeInfo(note);
     }
 
     /// Un mensaje de la cola es para el modelo salvo que esté vacío o sea un
@@ -3212,16 +3160,18 @@ pub const ThriftyApp = struct {
             else
                 parallel_execution.LeadingGroup{ .kind = .mutating, .len = 1 };
 
-            if (group.kind == .read_only and group.len > 1) {
-                const batch = remaining[0..group.len];
-                const should_exit = try self.runParallelActionBatch(m, msg, actions, batch, &outputs, &results, content);
-                if (should_exit) return true;
-                action_idx += group.len;
-            } else {
-                const action = actions[action_idx];
-                const should_exit = try self.runSingleAction(m, msg, actions, action, &outputs, &results, content);
-                if (should_exit) return true;
-                action_idx += 1;
+            const width: usize = if (group.kind == .read_only and group.len > 1) group.len else 1;
+            const flow = if (width > 1)
+                try self.runParallelActionBatch(m, msg, actions, remaining[0..width], &outputs, &results, content)
+            else
+                try self.runSingleAction(m, msg, actions, actions[action_idx], &outputs, &results, content);
+            switch (flow) {
+                .next => action_idx += width,
+                // Las observaciones del paso ya están en el historial (p. ej.
+                // el reintento de una entrega vacía): lo que el modelo puso
+                // después no corre y se vuelve a consultar al modelo.
+                .requery => return false,
+                .end_turn => return true,
             }
         }
         try self.flushCommandStep(results.items);
@@ -3234,6 +3184,361 @@ pub const ThriftyApp = struct {
         return false;
     }
 
+    fn rejectedOf(action: std.json.Value) ?[]const u8 {
+        if (action != .object) return null;
+        const r = action.object.get("rejected") orelse return null;
+        return if (r == .string and r.string.len > 0) r.string else null;
+    }
+
+    fn rejectedOutput(self: *ThriftyApp, why: []const u8) !std.json.Value {
+        var o: std.json.ObjectMap = .empty;
+        try o.put(self.alloc, "output", .{ .string = try self.alloc.dupe(u8, why) });
+        try o.put(self.alloc, "returncode", .{ .integer = 1 });
+        try o.put(self.alloc, "exception_info", .{ .string = "" });
+        return .{ .object = o };
+    }
+
+    /// Un comando que no es de lectura terminó: lo que cambió (o el hecho
+    /// de que pudo cambiar algo) queda anotado para Grepy.
+    fn noteWorkspaceWrite(self: *ThriftyApp, action: std.json.Value, changes: []const edit_watch.Change) void {
+        const rt = grepy_runtime.current orelse return;
+        if (changes.len > 0) {
+            var paths: [16][]const u8 = undefined;
+            const n = @min(paths.len, changes.len);
+            for (changes[0..n], 0..) |c, i| paths[i] = c.path;
+            rt.markDirty(paths[0..n]);
+        } else if (!parallel_execution.isReadOnlyAction(action)) {
+            // Escribió algo que edit_watch no ve (git pull, un formatter):
+            // la huella git del próximo turno dirá cuánto.
+            rt.markDirtyUnnamed(0);
+        }
+        if (self.opts.grepy_kick) |kick| kick.call(kick.ctx);
+    }
+
+    fn metaStr(meta: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+        const v = meta.get(key) orelse return null;
+        return if (v == .string) v.string else null;
+    }
+
+    fn metaBool(meta: std.json.ObjectMap, key: []const u8) bool {
+        const v = meta.get(key) orelse return false;
+        return v == .bool and v.bool;
+    }
+
+    /// Corre un comando auxiliar de Grepy (reintento, ventana de brg,
+    /// contraste con exact) y devuelve su texto; "" si falló.
+    fn grepyFollowup(self: *ThriftyApp, cmd: []const u8) ![]const u8 {
+        const executed = try self.executeCommandLiveEx(cmd, false);
+        const out = executed.out orelse return "";
+        return outputTextOf(out);
+    }
+
+    /// Post-proceso Grepy (PLAN_GREPY_INDEXACION fase 5): la forma de la
+    /// salida, los follow-ups y las notas, antes de que el modelo la vea.
+    fn finishGrepyOutput(self: *ThriftyApp, action: std.json.Value, cmd: []const u8, out: std.json.Value) !std.json.Value {
+        if (out != .object or action != .object) return out;
+        const meta_v = action.object.get("grepy_meta") orelse return out;
+        if (meta_v != .object) return out;
+        const meta = meta_v.object;
+        // Todo lo intermedio va a una arena de esta llamada; solo el texto
+        // final se copia al historial.
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const mode = metaStr(meta, "mode") orelse return out;
+        var engine = metaStr(meta, "engine") orelse "";
+        const query = metaStr(meta, "query") orelse "";
+        const op = metaStr(meta, "op") orelse "";
+        const limit: ?u32 = if (meta.get("limit")) |l| (if (l == .integer and l.integer > 0) @intCast(@min(l.integer, std.math.maxInt(u32))) else null) else null;
+        const original = outputTextOf(out);
+        var text: []const u8 = original;
+        var rc = outputReturnCodeOf(out);
+        var notes: std.ArrayList([]const u8) = .empty;
+        const rt = grepy_runtime.current;
+        const root_dir = if (rt) |r| r.root else "";
+
+        // 1. Otro proceso escribe el índice: reintento corto. Solo en los
+        //    motores con índice, con error, y con el aviso al principio (una
+        //    búsqueda exact de "LOCK.BUSY" no es un lock).
+        //    Hasta ~20 s en total (1+2+3+4+5+5), como prometía el plan
+        //    (antes eran 2 × 3 s); Esc corta la espera.
+        //    Las decisiones salen de `grepy_shape.postPlan` (pura).
+        const plan_in: grepy_shape.PostInput = .{
+            .mode = mode,
+            .engine = engine,
+            .op = op,
+            .cmd = cmd,
+            .listing = metaBool(meta, "listing"),
+            .has_path = metaStr(meta, "path") != null,
+        };
+        var tries: usize = 0;
+        while (tries < grepy_shape.lock_retry_delays_s.len and !self.cancel_requested) : (tries += 1) {
+            var pi = plan_in;
+            pi.rc = rc;
+            pi.text = text;
+            if (!grepy_shape.postPlan(pi).lock_retry) break;
+            const again = try self.grepyFollowupFull(try std.fmt.allocPrint(a, "sleep {d}; {s}", .{ grepy_shape.lock_retry_delays_s[tries], cmd }));
+            text = again.text;
+            rc = again.rc;
+        }
+        // 1b. concept mientras se construye su índice (primer build de un
+        //     repo grande): hasta 20 s de espera, cortable con Esc. Si
+        //     termina, se busca con el motor de verdad; si no, queda el
+        //     respaldo de texto con su aviso.
+        const wait_plan = blk: {
+            var pi = plan_in;
+            pi.rc = rc;
+            pi.text = text;
+            break :blk grepy_shape.postPlan(pi);
+        };
+        if (wait_plan.concept_wait) if (rt) |r| {
+            const t0 = fsutil.nowF64();
+            var waited: u64 = 0;
+            while (waited < grepy_shape.concept_wait_ms and !self.cancel_requested and r.conceptUnavailable() and r.conceptBuilding()) : (waited += grepy_shape.concept_wait_step_ms) {
+                _ = try self.grepyFollowup(try std.fmt.allocPrint(a, "sleep {d}.{d}", .{ grepy_shape.concept_wait_step_ms / 1000, (grepy_shape.concept_wait_step_ms % 1000) / 100 }));
+            }
+            if (!r.conceptUnavailable() and !self.cancel_requested) {
+                const opts = r.buildOptions();
+                const args: grepy_mod.Args = .{
+                    .query = query,
+                    .mode = .concept,
+                    .path = metaStr(meta, "path"),
+                    .file_type = metaStr(meta, "file_type"),
+                    .include = metaStr(meta, "include"),
+                    .limit = limit,
+                };
+                const again = try self.grepyFollowupFull(try grepy_mod.buildCommandWith(a, args, opts));
+                text = again.text;
+                rc = again.rc;
+                engine = @tagName(opts.concept);
+                try notes.append(a, try std.fmt.allocPrint(a, "[Grepy: waited {d:.0} s for the concept index to finish its first build.]", .{fsutil.nowF64() - t0}));
+            }
+        };
+        const graph_text = text;
+        const plan = blk: {
+            var pi = plan_in;
+            pi.engine = engine;
+            pi.rc = rc;
+            pi.text = text;
+            break :blk grepy_shape.postPlan(pi);
+        };
+
+        // 2. La forma según modo y motor.
+        if (plan.shape == .rg_json) {
+            text = try grepy_shape.budgetPlain(a, try grepy_shape.shapeRgJson(a, text, limit), grepy_shape.budget_cp);
+        } else if (plan.shape == .listing) {
+            text = try grepy_shape.budgetPlain(a, text, grepy_shape.budget_cp);
+        } else if (plan.shape == .lines) {
+            text = try grepy_shape.budgetLines(a, text, grepy_shape.budget_cp);
+        } else if (plan.shape == .semble_brg) {
+            // semble devuelve rutas relativas a la raíz: el filtro también.
+            var path_rel: ?[]const u8 = metaStr(meta, "path");
+            if (path_rel) |p| {
+                if (p.len > 0 and p[0] == '/') {
+                    path_rel = try grepy_mod.rootRelative(a, p, .{ .root = root_dir });
+                } else {
+                    const cwd_rel = if (rt) |r| r.cwd_rel else "";
+                    const joined = try std.fs.path.resolvePosix(a, &.{ "/", cwd_rel, p });
+                    path_rel = if (joined.len <= 1) null else joined[1..];
+                }
+            }
+            const filter: grepy_shape.BrgFilter = .{
+                .path = path_rel,
+                .file_type = metaStr(meta, "file_type"),
+                .include = metaStr(meta, "include"),
+                .max_files = if (limit) |n| @min(n, 30) else 10,
+            };
+            if (try grepy_shape.parseSemble(a, text, filter)) |hits| {
+                const stems = try grepy_mod.queryStems(a, query);
+                const rg_out = if (try grepy_shape.brgCommand(a, hits, stems, root_dir)) |c| try self.grepyFollowup(c) else "";
+                text = try grepy_shape.formatBrg(a, hits, rg_out, stems, filter);
+            }
+        } else if (plan.shape == .cbm_calls or plan.shape == .cbm_affected or plan.shape == .cbm_node) {
+            if (plan.shape == .cbm_calls) {
+                var rows = (try grepy_cbm.parseRows(a, text)) orelse null;
+                var totals = grepy_cbm.parseTotals(text);
+                // `Type::name` cuyo tipo no está en el nombre calificado de
+                // cbm (métodos de structs Zig): se pregunta sin el tipo.
+                if (rows != null and rows.?.len == 0 and grepy_cbm.splitSymbol(query).qualifier != null) {
+                    if (rt) |r| {
+                        const again_cmd = try grepy_cbm.buildCallsCommand(a, query, metaStr(meta, "path"), !std.mem.eql(u8, op, "callees"), r.buildOptions(), false);
+                        const again = try self.grepyFollowup(again_cmd);
+                        rows = (try grepy_cbm.parseRows(a, again)) orelse rows;
+                        totals = grepy_cbm.parseTotals(again);
+                    }
+                }
+                if (rows) |r| {
+                    text = try grepy_cbm.formatCallsTotals(a, r, query, !std.mem.eql(u8, op, "callees"), totals);
+                    rc = 0;
+                }
+            } else if (plan.shape == .cbm_affected) {
+                // Los archivos que llegan al pedido, separando los tests.
+                if (try grepy_cbm.parseRows(a, text)) |rows| if (rt) |r| {
+                    const opts = r.buildOptions();
+                    const files = try grepy_cbm.affectedFiles(a, .{ .query = query, .mode = .graph, .graph_op = .affected, .path = metaStr(meta, "path") }, opts);
+                    var known = rows.len > 0;
+                    if (!known) for (files) |f| {
+                        if (try grepy_cbm.parseRows(a, try self.grepyFollowup(try grepy_cbm.buildFileKnownCommand(a, f, opts)))) |kr| if (kr.len > 0) {
+                            known = true;
+                            break;
+                        };
+                    };
+                    var inline_tests: std.ArrayList([]const u8) = .empty;
+                    for (files) |f| {
+                        // Solo fuentes del proyecto (nunca un `..` ni un FIFO).
+                        if (!(std.mem.endsWith(u8, f, ".zig") or std.mem.endsWith(u8, f, ".rs"))) continue;
+                        if (f.len == 0 or f[0] == '/' or std.mem.indexOf(u8, f, "..") != null) continue;
+                        const content = fsutil.readFileAlloc(a, try std.fmt.allocPrint(a, "{s}/{s}", .{ r.root, f })) catch continue;
+                        if (grepy_cbm.hasInlineTests(f, content)) try inline_tests.append(a, f);
+                    }
+                    text = try grepy_cbm.formatAffected(a, rows, .{ .files = files, .known = known, .inline_tests = inline_tests.items, .totals = grepy_cbm.parseTotals(text) });
+                    rc = 0;
+                };
+            } else if (rt) |r| {
+                // Nombre repetido: con `path`, la definición de ese archivo;
+                // sin él, las candidatas (nunca el JSON de ambigüedad).
+                if (std.mem.eql(u8, op, "node") or std.mem.eql(u8, op, "explore")) {
+                    if (try grepy_cbm.parseAmbiguity(a, text)) |amb| {
+                        const picked: ?[]const u8 = if (metaStr(meta, "path")) |p| grepy_cbm.pickByPath(amb, p) else null;
+                        if (picked) |qn| {
+                            text = try self.grepyFollowup(try grepy_cbm.nodeCommand(a, qn, r.buildOptions()));
+                        } else {
+                            text = try grepy_cbm.formatAmbiguity(a, amb, query);
+                        }
+                    }
+                }
+                text = try grepy_cbm.relativizePaths(a, text, r.root);
+            }
+        }
+
+        // 2b. codegraph no conoce el símbolo (su PRIMERA línea lo dice) y
+        //     cbm sí indexó el proyecto: se le pregunta a cbm.
+        var answered_by_cbm = false;
+        if ((plan.cbm_fallback or plan.rust_via_cbm) and !self.cancel_requested) {
+            if (rt) |r| if (r.isReady(.cbm)) {
+                var opts = r.buildOptions();
+                opts.codegraph_ready = false;
+                opts.graph_primary = .cbm;
+                const args: grepy_mod.Args = .{
+                    .query = query,
+                    .mode = .graph,
+                    .graph_op = grepy_mod.parseGraphOp(op),
+                    .path = metaStr(meta, "path"),
+                };
+                const alt_cmd = try grepy_mod.buildCommandWith(a, args, opts);
+                const alt = try self.grepyFollowup(alt_cmd);
+                const calls = std.mem.eql(u8, op, "callers") or std.mem.eql(u8, op, "callees") or std.mem.eql(u8, op, "impact");
+                const why = if (plan.rust_via_cbm) "[Grepy: Rust symbol; answered by codebase-memory-mcp, more accurate than codegraph on Rust.]" else "[Grepy: codegraph does not know this symbol; answered by codebase-memory-mcp.]";
+                if (calls) {
+                    if (try grepy_cbm.parseRows(a, alt)) |rows| if (rows.len > 0) {
+                        text = try std.fmt.allocPrint(a, "{s}\n{s}", .{ why, try grepy_cbm.formatCallsTotals(a, rows, query, !std.mem.eql(u8, op, "callees"), grepy_cbm.parseTotals(alt)) });
+                        rc = 0;
+                        answered_by_cbm = true;
+                    };
+                } else if (alt.len > 0 and std.mem.indexOf(u8, alt, "\"status\":\"ambiguous\"") == null and std.mem.indexOf(u8, alt, "not found") == null) {
+                    text = try std.fmt.allocPrint(a, "[Grepy: codegraph does not know this symbol; answered by codebase-memory-mcp.]\n{s}", .{try grepy_cbm.relativizePaths(a, alt, r.root)});
+                    rc = 0;
+                    answered_by_cbm = true;
+                }
+            };
+        }
+
+        // 2c. Una ruta fuera del proyecto: concept y graph solo conocen su
+        //     índice (antes respondían 0 hits o "not found" sin avisar).
+        if (plan.outside_check) {
+            if (rt) |r| {
+                if (grepy_mod.pathOutsideRoot(metaStr(meta, "path").?, r.root, r.cwd_rel)) {
+                    try notes.append(a, try std.fmt.allocPrint(a, "[Grepy: path '{s}' is outside the indexed project ({s}); concept and graph only cover that project. exact can search any folder.]", .{ metaStr(meta, "path").?, r.root }));
+                }
+            }
+        }
+
+        // 3. Un grafo que no vio nada se contrasta con exact (desde la raíz,
+        //    descontando la propia definición).
+        if (plan.contrast and !answered_by_cbm and !self.cancel_requested) {
+            const none = if (std.mem.eql(u8, engine, "codegraph"))
+                grepy_shape.codegraphFoundNone(op, graph_text)
+            else
+                std.mem.startsWith(u8, text, "No callers of");
+            if (none) if (try grepy_shape.crossCheckCommandIn(a, query, root_dir)) |c| {
+                const res = try self.grepyFollowupFull(c);
+                // Esc o un error del contraste: no se afirma nada.
+                if (!self.cancel_requested and (res.rc == 0 or res.rc == 1)) {
+                    const defs = try grepy_shape.codegraphDefinitionFiles(a, graph_text);
+                    if (try grepy_shape.crossCheckNoteMinus(a, query, res.text, defs)) |note| try notes.append(a, note);
+                }
+            };
+        }
+
+        // Toda salida de graph cabe bajo los cortes, en líneas enteras.
+        if (plan.budget_graph) text = try grepy_shape.budgetPlain(a, text, grepy_shape.budget_cp);
+
+        // 4. Frescura: el grafo (y zg) no ven lo que cambió después de su
+        //    índice; semble se refresca al consultar.
+        if (rt) |r| {
+            const zg_stale = plan.freshness == .zg;
+            if (plan.freshness != .none and r.isDirty()) {
+                const view = try r.dirtySnapshot(a, 5);
+                const which: grepy_runtime.Engine = if (std.mem.eql(u8, engine, "cbm")) .cbm else if (zg_stale) .zg else .codegraph;
+                if (try grepy_shape.staleNote(a, view.named, view.extra, r.isRefreshing(which))) |note| try notes.append(a, note);
+            }
+        }
+
+        const head_note = metaStr(meta, "note");
+        if (notes.items.len == 0 and head_note == null and std.mem.eql(u8, text, original) and rc == outputReturnCodeOf(out)) {
+            self.logGrepyUsage(a, action, meta, engine, rc, original, original);
+            return out;
+        }
+        var body: std.ArrayList(u8) = .empty;
+        if (head_note) |n| try body.print(a, "{s}\n", .{n});
+        try body.appendSlice(a, text);
+        for (notes.items) |n| try body.print(a, "\n{s}", .{n});
+        self.logGrepyUsage(a, action, meta, engine, rc, original, body.items);
+        var obj = try out.object.clone(self.alloc);
+        try obj.put(self.alloc, "output", .{ .string = try self.alloc.dupe(u8, body.items) });
+        try obj.put(self.alloc, "returncode", .{ .integer = rc });
+        return .{ .object = obj };
+    }
+
+    /// Una línea por llamada en el registro local de uso (si está activo).
+    /// Un error al escribir nunca afecta a la sesión.
+    fn logGrepyUsage(self: *ThriftyApp, a: std.mem.Allocator, action: std.json.Value, meta: std.json.ObjectMap, engine: []const u8, rc: i64, raw: []const u8, final: []const u8) void {
+        if (self.opts.grepy_usage_path.len == 0) return;
+        const kinds = grepy_shape.noteKinds(a, final) catch return;
+        const call_id: []const u8 = if (action == .object) if (action.object.get("tool_call_id")) |v| (if (v == .string) v.string else "") else "" else "";
+        const waited: f64 = blk: {
+            const i = std.mem.indexOf(u8, final, "[Grepy: waited ") orelse break :blk 0;
+            const rest = final[i + "[Grepy: waited ".len ..];
+            const sp = std.mem.indexOfScalar(u8, rest, ' ') orelse break :blk 0;
+            break :blk std.fmt.parseFloat(f64, rest[0..sp]) catch 0;
+        };
+        const line = grepy_shape.usageLine(a, .{
+            .ts = fsutil.nowF64(),
+            .session = self.session_id,
+            .call_id = call_id,
+            .mode = metaStr(meta, "mode") orelse "",
+            .op = metaStr(meta, "op") orelse "",
+            .engine = engine,
+            .rc = rc,
+            .chars_raw = raw.len,
+            .chars_out = final.len,
+            .query_chars = if (metaStr(meta, "query")) |q| q.len else 0,
+            .has_path = metaStr(meta, "path") != null,
+            .multiline = metaBool(meta, "multiline"),
+            .kinds = kinds,
+            .waited_s = waited,
+        }) catch return;
+        fsutil.appendFile(a, self.opts.grepy_usage_path, line, grepy_usage_max_bytes) catch {};
+    }
+
+    const FollowupResult = struct { text: []const u8, rc: i64 };
+
+    fn grepyFollowupFull(self: *ThriftyApp, cmd: []const u8) !FollowupResult {
+        const executed = try self.executeCommandLiveEx(cmd, false);
+        const out = executed.out orelse return .{ .text = "", .rc = -1 };
+        return .{ .text = outputTextOf(out), .rc = outputReturnCodeOf(out) };
+    }
+
     fn runSingleAction(
         self: *ThriftyApp,
         m: root.Model,
@@ -3243,12 +3548,27 @@ pub const ThriftyApp = struct {
         outputs: *std.ArrayList(std.json.Value),
         results: *std.ArrayList(StepCommandResult),
         content: []const u8,
-    ) anyerror!bool {
+    ) anyerror!StepFlow {
         // El comando en sí se ejecuta tal cual viene del modelo (sin alterar).
         const cmd = self.commandOf(action);
         const label = self.grepyLabelOf(action);
         const title = if (self.opts.tool_rows == .detailed) descriptionOf(action) else null;
+        // Veto parcial (Grepy): este call no corre; su observación es el
+        // veto y el resto de la respuesta sí se ejecuta.
+        if (rejectedOf(action)) |why| {
+            const out = try self.rejectedOutput(why);
+            try outputs.append(self.alloc, out);
+            try results.append(self.alloc, .{ .cmd = cmd, .out = out, .label = null, .title = "Not run: search with Grepy" });
+            return .next;
+        }
         self.stream.command_count += 1;
+        // Mientras corre un comando de la sesión (y su radio), el indexador
+        // de Grepy no arranca pasos: el radio consulta el índice de ANTES.
+        // Las búsquedas Grepy no editan: no frenan al indexador (una espera
+        // de concept que lo frenara esperaría a un índice que no arranca).
+        const grepy_rt = if (label == null) grepy_runtime.current else null;
+        if (grepy_rt) |r| r.beginForeground();
+        defer if (grepy_rt) |r| r.endForeground();
         // El footer pasa de "Running (2m31s)" a "Running · bash: <cmd>"
         // (o "Running · Grepy: concept 'x'" si vino de Grepy). En modo
         // detallado dice lo que el paso hace: "Running · Read the index".
@@ -3273,89 +3593,22 @@ pub const ThriftyApp = struct {
         const executed = try self.executeCommandLive(cmd);
         self.clearCurrentActivity();
         if (executed.err) |err| {
-            try self.flushCommandStep(results.items);
-            try self.writeNotice(@errorName(err));
-            while (outputs.items.len < actions.len) {
-                var err_map: std.json.ObjectMap = .empty;
-                try err_map.put(self.alloc, "output", .{ .string = "" });
-                try err_map.put(self.alloc, "returncode", .{ .integer = -1 });
-                try err_map.put(self.alloc, "exception_info", .{ .string = @errorName(err) });
-                try outputs.append(self.alloc, .{ .object = err_map });
-            }
-            _ = try self.appendObservationsOrFallback(m, msg, outputs.items);
-            return true;
+            try outputs.append(self.alloc, try self.execErrorOutput(err));
+            return self.concludeExecutionError(m, msg, actions, outputs, results, err);
         }
-        const out = executed.out.?;
+        const out = if (label != null) try self.finishGrepyOutput(action, cmd, executed.out.?) else executed.out.?;
         const changes: []edit_watch.Change = if (watch) |*w| edit_watch.changes(self.alloc, w) catch &.{} else &.{};
         self.undo.record(self.alloc, changes) catch {};
+        // Lo que el comando escribió deja viejos los índices de Grepy para
+        // esos archivos: se anotan (también si el paso se interrumpe) y el
+        // indexador los refresca cuando termine el comando y su radio.
+        if (label == null) self.noteWorkspaceWrite(action, changes);
         if (self.ib.take()) |interrupt| {
             // El comando actual SÍ corrió (p. ej. el echo que dispara
             // COMPLETE_TASK): su bloque se conserva antes de cerrar.
+            try outputs.append(self.alloc, out);
             try results.append(self.alloc, .{ .cmd = cmd, .out = out, .label = label, .title = title, .changes = changes, .radius = &.{} });
-            try self.flushCommandStep(results.items);
-            if (interrupt.err == error.Submitted) {
-                // fx: la entrega del arnés ES la respuesta final.
-                const submission_raw = if (interrupt.messages.len > 0)
-                    self.assistantContentOf(interrupt.messages[0])
-                else
-                    "";
-                const submission = try repairMojibake(self.alloc, submission_raw);
-                var synth: std.json.ObjectMap = .empty;
-                try synth.put(self.alloc, "role", .{ .string = "assistant" });
-                try synth.put(self.alloc, "content", .{ .string = submission });
-                if (msg == .object) {
-                    if (msg.object.get("extra")) |x| try synth.put(self.alloc, "extra", x);
-                }
-                // La salida del echo trae su salto de línea: vacío es
-                // "solo espacios", no len == 0.
-                const ws = " \t\r\n";
-                if (std.mem.trim(u8, submission, ws).len == 0 and std.mem.trim(u8, content, ws).len == 0) {
-                    // Entrega VACÍA: ni texto ni nada tras el echo. El
-                    // usuario solo ve el mensaje final; cerrar aquí lo
-                    // dejaba sin saber qué pasó (sesión real: push no
-                    // hecho y nadie lo dijo). Se pide el resumen UNA vez.
-                    if (!self.empty_submit_retried) {
-                        self.empty_submit_retried = true;
-                        // Se parte de la salida REAL del echo: el template
-                        // de observación usa sus campos (exception_info...).
-                        var fb: std.json.ObjectMap = .empty;
-                        if (out == .object) {
-                            var it = out.object.iterator();
-                            while (it.next()) |e| try fb.put(self.alloc, e.key_ptr.*, e.value_ptr.*);
-                        }
-                        try fb.put(self.alloc, "output", .{ .string = empty_submit_feedback });
-                        try outputs.append(self.alloc, .{ .object = fb });
-                        self.clearCurrentActivity();
-                        self.stream.phase = .thinking;
-                        try self.paintFrame();
-                        _ = try self.appendObservationsOrFallback(m, msg, outputs.items);
-                        return false;
-                    }
-                    try self.writeNotice("el modelo terminó sin respuesta final (entregó vacío dos veces)");
-                    try self.writeTurnSummary(.{ .object = synth });
-                    return true;
-                }
-                if (submission.len > 0) {
-                    try outputs.append(self.alloc, out);
-                    _ = try self.appendObservationsOrFallback(m, msg, outputs.items);
-                    try self.messages.append(self.alloc, .{ .object = synth });
-                    try self.appendAssistant(.{ .object = synth });
-                } else if (content.len > 0) {
-                    try outputs.append(self.alloc, out);
-                    _ = try self.appendObservationsOrFallback(m, msg, outputs.items);
-                    try self.messages.append(self.alloc, .{ .object = synth });
-                    try self.renderAssistantMarkdown(content);
-                    try self.writeTurnSummary(.{ .object = synth });
-                } else {
-                    try outputs.append(self.alloc, out);
-                    _ = try self.appendObservationsOrFallback(m, msg, outputs.items);
-                    try self.messages.append(self.alloc, .{ .object = synth });
-                    try self.writeTurnSummary(.{ .object = synth });
-                }
-                return true;
-            }
-            if (interrupt.messages.len > 0) try self.appendAssistant(interrupt.messages[0]);
-            return true;
+            return self.concludeInterrupt(m, msg, interrupt, outputs.items.len - 1, outputs, results, content);
         }
         // Radio obligatorio: si el comando cambió una firma, sus callers
         // viajan en la misma observación (el modelo no tiene que acordarse
@@ -3385,11 +3638,17 @@ pub const ThriftyApp = struct {
         // marcada; el resto del paso no corre.
         if (self.cancel_requested) {
             try self.closeCancelledStep(m, msg, actions, outputs, results.items);
-            return true;
+            return .end_turn;
         }
-        return false;
+        return .next;
     }
 
+    /// Un grupo de lecturas en paralelo (fx: el leading read-only group).
+    /// Cada comando corre en su hilo y la TUI sigue pintando; al terminar,
+    /// cada llamada recibe SU resultado en su posición y el paso cierra con
+    /// el mismo código que un comando solo (entrega, error de ejecución,
+    /// Esc). El primer fallo o la primera entrega, en el orden del modelo,
+    /// decide el cierre; lo que los hermanos sí hicieron se reporta tal cual.
     fn runParallelActionBatch(
         self: *ThriftyApp,
         m: root.Model,
@@ -3399,172 +3658,214 @@ pub const ThriftyApp = struct {
         outputs: *std.ArrayList(std.json.Value),
         results: *std.ArrayList(StepCommandResult),
         content: []const u8,
-    ) anyerror!bool {
-        _ = content;
-        for (batch) |_| {
-            self.stream.command_count += 1;
-        }
+    ) anyerror!StepFlow {
+        const env = self.opts.env orelse return error.NoEnvironment;
+        self.stream.command_count += batch.len;
+        const cmds = try self.alloc.alloc([]const u8, batch.len);
+        defer self.alloc.free(cmds);
+        for (batch, cmds) |action, *cmd| cmd.* = self.commandOf(action);
 
-        const slots = try self.alloc.alloc(parallel_execution.ParallelWorkerSlot, batch.len);
-        defer self.alloc.free(slots);
-
-        for (slots, 0..) |*slot, i| {
-            slot.* = parallel_execution.ParallelWorkerSlot.init(self.commandOf(batch[i]), batch[i]);
-            slot.local_ib.abort.store(self.ib.abort.load(.acquire), .release);
-        }
-        defer {
-            for (slots) |*slot| {
-                slot.deinit();
-            }
-        }
-        errdefer {
-            for (slots) |*slot| {
-                slot.local_ib.abort.store(true, .release);
-            }
-        }
-
-        var state = parallel_execution.ParallelCompletionState{};
-        const env = self.opts.env orelse {
-            try self.writeNotice("NoEnvironment");
-            return true;
-        };
-
-        const initial_act = try std.fmt.allocPrint(self.alloc, "Running {d} commands in parallel", .{batch.len});
-        defer self.alloc.free(initial_act);
-        self.setCurrentActivityText(initial_act);
-        try self.paintFrame();
-
-        var started: usize = 0;
-        for (slots) |*slot| {
-            slot.thread = std.Thread.spawn(.{}, parallel_execution.parallelWorkerMain, .{
-                &state,
-                slot,
-                env,
-                self.opts.cwd,
-            }) catch |err| {
-                self.ib.abort.store(true, .release);
-                for (slots[0..started]) |*s| {
-                    s.local_ib.abort.store(true, .release);
-                    if (s.thread) |t| {
-                        t.join();
-                        s.thread = null;
-                    }
-                }
-                return err;
+        // semble usa ~1 GB por proceso: en un grupo, como mucho 2 a la vez.
+        var semble_calls: usize = 0;
+        for (batch) |action| {
+            if (action != .object) continue;
+            const meta = action.object.get("grepy_meta") orelse continue;
+            if (meta == .object) if (metaStr(meta.object, "engine")) |e| {
+                if (std.mem.eql(u8, e, "semble")) semble_calls += 1;
             };
-            started += 1;
         }
-
+        const in_flight: usize = if (semble_calls > 2) 2 else parallel_execution.max_in_flight;
+        var group = try parallel_execution.Group.init(self.alloc, env, self.opts.cwd, cmds, in_flight);
+        defer group.deinit(self.alloc);
+        if (self.ib.aborted()) group.abort();
+        // Los hooks de los contratos ven el grupo como "comando en curso".
+        self.command_pending.store(true, .release);
+        defer self.command_pending.store(false, .release);
+        var activity: [96]u8 = undefined;
         while (true) {
-            if (self.pollCancelled()) {
-                self.ib.abort.store(true, .release);
-                for (slots) |*slot| {
-                    slot.local_ib.abort.store(true, .release);
-                }
-            }
-
-            const completed = state.completed_count.load(.acquire);
-            if (completed >= started) break;
-
-            if (completed > 0) {
-                const act_str = try std.fmt.allocPrint(self.alloc, "Running {d} commands in parallel ({d}/{d} done)", .{ started, completed, started });
-                defer self.alloc.free(act_str);
-                self.setCurrentActivityText(act_str);
-            }
-
-            sleepMs(60);
+            group.pump();
+            if (group.done()) break;
+            if (self.pollCancelled()) group.abort();
+            const settled = group.settledCount();
+            self.setCurrentActivityText(if (settled == 0)
+                std.fmt.bufPrint(&activity, "Running {d} commands in parallel", .{batch.len}) catch ""
+            else
+                std.fmt.bufPrint(&activity, "Running {d} commands in parallel ({d}/{d} done)", .{ batch.len, settled, batch.len }) catch "");
             try self.paintFrame();
+            group.wait(parallel_repaint_ms);
         }
-
-        for (slots) |*slot| {
-            if (slot.thread) |t| {
-                t.join();
-                slot.thread = null;
-            }
-        }
+        group.join();
         self.clearCurrentActivity();
 
-        if (self.cancel_requested) {
-            for (slots, 0..) |*slot, i| {
-                if (slot.result) |res| {
-                    const out = try serialize_mod.deepCopy(self.alloc, res);
-                    try outputs.append(self.alloc, out);
-                    try results.append(self.alloc, .{
-                        .cmd = slot.cmd,
-                        .out = out,
-                        .label = self.grepyLabelOf(batch[i]),
-                        .title = if (self.opts.tool_rows == .detailed) descriptionOf(batch[i]) else null,
-                        .changes = &.{},
-                        .radius = &.{},
-                    });
-                }
-            }
-            try self.closeCancelledStep(m, msg, actions, outputs, results.items);
-            return true;
-        }
-
-        // Ensamblado en orden síncrono estricto por índice original
-        for (slots, 0..) |*slot, i| {
-            const action = batch[i];
-            const cmd = slot.cmd;
+        var first_error: ?anyerror = null;
+        var first_interrupt: ?root.exceptions.Interrupt = null;
+        var interrupt_index: usize = 0;
+        for (batch, cmds, 0..) |action, cmd, i| {
             const label = self.grepyLabelOf(action);
             const title = if (self.opts.tool_rows == .detailed) descriptionOf(action) else null;
-
-            if (slot.err) |err| {
-                if (err == error.UserInterruption or self.cancel_requested) {
-                    try self.closeCancelledStep(m, msg, actions, outputs, results.items);
-                    return true;
-                }
-                try self.flushCommandStep(results.items);
-                try self.writeNotice(@errorName(err));
-                while (outputs.items.len < actions.len) {
-                    var err_map: std.json.ObjectMap = .empty;
-                    try err_map.put(self.alloc, "output", .{ .string = "" });
-                    try err_map.put(self.alloc, "returncode", .{ .integer = -1 });
-                    try err_map.put(self.alloc, "exception_info", .{ .string = @errorName(err) });
-                    try outputs.append(self.alloc, .{ .object = err_map });
-                }
-                _ = try self.appendObservationsOrFallback(m, msg, outputs.items);
-                return true;
-            }
-
-            const out = try serialize_mod.deepCopy(self.alloc, slot.result.?);
-
-            if (slot.local_ib.take()) |interrupt| {
-                try results.append(self.alloc, .{ .cmd = cmd, .out = out, .label = label, .title = title, .changes = &.{}, .radius = &.{} });
-                try self.flushCommandStep(results.items);
-                if (interrupt.err == error.Submitted) {
-                    const submission_raw = if (interrupt.messages.len > 0)
-                        self.assistantContentOf(interrupt.messages[0])
-                    else
-                        "";
-                    const submission = try repairMojibake(self.alloc, submission_raw);
-                    var synth: std.json.ObjectMap = .empty;
-                    try synth.put(self.alloc, "role", .{ .string = "assistant" });
-                    try synth.put(self.alloc, "content", .{ .string = submission });
-                    if (msg == .object) {
-                        if (msg.object.get("extra")) |x| try synth.put(self.alloc, "extra", x);
-                    }
+            const decided = first_error != null or first_interrupt != null;
+            switch (try group.attempt(self.alloc, i)) {
+                .completed => |done| {
+                    const out = if (label != null) try self.finishGrepyOutput(action, cmd, done.out) else done.out;
                     try outputs.append(self.alloc, out);
-                    _ = try self.appendObservationsOrFallback(m, msg, outputs.items);
-                    try self.messages.append(self.alloc, .{ .object = synth });
-                    try self.appendAssistant(.{ .object = synth });
-                    return true;
-                }
-                if (interrupt.messages.len > 0) try self.appendAssistant(interrupt.messages[0]);
-                return true;
-            }
-
-            try outputs.append(self.alloc, out);
-            try results.append(self.alloc, .{ .cmd = cmd, .out = out, .label = label, .title = title, .changes = &.{}, .radius = &.{} });
-
-            if (self.cancel_requested) {
-                try self.closeCancelledStep(m, msg, actions, outputs, results.items);
-                return true;
+                    try results.append(self.alloc, .{ .cmd = cmd, .out = out, .label = label, .title = title });
+                    if (done.interrupt) |interrupt| {
+                        if (!decided) {
+                            first_interrupt = interrupt;
+                            interrupt_index = outputs.items.len - 1;
+                        }
+                    }
+                },
+                .failed => |err| {
+                    try outputs.append(self.alloc, try self.execErrorOutput(err));
+                    if (!decided) first_error = err;
+                },
+                .cancelled => try outputs.append(self.alloc, try self.notRunOutput()),
             }
         }
+        if (self.cancel_requested) {
+            try self.closeCancelledStep(m, msg, actions, outputs, results.items);
+            return .end_turn;
+        }
+        if (first_error) |err| return self.concludeExecutionError(m, msg, actions, outputs, results, err);
+        if (first_interrupt) |interrupt| return self.concludeInterrupt(m, msg, interrupt, interrupt_index, outputs, results, content);
+        return .next;
+    }
 
+    /// Salida de una acción que el entorno no pudo correr.
+    fn execErrorOutput(self: *ThriftyApp, err: anyerror) !std.json.Value {
+        var err_map: std.json.ObjectMap = .empty;
+        try err_map.put(self.alloc, "output", .{ .string = "" });
+        try err_map.put(self.alloc, "returncode", .{ .integer = -1 });
+        try err_map.put(self.alloc, "exception_info", .{ .string = @errorName(err) });
+        return .{ .object = err_map };
+    }
+
+    /// Error de ejecución: el paso cierra con aviso y cada acción que se
+    /// quedó sin salida recibe el error (el siguiente request sigue válido).
+    fn concludeExecutionError(
+        self: *ThriftyApp,
+        m: root.Model,
+        msg: std.json.Value,
+        actions: []const std.json.Value,
+        outputs: *std.ArrayList(std.json.Value),
+        results: *std.ArrayList(StepCommandResult),
+        err: anyerror,
+    ) anyerror!StepFlow {
+        try self.flushCommandStep(results.items);
+        try self.writeNotice(@errorName(err));
+        while (outputs.items.len < actions.len) try outputs.append(self.alloc, try self.execErrorOutput(err));
+        _ = try self.appendObservationsOrFallback(m, msg, outputs.items);
+        return .end_turn;
+    }
+
+    /// La salida de la acción `index` (ya en `outputs`) levantó una
+    /// interrupción: la entrega de COMPLETE_TASK. Comprometa las filas del
+    /// paso y cierra el turno con la entrega como respuesta final. Es el
+    /// mismo cierre para un comando solo y para un grupo paralelo.
+    fn concludeInterrupt(
+        self: *ThriftyApp,
+        m: root.Model,
+        msg: std.json.Value,
+        interrupt: root.exceptions.Interrupt,
+        index: usize,
+        outputs: *std.ArrayList(std.json.Value),
+        results: *std.ArrayList(StepCommandResult),
+        content: []const u8,
+    ) anyerror!StepFlow {
+        try self.flushCommandStep(results.items);
+        if (interrupt.err != error.Submitted) {
+            if (interrupt.messages.len > 0) try self.appendAssistant(interrupt.messages[0]);
+            return .end_turn;
+        }
+        // fx: la entrega del arnés ES la respuesta final.
+        const submission_raw = if (interrupt.messages.len > 0)
+            self.assistantContentOf(interrupt.messages[0])
+        else
+            "";
+        const submission = try repairMojibake(self.alloc, submission_raw);
+        const synth = try self.submissionMessage(msg, submission);
+        // La salida del echo trae su salto de línea: vacío es
+        // "solo espacios", no len == 0.
+        const ws = " \t\r\n";
+        if (std.mem.trim(u8, submission, ws).len == 0 and std.mem.trim(u8, content, ws).len == 0) {
+            // Entrega VACÍA: ni texto ni nada tras el echo. El
+            // usuario solo ve el mensaje final; cerrar aquí lo
+            // dejaba sin saber qué pasó (sesión real: push no
+            // hecho y nadie lo dijo). Se pide el resumen UNA vez.
+            if (!self.empty_submit_retried) {
+                self.empty_submit_retried = true;
+                // Se parte de la salida REAL del echo: el template
+                // de observación usa sus campos (exception_info...).
+                const out = outputs.items[index];
+                var fb: std.json.ObjectMap = .empty;
+                if (out == .object) {
+                    var it = out.object.iterator();
+                    while (it.next()) |e| try fb.put(self.alloc, e.key_ptr.*, e.value_ptr.*);
+                }
+                try fb.put(self.alloc, "output", .{ .string = empty_submit_feedback });
+                outputs.items[index] = .{ .object = fb };
+                self.clearCurrentActivity();
+                self.stream.phase = .thinking;
+                try self.paintFrame();
+                _ = try self.appendObservationsOrFallback(m, msg, outputs.items);
+                return .requery;
+            }
+            try self.writeNotice("el modelo terminó sin respuesta final (entregó vacío dos veces)");
+            // Cada tool_call conserva su resultado: el próximo turno arranca
+            // con un historial válido.
+            _ = try self.appendObservationsOrFallback(m, msg, outputs.items);
+            try self.writeTurnSummary(synth);
+            return .end_turn;
+        }
+        _ = try self.appendObservationsOrFallback(m, msg, outputs.items);
+        try self.messages.append(self.alloc, synth);
+        if (submission.len > 0) {
+            try self.appendAssistant(synth);
+        } else if (content.len > 0) {
+            try self.renderAssistantMarkdown(content);
+            try self.writeTurnSummary(synth);
+        } else {
+            try self.writeTurnSummary(synth);
+        }
+        return .end_turn;
+    }
+
+    fn isUsageKey(key: []const u8) bool {
+        for ([_][]const u8{ "cost", "prompt_tokens", "completion_tokens", "cached_tokens", "cache_miss_tokens", "cache_write_tokens", "usage_missing" }) |k| {
+            if (std.mem.eql(u8, key, k)) return true;
+        }
         return false;
+    }
+
+    /// Mensaje assistant de la entrega: hereda la metadata del paso
+    /// (`extra`) pero no sus acciones, así /resume lo pinta como la respuesta
+    /// del turno y no como otro paso de herramientas sin salidas.
+    fn submissionMessage(self: *ThriftyApp, msg: std.json.Value, submission: []const u8) !std.json.Value {
+        var synth: std.json.ObjectMap = .empty;
+        try synth.put(self.alloc, "role", .{ .string = "assistant" });
+        try synth.put(self.alloc, "content", .{ .string = submission });
+        if (msg == .object) {
+            if (msg.object.get("extra")) |x| {
+                if (x == .object) {
+                    var extra: std.json.ObjectMap = .empty;
+                    var it = x.object.iterator();
+                    while (it.next()) |e| {
+                        if (std.mem.eql(u8, e.key_ptr.*, "actions")) continue;
+                        // El paso (`msg`) ya quedó en el historial con su
+                        // costo y su uso: copiarlos aquí contaba la llamada
+                        // dos veces en el badge y en `-c`
+                        // (PLAN_PARIDAD_CACHE_DSH T16).
+                        if (isUsageKey(e.key_ptr.*)) continue;
+                        try extra.put(self.alloc, e.key_ptr.*, e.value_ptr.*);
+                    }
+                    try synth.put(self.alloc, "extra", .{ .object = extra });
+                } else {
+                    try synth.put(self.alloc, "extra", x);
+                }
+            }
+        }
+        return .{ .object = synth };
     }
 
     /// Ejecución VIVA de un comando (fx: el worker ejecuta, el render sigue).
@@ -3588,7 +3889,7 @@ pub const ThriftyApp = struct {
     }
 
     fn executeCommandLiveEx(self: *ThriftyApp, cmd: []const u8, check_confirm: bool) !CommandOutcome {
-        if (check_confirm and self.confirm_mode and isDestructiveCommand(cmd)) {
+        if (check_confirm and self.confirm_mode and !self.full_access and isDestructiveCommand(cmd)) {
             const approved = try self.confirmCommand(cmd);
             if (!approved) {
                 var map: std.json.ObjectMap = .empty;
@@ -3601,14 +3902,18 @@ pub const ThriftyApp = struct {
         self.command_err = null;
         const command_arena = try self.takeQueryArena();
         const calloc = command_arena.allocator();
+        const seen = self.command_done.load(.acquire);
         self.command_pending.store(true, .release);
         const thread = std.Thread.spawn(.{}, runCommandThread, .{ self, cmd, calloc }) catch |err| {
             self.command_pending.store(false, .release);
             return .{ .err = err };
         };
+        // Repinta cada ~90 ms mientras corre (reloj, blink, teclado) y sale
+        // en cuanto el hilo termina, sin esperar el tick.
         while (self.command_pending.load(.acquire)) {
             _ = self.pollCancelled();
-            sleepMs(90);
+            waitWord(&self.command_done, seen, command_repaint_ms);
+            if (!self.command_pending.load(.acquire)) break;
             try self.paintFrame();
         }
         thread.join();
@@ -3725,7 +4030,15 @@ pub const ThriftyApp = struct {
             const label = try edit_radius.label(self.alloc, def.name);
             var keep_label = false;
             defer if (!keep_label) self.alloc.free(label);
-            const cmd = try edit_radius.impactCommand(self.alloc, def);
+            // Zig y Rust: el radio sale de cbm (codegraph no tiene parser de
+            // Zig y pierde las llamadas por receptor en Rust); sus filas se
+            // pasan al mismo resumen.
+            const rt = grepy_runtime.current;
+            const via_cbm = if (rt) |r| r.isReady(.cbm) and (std.mem.endsWith(u8, def.path, ".zig") or std.mem.endsWith(u8, def.path, ".rs")) else false;
+            const cmd = if (via_cbm)
+                try grepy_cbm.buildCallsCommandAt(self.alloc, def.name, def.path, def.line, rt.?.buildOptions())
+            else
+                try edit_radius.impactCommand(self.alloc, def);
             defer self.alloc.free(cmd);
             self.setCurrentActivityAs("Grepy", label);
             try self.paintFrame();
@@ -3733,11 +4046,103 @@ pub const ThriftyApp = struct {
             self.clearCurrentActivity();
             if (self.cancel_requested) break;
             const out = executed.out orelse continue;
-            const text = (try edit_radius.summarizeWithChanges(self.alloc, def, outputTextOf(out), changes)) orelse continue;
+            const impact_json = if (via_cbm) blk: {
+                var rows = (try grepy_cbm.parseRows(self.alloc, outputTextOf(out))) orelse continue;
+                const opts = rt.?.buildOptions();
+                // La línea puede haber corrido desde el último índice: sin
+                // ella, por nombre y archivo.
+                if (rows.len == 0 and def.line > 0) {
+                    const again = try self.grepyFollowup(try grepy_cbm.buildCallsCommandAt(self.alloc, def.name, def.path, 0, opts));
+                    rows = (try grepy_cbm.parseRows(self.alloc, again)) orelse rows;
+                }
+                if (rows.len == 0) {
+                    // Sin callers: solo se dice "nadie la llama" si cbm conoce
+                    // la definición (si no, como codegraph con "not found",
+                    // no se afirma nada).
+                    const def_rows = (try grepy_cbm.parseRows(self.alloc, try self.grepyFollowup(try grepy_cbm.buildDefinitionCommand(self.alloc, def.name, def.path, opts)))) orelse continue;
+                    if (def_rows.len == 0) continue;
+                }
+                break :blk try grepy_cbm.rowsAsImpactJson(self.alloc, def.name, def.path, def.line, rows);
+            } else outputTextOf(out);
+            var text = (try edit_radius.summarizeWithChanges(self.alloc, def, impact_json, changes)) orelse continue;
+            // Un nivel más arriba (pendiente #7): solo con dependientes
+            // directos, y en una sola línea con los primeros nombres.
+            if (std.mem.indexOf(u8, text, "No other code calls it") == null and !self.cancel_requested) {
+                var deep_arena = std.heap.ArenaAllocator.init(self.alloc);
+                defer deep_arena.deinit();
+                const da = deep_arena.allocator();
+                const deep_cmd = if (via_cbm)
+                    try grepy_cbm.buildCallsCommandDepth(da, def.name, def.path, def.line, 2, rt.?.buildOptions())
+                else
+                    try edit_radius.impactCommandDepth(da, def, 2);
+                const deep_out = try self.grepyFollowup(deep_cmd);
+                const deep_json = if (via_cbm) blk: {
+                    const rows = (try grepy_cbm.parseRows(da, deep_out)) orelse break :blk "";
+                    break :blk try grepy_cbm.rowsAsImpactJson(da, def.name, def.path, def.line, rows);
+                } else deep_out;
+                if (deep_json.len > 0) if (try edit_radius.indirectNote(self.alloc, def, impact_json, deep_json)) |note| {
+                    defer self.alloc.free(note);
+                    const merged = try std.fmt.allocPrint(self.alloc, "{s}\n{s}", .{ text, note });
+                    self.alloc.free(text);
+                    text = merged;
+                };
+            }
+            // "Nadie la llama" se contrasta con exact antes de afirmarlo:
+            // macros, `dyn`, interfaces y auto-imports no salen en el grafo.
+            if (std.mem.indexOf(u8, text, "No other code calls it") != null and !self.cancel_requested) {
+                const radius_root = if (grepy_runtime.current) |r| r.root else "";
+                if (try grepy_shape.crossCheckCommandIn(self.alloc, def.name, radius_root)) |c| {
+                    const counts_res = try self.grepyFollowupFull(c);
+                    const counts = if (counts_res.rc == 0 or counts_res.rc == 1) counts_res.text else "";
+                    if (try grepy_shape.crossCheckNoteExcluding(self.alloc, def.name, counts, def.path)) |note| {
+                        const merged = try std.fmt.allocPrint(self.alloc, "{s}\n{s}", .{ text, note });
+                        self.alloc.free(text);
+                        text = merged;
+                    }
+                }
+            }
             try notes.append(self.alloc, .{ .label = label, .text = text });
             keep_label = true;
         }
+        // Misma firma, pero cambió lo que devuelve o lanza (pendiente #6):
+        // una línea con sus callers directos; nada si nadie la llama.
         if (!self.cancel_requested) {
+            const exits = try edit_radius.changedExits(self.alloc, changes);
+            defer self.alloc.free(exits);
+            for (exits) |def| {
+                if (self.cancel_requested) break;
+                const already = for (defs) |d| {
+                    if (std.mem.eql(u8, d.name, def.name) and std.mem.eql(u8, d.path, def.path)) break true;
+                } else false;
+                if (already) continue;
+                var ea = std.heap.ArenaAllocator.init(self.alloc);
+                defer ea.deinit();
+                const xa = ea.allocator();
+                const rt = grepy_runtime.current;
+                const via_cbm = if (rt) |r| r.isReady(.cbm) and (std.mem.endsWith(u8, def.path, ".zig") or std.mem.endsWith(u8, def.path, ".rs")) else false;
+                const cmd = if (via_cbm)
+                    try grepy_cbm.buildCallsCommandAt(xa, def.name, def.path, def.line, rt.?.buildOptions())
+                else
+                    try edit_radius.impactCommand(xa, def);
+                const label = try edit_radius.label(self.alloc, def.name);
+                var keep_label = false;
+                defer if (!keep_label) self.alloc.free(label);
+                self.setCurrentActivityAs("Grepy", label);
+                try self.paintFrame();
+                const raw = try self.grepyFollowup(cmd);
+                self.clearCurrentActivity();
+                const json = if (via_cbm) blk: {
+                    const rows = (try grepy_cbm.parseRows(xa, raw)) orelse continue;
+                    break :blk try grepy_cbm.rowsAsImpactJson(xa, def.name, def.path, def.line, rows);
+                } else raw;
+                const text = (try edit_radius.summarizeExitChange(self.alloc, def, json)) orelse continue;
+                try notes.append(self.alloc, .{ .label = label, .text = text });
+                keep_label = true;
+            }
+        }
+        // Con indexador de fondo, el sync es suyo (noteWorkspaceWrite lo
+        // despierta): sin el tope de 30 s de la TUI y sin bloquear el paso.
+        if (!self.cancel_requested and self.opts.grepy_kick == null) {
             self.setCurrentActivityAs("Grepy", "sync code graph");
             _ = self.executeCommandLiveEx(edit_radius.sync_command, false) catch {};
             self.clearCurrentActivity();
@@ -3746,7 +4151,11 @@ pub const ThriftyApp = struct {
     }
 
     fn runCommandThread(self: *ThriftyApp, cmd: []const u8, calloc: std.mem.Allocator) void {
-        defer self.command_pending.store(false, .release);
+        defer {
+            self.command_pending.store(false, .release);
+            _ = self.command_done.fetchAdd(1, .release);
+            std.Io.futexWake(io_mod.getIo(), u32, &self.command_done.raw, 1);
+        }
         var command_obj: std.json.ObjectMap = .empty;
         command_obj.put(calloc, "command", .{ .string = cmd }) catch {
             self.command_err = error.OutOfMemory;
@@ -3766,6 +4175,45 @@ pub const ThriftyApp = struct {
             self.command_err = err;
             return;
         };
+    }
+
+    /// Expiración práctica del cache del proveedor, por ruta; null si no está
+    /// medida (DeepSeek guarda horas; otros, sin datos).
+    fn cacheExpirySeconds(self: *const ThriftyApp) ?f64 {
+        const name = self.current_model_name;
+        // z.ai: hits hasta ~989 s y casi todo perdido desde ~1 225 s.
+        if (std.mem.startsWith(u8, name, "zai/")) return 900;
+        // Anthropic: 5 min por defecto (el TTL de 1h es opt-in).
+        if (root.models.isAnthropicModelName(name)) return 300;
+        return null;
+    }
+
+    /// Antes de un request: si desde la última llamada pasó más que la
+    /// expiración del cache de la ruta (una aprobación pendiente, una tool
+    /// larga, el usuario fuera), se avisa que este request probablemente
+    /// paga el prompt entero. `gm1stjzr` esperó 9.7 h una aprobación
+    /// (PLAN_PARIDAD_CACHE_DSH fase C4). Solo con prompts que pesan.
+    fn warnIfCacheLikelyExpired(self: *ThriftyApp) !void {
+        const expiry = self.cacheExpirySeconds() orelse return;
+        var i = self.messages.items.len;
+        while (i > 0) {
+            i -= 1;
+            const m = self.messages.items[i];
+            const u = usageOf(m) orelse continue;
+            const ts = extraFloat(m, "timestamp") orelse return;
+            if (u.inputTotal() < 10_000) return;
+            const idle = fsutil.nowF64() - ts;
+            if (idle < expiry) return;
+            var idle_buf: [24]u8 = undefined;
+            var prompt_buf: [16]u8 = undefined;
+            const note = try std.fmt.allocPrint(self.alloc, "pasaron {s} desde la última llamada: el cache del proveedor probablemente expiró · este request paga casi todo el prompt (↑{s})", .{
+                fmtIdle(&idle_buf, idle),
+                ui_render.compactTokenCount(u.inputTotal(), &prompt_buf),
+            });
+            defer self.alloc.free(note);
+            try self.writeInfo(note);
+            return;
+        }
     }
 
     /// Resultado de un query del turno.
@@ -3797,9 +4245,13 @@ pub const ThriftyApp = struct {
             try self.writeLimitsNotice();
             return .done;
         }
+        self.warnIfCacheLikelyExpired() catch {};
         self.thinking = true;
+        self.ib.reasoning.reset();
+        self.thinking_preview_peak = 0;
         self.query_result = null;
         self.query_err = null;
+        const seen = self.query_done.load(.acquire);
         self.query_pending.store(true, .release);
         // Fix race §8: el hilo del query alloca en SU arena, no en la del
         // loop de render (que pinta cada 160 ms).
@@ -3820,7 +4272,8 @@ pub const ThriftyApp = struct {
                 steer_cut = true;
                 self.ib.abort.store(true, .release);
             }
-            sleepMs(120);
+            waitWord(&self.query_done, seen, query_repaint_ms);
+            if (!self.query_pending.load(.acquire)) break;
             try self.paintFrame();
         }
         // La bandera de abort corta el request en vuelo (y el backoff de un
@@ -3834,8 +4287,10 @@ pub const ThriftyApp = struct {
         if (self.ib.peek()) |interrupt| try self.stabilizeInterruptMessages(interrupt);
         self.releaseQueryArena(qa);
         self.thinking = false;
+        self.thinking_preview_peak = 0;
         if (cancelled) {
             _ = self.ib.take();
+            if (self.query_result == null) self.registerAbortedCall("esc");
             var cancel_msg: std.json.ObjectMap = .empty;
             try cancel_msg.put(self.alloc, "role", .{ .string = "assistant" });
             try cancel_msg.put(self.alloc, "content", .{ .string = "[The user interrupted the previous request before a reply was received.]" });
@@ -3852,6 +4307,7 @@ pub const ThriftyApp = struct {
             if (self.query_result == null) {
                 if (self.query_err) |err| if (err == error.Aborted) {
                     _ = self.ib.take();
+                    self.registerAbortedCall("steering");
                     return .retry;
                 };
             }
@@ -3863,6 +4319,7 @@ pub const ThriftyApp = struct {
             // vez; si vuelve a fallar, el error se muestra como siempre.
             if (err == error.ContextWindowExceededError and !self.overflow_retried) {
                 self.overflow_retried = true;
+                self.learnWindowFromOverflow(m.lastProviderErrorText()) catch {};
                 const reduced = self.runCompactionMode(m, null, .overflow) catch false;
                 if (reduced) {
                     try self.paintFrame();
@@ -3883,23 +4340,37 @@ pub const ThriftyApp = struct {
                         var final_msg: std.json.ObjectMap = .empty;
                         try final_msg.put(self.alloc, "role", .{ .string = "assistant" });
                         try final_msg.put(self.alloc, "content", .{ .string = answer });
-                        // Tokens del turno para la línea resumen "Ns (↑a ↓b)";
-                        // el costo NO se copia (ya se registró arriba).
+                        // Replay literal (PLAN_PARIDAD_CACHE_DSH fase D): el
+                        // razonamiento de la respuesta vuelve en el próximo
+                        // request, igual que en los pasos con herramientas.
+                        // DeepSeek cachea lo que generó; sin él, el prefijo se
+                        // corta justo en esta respuesta (medido en vivo).
+                        if (responseReasoningOf(fe)) |reasoning| {
+                            try final_msg.put(self.alloc, "reasoning_content", reasoning);
+                        }
                         if (fe.object.get("extra")) |x| {
                             if (x == .object) {
                                 var summary_extra: std.json.ObjectMap = .empty;
                                 var has_tokens = false;
-                                // CONTRATO_CACHE_TOKENS: las CUATRO cifras del
-                                // uso viajan juntas. Copiar sólo prompt y
+                                // CONTRATO_CACHE_TOKENS: las cifras del uso
+                                // viajan juntas. Copiar sólo prompt y
                                 // completion dejaba cached_tokens fuera del
                                 // historial y el badge publicaba cached 0 0%
                                 // en toda respuesta conversacional, que es
-                                // justo donde el cache se nota.
-                                for ([_][]const u8{ "prompt_tokens", "completion_tokens", "cached_tokens", "cache_miss_tokens" }) |key| {
+                                // justo donde el cache se nota. También la
+                                // hora, el modelo y el costo: sin la hora no
+                                // se separaba una expiración de otra pérdida,
+                                // y sin el costo `-c` perdía el de este cierre
+                                // (T6, T13). El costo vivo ya se registró
+                                // arriba; este solo lo lee la restauración.
+                                for ([_][]const u8{ "prompt_tokens", "completion_tokens", "cached_tokens", "cache_miss_tokens", "cache_write_tokens", "usage_missing", "timestamp", "model", "effort", "cost" }) |key| {
                                     if (x.object.get(key)) |value| {
                                         try summary_extra.put(self.alloc, key, value);
                                         has_tokens = true;
                                     }
+                                }
+                                if (try responseSummaryOf(self.alloc, x)) |resp| {
+                                    try summary_extra.put(self.alloc, "response", resp);
                                 }
                                 if (has_tokens) {
                                     try final_msg.put(self.alloc, "extra", .{ .object = summary_extra });
@@ -4025,6 +4496,14 @@ pub const ThriftyApp = struct {
     /// calls y acciones) antes de meterlo en la conversación.
     fn repairMessage(self: *ThriftyApp, msg: *std.json.Value) void {
         if (msg.* != .object) return;
+        // Lo que queda en el historial es lo que vuelve al proveedor. El
+        // mojibake se vio en z.ai; en otra ruta reescribir el texto rompería
+        // el prefijo literal que DeepSeek cachea (PLAN_PARIDAD_CACHE_DSH
+        // fase D). La pantalla repara aparte (renderAssistantMarkdown).
+        // Sin prefijo de proveedor (default zai, contratos sin modelo) se
+        // repara como siempre.
+        const route = self.current_model_name;
+        if (std.mem.indexOfScalar(u8, route, '/') != null and !std.mem.startsWith(u8, route, "zai/")) return;
         if (msg.object.getPtr("content")) |content| {
             if (content.* == .string) {
                 const fixed = repairMojibake(self.alloc, content.string) catch return;
@@ -4410,6 +4889,7 @@ pub const ThriftyApp = struct {
             }
         }
         const changed = !std.mem.eql(u8, self.effort.label(), effort.label());
+        const previous_effort = self.effort;
         self.effort = effort;
         // Reconstruye el modelo para que la próxima petición lleve el effort.
         const name = try self.alloc.dupe(u8, self.current_model_name);
@@ -4419,8 +4899,16 @@ pub const ThriftyApp = struct {
         // avisa lo que cuesta: cambiar la config de la llamada tira el cache
         // del proveedor (medido en GLM: 0 tokens cacheados en el request
         // siguiente). DSH registra el cambio en vez de dejarlo pasar callado.
-        if (changed and self.countUserTurns() > 0) {
+        // En z.ai las particiones están medidas: auto/high/max comparten
+        // cache y solo low/medium/off lo pierden (PLAN_PARIDAD_CACHE_DSH
+        // T15). Sin medición del proveedor se avisa como siempre.
+        const breaks = cache_meter.effortChangeBreaksCache(self.current_model_name, previous_effort.label(), effort.label()) orelse true;
+        if (changed and self.countUserTurns() > 0 and breaks) {
             const msg = try std.fmt.allocPrint(self.alloc, "effort {s} · el próximo request se cobra sin cache (cambió la config de la llamada)", .{effort.label()});
+            defer self.alloc.free(msg);
+            try self.writeInfo(msg);
+        } else if (changed and self.countUserTurns() > 0) {
+            const msg = try std.fmt.allocPrint(self.alloc, "effort {s} · mismo cache que el anterior", .{effort.label()});
             defer self.alloc.free(msg);
             try self.writeInfo(msg);
         }
@@ -4642,9 +5130,9 @@ pub const ThriftyApp = struct {
             if (maybe) |value| {
                 defer self.alloc.free(value);
                 if (std.mem.eql(u8, value, "light")) {
-                    ui_render.initTheme(true, null);
+                    applyThriftyTheme(true);
                 } else if (std.mem.eql(u8, value, "dark")) {
-                    ui_render.initTheme(false, null);
+                    applyThriftyTheme(false);
                 }
             }
         } else |_| {}
@@ -4658,6 +5146,12 @@ pub const ThriftyApp = struct {
             if (maybe) |value| {
                 defer self.alloc.free(value);
                 self.show_tools = std.mem.eql(u8, value, "on");
+            }
+        } else |_| {}
+        if (store.getSetting(self.alloc, "thinking")) |maybe| {
+            if (maybe) |value| {
+                defer self.alloc.free(value);
+                self.show_thinking = std.mem.eql(u8, value, "on");
             }
         } else |_| {}
     }
@@ -4677,7 +5171,7 @@ pub const ThriftyApp = struct {
         // Sin una sola petición del usuario no hay sesión que guardar.
         const turns = self.countUserTurns();
         if (turns == 0) return;
-        if (!force and self.session_created and items.len == self.session_persisted) return;
+        if (!force and !self.aux_dirty and self.session_created and items.len == self.session_persisted) return;
 
         // El snapshot vive en el arena del job: el worker lo necesita MIENTRAS
         // el hilo UI sigue con su vida. Se libera en el drain.
@@ -4712,6 +5206,12 @@ pub const ThriftyApp = struct {
             }, .{})
         else
             null;
+        const aux_json: ?[]const u8 = if (self.aux_calls.items.len > 0 or self.aux_dirty) blk: {
+            var records = std.json.Array.init(arena);
+            try records.appendSlice(self.aux_calls.items);
+            break :blk try std.json.Stringify.valueAlloc(arena, std.json.Value{ .array = records }, .{});
+        } else null;
+        self.aux_dirty = false;
         const write: session_history.Write = .{
             .meta = .{
                 .id = self.session_id,
@@ -4729,6 +5229,7 @@ pub const ThriftyApp = struct {
             .roles = roles,
             .bodies = bodies,
             .compaction = compaction_json,
+            .aux_usage = aux_json,
         };
         job.write = write;
         // Sin hilos disponibles (host raro): síncrono, igual que antes.
@@ -4876,6 +5377,8 @@ pub const ThriftyApp = struct {
         self.usage_turns = 0;
         self.total_cost = 0;
         self.steps_used = 0;
+        self.aux_calls.clearRetainingCapacity();
+        self.aux_dirty = false;
         if (self.session_title) |title| self.alloc.free(title);
         self.session_title = null;
         self.applySessionCacheKey(self.model) catch {};
@@ -5088,6 +5591,9 @@ pub const ThriftyApp = struct {
         self.steps_used = 0;
         self.total_cost = 0;
         self.usage_turns = 0;
+        // «N calls» cuenta llamadas facturadas, no mensajes assistant: los
+        // FormatError (rol user) también se cobraron, y la entrega y el
+        // cancelado no son llamadas (PLAN_PARIDAD_CACHE_DSH T6).
         for (restored.items) |msg| {
             if (msg == .object) {
                 if (msg.object.get("extra")) |extra| {
@@ -5099,9 +5605,17 @@ pub const ThriftyApp = struct {
                         }
                     }
                 }
-                if (std.mem.eql(u8, messageRole(msg), "assistant")) {
-                    self.usage_turns += 1;
-                }
+                if (isBilledCall(msg)) self.usage_turns += 1;
+            }
+        }
+        self.aux_calls.clearRetainingCapacity();
+        self.aux_dirty = false;
+        if (loaded.aux_usage) |aux_json| self.restoreAuxCalls(aux_json) catch {};
+        for (self.aux_calls.items) |record| {
+            if (!std.mem.eql(u8, auxKind(record), "summary")) continue;
+            self.usage_turns += 1;
+            if (extraFloat(record, "cost")) |cost| {
+                if (cost > 0) self.total_cost += cost;
             }
         }
         try self.messages.appendSlice(self.alloc, restored.items);
@@ -5200,6 +5714,16 @@ pub const ThriftyApp = struct {
         }
         try self.paintFrame();
         return true;
+    }
+
+    /// Registros auxiliares guardados (`sessions.aux_usage`).
+    fn restoreAuxCalls(self: *ThriftyApp, json_text: []const u8) !void {
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, self.alloc, json_text, .{ .allocate = .alloc_always });
+        if (parsed != .array) return;
+        for (parsed.array.items) |record| {
+            if (record != .object) continue;
+            try self.aux_calls.append(self.alloc, record);
+        }
     }
 
     fn restoreCompaction(self: *ThriftyApp, json_text: []const u8, shift: isize) !void {
@@ -6456,6 +6980,22 @@ pub const ThriftyApp = struct {
         completion: u64 = 0,
         cached: u64 = 0,
         cache_miss: u64 = 0,
+        /// Escrituras de cache (Claude vía cliproxy, Responses): parte de la
+        /// entrada no cacheada que se publica en su propia banda.
+        cache_write: u64 = 0,
+
+        /// Entrada fresca sin las escrituras.
+        pub fn fresh(self: TokenTotals) u64 {
+            return self.uncached() -| self.cache_write;
+        }
+
+        pub fn add(self: *TokenTotals, other: TokenTotals) void {
+            self.prompt +|= other.prompt;
+            self.completion +|= other.completion;
+            self.cached +|= other.cached;
+            self.cache_miss +|= other.cache_miss;
+            self.cache_write +|= other.cache_write;
+        }
 
         /// Entrada fresca publicada: `max(input - cached, cache_miss, 0)`,
         /// igual que Maka (`usageTokenSplit`). El residual cubre a los
@@ -6466,14 +7006,27 @@ pub const ThriftyApp = struct {
         }
 
         /// Porcentaje cacheado de lo publicado: `cached / (cached + uncached)`,
-        /// redondeado al alza en el empate medio. Sin entrada no hay tasa: una
-        /// tasa sobre nada no es cero, es desconocida (Maka).
+        /// redondeado al alza en el empate medio y, como en DSH, un hit
+        /// parcial nunca es 100 (PLAN_PARIDAD_CACHE_DSH T1). Sin entrada no
+        /// hay tasa: una tasa sobre nada no es cero, es desconocida (Maka).
         pub fn hitPercent(self: TokenTotals) ?u8 {
             // u64.max + u64.max desborda; u128 deja el porcentaje en rango
             // aunque una sesión vieja traiga contadores saturados.
             const total: u128 = @as(u128, self.cached) + self.uncached();
             if (total == 0) return null;
-            return @intCast((@as(u128, self.cached) * 200 + total) / (total * 2));
+            const units: u128 = (@as(u128, self.cached) * 200 + total) / (total * 2);
+            if (units >= 100 and self.uncached() > 0) return 99;
+            return @intCast(@min(units, 100));
+        }
+
+        /// Denominador del hit: lo cacheado más lo que no lo fue.
+        pub fn inputTotal(self: TokenTotals) u64 {
+            return self.cached +| self.uncached();
+        }
+
+        /// Texto del hit con el formateador de DSH (sin `%`), o null.
+        pub fn hitText(self: TokenTotals, buf: []u8, decimals: cache_meter.Decimals) ?[]const u8 {
+            return cache_meter.hitPercentText(buf, @min(self.cached, self.inputTotal()), self.inputTotal(), decimals);
         }
     };
 
@@ -6485,6 +7038,10 @@ pub const ThriftyApp = struct {
         if (msg != .object) return null;
         const extra = msg.object.get("extra") orelse return null;
         if (extra != .object) return null;
+        // Respuesta sin `usage`: sus ceros no son una medición (T7).
+        if (extra.object.get("usage_missing")) |flag| {
+            if (flag == .bool and flag.bool) return null;
+        }
         const has = extra.object.get("prompt_tokens") != null or
             extra.object.get("completion_tokens") != null or
             extra.object.get("cached_tokens") != null or
@@ -6503,7 +7060,402 @@ pub const ThriftyApp = struct {
         if (extra.object.get("cache_miss_tokens")) |v| {
             if (v == .integer and v.integer > 0) out.cache_miss = @intCast(v.integer);
         }
+        if (extra.object.get("cache_write_tokens")) |v| {
+            if (v == .integer and v.integer > 0) out.cache_write = @intCast(v.integer);
+        }
         return out;
+    }
+
+    /// ¿El mensaje es una llamada facturada? Lleva uso medido, o el
+    /// marcador de uso faltante, o un costo explícito.
+    fn isBilledCall(msg: std.json.Value) bool {
+        if (msg != .object) return false;
+        const extra = msg.object.get("extra") orelse return false;
+        if (extra != .object) return false;
+        for ([_][]const u8{ "prompt_tokens", "completion_tokens", "cached_tokens", "cache_miss_tokens", "usage_missing" }) |key| {
+            if (extra.object.get(key) != null) return true;
+        }
+        if (extra.object.get("cost")) |cost| return cost == .float and cost.float > 0;
+        return false;
+    }
+
+    fn usageMissing(msg: std.json.Value) bool {
+        if (msg != .object) return false;
+        const extra = msg.object.get("extra") orelse return false;
+        if (extra != .object) return false;
+        const flag = extra.object.get("usage_missing") orelse return false;
+        return flag == .bool and flag.bool;
+    }
+
+    fn auxKind(record: std.json.Value) []const u8 {
+        if (record != .object) return "";
+        const kind = record.object.get("kind") orelse return "";
+        return if (kind == .string) kind.string else "";
+    }
+
+    fn extraString(msg: std.json.Value, key: []const u8) []const u8 {
+        if (msg != .object) return "";
+        const extra = msg.object.get("extra") orelse return "";
+        if (extra != .object) return "";
+        const v = extra.object.get(key) orelse return "";
+        return if (v == .string) v.string else "";
+    }
+
+    fn extraFloat(msg: std.json.Value, key: []const u8) ?f64 {
+        if (msg != .object) return null;
+        const extra = msg.object.get("extra") orelse return null;
+        if (extra != .object) return null;
+        const v = extra.object.get(key) orelse return null;
+        return switch (v) {
+            .float => |f| f,
+            .integer => |i| @floatFromInt(i),
+            else => null,
+        };
+    }
+
+    /// Registra una llamada de resumen de compactación: su costo como
+    /// siempre (`registerMsgCost`) y además su uso, que antes se perdía y no
+    /// entraba al badge, a `/usage` ni a la serie (T5).
+    fn registerSummaryCall(self: *ThriftyApp, msg: std.json.Value) void {
+        self.registerMsgCost(msg);
+        self.recordAux("summary", msg) catch {};
+    }
+
+    /// Registra una llamada cortada (Esc o steering) sin inventar tokens:
+    /// si el proveedor la cobró no se sabe (T12).
+    fn registerAbortedCall(self: *ThriftyApp, reason: []const u8) void {
+        var extra: std.json.ObjectMap = .empty;
+        extra.put(self.alloc, "reason", .{ .string = reason }) catch return;
+        extra.put(self.alloc, "timestamp", .{ .float = fsutil.nowF64() }) catch return;
+        const model = self.alloc.dupe(u8, self.current_model_name) catch return;
+        extra.put(self.alloc, "model", .{ .string = model }) catch {
+            self.alloc.free(model);
+            return;
+        };
+        self.appendAux("aborted", extra) catch {};
+    }
+
+    /// Agrega un registro auxiliar con `extra` ya armado (pasa a ser suyo).
+    fn appendAux(self: *ThriftyApp, kind: []const u8, extra: std.json.ObjectMap) !void {
+        var record: std.json.ObjectMap = .empty;
+        try record.put(self.alloc, "kind", .{ .string = kind });
+        try record.put(self.alloc, "at", .{ .integer = @intCast(self.messages.items.len) });
+        try record.put(self.alloc, "extra", .{ .object = extra });
+        try self.aux_calls.append(self.alloc, .{ .object = record });
+        self.aux_dirty = true;
+    }
+
+    fn recordAux(self: *ThriftyApp, kind: []const u8, msg: std.json.Value) !void {
+        var extra: std.json.ObjectMap = .empty;
+        if (msg == .object) {
+            if (msg.object.get("extra")) |x| {
+                if (x == .object) {
+                    var it = x.object.iterator();
+                    while (it.next()) |e| {
+                        // La respuesta entera y las acciones no hacen falta
+                        // para medir; el resto de claves de uso, sí.
+                        if (std.mem.eql(u8, e.key_ptr.*, "response") or std.mem.eql(u8, e.key_ptr.*, "actions") or
+                            std.mem.eql(u8, e.key_ptr.*, "raw_content")) continue;
+                        try extra.put(self.alloc, try self.alloc.dupe(u8, e.key_ptr.*), try serialize_mod.deepCopy(self.alloc, e.value_ptr.*));
+                    }
+                }
+            }
+        }
+        if (extra.get("timestamp") == null) try extra.put(self.alloc, "timestamp", .{ .float = fsutil.nowF64() });
+        try self.appendAux(kind, extra);
+    }
+
+    /// Totales de las llamadas de resumen de la sesión.
+    pub fn summaryTokens(self: *const ThriftyApp) struct { totals: TokenTotals, calls: usize } {
+        var out = TokenTotals{};
+        var calls: usize = 0;
+        for (self.aux_calls.items) |record| {
+            if (!std.mem.eql(u8, auxKind(record), "summary")) continue;
+            calls += 1;
+            if (usageOf(record)) |u| out.add(u);
+        }
+        return .{ .totals = out, .calls = calls };
+    }
+
+    pub fn abortedCallCount(self: *const ThriftyApp) usize {
+        var n: usize = 0;
+        for (self.aux_calls.items) |record| {
+            if (std.mem.eql(u8, auxKind(record), "aborted")) n += 1;
+        }
+        return n;
+    }
+
+    /// Llamadas facturadas que llegaron sin `usage`.
+    pub fn missingUsageCount(self: *const ThriftyApp) usize {
+        var n: usize = 0;
+        for (self.messages.items) |m| {
+            if (usageMissing(m)) n += 1;
+        }
+        for (self.aux_calls.items) |record| {
+            if (usageMissing(record)) n += 1;
+        }
+        return n;
+    }
+
+    /// Llamadas facturadas reales (mensajes + resúmenes): lo que `/usage`
+    /// publica como «N calls» también después de `-c` (T6).
+    pub fn billedCallCount(self: *const ThriftyApp) usize {
+        var n: usize = 0;
+        for (self.messages.items) |m| {
+            if (isBilledCall(m)) n += 1;
+        }
+        for (self.aux_calls.items) |record| {
+            if (std.mem.eql(u8, auxKind(record), "summary")) n += 1;
+        }
+        return n;
+    }
+
+    /// Totales de las llamadas del turno en curso (o del último), incluidos
+    /// sus resúmenes de compactación.
+    pub fn turnTokens(self: *const ThriftyApp) struct { totals: TokenTotals, calls: usize } {
+        var out = TokenTotals{};
+        var calls: usize = 0;
+        const start = @min(self.turn_msg_start, self.messages.items.len);
+        for (self.messages.items[start..]) |m| {
+            if (!isBilledCall(m)) continue;
+            calls += 1;
+            if (usageOf(m)) |u| out.add(u);
+        }
+        const aux_start = @min(self.turn_aux_start, self.aux_calls.items.len);
+        for (self.aux_calls.items[aux_start..]) |record| {
+            if (!std.mem.eql(u8, auxKind(record), "summary")) continue;
+            calls += 1;
+            if (usageOf(record)) |u| out.add(u);
+        }
+        return .{ .totals = out, .calls = calls };
+    }
+
+    /// Las llamadas de la sesión en orden, vistas por el medidor de cache
+    /// (mensajes y resúmenes intercalados por su posición). `alloc` es dueño.
+    pub fn meterCalls(self: *const ThriftyApp, alloc: std.mem.Allocator) ![]cache_meter.Call {
+        var out: std.ArrayList(cache_meter.Call) = .empty;
+        errdefer out.deinit(alloc);
+        const compacted_at: ?usize = if (self.compaction_state.active()) self.compaction_state.messages_at_compaction else null;
+        var aux_i: usize = 0;
+        var pending_compaction = false;
+        for (self.messages.items, 0..) |m, i| {
+            while (aux_i < self.aux_calls.items.len) : (aux_i += 1) {
+                const record = self.aux_calls.items[aux_i];
+                if (auxAt(record) > i) break;
+                if (!std.mem.eql(u8, auxKind(record), "summary")) continue;
+                if (usageOf(record)) |u| try out.append(alloc, callOf(u, record, true, false));
+                pending_compaction = true;
+            }
+            if (compacted_at) |cut| {
+                if (i == cut) pending_compaction = true;
+            }
+            const u = usageOf(m) orelse continue;
+            try out.append(alloc, callOf(u, m, false, pending_compaction));
+            pending_compaction = false;
+        }
+        while (aux_i < self.aux_calls.items.len) : (aux_i += 1) {
+            const record = self.aux_calls.items[aux_i];
+            if (!std.mem.eql(u8, auxKind(record), "summary")) continue;
+            if (usageOf(record)) |u| try out.append(alloc, callOf(u, record, true, false));
+        }
+        return out.toOwnedSlice(alloc);
+    }
+
+    fn auxAt(record: std.json.Value) usize {
+        if (record != .object) return 0;
+        const v = record.object.get("at") orelse return 0;
+        return if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0;
+    }
+
+    /// La tarjeta de `/usage`: la banda de cache de la sesión y la de la
+    /// ÚLTIMA llamada facturada (el badge sólo promedia la sesión; después de
+    /// compactar hace falta ver si ESA petición pegó al cache), la serie, y
+    /// lo que el medidor de DSH separa: resúmenes, llamadas sin `usage`,
+    /// abortadas, uncached por llamada y las llamadas frías con su motivo.
+    pub fn usageCardText(self: *const ThriftyApp, alloc: std.mem.Allocator) ![]u8 {
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        const cum = self.cumulativeTokens();
+        const fresh = cum.uncached();
+        var in_buf: [16]u8 = undefined;
+        var out_buf: [16]u8 = undefined;
+        var cached_buf: [16]u8 = undefined;
+        var fresh_buf: [16]u8 = undefined;
+        var write_buf: [16]u8 = undefined;
+        var pct_buf: [64]u8 = undefined;
+        var last_prompt_buf: [16]u8 = undefined;
+        var last_completion_buf: [16]u8 = undefined;
+        var last_cached_buf: [16]u8 = undefined;
+        var last_pct_buf: [64]u8 = undefined;
+
+        var cache_line: []const u8 = "";
+        if (cum.cached + fresh > 0) {
+            const write_seg = if (cum.cache_write > 0)
+                try std.fmt.allocPrint(a, " · write {s}", .{ui_render.compactTokenCount(cum.cache_write, &write_buf)})
+            else
+                "";
+            cache_line = try std.fmt.allocPrint(a, "  cached {s} {s} · fresh {s}{s}\n", .{
+                ui_render.compactTokenCount(cum.cached, &cached_buf),
+                pctText(&pct_buf, cum.hitText(pct_buf[32..], .whole)),
+                ui_render.compactTokenCount(if (cum.cache_write > 0) cum.fresh() else fresh, &fresh_buf),
+                write_seg,
+            });
+        }
+
+        var last_line: []const u8 = "";
+        if (self.lastCallTokens()) |last| {
+            last_line = try std.fmt.allocPrint(a, "  last call ↑{s} ↓{s} · cached {s} {s}\n", .{
+                ui_render.compactTokenCount(last.prompt, &last_prompt_buf),
+                ui_render.compactTokenCount(last.completion, &last_completion_buf),
+                ui_render.compactTokenCount(last.cached, &last_cached_buf),
+                pctText(&last_pct_buf, last.hitText(last_pct_buf[32..], .whole)),
+            });
+        }
+
+        // Serie histórica: cuándo empezó a pegar el cache y si se sostuvo.
+        // Se deriva del historial, no de una consulta nueva: cero riesgo de
+        // prefijo y cero llamadas de más. Las cubetas ponderan por tokens.
+        var series_line: []const u8 = "";
+        var samples: std.ArrayList(usage_series.Sample) = .empty;
+        for (self.messages.items) |m| {
+            const u = usageOf(m) orelse continue;
+            if (u.inputTotal() == 0) continue;
+            try samples.append(a, .{ .cached = @min(u.cached, u.inputTotal()), .total = u.inputTotal() });
+        }
+        if (samples.items.len > 0) {
+            const spark = try usage_series.sparklineWeighted(a, samples.items, usage_series.max_samples_default);
+            var first_buf: [64]u8 = undefined;
+            var last_buf: [64]u8 = undefined;
+            const s0 = samples.items[0];
+            const sn = samples.items[samples.items.len - 1];
+            const first = pctText(&first_buf, cache_meter.hitPercentText(first_buf[32..], s0.cached, s0.total, .whole));
+            const last = pctText(&last_buf, cache_meter.hitPercentText(last_buf[32..], sn.cached, sn.total, .whole));
+            series_line = if (std.mem.eql(u8, first, last))
+                try std.fmt.allocPrint(a, "  cache hit {s} {s}\n", .{ spark, first })
+            else
+                try std.fmt.allocPrint(a, "  cache hit {s} {s}→{s}\n", .{ spark, first, last });
+        }
+
+        var extra_lines: std.ArrayList(u8) = .empty;
+        const summaries = self.summaryTokens();
+        if (summaries.calls > 0) {
+            var sp_buf: [16]u8 = undefined;
+            var sc_buf: [16]u8 = undefined;
+            var spct_buf: [64]u8 = undefined;
+            try extra_lines.print(a, "  summary ×{d} · ↑{s} · cached {s} {s}\n", .{
+                summaries.calls,
+                ui_render.compactTokenCount(summaries.totals.prompt, &sp_buf),
+                ui_render.compactTokenCount(summaries.totals.cached, &sc_buf),
+                pctText(&spct_buf, summaries.totals.hitText(spct_buf[32..], .whole)),
+            });
+        }
+        const measured = blk: {
+            var n: usize = 0;
+            for (self.messages.items) |m| {
+                if (usageOf(m) != null) n += 1;
+            }
+            break :blk n + summaries.calls;
+        };
+        if (measured > 0 and cum.inputTotal() > 0) {
+            var per_buf: [16]u8 = undefined;
+            try extra_lines.print(a, "  uncached/call {s}\n", .{ui_render.compactTokenCount(cum.uncached() / measured, &per_buf)});
+        }
+        const missing = self.missingUsageCount();
+        if (missing > 0) try extra_lines.print(a, "  {d} {s} sin usage (no entran al hit)\n", .{ missing, if (missing == 1) "llamada" else "llamadas" });
+        const aborted = self.abortedCallCount();
+        if (aborted > 0) try extra_lines.print(a, "  {d} {s} (Esc/steering, uso desconocido)\n", .{ aborted, if (aborted == 1) "abortada" else "abortadas" });
+
+        // Llamadas frías: las que pagaron casi todo su prompt, con el idle
+        // previo y el motivo probable. Las 5 más caras, en orden.
+        const calls = try self.meterCalls(a);
+        const cold = try cache_meter.coldCalls(a, calls, .{});
+        if (cold.len > 0) {
+            var order = try a.dupe(cache_meter.Cold, cold);
+            std.mem.sort(cache_meter.Cold, order, {}, struct {
+                fn more(_: void, x: cache_meter.Cold, y: cache_meter.Cold) bool {
+                    return x.call.missed() > y.call.missed();
+                }
+            }.more);
+            const shown = order[0..@min(order.len, 5)];
+            std.mem.sort(cache_meter.Cold, shown, {}, struct {
+                fn earlier(_: void, x: cache_meter.Cold, y: cache_meter.Cold) bool {
+                    return x.index < y.index;
+                }
+            }.earlier);
+            try extra_lines.print(a, "  cold calls {d}:\n", .{cold.len});
+            for (shown) |c| {
+                var p_buf: [16]u8 = undefined;
+                var m_buf: [16]u8 = undefined;
+                var h_buf: [64]u8 = undefined;
+                var idle_buf: [24]u8 = undefined;
+                const idle = if (c.idle_s) |secs|
+                    try std.fmt.allocPrint(a, " · idle {s}", .{fmtIdle(&idle_buf, secs)})
+                else
+                    "";
+                try extra_lines.print(a, "    #{d}{s} ↑{s} miss {s} · hit {s}{s} · {s}\n", .{
+                    c.index + 1,
+                    if (c.call.summary) " summary" else "",
+                    ui_render.compactTokenCount(c.call.prompt, &p_buf),
+                    ui_render.compactTokenCount(c.call.missed(), &m_buf),
+                    pctText(&h_buf, cache_meter.hitPercentText(h_buf[32..], c.call.cached, c.call.prompt, .whole)),
+                    idle,
+                    cache_meter.reasonLabel(c.reason),
+                });
+            }
+        }
+
+        const cost_str = if (self.total_cost > 0)
+            try std.fmt.allocPrint(a, "${d:.2}", .{self.total_cost})
+        else if (self.usage_turns > 0 and self.total_cost == 0)
+            "$ —"
+        else
+            "$0.00";
+
+        return std.fmt.allocPrint(
+            alloc,
+            "{s}usage{s}\n  {d} calls · {s} · ↑{s} ↓{s}\n{s}  arenas {d}/{d} live\n{s}{s}{s}\n",
+            .{
+                ui_render.subtitle_style,
+                ui_render.reset_style,
+                self.usage_turns,
+                cost_str,
+                ui_render.compactTokenCount(cum.prompt, &in_buf),
+                ui_render.compactTokenCount(cum.completion, &out_buf),
+                cache_line,
+                self.liveQueryArenaCount(),
+                self.query_arenas_count,
+                last_line,
+                series_line,
+                extra_lines.items,
+            },
+        );
+    }
+
+    /// `75%`, `99.97%` o `-` sin tasa. `digits` vive en el mismo buffer.
+    fn pctText(buf: []u8, digits: ?[]const u8) []const u8 {
+        const d = digits orelse return "-";
+        return std.fmt.bufPrint(buf[0..32], "{s}%", .{d}) catch "-";
+    }
+
+    fn fmtIdle(buf: []u8, secs: f64) []const u8 {
+        const s: u64 = if (secs > 0) @intFromFloat(secs) else 0;
+        if (s >= 3600) return std.fmt.bufPrint(buf, "{d}h{d}m", .{ s / 3600, (s % 3600) / 60 }) catch "?";
+        if (s >= 60) return std.fmt.bufPrint(buf, "{d}m", .{s / 60}) catch "?";
+        return std.fmt.bufPrint(buf, "{d}s", .{s}) catch "?";
+    }
+
+    fn callOf(u: TokenTotals, msg: std.json.Value, summary: bool, after_compaction: bool) cache_meter.Call {
+        return .{
+            .prompt = u.inputTotal(),
+            .cached = @min(u.cached, u.inputTotal()),
+            .uncached = u.uncached(),
+            .timestamp = extraFloat(msg, "timestamp"),
+            .model = extraString(msg, "model"),
+            .effort = extraString(msg, "effort"),
+            .summary = summary,
+            .after_compaction = after_compaction,
+        };
     }
 
     /// Suma `extra.prompt_tokens` / `extra.completion_tokens` /
@@ -6518,11 +7470,10 @@ pub const ThriftyApp = struct {
         var out = TokenTotals{};
         for (self.messages.items) |m| {
             const u = usageOf(m) orelse continue;
-            out.prompt +|= u.prompt;
-            out.completion +|= u.completion;
-            out.cached +|= u.cached;
-            out.cache_miss +|= u.cache_miss;
+            out.add(u);
         }
+        // Los resúmenes de compactación también se facturan (T5).
+        out.add(self.summaryTokens().totals);
         return out;
     }
 
@@ -6573,6 +7524,8 @@ pub const ThriftyApp = struct {
             if (m != .object) continue;
             const extra = m.object.get("extra") orelse continue;
             if (extra != .object) continue;
+            // Sin `usage` no hay medición: se mira la anterior (T7).
+            if (usageMissing(m)) continue;
             const v = extra.object.get("prompt_tokens") orelse continue;
             if (v != .integer or v.integer < 0) continue;
             return @intCast(v.integer);
@@ -6598,6 +7551,7 @@ pub const ThriftyApp = struct {
             if (msg != .object) continue;
             const extra = msg.object.get("extra") orelse continue;
             if (extra != .object) continue;
+            if (usageMissing(msg)) continue;
             const value = extra.object.get("prompt_tokens") orelse continue;
             if (value != .integer or value.integer <= 0) continue;
             const measured: u64 = @intCast(value.integer);
@@ -6955,7 +7909,7 @@ pub const ThriftyApp = struct {
                 if (err == error.FormatError) {
                     if (self.ib.take()) |interrupt| {
                         if (interrupt.messages.len > 0) {
-                            self.registerMsgCost(interrupt.messages[0]);
+                            self.registerSummaryCall(interrupt.messages[0]);
                             if (conversationalAnswerOf(interrupt.messages[0])) |answer| {
                                 return .{ .text = try alloc.dupe(u8, answer), .ledger = ledger };
                             }
@@ -6964,7 +7918,7 @@ pub const ThriftyApp = struct {
                 }
             }
             if (worker.result) |reply| {
-                self.registerMsgCost(reply);
+                self.registerSummaryCall(reply);
                 if (reply == .object) {
                         // Una respuesta con acción NO es un resumen: su texto
                         // suele ser preámbulo ("voy a revisar...") y guardarlo
@@ -7000,7 +7954,7 @@ pub const ThriftyApp = struct {
             if (err == error.FormatError) {
                 if (self.ib.take()) |interrupt| {
                     if (interrupt.messages.len > 0) {
-                        self.registerMsgCost(interrupt.messages[0]);
+                        self.registerSummaryCall(interrupt.messages[0]);
                         if (conversationalAnswerOf(interrupt.messages[0])) |answer| {
                             return .{ .text = try alloc.dupe(u8, answer), .ledger = ledger };
                         }
@@ -7010,7 +7964,7 @@ pub const ThriftyApp = struct {
             return .{ .text = "", .ledger = ledger };
         }
         const reply = worker.result orelse return .{ .text = "", .ledger = ledger };
-        self.registerMsgCost(reply);
+        self.registerSummaryCall(reply);
         if (reply == .object) {
             if (root.models.litellm.actionsOf(reply).len == 0) {
                 if (reply.object.get("content")) |content| {
@@ -7138,17 +8092,22 @@ pub const ThriftyApp = struct {
     /// Hilo del query: deja el mensaje (o el error) en query_result /
     /// query_err y baja query_pending.
     fn runQueryThread(self: *ThriftyApp, m: root.Model, qalloc: std.mem.Allocator) void {
+        // Al terminar (respuesta o error) baja la bandera y despierta al
+        // bucle principal, que así no espera el resto de su tick.
+        defer {
+            self.query_pending.store(false, .release);
+            _ = self.query_done.fetchAdd(1, .release);
+            std.Io.futexWake(io_mod.getIo(), u32, &self.query_done.raw, 1);
+        }
         // El historial se reenvía completo en cada query: solo el mensaje de
         // usuario más reciente conserva sus imágenes para no arrastrar el
         // base64 de todos los turnos anteriores.
         const messages = self.prunedMessagesForQuery(qalloc) catch self.messages.items;
         const res = m.query(qalloc, messages, &self.ib) catch |err| {
             self.query_err = err;
-            self.query_pending.store(false, .release);
             return;
         };
         self.query_result = res;
-        self.query_pending.store(false, .release);
     }
 
     /// Copia del historial donde las imágenes de turnos viejos se sustituyen
@@ -7381,34 +8340,57 @@ pub const ThriftyApp = struct {
     /// Línea resumen del turno al estilo fx: "19s (↑4 ↓310)" en dim,
     /// debajo de la respuesta, con los tokens reportados por el modelo.
     fn writeTurnSummary(self: *ThriftyApp, msg: std.json.Value) !void {
-        if (msg != .object) return;
-        const extra = msg.object.get("extra") orelse return;
-        if (extra != .object) return;
-        const pt = extra.object.get("prompt_tokens");
-        const ct = extra.object.get("completion_tokens");
-        if (pt == null and ct == null) return;
-        const p: i64 = if (pt) |v| (if (v == .integer) v.integer else 0) else 0;
-        const c: i64 = if (ct) |v| (if (v == .integer) v.integer else 0) else 0;
+        // La línea suma TODAS las llamadas del turno (antes: solo la última,
+        // PLAN_PARIDAD_CACHE_DSH T3). Un turno sin ninguna llamada facturada
+        // y un mensaje sin tokens no pintan línea, como siempre.
+        const turn = self.turnTokens();
+        var t = turn.totals;
+        if (turn.calls == 0) {
+            if (msg != .object) return;
+            const extra = msg.object.get("extra") orelse return;
+            if (extra != .object) return;
+            if (extra.object.get("prompt_tokens") == null and extra.object.get("completion_tokens") == null) return;
+            // Mensaje con uso que todavía no está en el historial: su uso.
+            if (usageOf(msg)) |own| t = own;
+        }
         const elapsed_f = fsutil.nowF64() - self.turn_started_s;
         const elapsed_s: i64 = @intFromFloat(@max(elapsed_f, 0));
         var eb: [24]u8 = undefined;
         var tb1: [16]u8 = undefined;
         var tb2: [16]u8 = undefined;
+        var tb3: [16]u8 = undefined;
+        var tb4: [16]u8 = undefined;
+        var pb: [64]u8 = undefined;
         const elapsed_txt: []const u8 = if (elapsed_s >= 3600)
             fmtElapsed(&eb, elapsed_s)
         else
             (std.fmt.bufPrint(&eb, "{d}s", .{elapsed_s}) catch "");
-        const line = try std.fmt.allocPrint(
-            self.alloc,
-            // fx (buildCompletedTurnLabel): el resumen vive en la columna del
-            // marcador — dos espacios, alineado con la prosa del assistant.
-            "\x1b[2m  {s} (↑{s} ↓{s})\x1b[0m\n\n",
-            .{
+        // fx (buildCompletedTurnLabel): el resumen vive en la columna del
+        // marcador — dos espacios, alineado con la prosa del assistant. Con
+        // cache reportado, como el TurnUsagePanel de DSH: lo nuevo, lo que
+        // sirvió el cache con su hit a un decimal y la salida.
+        const line = if (t.cached == 0 and t.cache_write == 0)
+            try std.fmt.allocPrint(self.alloc, "\x1b[2m  {s} (↑{s} ↓{s})\x1b[0m\n\n", .{
                 elapsed_txt,
-                activity_status.formatTokenCountCompact(&tb1, @intCast(@max(p, 0))),
-                activity_status.formatTokenCountCompact(&tb2, @intCast(@max(c, 0))),
-            },
-        );
+                activity_status.formatTokenCountCompact(&tb1, t.prompt),
+                activity_status.formatTokenCountCompact(&tb2, t.completion),
+            })
+        else blk: {
+            var wb: [40]u8 = undefined;
+            const write_seg = if (t.cache_write > 0)
+                std.fmt.bufPrint(&wb, " · {s} write", .{activity_status.formatTokenCountCompact(&tb4, t.cache_write)}) catch ""
+            else
+                "";
+            break :blk try std.fmt.allocPrint(self.alloc, "\x1b[2m  {s} (↑{s} new · {s} cached {s}{s} ↓{s})\x1b[0m\n\n", .{
+                elapsed_txt,
+                activity_status.formatTokenCountCompact(&tb1, t.fresh()),
+                activity_status.formatTokenCountCompact(&tb3, t.cached),
+                pctText(&pb, t.hitText(pb[32..], .tenths)),
+                write_seg,
+                activity_status.formatTokenCountCompact(&tb2, t.completion),
+            });
+        };
+        defer self.alloc.free(line);
         // fx deja una línea en blanco entre la respuesta y el resumen.
         try self.ensureBlankLineBefore();
         try self.shell.writeTranscript(self.alloc, &self.metrics, line, true);
@@ -7565,6 +8547,7 @@ pub const ThriftyApp = struct {
             .pending_prompt_activity = self.thinking,
             .has_api_key = true,
             .model = self.opts.model_label,
+            .permission_mode = if (self.full_access) .yolo else .ask,
             .effort = self.effort,
             .model_supports_effort = true,
             .model_menu = self.modelMenuProjection(),
@@ -7601,7 +8584,10 @@ pub const ThriftyApp = struct {
                 // residual cubre a quien sólo reporta el cache y el miss
                 // declarado queda de piso.
                 .cached_tokens = cum.cached,
-                .uncached_tokens = cum.uncached(),
+                // Con escrituras de cache la banda fresca las excluye y van
+                // en su propia banda (T4); el denominador del hit no cambia.
+                .uncached_tokens = cum.fresh(),
+                .cache_write_tokens = cum.cache_write,
                 .output_tokens = cum.completion,
                 .compaction_count = self.compaction_state.generations,
             },
@@ -7718,6 +8704,16 @@ pub const ThriftyApp = struct {
         const partial = doc[release_up_to..];
         const partial_rows: u32 = if (overlay) 0 else @min(docVisualRows(partial, layout.cols), @as(u32, layout.rows));
 
+        // Vista previa del razonamiento: filas propias bajo «• Thinking»,
+        // solo mientras se espera al modelo y si caben en la pantalla.
+        var preview_arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer preview_arena.deinit();
+        const preview_rows: []const []const u8 = if (thinking_on and self.thinking and !overlay)
+            try self.thinkingPreviewRows(preview_arena.allocator(), layout, @as(u32, band_h) + partial_rows)
+        else
+            &.{};
+        band_h += @intCast(preview_rows.len);
+
         // Aire entre el documento y "• Thinking": una fila en blanco propia
         // de la franja, salvo que lo de arriba ya sea una línea en blanco o
         // la pantalla no tenga sitio.
@@ -7801,7 +8797,11 @@ pub const ThriftyApp = struct {
             var trow: std.ArrayList(u8) = .empty;
             defer trow.deinit(self.alloc);
             try self.thinkingRowText(&trow);
-            try self.emitFrameRow(@intCast(band_top + partial_rows + thinking_gap), trow.items);
+            const thinking_row = band_top + partial_rows + thinking_gap;
+            try self.emitFrameRow(@intCast(thinking_row), trow.items);
+            for (preview_rows, 0..) |text, k| {
+                try self.emitFrameRow(@intCast(thinking_row + 1 + k), text);
+            }
         }
         const footer_offset: i32 = @as(i32, @intCast(band_bottom)) - @as(i32, footer_max);
         for (footer.rows.items) |r| {
@@ -7855,6 +8855,35 @@ pub const ThriftyApp = struct {
             self.frame.shrinkAndFree(self.alloc, frame_log_cap);
         }
         if (self.opts.frame_sink) |sink| sink.write(sink.ctx, self.frame_delta.items);
+    }
+
+    /// Filas de vista previa ya estilizadas ("  │ " + texto tenue en
+    /// cursiva): la cola del razonamiento, sin pasar de `maxRows` ni de lo
+    /// que queda libre en la pantalla (`used` = franja + cola parcial). No
+    /// encoge mientras se piensa: rellena hasta el alto ya pintado.
+    fn thinkingPreviewRows(self: *ThriftyApp, alloc: std.mem.Allocator, layout: types.Layout, used: u32) ![]const []const u8 {
+        if (!self.show_thinking) return &.{};
+        const room: usize = (@as(usize, layout.rows) -| used);
+        const limit = @min(thinking_preview.maxRows(layout.rows, layout.cols), room);
+        if (limit == 0) return &.{};
+        const snap_buf = try alloc.create([root.exceptions.ReasoningTap.capacity]u8);
+        const snap = self.ib.reasoning.snapshot(snap_buf);
+        const width = @as(usize, layout.cols) -| thinking_preview_gutter_cols - 1;
+        const text_rows = try thinking_preview.tailRows(alloc, snap.text, snap.truncated, width, limit);
+        const n = @min(limit, @max(text_rows.len, self.thinking_preview_peak));
+        self.thinking_preview_peak = @intCast(n);
+        const out = try alloc.alloc([]const u8, n);
+        for (out, 0..) |*row, k| {
+            const text = if (k < text_rows.len) text_rows[k] else "";
+            row.* = try std.fmt.allocPrint(alloc, "  {s}│{s} {s}\x1b[3m{s}{s}", .{
+                ui_render.dim_style,
+                ui_render.reset_style,
+                ui_render.dim_style,
+                text,
+                ui_render.reset_style,
+            });
+        }
+        return out;
     }
 
     /// Fila de actividad "• Thinking" con el estilo exacto de fx (bullet en

@@ -8,6 +8,7 @@ const fsutil = @import("../fsutil.zig");
 const serialize_mod = @import("../serialize.zig");
 const exceptions = @import("../exceptions.zig");
 const actions_toolcall = @import("actions_toolcall.zig");
+const grepy_runtime = @import("../grepy_runtime.zig");
 const actions_text = @import("actions_text.zig");
 const anthropic_utils = @import("anthropic_utils.zig");
 const cache_control = @import("cache_control.zig");
@@ -20,6 +21,7 @@ const error_text = @import("error_text.zig");
 const utf8safe = @import("../utf8safe.zig");
 const models_mod = @import("../models.zig");
 const httpclient = @import("../httpclient.zig");
+const sse_stream = @import("sse_stream.zig");
 
 pub const DEFAULT_FORMAT_ERROR_TEMPLATE = "{{ error }}";
 pub const DEFAULT_OBSERVATION_TEMPLATE = "{% if output.exception_info %}<exception>{{output.exception_info}}</exception>\n{% endif %}<returncode>{{output.returncode}}</returncode>\n<output>\n{{output.output}}</output>";
@@ -41,6 +43,12 @@ pub const Request = struct {
     /// Reintento en vuelo (InterruptBuffer.retry): el bucle de reintentos
     /// publica aquí el estado que el footer pinta (politica-reintentos).
     retry: ?*exceptions.RetryStatus = null,
+    /// Request en streaming (vista previa del «Thinking»): el transporte real
+    /// publica aquí cada delta de razonamiento en cuanto llega.
+    reasoning: ?*exceptions.ReasoningTap = null,
+    /// El transporte real reusa la conexión del request anterior (pool
+    /// keep-alive del proceso, como fx): sin TCP, TLS ni CAs otra vez.
+    keep_alive: bool = false,
 };
 
 pub const Response = struct {
@@ -57,11 +65,39 @@ pub const Transport = struct {
 
 var default_ctx: u8 = 0;
 
+/// Cuerpo SSE → deltas de razonamiento al tap, en cuanto llegan.
+const LiveReasoning = struct {
+    tap: *exceptions.ReasoningTap,
+    assembler: sse_stream.Assembler,
+
+    fn push(ctx: *anyopaque, text: []const u8) void {
+        const self: *LiveReasoning = @ptrCast(@alignCast(ctx));
+        self.tap.append(text);
+    }
+
+    fn write(ctx: *anyopaque, bytes: []const u8) void {
+        const self: *LiveReasoning = @ptrCast(@alignCast(ctx));
+        // Solo alimenta la vista previa: la respuesta se arma del cuerpo
+        // completo, así que un fallo aquí no la toca.
+        self.assembler.feed(bytes) catch {};
+    }
+};
+
 /// Transporte real: HTTP(S) via std.http.Client (TLS con CAs del sistema).
 fn realCall(_: *anyopaque, alloc: std.mem.Allocator, req: Request) anyerror!Response {
     const extra = try alloc.alloc(httpclient.Header, req.headers.len);
     for (req.headers, 0..) |h, i| extra[i] = .{ .name = h.name, .value = h.value };
-    const res = try httpclient.post(alloc, req.url, req.body, .{ .headers = extra, .cancel = req.cancel, .timeout_seconds = req.timeout_s });
+    var live: LiveReasoning = undefined;
+    var sink: ?httpclient.BodySink = null;
+    if (req.reasoning) |tap| {
+        // Cada intento empieza de cero: un reintento no arrastra el
+        // razonamiento del que falló.
+        tap.reset();
+        live = .{ .tap = tap, .assembler = undefined };
+        live.assembler = sse_stream.Assembler.init(alloc, .{ .ctx = &live, .push = LiveReasoning.push });
+        sink = .{ .ctx = &live, .write = LiveReasoning.write };
+    }
+    const res = try httpclient.post(alloc, req.url, req.body, .{ .headers = extra, .cancel = req.cancel, .timeout_seconds = req.timeout_s, .body_sink = sink, .keep_alive = req.keep_alive });
     return .{ .status = res.status, .body = res.body, .retry_after_s = res.retry_after_s };
 }
 
@@ -354,6 +390,32 @@ pub fn apiErrorToZig(e: ApiError) anyerror {
 /// "glm-5.3"); los nombres con slash que no son un provider reconocido se
 /// devuelven tal cual (p.ej. "del/env/model").
 /// Params que litellm consume a nivel de cliente (upstream no los reenvia a la API).
+/// ¿Este request va en streaming? Solo con la UI mirando (vista previa del
+/// «Thinking») y sin `model_kwargs.stream` explícito: el yaml manda.
+fn streamTapFor(ib: *const exceptions.InterruptBuffer, model_kwargs: Value, unsupported: bool) ?*exceptions.ReasoningTap {
+    if (unsupported or !ib.reasoning.isListening()) return null;
+    if (model_kwargs == .object and model_kwargs.object.get("stream") != null) return null;
+    return @constCast(&ib.reasoning);
+}
+
+/// `stream: true` + `stream_options.include_usage` (sin él OpenAI no manda
+/// el uso del turno en streaming).
+fn putStreamParams(alloc: std.mem.Allocator, body: *std.json.ObjectMap) !void {
+    try body.put(alloc, "stream", .{ .bool = true });
+    var opts: std.json.ObjectMap = .empty;
+    try opts.put(alloc, "include_usage", .{ .bool = true });
+    try body.put(alloc, "stream_options", .{ .object = opts });
+}
+
+/// Respuesta SSE → el JSON de `chat.completion` de siempre; un JSON pasa
+/// tal cual (servidor que ignora `stream`).
+fn decodeResponse(alloc: std.mem.Allocator, response: Response) !Response {
+    if (!sse_stream.looksLikeSse(response.body)) return response;
+    var out = response;
+    out.body = try sse_stream.assembleBody(alloc, response.body);
+    return out;
+}
+
 fn isLitellmInternalParam(name: []const u8) bool {
     const internal = [_][]const u8{ "drop_params", "api_base", "api_key", "base_url", "custom_llm_provider", "num_retries", "max_retries", "timeout" };
     for (internal) |p| {
@@ -368,6 +430,18 @@ fn modelKwargsString(kwargs: Value, keys: []const []const u8) ?[]const u8 {
         const value = kwargs.object.get(key) orelse continue;
         if (value == .string and value.string.len > 0) return value.string;
     }
+    return null;
+}
+
+/// `parallel_tool_calls` del request (fx model_capabilities, tri-estado):
+/// null = no viaja. Los modelos ya devuelven varias tool calls por respuesta
+/// sin pedirlo (OpenAI y OpenRouter lo traen en true; GLM y Claude lo hacen
+/// solos) y hay rutas que rechazan el campo, así que, como fx
+/// (vercel_model_policy), solo xAI lo recibe y solo con multitask.
+/// `model_kwargs.parallel_tool_calls` pisa esto en cualquier modelo.
+pub fn parallelToolCallsFor(model_name: []const u8, multitask: bool) ?bool {
+    if (!multitask) return null;
+    if (std.mem.startsWith(u8, model_name, "xai/") or std.mem.startsWith(u8, model_name, "x-ai/")) return true;
     return null;
 }
 
@@ -387,12 +461,26 @@ pub fn apiModelName(model_name: []const u8) []const u8 {
 /// proveedor declaró (piso del residual, regla de Maka). Sin estos campos el
 /// badge del footer no puede separar las bandas y publica `cached 0 0%`.
 fn putUsageTokens(alloc: std.mem.Allocator, extra: *std.json.ObjectMap, usage: ?Value) !void {
+    // Respuesta sin `usage`: los ceros de siempre (la línea del turno no
+    // cambia) pero marcados, para que el medidor no los tome como una
+    // llamada medida ni el segmento ctx caiga a 0 (PLAN_PARIDAD_CACHE_DSH T7).
+    const present = if (usage) |u| u == .object else false;
+    if (!present) try extra.put(alloc, "usage_missing", .{ .bool = true });
     const t = usage_tokens.normalize(usage);
     try extra.put(alloc, "prompt_tokens", .{ .integer = std.math.cast(i64, t.prompt) orelse std.math.maxInt(i64) });
     try extra.put(alloc, "completion_tokens", .{ .integer = std.math.cast(i64, t.completion) orelse std.math.maxInt(i64) });
     try extra.put(alloc, "cached_tokens", .{ .integer = std.math.cast(i64, t.cached) orelse std.math.maxInt(i64) });
     try extra.put(alloc, "cache_miss_tokens", .{ .integer = std.math.cast(i64, t.cache_miss) orelse std.math.maxInt(i64) });
     try extra.put(alloc, "cache_write_tokens", .{ .integer = std.math.cast(i64, t.cache_write) orelse std.math.maxInt(i64) });
+}
+
+/// Modelo y effort con que salió la llamada: el medidor separa un cambio de
+/// modelo o de effort (cache frío por diseño) de una expiración o de una
+/// falla del proveedor (PLAN_PARIDAD_CACHE_DSH T14/fase A). No viaja: la
+/// API recibe los mensajes sin `extra`.
+fn putCallMeta(alloc: std.mem.Allocator, extra: *std.json.ObjectMap, model_name: []const u8, model_kwargs: Value) !void {
+    try extra.put(alloc, "model", .{ .string = model_name });
+    try extra.put(alloc, "effort", .{ .string = modelKwargsString(model_kwargs, &.{"reasoning_effort"}) orelse "auto" });
 }
 
 pub fn providerBaseUrl(model_name: []const u8, env: *EnvMap) []const u8 {
@@ -620,16 +708,37 @@ pub const Options = struct {
     /// paso). También se enciende con THRIFTY_DESCRIBE_COMMANDS=1; apagado,
     /// el tool es el BASH_TOOL de siempre.
     describe_commands: bool = false,
-    /// Multitask / llamadas paralelas de herramientas al modelo.
-    multitask: bool = true,
+    /// Multitask de la TUI: el request pide llamadas paralelas solo donde el
+    /// proveedor lo necesita (`parallelToolCallsFor`). Apagado, el body es el
+    /// de siempre. Los CLIs batch no lo encienden.
+    multitask: bool = false,
+    /// Reenviar el `reasoning_content` de los turnos del assistant
+    /// (default, como DSH y como pide z.ai para agentes). En false no viaja:
+    /// en GLM el razonamiento reenviado se cobra entero y apagarlo baja el
+    /// uncached entre 29 y 37% (PLAN_PARIDAD_CACHE_DSH fase C1). Es una
+    /// palanca de costo, no de hit%, y en DeepSeek rompe el cache: no
+    /// apagarlo ahí. Cambiarlo a media sesión cuesta una llamada fría.
+    replay_reasoning: bool = true,
 };
 
 /// Que buscador ve el modelo. El default mantiene el arnes de un solo tool.
 pub const SearchTool = enum { bash, grepy };
 
+fn envFlagOff(value: ?[]const u8) bool {
+    const v = value orelse return false;
+    return std.mem.eql(u8, v, "0") or std.ascii.eqlIgnoreCase(v, "off") or std.ascii.eqlIgnoreCase(v, "false");
+}
+
 fn envFlagOn(value: ?[]const u8) bool {
     const v = value orelse return false;
     return std.mem.eql(u8, v, "1") or std.ascii.eqlIgnoreCase(v, "on") or std.ascii.eqlIgnoreCase(v, "true");
+}
+
+/// Los requests al modelo reusan la conexión (pool keep-alive, como fx)
+/// salvo `THRIFTY_HTTP_KEEPALIVE=0` (u off/false): ≈85 ms menos por llamada
+/// contra open.bigmodel.cn.
+pub fn keepAliveFrom(env: *const EnvMap) bool {
+    return !envFlagOff(env.get("THRIFTY_HTTP_KEEPALIVE"));
 }
 
 pub fn parseSearchTool(s: []const u8) SearchTool {
@@ -651,6 +760,9 @@ pub const LitellmModel = struct {
     provider_error: ProviderErrorSlot = .{},
     /// Plazo de cada request (resolveHttpTimeout, fijado en init).
     timeout_s: u32 = default_http_timeout_s,
+    /// El proveedor rechazó el streaming y el mismo request sin él salió
+    /// bien: este modelo ya no lo pide (la vista previa queda en «Thinking»).
+    stream_unsupported: bool = false,
 
     pub fn init(alloc: std.mem.Allocator, opts: Options, env: ?*const EnvMap, runtime: Runtime) !*LitellmModel {
         const self = try alloc.create(LitellmModel);
@@ -681,6 +793,8 @@ pub const LitellmModel = struct {
                 // Sin opt explicito manda la bandera; por defecto, Grepy.
                 .search_tool = opts.search_tool orelse parseSearchTool(env_copy.get("MSWEA_SEARCH_TOOL") orelse "grepy"),
                 .describe_commands = opts.describe_commands or envFlagOn(env_copy.get("THRIFTY_DESCRIBE_COMMANDS")),
+                .multitask = opts.multitask,
+                .replay_reasoning = opts.replay_reasoning,
             },
             .env = env_copy,
             .runtime = runtime,
@@ -714,10 +828,12 @@ pub const LitellmModel = struct {
     /// mensajes sin extra + thinking reordenado + cache control
     pub fn prepareMessagesForApi(self: *const LitellmModel, alloc: std.mem.Allocator, messages: []const Value) ![]Value {
         var cleaned: std.ArrayList(Value) = .empty;
+        const replay = self.opts.replay_reasoning and !envFlagOff(self.env.get("THRIFTY_REPLAY_REASONING"));
         for (messages) |m| {
             if (m != .object) continue;
             var copy = try serialize_mod.deepCopy(alloc, m);
             if (copy.object.getPtr("extra") != null) _ = copy.object.orderedRemove("extra");
+            if (!replay and copy.object.getPtr("reasoning_content") != null) _ = copy.object.orderedRemove("reasoning_content");
             try cleaned.append(alloc, copy);
         }
         var out: []Value = cleaned.items;
@@ -725,7 +841,10 @@ pub const LitellmModel = struct {
         if (self.opts.set_cache_control) |mode| {
             const m = cache_control.parseMode(mode) catch null;
             if (m != null) {
-                out = try cache_control.setCacheControl(alloc, out, m, 0);
+                // THRIFTY_CACHE_TTL=1h pide el TTL extendido (opt-in: falta
+                // verificarlo en vivo por cliproxy).
+                const ttl: ?[]const u8 = if (self.env.get("THRIFTY_CACHE_TTL")) |v| (if (std.mem.eql(u8, v, "1h")) "1h" else null) else null;
+                out = try cache_control.setCacheControlTtl(alloc, out, m, ttl);
             }
         }
         for (out) |*message| try utf8safe.sanitizeValue(alloc, message);
@@ -882,6 +1001,30 @@ pub const LitellmModel = struct {
         }
     }
 
+    /// Envía el chat-completions; en streaming arma la respuesta SSE y, si el
+    /// proveedor rechaza el streaming (400/4xx), repite el MISMO request sin
+    /// él. Solo si ese reintento sale bien se deja de pedir streaming.
+    fn sendChat(self: *LitellmModel, alloc: std.mem.Allocator, body: *std.json.ObjectMap, req_in: Request, tap: ?*exceptions.ReasoningTap) !Response {
+        var req = req_in;
+        if (tap) |t| {
+            try putStreamParams(alloc, body);
+            req.reasoning = t;
+        }
+        req.body = try template.tojson(alloc, .{ .object = body.* });
+        if (tap == null) return decodeResponse(alloc, try self.runTransport(alloc, req));
+        const streamed = self.runTransport(alloc, req) catch |err| {
+            if (err != error.UnsupportedParamsError and err != error.BadRequestError) return err;
+            _ = body.orderedRemove("stream");
+            _ = body.orderedRemove("stream_options");
+            req.reasoning = null;
+            req.body = try template.tojson(alloc, .{ .object = body.* });
+            const plain = try self.runTransport(alloc, req);
+            self.stream_unsupported = true;
+            return decodeResponse(alloc, plain);
+        };
+        return decodeResponse(alloc, streamed);
+    }
+
     pub fn query(self: *LitellmModel, alloc: std.mem.Allocator, messages: []const Value, ib: *const exceptions.InterruptBuffer) anyerror!Value {
         self.clearErrors();
         const custom_base = modelKwargsString(self.opts.model_kwargs, &.{ "api_base", "base_url" });
@@ -920,8 +1063,8 @@ pub const LitellmModel = struct {
             try tools.append(try actions_toolcall.grepyTool(alloc));
         }
         try body.put(alloc, "tools", .{ .array = tools });
-        if (self.opts.multitask) {
-            try body.put(alloc, "parallel_tool_calls", .{ .bool = true });
+        if (parallelToolCallsFor(self.opts.model_name, self.opts.multitask)) |parallel| {
+            try body.put(alloc, "parallel_tool_calls", .{ .bool = parallel });
         }
         if (self.opts.model_kwargs == .object) {
             var it = self.opts.model_kwargs.object.iterator();
@@ -930,7 +1073,6 @@ pub const LitellmModel = struct {
                 try body.put(alloc, e.key_ptr.*, e.value_ptr.*);
             }
         }
-        const body_str = try template.tojson(alloc, .{ .object = body });
         const base = custom_base orelse providerBaseUrl(self.opts.model_name, &self.env);
         const url = try chatCompletionsUrl(alloc, base);
         var auth = try authHeaders(alloc, self.opts.model_name, &self.env);
@@ -940,9 +1082,10 @@ pub const LitellmModel = struct {
             try custom_auth.append(alloc, .{ .name = "authorization", .value = bearer });
             auth = custom_auth.items;
         }
-        const req = Request{ .url = url, .headers = auth, .body = body_str, .cancel = &ib.abort, .timeout_s = self.timeout_s, .retry = @constCast(&ib.retry) };
+        const req = Request{ .url = url, .headers = auth, .body = "", .cancel = &ib.abort, .timeout_s = self.timeout_s, .retry = @constCast(&ib.retry), .keep_alive = keepAliveFrom(&self.env) };
+        const tap = streamTapFor(ib, self.opts.model_kwargs, self.stream_unsupported);
 
-        const response = try self.runTransport(alloc, req);
+        const response = try self.sendChat(alloc, &body, req, tap);
 
         // debug: volcar el response crudo si la env lo pide
         if (self.env.get("MSWEA_DEBUG_RESPONSE_FILE")) |dbg_path| {
@@ -973,7 +1116,17 @@ pub const LitellmModel = struct {
                 if (tc == .array) calls = tc.array.items;
             }
         }
-        const parsed_actions = try actions_toolcall.parseToolcallActionsWith(alloc, calls, self.opts.format_error_template, if (kwargs.count() > 0) Value{ .object = kwargs } else null, .{ .forbid_bash_search = self.opts.search_tool == .grepy });
+        // Con un runtime de Grepy (la TUI), los comandos salen con lo que el
+        // proyecto tiene listo ahora (motor de concept, raíz, shaping) y el
+        // veto conoce la raíz para sus exenciones.
+        const grepy_rt: ?*grepy_runtime.Runtime = if (self.opts.search_tool == .grepy) grepy_runtime.current else null;
+        const parsed_actions = try actions_toolcall.parseToolcallActionsWith(alloc, calls, self.opts.format_error_template, if (kwargs.count() > 0) Value{ .object = kwargs } else null, .{
+            .forbid_bash_search = self.opts.search_tool == .grepy,
+            .grepy = if (grepy_rt) |r| r.buildOptions() else null,
+            .project_root = if (grepy_rt) |r| r.root else "",
+            // Solo la TUI (con runtime) atiende acciones `rejected`.
+            .partial_veto = grepy_rt != null,
+        });
         switch (parsed_actions) {
             .format_error => |fe| {
                 var fe_obj = fe.object;
@@ -992,6 +1145,11 @@ pub const LitellmModel = struct {
                 }
                 const usage_fe = if (parsed == .object) parsed.object.get("usage") else null;
                 try putUsageTokens(alloc, &extra, usage_fe);
+                // El cierre conversacional sale de aquí: sin la hora no se
+                // podía separar una expiración del cache de otra pérdida
+                // (PLAN_PARIDAD_CACHE_DSH T13).
+                try extra.put(alloc, "timestamp", .{ .float = fsutil.nowF64() });
+                try putCallMeta(alloc, &extra, self.opts.model_name, self.opts.model_kwargs);
                 try fe_obj.put(alloc, "extra", .{ .object = extra });
                 const msgs = try alloc.alloc(Value, 1);
                 msgs[0] = .{ .object = fe_obj };
@@ -1010,6 +1168,7 @@ pub const LitellmModel = struct {
                 // línea resumen "Ns (↑a ↓b)" del transcript.
                 const usage_ok = if (parsed == .object) parsed.object.get("usage") else null;
                 try putUsageTokens(alloc, &extra, usage_ok);
+                try putCallMeta(alloc, &extra, self.opts.model_name, self.opts.model_kwargs);
                 var out: std.json.ObjectMap = .empty;
                 try out.put(alloc, "role", .{ .string = "assistant" });
                 if (message == .object) {
@@ -1131,13 +1290,13 @@ pub const LitellmTextbasedModel = struct {
             var it = self.inner.opts.model_kwargs.object.iterator();
             while (it.next()) |e| try body.put(alloc, e.key_ptr.*, e.value_ptr.*);
         }
-        const body_str = try template.tojson(alloc, .{ .object = body });
         const base = providerBaseUrl(self.inner.opts.model_name, &self.inner.env);
         const url = try chatCompletionsUrl(alloc, base);
         const auth = try authHeaders(alloc, self.inner.opts.model_name, &self.inner.env);
-        const req = Request{ .url = url, .headers = auth, .body = body_str, .cancel = &ib.abort, .timeout_s = self.inner.timeout_s, .retry = @constCast(&ib.retry) };
+        const req = Request{ .url = url, .headers = auth, .body = "", .cancel = &ib.abort, .timeout_s = self.inner.timeout_s, .retry = @constCast(&ib.retry), .keep_alive = keepAliveFrom(&self.inner.env) };
+        const tap = streamTapFor(ib, self.inner.opts.model_kwargs, self.inner.stream_unsupported);
 
-        const response = try self.inner.runTransport(alloc, req);
+        const response = try self.inner.sendChat(alloc, &body, req, tap);
 
         const parsed = response_guard.parseObject(alloc, response.body) catch |e| {
             if (try response_guard.parseErrorText(alloc, response.body, e)) |text| self.inner.provider_error.set(text);

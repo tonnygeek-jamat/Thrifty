@@ -23,6 +23,27 @@ pub fn writeFile(alloc: std.mem.Allocator, path: []const u8, data: []const u8) !
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data });
 }
 
+/// Agrega `data` al final de `path` (lo crea con 0600). Si el archivo pasa
+/// de `max_bytes`, el actual se renombra a `<path>.1` y se empieza otro.
+pub fn appendFile(alloc: std.mem.Allocator, path: []const u8, data: []const u8, max_bytes: u64) !void {
+    var threaded = std.Io.Threaded.init(alloc, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const cwd = std.Io.Dir.cwd();
+    if (std.fs.path.dirname(path)) |d| cwd.createDirPath(io, d) catch {};
+    if (cwd.statFile(io, path, .{})) |st| {
+        if (st.size > max_bytes) {
+            const old = try std.fmt.allocPrint(alloc, "{s}.1", .{path});
+            defer alloc.free(old);
+            cwd.rename(path, cwd, old, io) catch {};
+        }
+    } else |_| {}
+    var f = try cwd.createFile(io, path, .{ .truncate = false, .permissions = .fromMode(0o600) });
+    defer f.close(io);
+    const st = try f.stat(io);
+    try f.writePositionalAll(io, data, st.size);
+}
+
 pub fn makeDirPath(alloc: std.mem.Allocator, path: []const u8) !void {
     var threaded = std.Io.Threaded.init(alloc, .{});
     defer threaded.deinit();

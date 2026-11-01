@@ -1,0 +1,596 @@
+//! CONTRATO unit:grepy-shape — lo que el modelo ve de cada búsqueda Grepy.
+//!
+//! PLAN_GREPY_INDEXACION fases 3, 5 y 8 (módulos puros grepy_shape y
+//! grepy_cbm), con salidas REALES de rg 15, semble 0.7.1, codegraph 1.6.2
+//! y codebase-memory-mcp 0.12.1 capturadas el 2026-10-31:
+//! - exact bajo 9 500 code points, líneas enteras y un pie que dice qué
+//!   quedó fuera (la plantilla cortaba a ciegas a los 10 000).
+//! - multiline: una línea por match desde `rg --json`.
+//! - concept/semble: brg (mejor chunk no-cabecera + ventana de raíces).
+//! - graph: detectar "nada" para contrastar con exact; cbm con la forma de
+//!   codegraph.
+const std = @import("std");
+const miniswe = @import("miniswe");
+const shape = miniswe.grepy_shape;
+const cbm = miniswe.grepy_cbm;
+const grepy = miniswe.grepy;
+const testing = std.testing;
+
+fn has(h: []const u8, n: []const u8) bool {
+    return std.mem.indexOf(u8, h, n) != null;
+}
+
+test "exact: bajo el presupuesto la salida de rg no se toca" {
+    const small = "src/a.ts:12:const x = 1;\nsrc/b.ts:3:let y = 2;";
+    try testing.expectEqualStrings(small, try shape.budgetLines(testing.allocator, small, shape.budget_cp));
+}
+
+test "exact: sobre el presupuesto, líneas enteras por archivo, sin contexto y con pie" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var big: std.ArrayList(u8) = .empty;
+    var f: usize = 0;
+    while (f < 40) : (f += 1) {
+        var l: usize = 1;
+        while (l <= 30) : (l += 1) {
+            try big.print(a, "src/mod{d}/file.ts-{d}-   context line padding padding padding\n", .{ f, l * 2 });
+            try big.print(a, "src/mod{d}/file.ts:{d}:   const value_{d} = compute(input_{d}, options);\n", .{ f, l * 2 + 1, l, l });
+        }
+        try big.appendSlice(a, "--\n");
+    }
+    const out = try shape.budgetLines(a, big.items, shape.budget_cp);
+    try testing.expect(try std.unicode.utf8CountCodepoints(out) <= shape.budget_cp);
+    // Agrupado: la ruta una vez, luego `N: texto`.
+    try testing.expect(has(out, "src/mod0/file.ts\n3:    const value_1 = compute(input_1, options);"));
+    // El contexto se descartó y ninguna línea quedó cortada a la mitad.
+    try testing.expect(!has(out, "context line padding"));
+    try testing.expect(has(out, "[Grepy: showing "));
+    try testing.expect(has(out, " of 1200 matches. Not shown: "));
+    try testing.expect(has(out, "count:true for per-file counts"));
+    var it = std.mem.splitScalar(u8, out, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0 or line[0] == '[' or std.mem.startsWith(u8, line, "src/")) continue;
+        try testing.expect(std.mem.endsWith(u8, line, "options);"));
+    }
+}
+
+test "exact: una lista (-l) larga se corta en líneas enteras con conteo" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var big: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < 900) : (i += 1) try big.print(a, "packages/app-{d}/src/components/Widget.vue\n", .{i});
+    const out = try shape.budgetLines(a, big.items, shape.budget_cp);
+    try testing.expect(out.len <= shape.budget_cp);
+    try testing.expect(has(out, " of 900 lines. Narrow with path/include.]"));
+}
+
+test "multiline: rg --json se proyecta a una línea por match con tope de matches" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const json =
+        \\{"type":"begin","data":{"path":{"text":"src/a.rs"}}}
+        \\{"type":"match","data":{"path":{"text":"src/a.rs"},"lines":{"text":"    let x = run(\n        a,\n        \"b\");\n"},"line_number":10,"absolute_offset":0,"submatches":[]}}
+        \\{"type":"match","data":{"path":{"text":"src/b.rs"},"lines":{"text":"run(c, \"d\")\n"},"line_number":3,"absolute_offset":0,"submatches":[]}}
+        \\{"type":"end","data":{"path":{"text":"src/a.rs"}}}
+        \\{"type":"summary","data":{}}
+    ;
+    const out = try shape.shapeRgJson(a, json, null);
+    try testing.expectEqualStrings("src/a.rs:10: let x = run( a, \"b\");\nsrc/b.rs:3: run(c, \"d\")", out);
+    const lim = try shape.shapeRgJson(a, json, 1);
+    try testing.expect(has(lim, "src/a.rs:10:"));
+    try testing.expect(!has(lim, "src/b.rs:3:"));
+    try testing.expect(has(lim, "showing 1 of 2 matches"));
+}
+
+const semble_real =
+    \\{"query": "retry with exponential backoff", "results": [{"file_path": "src/net/retry.ts", "start_line": 1, "end_line": 12, "score": 0.03}, {"file_path": "src/net/retry.ts", "start_line": 40, "end_line": 61, "score": 0.02}, {"file_path": "src/math.ts", "start_line": 1, "end_line": 1, "score": 0.009}, {"file_path": "docs/notes.ts", "start_line": 5, "end_line": 9, "score": 0.008}]}
+;
+
+test "concept/semble: por archivo el mejor chunk no-cabecera, en orden de rank" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const hits = (try shape.parseSemble(a, semble_real, .{})).?;
+    try testing.expectEqual(@as(usize, 3), hits.files.len);
+    try testing.expectEqualStrings("src/net/retry.ts", hits.files[0].file);
+    try testing.expectEqual(@as(u32, 40), hits.files[0].start);
+    // Un archivo sin otro chunk conserva su cabecera.
+    try testing.expectEqual(@as(u32, 1), hits.files[1].start);
+    // Filtro de ruta y de tipo sobre el índice de la raíz.
+    const scoped = (try shape.parseSemble(a, semble_real, .{ .path = "src/net" })).?;
+    try testing.expectEqual(@as(usize, 1), scoped.files.len);
+    const typed = (try shape.parseSemble(a, semble_real, .{ .file_type = "*.ts", .path = "docs/" })).?;
+    try testing.expectEqualStrings("docs/notes.ts", typed.files[0].file);
+    try testing.expect((try shape.parseSemble(a, "Traceback: model missing", .{})) == null);
+}
+
+test "concept/semble: brg corre rg de las raíces en los 5 mejores y elige la ventana" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const hits = (try shape.parseSemble(a, semble_real, .{})).?;
+    const stems = try grepy.queryStems(a, "where does the client retry requests with exponential backoff?");
+    try testing.expectEqualStrings("client", stems[0]);
+    try testing.expectEqualStrings("retry", stems[1]);
+    try testing.expectEqualStrings("request", stems[2]);
+    const cmd = (try shape.brgCommand(a, hits, stems, "/repo")).?;
+    try testing.expect(std.mem.startsWith(u8, cmd, "cd '/repo' && rg -n -i --no-heading --with-filename --max-columns=400 -e 'client'"));
+    try testing.expect(has(cmd, " -- 'src/net/retry.ts' 'src/math.ts' 'docs/notes.ts'"));
+    const rg_out =
+        \\src/net/retry.ts:44:export async function retryRequest(client, req) {
+        \\src/net/retry.ts:47:  const delay = exponential(backoff, attempt);
+        \\src/net/retry.ts:90:  // retry later
+    ;
+    const out = try shape.formatBrg(a, hits, rg_out, stems, .{});
+    try testing.expect(has(out, "src/net/retry.ts:44-58 (chunk 40-61)"));
+    try testing.expect(has(out, "\nsrc/math.ts:1-1"));
+    try testing.expect(out.len < 600);
+}
+
+test "concept/semble: sin hits lo dice y sugiere inglés o exact" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const empty = (try shape.parseSemble(a, "{\"query\":\"x\",\"results\":[]}", .{})).?;
+    try testing.expect(has(try shape.formatBrg(a, empty, "", &.{}, .{}), "in English"));
+}
+
+test "graph/codegraph: 'no encontró nada' con las salidas reales" {
+    try testing.expect(shape.codegraphFoundNone("callers", "ℹ Symbol \"zzNoSuchSym\" not found"));
+    try testing.expect(shape.codegraphFoundNone("impact", "ℹ Symbol \"zzNoSuchSym\" not found"));
+    const zero_callers =
+        \\
+        \\Callers of "runtime" — 1 distinct definition (narrow with --file):
+        \\
+        \\import runtime (rust) — src/agent/mini/sol.rs:20 (0):
+        \\  (no callers)
+    ;
+    try testing.expect(shape.codegraphFoundNone("callers", zero_callers));
+    const some =
+        \\Callers of "main" — 2 distinct definitions (narrow with --file):
+        \\
+        \\function main (python) — .github/scripts/release_changelog.py:313 (1):
+        \\  .github/scripts/release_changelog.py:1
+        \\function main (rust) — src/main.rs:10 (0):
+        \\  (no callers)
+    ;
+    try testing.expect(!shape.codegraphFoundNone("callers", some));
+    try testing.expect(!shape.codegraphFoundNone("impact", "Impact of changing \"load_unified\" — 14 affected symbols:\n"));
+    try testing.expect(shape.codegraphFoundNone("impact", "Impact of changing \"orphan\" — 1 affected symbol:\n"));
+}
+
+test "graph: el contraste con exact cuenta y nombra los archivos" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cmd = (try shape.crossCheckCommand(a, "Store::useCart")).?;
+    try testing.expect(has(cmd, "rg -c -w -F"));
+    try testing.expect(has(cmd, "-- 'useCart'"));
+    const note = (try shape.crossCheckNote(a, "useCart", "pages/cart.vue:3\ncomponents/Mini.vue:1\n")).?;
+    try testing.expect(has(note, "exact finds 'useCart' 4 times in 2 files: pages/cart.vue (3), components/Mini.vue (1)"));
+    try testing.expect(has(note, "auto-imports"));
+    try testing.expect(has((try shape.crossCheckNote(a, "useCart", "")).?, "no other text occurrence"));
+}
+
+test "graph: nota de frescura con los archivos sucios" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const n = (try shape.staleNote(a, &.{ "src/a.ts", "src/b.ts" }, 3, true)).?;
+    try testing.expect(has(n, "refreshing"));
+    try testing.expect(has(n, "(src/a.ts, src/b.ts, +3 more)"));
+    try testing.expect((try shape.staleNote(a, &.{}, 0, false)) == null);
+}
+
+test "cbm: Type::method y Type.method se separan; los literales Cypher escapan" {
+    const s1 = cbm.splitSymbol("Store::useCart");
+    try testing.expectEqualStrings("useCart", s1.name);
+    try testing.expectEqualStrings("Store", s1.qualifier.?);
+    const s2 = cbm.splitSymbol("mod::Store.save");
+    try testing.expectEqualStrings("save", s2.name);
+    try testing.expectEqualStrings("Store", s2.qualifier.?);
+    try testing.expect(cbm.splitSymbol("plain").qualifier == null);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectEqualStrings("'it\\'s a \\\\ test'", try cbm.cypherLiteral(arena.allocator(), "it's a \\ test"));
+}
+
+test "cbm: cada op arma su comando, escapado dos veces" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const opts: grepy.BuildOptions = .{ .root = "/repo", .cbm_ready = true, .graph_primary = .cbm, .codegraph_ready = false, .cbm = .{ .bin = "/t/cbm", .cache_dir = "/c/cbm", .project = "grepy-abc" } };
+    const callers = try grepy.buildCommandWith(a, .{ .query = "Store::save", .mode = .graph, .graph_op = .callers, .path = "/repo/src/store.zig" }, opts);
+    try testing.expectEqualStrings(
+        "CBM_CACHE_DIR='/c/cbm' DO_NOT_TRACK=1 NO_COLOR=1 '/t/cbm' cli --quiet query_graph --project 'grepy-abc' --query 'MATCH (c)-[:CALLS]->(f) WHERE f.name = '\\''save'\\'' AND f.file_path = '\\''src/store.zig'\\'' AND f.qualified_name CONTAINS '\\''.Store.'\\'' RETURN DISTINCT c.label, c.name, c.file_path, c.start_line ORDER BY c.file_path, c.start_line'",
+        callers,
+    );
+    const callees = try grepy.buildCommandWith(a, .{ .query = "run", .mode = .graph, .graph_op = .callees }, opts);
+    try testing.expect(has(callees, "MATCH (f)-[:CALLS]->(c) WHERE f.name = '\\''run'\\'' RETURN DISTINCT f.file_path, "));
+    const node = try grepy.buildCommandWith(a, .{ .query = "run", .mode = .graph, .graph_op = .node }, opts);
+    try testing.expect(has(node, "get_code_snippet --project 'grepy-abc' --qualified-name 'run' --include-neighbors true"));
+    const aff = try grepy.buildCommandWith(a, .{ .query = "src/a.zig", .mode = .graph, .graph_op = .affected }, opts);
+    // affected: el archivo pedido (antes `detect_changes --since HEAD`, que lo
+    // ignoraba; contrato #47).
+    try testing.expect(has(aff, "query_graph --project 'grepy-abc' --query 'MATCH (c)-[:CALLS*1..3]->(f) WHERE f.file_path = '\\''src/a.zig'\\'' AND c.file_path <> '\\''src/a.zig'\\'' RETURN DISTINCT c.file_path ORDER BY c.file_path'"));
+    try testing.expect(!has(aff, "detect_changes"));
+    const name = try cbm.projectName(a, "/repo");
+    try testing.expect(std.mem.startsWith(u8, name, "grepy-"));
+    try testing.expectEqual(@as(usize, "grepy-".len + 12), name.len);
+}
+
+test "cbm: lee la tabla real de query_graph (con refs) y la formatea como codegraph" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const real =
+        \\rows_refs: 4  (cols: id prefix)
+        \\  0 src/miniswe/grepy.zig
+        \\  1 src/miniswe/environments/bubblewrap.zig
+        \\  2 tests/unit/grepy_test.zig
+        \\  3 tests/unit/grepy_graph_test.zig
+        \\rows_ref_rule: @N+suffix=prefix+suffix
+        \\rows: 3  (cols: f.file_path c.label c.name c.file_path c.start_line)
+        \\  @1+ Function execute @1+ "120"
+        \\  @0+ Function "graph sin op corre el radio (impact), no explore" @3+ "38"
+        \\  @0+ Function cmd @2+ "11"
+        \\returned: 3
+        \\total: 3
+        \\has_more: false
+    ;
+    const rows = (try cbm.parseRows(a, real)).?;
+    try testing.expectEqual(@as(usize, 3), rows.len);
+    try testing.expectEqualStrings("src/miniswe/environments/bubblewrap.zig", rows[0].def_file.?);
+    try testing.expectEqualStrings("execute", rows[0].name);
+    try testing.expectEqualStrings("120", rows[0].line);
+    try testing.expectEqualStrings("graph sin op corre el radio (impact), no explore", rows[1].name);
+    try testing.expectEqualStrings("tests/unit/grepy_graph_test.zig", rows[1].file);
+    const text = try cbm.formatCalls(a, rows, "buildCommand", true);
+    try testing.expect(has(text, "3 callers of buildCommand (2 definitions share this name: "));
+    try testing.expect(has(text, "pass path = the file that defines yours"));
+    try testing.expect(has(text, "  tests/unit/grepy_test.zig:11  cmd (Function)"));
+    // Sin filas: lo dice (y el arnés contrasta con exact).
+    const empty =
+        \\rows: 0  (cols: c.label c.name c.file_path c.start_line)
+        \\returned: 0
+    ;
+    const none = (try cbm.parseRows(a, empty)).?;
+    try testing.expectEqual(@as(usize, 0), none.len);
+    try testing.expect(std.mem.startsWith(u8, try cbm.formatCalls(a, none, "zz", true), "No callers of zz"));
+    // Algo que no es la tabla (error de cbm): null, se deja tal cual.
+    try testing.expect((try cbm.parseRows(a, "error: project not found")) == null);
+}
+
+test "cbm: node deja las rutas relativas a la raíz" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const out = try cbm.relativizePaths(a, "name: run\nfile_path: /repo/src/x.zig\nstart_line: 4", "/repo");
+    try testing.expect(has(out, "file_path: src/x.zig"));
+}
+
+test "cbm: node ambiguo elige la definición del path o lista las candidatas (salida real)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const real =
+        \\{"status":"ambiguous","message":"2 matches for \"parseMode\". Pick a qualified_name from suggestions below.","suggestions":[{"qualified_name":"grepy-3ebcd4ded003.src.miniswe.grepy.parseMode","name":"parseMode","label":"Function","file_path":"src/miniswe/grepy.zig"},{"qualified_name":"grepy-3ebcd4ded003.src.miniswe.models.cache_control.parseMode","name":"parseMode","label":"Function","file_path":"src/miniswe/models/cache_control.zig"}]}
+    ;
+    const amb = (try cbm.parseAmbiguity(a, real)).?;
+    try testing.expectEqual(@as(usize, 2), amb.files.len);
+    try testing.expectEqualStrings("grepy-3ebcd4ded003.src.miniswe.models.cache_control.parseMode", cbm.pickByPath(amb, "src/miniswe/models/cache_control.zig").?);
+    try testing.expect(cbm.pickByPath(amb, "src/other.zig") == null);
+    const text = try cbm.formatAmbiguity(a, amb, "parseMode");
+    try testing.expect(has(text, "2 definitions are named parseMode: src/miniswe/grepy.zig, src/miniswe/models/cache_control.zig"));
+    try testing.expect(has(text, "path = the file that defines yours"));
+    try testing.expect(!has(text, "{\"status\""));
+    try testing.expect((try cbm.parseAmbiguity(a, "name: run\nfile_path: x")) == null);
+}
+
+test "cbm: el radio de Zig/Rust reutiliza el resumen de edit_radius" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rows = [_]cbm.Row{
+        .{ .label = "Function", .name = "runEditRadius", .file = "src/miniswe/tui/app.zig", .line = "3713" },
+        .{ .label = "Function", .name = "summarize", .file = "src/miniswe/tui/execution/edit_radius.zig", .line = "203" },
+    };
+    const json = try cbm.rowsAsImpactJson(a, "summarizeWithChanges", "src/miniswe/tui/execution/edit_radius.zig", 0, &rows);
+    const def: miniswe.tui.edit_radius.Definition = .{ .name = "summarizeWithChanges", .path = "src/miniswe/tui/execution/edit_radius.zig" };
+    const text = (try miniswe.tui.edit_radius.summarizeWithChanges(a, def, json, &.{})).?;
+    try testing.expect(has(text, "This edit changed the definition of summarizeWithChanges (src/miniswe/tui/execution/edit_radius.zig). 2 direct dependents in 2 files still use the old definition"));
+    try testing.expect(has(text, "src/miniswe/tui/app.zig: runEditRadius:3713"));
+}
+
+test "auditoría B: rutas con fechas y líneas con n-1-i no rompen el parseo (rg --null)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var big: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < 420) : (i += 1) {
+        try big.print(a, "migrations/2023-01-15-123456_create_users/up.sql\x00{d}:  let j = n-1-i; -- column padding to make it longer {d}\n", .{ i + 1, i });
+    }
+    const out = try shape.budgetLines(a, big.items, shape.budget_cp);
+    try testing.expect(has(out, "migrations/2023-01-15-123456_create_users/up.sql\n"));
+    try testing.expect(has(out, " of 420 matches"));
+    try testing.expect(std.mem.indexOfScalar(u8, out, 0) == null);
+    // Bajo el presupuesto, el NUL vuelve a ser `:` y nada más cambia.
+    const small = try shape.budgetLines(a, "src/a.ts\x0012:const x = 1;\nsrc/b.ts\x003:let y = 2;\n", shape.budget_cp);
+    try testing.expectEqualStrings("src/a.ts:12:const x = 1;\nsrc/b.ts:3:let y = 2;\n", small);
+}
+
+test "auditoría B: listas -l, texto no ASCII y muchos archivos" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // `-l --null`: rutas terminadas en NUL.
+    var list: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < 431) : (i += 1) try list.print(a, "many/2024-01-10-dir{d}/component.vue\x00", .{i});
+    const l = try shape.budgetPlain(a, list.items, shape.budget_cp);
+    try testing.expect(has(l, "many/2024-01-10-dir0/component.vue\n"));
+    try testing.expect(has(l, " of 431 lines"));
+    // CJK: bajo los cortes también en bytes.
+    var cjk: std.ArrayList(u8) = .empty;
+    i = 0;
+    while (i < 400) : (i += 1) try cjk.print(a, "src/i18n.ts\x00{d}:  label: '設定を保存しました設定を保存しました',\n", .{i + 1});
+    const c = try shape.budgetLines(a, cjk.items, shape.budget_cp);
+    try testing.expect(c.len <= shape.budget_bytes);
+    // 15 000 archivos: lineal (antes cuadrático, 4.8 s en ReleaseSafe).
+    var many: std.ArrayList(u8) = .empty;
+    i = 0;
+    while (i < 15_000) : (i += 1) try many.print(a, "pkg/f{d}.ts\x001:x\n", .{i});
+    const t0 = std.Io.Timestamp.now(std.Io.Threaded.global_single_threaded.io(), .awake).nanoseconds;
+    const m = try shape.budgetLines(a, many.items, shape.budget_cp);
+    const ms = @divTrunc(std.Io.Timestamp.now(std.Io.Threaded.global_single_threaded.io(), .awake).nanoseconds - t0, std.time.ns_per_ms);
+    try testing.expect(has(m, " of 15000 matches"));
+    try testing.expect(ms < 2_000);
+}
+
+test "auditoría B: impact con varias definiciones, la definición no es un uso, 'not found' anclado" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const multi = "Impact of changing \"dup\" — 2 distinct definitions:\n\nmain.ts:8 — 1 affected symbols:\n\nother.ts:1 — 2 affected symbols:\n";
+    try testing.expect(!shape.codegraphFoundNone("impact", multi));
+    // Un `node` cuyo código contiene el texto no es "no encontrado".
+    try testing.expect(!shape.codegraphNotFound("function resolveSymbol (ts) — src/x.ts:3\n  throw new Error(`Symbol \"${name}\" not found`)\n"));
+    try testing.expect(shape.codegraphNotFound("ℹ Symbol \"zz\" not found\n"));
+    const callers = "Callers of \"lonely\" — 1 distinct definition:\n\nfunction lonely (typescript) — src/util/math.ts:1 (0):\n  (no callers)\n";
+    const defs = try shape.codegraphDefinitionFiles(a, callers);
+    try testing.expectEqual(@as(usize, 1), defs.len);
+    try testing.expectEqualStrings("src/util/math.ts", defs[0]);
+    // Solo la definición: nada que contrastar.
+    try testing.expect(has((try shape.crossCheckNoteMinus(a, "lonely", "src/util/math.ts:1\n", defs)).?, "no other text occurrence"));
+    // Más de 40 archivos: "40+".
+    var many: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < 41) : (i += 1) try many.print(a, "f{d}.ts:1\n", .{i});
+    try testing.expect(has((try shape.crossCheckNoteMinus(a, "useCart", many.items, &.{})).?, "in 40+ files"));
+    const cmd = (try shape.crossCheckCommandIn(a, "useCart", "/repo")).?;
+    try testing.expect(std.mem.startsWith(u8, cmd, "cd '/repo' && rg -c -w -F"));
+}
+
+test "auditoría B: filtros de concept con llaves, clases y **/; tipos de rg" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const json =
+        \\{"results": [{"file_path": "src/math.ts", "start_line": 3, "end_line": 9}, {"file_path": "src/app.tsx", "start_line": 3, "end_line": 9}, {"file_path": "docs/a.md", "start_line": 3, "end_line": 9}, {"file_path": "conf/x.yml", "start_line": 3, "end_line": 9}]}
+    ;
+    try testing.expectEqual(@as(usize, 2), (try shape.parseSemble(a, json, .{ .file_type = "*.{ts,tsx}" })).?.files.len);
+    try testing.expectEqual(@as(usize, 1), (try shape.parseSemble(a, json, .{ .file_type = "*.[t]s" })).?.files.len);
+    try testing.expectEqual(@as(usize, 1), (try shape.parseSemble(a, json, .{ .include = "src/**/*.ts" })).?.files.len);
+    try testing.expectEqual(@as(usize, 1), (try shape.parseSemble(a, json, .{ .file_type = "markdown" })).?.files.len);
+    try testing.expectEqual(@as(usize, 1), (try shape.parseSemble(a, json, .{ .file_type = "yaml" })).?.files.len);
+    // Con un límite, el pie no culpa al filtro.
+    const lim = (try shape.parseSemble(a, json, .{ .path = "src", .max_files = 2 })).?;
+    try testing.expect(!has(try shape.formatBrg(a, lim, "", &.{}, .{ .path = "src", .max_files = 2 }), "only 2"));
+}
+
+test "auditoría B: pickByPath respeta el límite de carpeta; cbm dice cuántos hay de verdad" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const amb: cbm.Ambiguity = .{ .names = &.{ "p.data", "p.a" }, .files = &.{ "src/data.zig", "src/a.zig" } };
+    try testing.expectEqualStrings("p.a", cbm.pickByPath(amb, "a.zig").?);
+    try testing.expect(cbm.pickByPath(amb, "./") == null);
+    const t = cbm.parseTotals("rows: 2  (cols: c.name)\n  a\n  b\nreturned: 2\ntotal: 3614\nhas_more: true\n");
+    try testing.expectEqual(@as(u64, 3614), t.total.?);
+    const rows = [_]cbm.Row{ .{ .name = "a", .file = "x.zig", .line = "1" }, .{ .name = "b", .file = "x.zig", .line = "2" } };
+    try testing.expect(has(try cbm.formatCallsTotals(a, &rows, "deinit", true, t), "(showing 2 of 3614;"));
+}
+
+test "auditoría B: rg --json con rutas no UTF-8 y sin número de línea" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const json =
+        \\{"type":"match","data":{"path":{"bytes":"c3JjL2HpLnJz"},"lines":{"text":"x\n"},"line_number":4}}
+        \\{"type":"match","data":{"path":{"text":"src/b.rs"},"lines":{"text":"y\n"},"line_number":null}}
+    ;
+    const out = try shape.shapeRgJson(a, json, null);
+    try testing.expect(has(out, "src/a?.rs:4: x"));
+    try testing.expect(has(out, "src/b.rs: y"));
+}
+
+test "pendientes 2026-11-01: cbm affected usa el archivo pedido, separa los tests y avisa los propios" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const opts: grepy.BuildOptions = .{ .root = "/repo", .cbm_ready = true, .graph_primary = .cbm, .codegraph_ready = false, .cbm = .{ .bin = "/t/cbm", .cache_dir = "/c/cbm", .project = "grepy-abc" } };
+    // Ruta absoluta bajo la raíz y una segunda ruta: las dos, relativas.
+    const two = try grepy.buildCommandWith(a, .{ .query = "/repo/src/a.zig", .mode = .graph, .graph_op = .affected, .path = "./src/b.zig" }, opts);
+    try testing.expect(has(two, "f.file_path IN ['\\''src/a.zig'\\'', '\\''src/b.zig'\\'']"));
+    try testing.expect(has(two, "c.file_path <> '\\''src/a.zig'\\'' AND c.file_path <> '\\''src/b.zig'\\''"));
+    // Comilla en la ruta: escapada para Cypher y para sh.
+    const q = try cbm.affectedQuery(a, &.{"src/it's.rs"});
+    try testing.expect(has(q, "f.file_path = 'src/it\\'s.rs'"));
+
+    // Tabla real de query_graph de cbm 0.12.1 (refs incluidas).
+    const real =
+        \\rows_refs: 1  (cols: id prefix)
+        \\  0 "tests/unit/"
+        \\rows: 5  (cols: c.file_path)
+        \\  src/bin/mini_tui.zig
+        \\  src/miniswe/models/actions_toolcall.zig
+        \\  @0+grepy_graph_test.zig
+        \\  @0+grepy_test.zig
+        \\  src/agent/mcp/tests.rs
+        \\returned: 5
+        \\total: 5
+        \\has_more: false
+    ;
+    const rows = (try cbm.parseRows(a, real)).?;
+    const text = try cbm.formatAffected(a, rows, .{ .files = &.{"src/miniswe/grepy.zig"}, .inline_tests = &.{"src/miniswe/grepy.zig"} });
+    try testing.expectEqualStrings(
+        \\Affected test files (3) — their code reaches src/miniswe/grepy.zig within 3 calls (codebase-memory-mcp):
+        \\
+        \\  tests/unit/grepy_graph_test.zig
+        \\  tests/unit/grepy_test.zig
+        \\  src/agent/mcp/tests.rs
+        \\src/miniswe/grepy.zig also has its own tests inside the file.
+        \\
+        \\2 other files depend on it: src/bin/mini_tui.zig, src/miniswe/models/actions_toolcall.zig.
+    , text);
+    // Sin tests: lo dice, y nombra a los dependientes.
+    const none_t = try cbm.formatAffected(a, rows[0..2], .{ .files = &.{"src/x.rs"} });
+    try testing.expect(has(none_t, "No test file reaches src/x.rs within 3 calls"));
+    try testing.expect(has(none_t, "2 other files depend on it"));
+    // Nadie lo usa, y un archivo que cbm no conoce.
+    try testing.expect(has(try cbm.formatAffected(a, &.{}, .{ .files = &.{"src/x.rs"} }), "Nothing else in the code graph calls into it."));
+    try testing.expect(has(try cbm.formatAffected(a, &.{}, .{ .files = &.{"src/ghost.rs"}, .known = false }), "src/ghost.rs is not in the code graph"));
+}
+
+test "pendientes 2026-11-01: qué ruta es de tests y qué archivo trae tests adentro" {
+    for ([_][]const u8{ "tests/unit/a.zig", "src/agent/mcp/tests.rs", "src/x_test.go", "pkg/foo_spec.rb", "web/a.test.ts", "web/a.spec.tsx", "test_cart.py", "src/__tests__/cart.ts", "crates/core/tests/it.rs" }) |p| {
+        if (!cbm.isTestPath(p)) {
+            std.debug.print("\n--- debió ser test: {s}\n", .{p});
+            return error.TestExpectedTrue;
+        }
+    }
+    for ([_][]const u8{ "src/latest.rs", "src/contest.zig", "src/attest_x.rs", "src/testing.zig", "src/miniswe/inline_tests_root.zig" }) |p| {
+        if (cbm.isTestPath(p)) {
+            std.debug.print("\n--- no es test: {s}\n", .{p});
+            return error.TestExpectedFalse;
+        }
+    }
+    try testing.expect(cbm.hasInlineTests("src/a.zig", "const x = 1;\ntest \"suma\" {\n}\n"));
+    try testing.expect(cbm.hasInlineTests("src/a.rs", "fn f() {}\n#[cfg(test)]\nmod tests {}\n"));
+    try testing.expect(cbm.hasInlineTests("src/a.rs", "    #[tokio::test]\n    async fn t() {}\n"));
+    // Un `test` que no es un bloque, o la palabra en otro lenguaje.
+    try testing.expect(!cbm.hasInlineTests("src/a.zig", "    const test = 1;\n// test \"x\" {\n"));
+    try testing.expect(!cbm.hasInlineTests("src/a.ts", "test \"x\" {\n#[test]\n"));
+}
+
+test "en vivo 2026-11-01: cbm agota su recorrido (has_more con total = filas) y no se dice «83 of 83»" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Pie real de cbm 0.12.1 para `CALLS*1..3` sobre src/secrets.rs (oxi).
+    const real = "rows: 2  (cols: c.file_path)\n  src/a.rs\n  src/git/tests.rs\nreturned: 2\ntotal: 2\ntotal_relation: gte\nhas_more: true\ntruncated: true\ntruncation_reason: engine_limit\nwarning: \"variable-length traversal budget was exhausted — results may be partial\"\n";
+    const t = cbm.parseTotals(real);
+    try testing.expect(t.has_more and t.at_least);
+    const rows = (try cbm.parseRows(a, real)).?;
+    const text = try cbm.formatAffected(a, rows, .{ .files = &.{"src/secrets.rs"}, .totals = t });
+    try testing.expect(has(text, "stopped the 3-call walk early; there may be more files."));
+    try testing.expect(!has(text, "2 of 2"));
+    // callers: tampoco «showing 2 of 2»; con un total mayor, «at least».
+    const crow = [_]cbm.Row{ .{ .name = "a", .file = "x.zig", .line = "1" }, .{ .name = "b", .file = "x.zig", .line = "2" } };
+    const eq = try cbm.formatCallsTotals(a, &crow, "deinit", true, .{ .total = 2, .has_more = true, .at_least = true });
+    try testing.expect(has(eq, "(showing 2; there may be more;"));
+    try testing.expect(!has(eq, "2 of 2"));
+    const gte = try cbm.formatCallsTotals(a, &crow, "deinit", true, .{ .total = 50, .has_more = true, .at_least = true });
+    try testing.expect(has(gte, "(showing 2 of at least 50;"));
+}
+
+test "postPlan (pura): cada modo y motor con su forma, sus follow-ups y sus notas" {
+    // exact: tres formas según el comando y count/files.
+    try testing.expectEqual(shape.Shape.lines, shape.postPlan(.{ .mode = "exact", .engine = "rg", .cmd = "rg -n x" }).shape);
+    try testing.expectEqual(shape.Shape.rg_json, shape.postPlan(.{ .mode = "exact", .engine = "rg", .cmd = "rg --json -U x" }).shape);
+    try testing.expectEqual(shape.Shape.listing, shape.postPlan(.{ .mode = "exact", .engine = "rg", .listing = true }).shape);
+    const ex = shape.postPlan(.{ .mode = "exact", .engine = "rg", .rc = 2, .text = "LOCK.BUSY" });
+    // Un exact que busca "LOCK.BUSY" no es un lock; tampoco hay nota de frescura.
+    try testing.expect(!ex.lock_retry and ex.freshness == .none and !ex.contrast and !ex.budget_graph);
+    // concept: brg solo con semble y rc 0; el respaldo pide la espera.
+    try testing.expectEqual(shape.Shape.semble_brg, shape.postPlan(.{ .mode = "concept", .engine = "semble", .text = "{\"results\":[]}" }).shape);
+    try testing.expectEqual(shape.Shape.none, shape.postPlan(.{ .mode = "concept", .engine = "semble", .rc = 1 }).shape);
+    const fb = shape.postPlan(.{ .mode = "concept", .engine = "semble", .text = "[Grepy: the semantic index for concept is still being built in the background; …]\nsrc/a.ts:3" });
+    try testing.expect(fb.concept_wait and fb.shape == .none);
+    try testing.expectEqual(shape.Freshness.zg, shape.postPlan(.{ .mode = "concept", .engine = "zg" }).freshness);
+    try testing.expectEqual(shape.Freshness.none, shape.postPlan(.{ .mode = "concept", .engine = "semble" }).freshness);
+    // graph cbm: la forma por op.
+    try testing.expectEqual(shape.Shape.cbm_calls, shape.postPlan(.{ .mode = "graph", .engine = "cbm", .op = "impact" }).shape);
+    try testing.expectEqual(shape.Shape.cbm_affected, shape.postPlan(.{ .mode = "graph", .engine = "cbm", .op = "affected" }).shape);
+    try testing.expectEqual(shape.Shape.cbm_node, shape.postPlan(.{ .mode = "graph", .engine = "cbm", .op = "node" }).shape);
+    // graph codegraph: respaldo a cbm solo si la PRIMERA línea dice "not found".
+    const nf = shape.postPlan(.{ .mode = "graph", .engine = "codegraph", .op = "callers", .text = "\u{2139} Symbol \"zz\" not found\n" });
+    try testing.expect(nf.cbm_fallback and nf.contrast and nf.budget_graph and nf.freshness == .graph);
+    try testing.expect(!shape.postPlan(.{ .mode = "graph", .engine = "codegraph", .op = "node", .text = "Callers:\n  a — Symbol \"x\" not found\n" }).cbm_fallback);
+    // contraste solo en callers/impact; ruta fuera del proyecto con path.
+    try testing.expect(!shape.postPlan(.{ .mode = "graph", .engine = "codegraph", .op = "callees" }).contrast);
+    try testing.expect(shape.postPlan(.{ .mode = "graph", .engine = "cbm", .op = "callers", .has_path = true }).outside_check);
+    try testing.expect(!shape.postPlan(.{ .mode = "exact", .engine = "rg", .has_path = true }).outside_check);
+    // Sin grafo: sin nota de frescura. Lock de verdad: reintento.
+    try testing.expectEqual(shape.Freshness.none, shape.postPlan(.{ .mode = "graph", .engine = "none" }).freshness);
+    try testing.expect(shape.postPlan(.{ .mode = "graph", .engine = "codegraph", .rc = 1, .text = "Error: database is locked by another process" }).lock_retry);
+    try testing.expect(!shape.postPlan(.{ .mode = "graph", .engine = "codegraph", .rc = 0, .text = "Error: database is locked by another process" }).lock_retry);
+    // Esperas del lock: ~20 s en total.
+    var total: u32 = 0;
+    for (shape.lock_retry_delays_s) |d| total += d;
+    try testing.expectEqual(@as(u32, 20), total);
+}
+
+test "registro de uso: tipos de nota y la línea JSON" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const final = "src/a.ts:1:x\n[Grepy: showing 120 of 2000 matches in 40 files]\n[Grepy: the code graph has not indexed recent changes yet; results for them may be outdated (src/a.ts).]";
+    const kinds = try shape.noteKinds(a, final);
+    try testing.expectEqual(@as(usize, 2), kinds.len);
+    try testing.expectEqualStrings("cut", kinds[0]);
+    try testing.expectEqualStrings("stale", kinds[1]);
+    try testing.expectEqual(@as(usize, 0), (try shape.noteKinds(a, "src/a.ts:1:x")).len);
+    const line = try shape.usageLine(a, .{ .ts = 1.5, .session = "abcd1234", .mode = "exact", .engine = "rg", .chars_raw = 10, .chars_out = 12, .kinds = kinds });
+    try testing.expect(std.mem.endsWith(u8, line, "}\n"));
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, line, .{});
+    try testing.expectEqualStrings("exact", v.object.get("mode").?.string);
+    try testing.expectEqual(@as(usize, 2), v.object.get("kinds").?.array.items.len);
+}
+
+test "registro de uso: appendFile agrega, crea la carpeta y rota al pasar el tope" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/sub/usage.jsonl", .{tmp.sub_path[0..]});
+    try miniswe.fsutil.appendFile(a, path, "uno\n", 10);
+    try miniswe.fsutil.appendFile(a, path, "dos\n", 10);
+    try testing.expectEqualStrings("uno\ndos\n", try miniswe.fsutil.readFileAlloc(a, path));
+    // 8 bytes no pasan el tope de 10; con 12 sí: rota a .1.
+    try miniswe.fsutil.appendFile(a, path, "tres\n", 10);
+    try miniswe.fsutil.appendFile(a, path, "cuatro\n", 10);
+    try testing.expectEqualStrings("cuatro\n", try miniswe.fsutil.readFileAlloc(a, path));
+    try testing.expectEqualStrings("uno\ndos\ntres\n", try miniswe.fsutil.readFileAlloc(a, try std.fmt.allocPrint(a, "{s}.1", .{path})));
+}
+
+test "versus Rust en un segundo repo: lo que codegraph contesta solo con Rust va a cbm" {
+    const rust = "\nCallers of \"load\" \u{2014} 1 distinct definition:\n\nfunction load (rust) \u{2014} src/lib.rs:4 (2):\n  src/main.rs:9\n";
+    const mixed = "\nCallers of \"load\" \u{2014} 2 distinct definitions (narrow with --file):\n\nfunction load (rust) \u{2014} src/lib.rs:4 (1):\n  src/main.rs:9\nfunction load (typescript) \u{2014} web/load.ts:1 (0):\n";
+    const ts = "\nCallers of \"useCart\" \u{2014} 1 distinct definition:\n\nfunction useCart (typescript) \u{2014} composables/cart.ts:4 (0):\n  (no callers)\n";
+    try testing.expect(shape.codegraphRustOnly(rust));
+    try testing.expect(!shape.codegraphRustOnly(mixed));
+    try testing.expect(!shape.codegraphRustOnly(ts));
+    try testing.expect(!shape.codegraphRustOnly("Symbol \"x\" not found"));
+    try testing.expect(shape.postPlan(.{ .mode = "graph", .engine = "codegraph", .op = "callers", .text = rust }).rust_via_cbm);
+    try testing.expect(shape.postPlan(.{ .mode = "graph", .engine = "codegraph", .op = "impact", .text = rust }).rust_via_cbm);
+    // node no (cbm devuelve su propio formato), ni lo mixto.
+    try testing.expect(!shape.postPlan(.{ .mode = "graph", .engine = "codegraph", .op = "node", .text = rust }).rust_via_cbm);
+    try testing.expect(!shape.postPlan(.{ .mode = "graph", .engine = "codegraph", .op = "callers", .text = mixed }).rust_via_cbm);
+}

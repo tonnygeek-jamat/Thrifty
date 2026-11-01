@@ -4,17 +4,21 @@ agent:
   # Bloque que SOLO se anexa con MSWEA_SEARCH_TOOL=grepy: el arnes sigue
   # siendo bash, con una excepcion explicita para buscar. Sin variables de
   # plantilla: el prefijo del cache tiene que quedar byte-estable.
+  # Alineado con la descripción V6R del tool (2026-11-01): el bloque viejo
+  # decía "exact - you know the identifier", que contradice a la descripción
+  # (un identificador va a graph). Medido con GLM y el request real (70
+  # escenarios x 4): sin bloque 0.832, viejo 0.850, este 0.850 (n.s.).
   search_template: |
     You have two tools: bash and Grepy.
 
     Grepy is the ONLY way to search files or code. rg, grep, ag, find -name and
-    codegraph are forbidden in bash: Grepy already covers all of it. Pick the
-    mode by what you bring:
-      exact   - you know the identifier, string or pattern.
-      concept - you don't know the name; ask about the idea in plain words.
-      graph   - you need relationships: who calls this, what changing it breaks.
-      auto    - unsure; the harness routes it.
-    count:true answers "how many" without dumping lines; files:true lists the files.
+    codegraph are forbidden in bash: Grepy already covers all of it. Always set
+    mode; the Grepy tool description says which one fits:
+      graph    - a function, method, class or type named by its identifier.
+      exact    - literal text, a regex, every occurrence.
+      filename - part of a file or directory name.
+      concept  - a behaviour described in words.
+      auto     - only if unsure; the harness routes it.
 
     bash is for everything else: tests, builds, git, listing and reading files.
   instance_template: |

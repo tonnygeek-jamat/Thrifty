@@ -8,7 +8,9 @@
 | Toolchain de C (libc) | compilar | Xcode Command Line Tools | `build-essential` o equivalente |
 | **SQLite 3** (librería de desarrollo) | historial de sesiones (`-c`, `-r`, `/resume`) | ya viene con el sistema | ver abajo |
 | ripgrep (`rg`) | Grepy, búsquedas exactas | `brew install ripgrep` | `apt install ripgrep` |
-| npm, pnpm o bun | Grepy instala solo `zg` y `codegraph` la primera vez | `brew install node` | el de tu distro |
+| npm, pnpm o bun | Grepy instala solo `codegraph` (y `zg` si no hay `uv`) la primera vez | `brew install node` | el de tu distro |
+| `uv` (recomendado) | Grepy instala `semble` (búsqueda por concepto) en `~/.thrifty/tools` | `brew install uv` | `curl -LsSf https://astral.sh/uv/install.sh \| sh` |
+| `curl` y `tar` | en proyectos Zig/Rust, Grepy descarga `codebase-memory-mcp` 0.12.1 (verificado con sha256) en `~/.thrifty/tools` | ya vienen | ya vienen |
 | python3 | solo para los tests de integración y e2e | ya viene | el de tu distro |
 
 ### SQLite en Linux
@@ -83,10 +85,12 @@ Solo hacen falta las de los proveedores que vayas a usar. Otras variables útile
 | `MSWEA_MODEL_NAME` | modelo por defecto (o `thrifty -m <modelo>`) |
 | `MSWEA_CONFIG_DIR` | carpeta con un `mini.yaml` que reemplaza al integrado |
 | `MSWEA_SEARCH_TOOL=bash` | apaga Grepy (no hacen falta `rg`, `zg` ni `codegraph`) |
+| `MSWEA_GREPY_ENGINES=classic` | Grepy solo con `zg` + `codegraph`, sin `semble` ni `codebase-memory-mcp` (como antes del 2026-10-31) |
 | `THRIFTY_SESSIONS_DIR` | dónde se guardan las sesiones (default `~/.thrifty/sessions`) |
 | `ZAI_API_BASE`, `KIMI_API_BASE`, `CLIPROXY_API_BASE`, `OPENAI_API_BASE` | redirigen cada proveedor a otra URL |
 | `THRIFTY_HTTP_TIMEOUT` | plazo total de cada request al modelo, en segundos (default `600`; `0` = sin plazo). Vencido, se reintenta una vez y el turno se cierra con `TimeoutError` |
 | `MSWEA_MODEL_RETRY_STOP_AFTER_ATTEMPT` | tope de intentos ante errores transitorios (default `10`; ver «Política de reintentos») |
+| `THRIFTY_HTTP_KEEPALIVE=0` | cada request al modelo abre su propia conexión, como antes (default: reusa la del anterior; ver «Latencia entre llamadas») |
 
 También hay `thrifty --version` y prompt inicial posicional:
 
@@ -144,8 +148,29 @@ cd tu/proyecto
 thrifty
 ```
 
-Con Grepy activo, el primer arranque en un proyecto instala `zg` y `codegraph`
-(si faltan) y construye su índice; lo avisa en la terminal.
+Con Grepy activo, el primer arranque instala lo que falte, siempre con
+`[Y/n]` (o sin preguntar con `--yolo`):
+
+- `codegraph`, el grafo de TS/JS/Vue y otros lenguajes;
+- `semble`, la búsqueda por concepto, si hay `uv`; si no hay `uv`, `zg`;
+- `codebase-memory-mcp`, el grafo de Zig y Rust, solo en proyectos con esos
+  lenguajes.
+
+Un "no" se recuerda: borrar `~/.thrifty/tools/.semble-declined` o
+`.cbm-declined` hace que vuelva a preguntar.
+
+Los índices:
+
+- **Repo chico (≤3 000 archivos):** se construyen al arrancar, en segundos,
+  con aviso.
+- **Repo grande:** la sesión abre de inmediato y los índices se construyen en
+  segundo plano. `exact` y `filename` funcionan desde el primer turno.
+- **Cada sesión** detecta en ≤3 s si el índice quedó viejo (un `git pull`,
+  ediciones del IDE) y lo refresca en segundo plano. Lo que la sesión edita
+  también se refresca solo.
+- Los índices de `semble` y `codebase-memory-mcp` viven fuera del repo, en
+  `~/.thrifty/cache/grepy`. Los de `codegraph` y `zg` quedan en el repo y se
+  agregan a `.git/info/exclude`.
 
 Las sesiones se guardan en `~/.thrifty/sessions/sessions.db`:
 
@@ -172,13 +197,97 @@ thrifty /revert                  # dentro de la TUI, deshace los archivos editad
 revierte un archivo que tú hayas cambiado después del turno. No ve cambios de
 generadores ni formatters que el comando no nombró.
 
-Dentro de la TUI, `/theme light|dark`, `/verbose on|off` y `/tools on|off`
-persisten en la misma base privada y se restauran al arrancar. El tema se
+Dentro de la TUI, `/theme light|dark`, `/verbose on|off`, `/tools on|off` y
+`/thinking on|off` persisten en la misma base privada y se restauran al
+arrancar. `/thinking` muestra bajo «• Thinking» las últimas líneas del
+razonamiento del modelo mientras piensa (hasta 4; el request va en streaming).
+Viene encendido; `agent.show_thinking: false` en el `mini.yaml` lo apaga desde
+el arranque. Si el proveedor rechaza el streaming, Thrifty repite el request
+sin él y sigue como antes. El tema se
 detecta del terminal (OSC 11 o `COLORFGBG`) antes de aplicar la preferencia
 guardada. `/paste` usa `osascript` en macOS y `wl-paste` o `xclip` en Linux;
 `/image` acepta rutas con espacios escapados, comillas y `~`. El turno admite
 hasta 8 imágenes y 6 MiB en conjunto; HEIC/HEIF/TIFF/BMP se convierten a PNG
 si el sistema tiene `sips`, `heif-convert`, ImageMagick o `ffmpeg`.
+
+### Multitask: lecturas en paralelo
+
+Cuando el modelo pide varias llamadas en una misma respuesta, Thrifty corre
+juntas las que solo leen (hasta 8 a la vez) y cada resultado vuelve a su
+llamada, en el orden del modelo. Lo que escribe corre solo y en orden: un
+`rm`, un `sed -i` o un `npm install` en medio de lecturas espera a que
+terminen las anteriores, y las lecturas que siguen arrancan después.
+
+- **Cuenta como lectura:** búsquedas de Grepy y comandos de bash que solo
+  leen: `cat`, `head`, `tail` sin `-f`, `sed -n`/`sed 's/…/…/'` sin `-i`,
+  `nl`, `awk` sin redirecciones, `grep`/`rg`, `ls`, `find` sin `-delete`
+  ni `-exec`, `wc`, `git status|diff|log|show|blame|ls-files|branch` (sin
+  crear ni borrar), entre otros. También en cadenas (`cd X && …`, `;`, `&&`,
+  `||`, pipes) y con `2>/dev/null` o `2>&1`, si todos los tramos leen.
+- **Nunca entra a un grupo:** lo que el guard destructivo pide aprobar
+  (también escrito con comillas, como `'-delete'`), redirecciones a archivos,
+  `$(…)`, subshells, heredocs, binarios con ruta relativa (`./cat`),
+  opciones que ejecutan otro programa (`rg --pre`, `git grep -O`,
+  `sort --compress-program`) y prefijos como `PATH=` o `GIT_*=`.
+- **Esc** corta todo el grupo; lo que ya terminó conserva su salida y lo que
+  no arrancó recibe «Not run».
+- **Apagarlo:** `thrifty --no-multitask`, `THRIFTY_MULTITASK=0` (acepta
+  `on/off`, `1/0`, `true/false`, `yes/no`; otro valor avisa y se ignora) o
+  `agent.multitask: false` en el `mini.yaml`. El flag gana a la variable y la
+  variable al yaml. Apagado, todo corre en serie como antes.
+- **El request no cambia:** como fx, `parallel_tool_calls` no se manda (los
+  modelos ya devuelven varias llamadas por respuesta), salvo a `xai/` con
+  multitask encendido. `model_kwargs.parallel_tool_calls` lo fija a mano para
+  cualquier modelo. La nota del primer turno le dice al modelo qué corre en
+  paralelo (solo a modelos de tool calls).
+
+### Latencia entre llamadas
+
+Casi todo el tiempo de un turno es espera del modelo (97–99 % en las
+mediciones contra GLM). Lo que pone el arnés entre una respuesta y el
+request siguiente se recortó a lo que cuesta fx:
+
+- **La espera del modelo despierta con la respuesta.** Antes la TUI miraba
+  cada 120 ms si el modelo ya había contestado; ahora el hilo del request
+  la despierta al terminar. Con un modelo instantáneo, un paso con una
+  lectura bajó de ~140 ms a ~12 ms de arnés. Mientras el modelo piensa, la
+  TUI sigue repintando y leyendo el teclado al mismo ritmo.
+- **Una conexión para todo el turno.** Los requests al modelo reusan la
+  conexión TLS del anterior (como el pool de fx): sin handshake ni recarga
+  de las CAs del sistema, ≈85 ms menos por llamada contra
+  `open.bigmodel.cn`. Se guarda una sola conexión ociosa, y antes de
+  reusarla se descarta si es de otro proveedor, si pasó más de 30 s sin uso
+  o si el servidor ya la cerró. Un Esc, un plazo vencido o un envío cortado
+  nunca la devuelven al pool. Si el envío se corta a medias, el request se
+  rehace al instante en una conexión nueva (incompleto, el servidor no pudo
+  procesarlo); si ya salió entero, nunca se reenvía solo: el error sigue la
+  política de reintentos de siempre, para no pagar dos generaciones.
+  `THRIFTY_HTTP_KEEPALIVE=0` vuelve a una conexión por request.
+
+### Cómo se ven las respuestas
+
+La respuesta del modelo (venga de GLM, DeepSeek o cualquier otro) se dibuja
+al ancho real de la terminal y se vuelve a dibujar si cambias el tamaño:
+
+- **Tablas en caja** (`╭─┬─╮`): las columnas largas se encogen y su texto se
+  envuelve dentro de la celda, sin partir palabras que caben; `<br>` parte
+  la celda en renglones y se respeta la alineación (`---:`, `:---:`). Si no
+  caben todas las columnas, cada fila se muestra como una ficha
+  «encabezado │ valor» (salvo que los encabezados sean largos y los valores
+  cortos, como una encuesta de Sí/No: ahí la cuadrícula se lee mejor). Una
+  tabla dentro de una lista conserva su sangría.
+- **Código en un marco** con la etiqueta del lenguaje (`╭─ zig`) y
+  resaltado de sintaxis en color; las líneas largas se cortan dentro del
+  marco. Un bloque anidado en una lista con 4 espacios (```` ```bash ````
+  bajo `1. Paso`) también sale en su marco, y el código se muestra tal cual
+  lo escribió el modelo (`<br>`, `>>` y líneas en blanco intactos).
+- **Color por elemento:** cada nivel de encabezado tiene el suyo, viñetas y
+  números de lista cambian de color con la profundidad, la barra de las
+  citas, el código en línea y las tareas hechas (`✓`) también llevan color.
+  `>>` se muestra como cita anidada.
+
+Los colores siguen el tema: `/theme light|dark` (o `TX_THEME=light|dark` al
+arrancar) cambia a la paleta clara u oscura para las respuestas siguientes.
 
 ## Tests
 

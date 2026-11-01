@@ -1,0 +1,110 @@
+{
+ "set": "heldout",
+ "scenarios": [
+  {
+   "id": "HE1",
+   "repo": "oxi",
+   "ideal": "exact",
+   "lenient": [
+    "exact"
+   ],
+   "msg": "¿dónde aparece el mensaje 'Could not read credits configuration'?",
+   "family": "literal",
+   "subset": "old"
+  },
+  {
+   "id": "HF2",
+   "repo": "oxi",
+   "ideal": "filename",
+   "lenient": [
+    "filename",
+    "bash:list"
+   ],
+   "msg": "¿hay algún archivo llamado history dentro de src/agent?",
+   "family": "literal",
+   "subset": "old"
+  },
+  {
+   "id": "HC1",
+   "repo": "oxi",
+   "ideal": "concept",
+   "lenient": [
+    "concept",
+    "exact"
+   ],
+   "msg": "¿dónde se recorta el historial de la conversación cuando ya no cabe en la ventana de contexto?",
+   "family": "concept",
+   "subset": "old"
+  },
+  {
+   "id": "HN1",
+   "repo": "oxi",
+   "ideal": "node",
+   "lenient": [
+    "node",
+    "exact"
+   ],
+   "msg": "explícame cómo funciona backoff_delay",
+   "family": "graph",
+   "subset": "old"
+  },
+  {
+   "id": "HI1",
+   "repo": "oxi",
+   "ideal": "impact",
+   "lenient": [
+    "impact",
+    "callers",
+    "node"
+   ],
+   "msg": "voy a hacer que is_quota_error reciba un &ProviderError en vez de &str, ¿qué tengo que cambiar?",
+   "family": "graph",
+   "subset": "old"
+  },
+  {
+   "id": "HL1",
+   "repo": "oxi",
+   "ideal": "callees",
+   "lenient": [
+    "callees",
+    "node"
+   ],
+   "msg": "¿qué funciones llama integrate_upstream?",
+   "family": "graph",
+   "subset": "old"
+  },
+  {
+   "id": "HA1",
+   "repo": "oxi",
+   "ideal": "affected",
+   "lenient": [
+    "affected"
+   ],
+   "msg": "toqué src/router/quota.rs, ¿qué tests cubren ese archivo?",
+   "family": "graph",
+   "subset": "old"
+  },
+  {
+   "id": "HK1",
+   "repo": "oxi",
+   "ideal": "none",
+   "lenient": [
+    "none"
+   ],
+   "msg": "buenas tardes, ¿cómo vas?",
+   "family": "control",
+   "subset": "old"
+  },
+  {
+   "id": "HB1",
+   "repo": "oxi",
+   "ideal": "bash",
+   "lenient": [
+    "bash"
+   ],
+   "msg": "¿cuál fue el último commit y quién lo hizo?",
+   "family": "control",
+   "subset": "old"
+  }
+ ]
+}

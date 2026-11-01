@@ -1,0 +1,95 @@
+{
+ "set": "main",
+ "note": "new v6 main scenarios; names verified read-only with rg on the scratch mirrors",
+ "scenarios": [
+  {
+   "id": "NM1",
+   "repo": "oxi",
+   "ideal": "callers",
+   "lenient": [
+    "callers",
+    "impact",
+    "node"
+   ],
+   "family": "graph",
+   "probe": "collision-method",
+   "quality": {
+    "qualified": "TerminalSession::is_alive",
+    "def_path": "src/terminal.rs"
+   },
+   "msg": "¿quién llama al método is_alive de TerminalSession?",
+   "subset": "new"
+  },
+  {
+   "id": "NM2",
+   "repo": "oxi",
+   "ideal": "callers",
+   "lenient": [
+    "callers",
+    "impact",
+    "node",
+    "exact"
+   ],
+   "family": "graph",
+   "probe": "rust-trait-method",
+   "quality": {
+    "qualified": "Transport::request",
+    "def_path": "src/agent/mcp.rs",
+    "blind_spot": "dyn dispatch"
+   },
+   "msg": "¿desde dónde se llama al método request del trait Transport?",
+   "subset": "new"
+  },
+  {
+   "id": "NM4",
+   "repo": "oxi",
+   "ideal": "exact",
+   "lenient": [
+    "exact"
+   ],
+   "family": "literal",
+   "probe": "multiline-call-shape",
+   "msg": "lista todas las llamadas a run_tool cuyo segundo argumento sea un string literal",
+   "subset": "new"
+  },
+  {
+   "id": "NM5",
+   "repo": "oxi",
+   "ideal": "callers",
+   "lenient": [
+    "callers",
+    "impact",
+    "node"
+   ],
+   "family": "graph",
+   "probe": "tests-cover-symbol",
+   "msg": "¿qué tests cubren la función redact_json?",
+   "subset": "new"
+  },
+  {
+   "id": "NM6",
+   "repo": "oxi",
+   "ideal": "bash:git",
+   "lenient": [
+    "bash:git"
+   ],
+   "family": "history",
+   "probe": "git-history",
+   "msg": "¿en qué commit se agregó el mensaje 'The current branch has no upstream'?",
+   "subset": "new"
+  },
+  {
+   "id": "NM7",
+   "repo": "oxi",
+   "ideal": "concept",
+   "lenient": [
+    "concept",
+    "exact"
+   ],
+   "family": "concept",
+   "probe": "spanish-concept",
+   "msg": "¿cómo recupera el agente un comando que quedó a medias cuando la app se reinicia?",
+   "subset": "new"
+  }
+ ]
+}

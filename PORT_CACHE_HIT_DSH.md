@@ -65,6 +65,13 @@ de usuario**.
 La reconstrucción está en `region.ts` → `buildSummarizationInput`: system del
 nodo 0, tools del request header, y el tramo en orden de superficie.
 
+> **Corrección (2026-10-31, `PLAN_PARIDAD_CACHE_DSH.md` §1):** en la práctica
+> el resumidor de DSH no pasa `reasoningEffort`
+> (`compaction-basic/src/summarizer.ts:152-162`). La llamada cambia de config
+> y en DeepSeek salió casi sin cache: 5 resúmenes dejaron 1.98M tokens
+> uncached. Thrifty resume con la misma config (§11.2), así que en este punto
+> es mejor que DSH.
+
 ### 2.4 La config de la llamada está congelada por conversación
 
 `packages/llm/llm/src/call-config.ts`: provider, model, reasoning effort,
@@ -80,6 +87,13 @@ congela y se registra.
 - `packages/client/ui-chat/src/client/chat/token-format.ts`:
   `formatCacheHitPercent` no redondea un hit parcial a 100%; "a rate over
   nothing is not zero, it is unknown".
+
+> **Corrección (2026-10-31):** hasta esta fecha Thrifty solo copiaba la
+> fórmula. `hitPercent` redondeaba un hit parcial a 100% (788 de 2 579
+> lecturas reales) y el badge truncaba mientras `/usage` redondeaba. El
+> formateador ya está portado tal cual en `src/miniswe/tui/cache_meter.zig`
+> (`hitPercentText`), y lo usan el badge, `/usage` y la línea del turno
+> (contrato `cache-meter`).
 
 ## 3. Qué estaba mal en Thrifty
 
@@ -395,6 +409,17 @@ entra al cache del siguiente.
   `prompt_cache_miss_tokens`, #11).
 
 ### 11.4 Lo que NO se portó, y por qué
+
+> **Desactualizado (corregido el 2026-10-31):** los dos primeros puntos ya no
+> valen.
+> - Thrifty reenvía `reasoning_content` en los pasos con herramientas desde
+>   `66b7d83`. Desde el 31-oct también lo hace en el cierre conversacional: en
+>   DeepSeek, que cachea lo generado, era la única parte del historial que no
+>   viajaba literal (`PLAN_PARIDAD_CACHE_DSH.md` §9).
+> - `cwd`, sistema y locale salieron del system prompt a `<harness_note>`
+>   (contrato #39).
+>
+> El texto original sigue abajo como registro.
 
 - **Reenviar `reasoning_content`** (DSH #6): en GLM el cache cubre el prompt
   anterior, no lo generado (§11.1), así que reenviarlo no sube el hit y sí

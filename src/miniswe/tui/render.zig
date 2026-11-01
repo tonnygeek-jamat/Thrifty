@@ -18,6 +18,7 @@ const host = @import("hosts/host.zig");
 const display_width = @import("shared/display_width.zig");
 const text_utils = @import("shared/text_utils.zig");
 const types = @import("shared/types.zig");
+const cache_meter = @import("cache_meter.zig");
 const image_attachments = @import("images/image_attachments.zig");
 const assistant_presentation = @import("agent/assistant_presentation.zig");
 const theme_detection = @import("terminal/theme_detection.zig");
@@ -219,6 +220,9 @@ pub const StatuslineItems = struct {
     /// output. The two input figures always sum to the prompt total.
     cached_tokens: u64 = 0,
     uncached_tokens: u64 = 0,
+    /// Escrituras de cache (Claude, Responses): entrada que no fue hit ni
+    /// fresca. Cero = el badge no cambia (sin banda `write`).
+    cache_write_tokens: u64 = 0,
     output_tokens: u64 = 0,
     /// Compactaciones de contexto en la sesión. Cero = el badge no cambia
     /// una sola coma respecto al contrato anterior.
@@ -450,7 +454,8 @@ pub const subagent_status_width: u16 = 200;
 /// decimal at the order of magnitude the number is in, dropped when it is a
 /// zero.
 pub fn compactTokenCount(value: u64, out: []u8) []const u8 {
-    if (value >= 1_000_000) {
+    // 999 950 redondea a 1000.0k: ya es un millón (antes `1000k`).
+    if (value >= 999_950) {
         const tenths = (value +| 50_000) / 100_000;
         if (tenths % 10 == 0) return std.mem.print(out, "{d}M", .{tenths / 10}) catch "?";
         return std.mem.print(out, "{d}.{d}M", .{ tenths / 10, tenths % 10 }) catch "?";
@@ -477,13 +482,15 @@ fn joinUsageBadgeParts(out: []u8, parts: []const []const u8) []const u8 {
     return out[0..end];
 }
 
-/// A band's share of the metered tokens, the way Maka reads its token ring.
-/// A band that exists but rounds to zero says `<1%` rather than `0%`.
+/// The cached band's share of the input: the same formatter `/usage` and
+/// the turn line use (DSH `formatCacheHitPercent`: half-up, a partial hit is
+/// never `100%`). A band that exists but rounds to zero says `<1%`.
 fn bandPercent(band: u64, total: u64, out: []u8) []const u8 {
     if (total == 0) return "";
-    const pct = @min((band *| 100) / total, 100);
-    if (pct == 0 and band > 0) return "<1%";
-    return std.mem.print(out, "{d}%", .{pct}) catch "";
+    var digits: [24]u8 = undefined;
+    const text = cache_meter.hitPercentText(&digits, band, total, .whole) orelse return "";
+    if (band > 0 and std.mem.eql(u8, text, "0")) return "<1%";
+    return std.mem.print(out, "{s}%", .{text}) catch "";
 }
 
 /// The footer's bottom-right usage badge: the session's metered tokens split
@@ -510,8 +517,11 @@ pub fn buildUsageBadge(statusline: StatuslineItems, width: u16, out: []u8) []con
     var used_buf: [24]u8 = undefined;
     var total_buf: [24]u8 = undefined;
     var pct_buf: [16]u8 = undefined;
-    var cached_pct_buf: [8]u8 = undefined;
-    const has_input = statusline.cached_tokens > 0 or statusline.uncached_tokens > 0;
+    var cached_pct_buf: [32]u8 = undefined;
+    var write_buf: [24]u8 = undefined;
+    const has_write = statusline.cache_write_tokens > 0;
+    const write_text = if (has_write) compactTokenCount(statusline.cache_write_tokens, &write_buf) else "";
+    const has_input = statusline.cached_tokens > 0 or statusline.uncached_tokens > 0 or has_write;
     const has_output = statusline.output_tokens > 0;
     const cached_text = if (has_input) compactTokenCount(statusline.cached_tokens, &cached_buf) else "";
     const uncached_text = if (has_input) compactTokenCount(statusline.uncached_tokens, &uncached_buf) else "";
@@ -529,11 +539,16 @@ pub fn buildUsageBadge(statusline: StatuslineItems, width: u16, out: []u8) []con
     // Bands in the order a bill reads: what the cache served, what was paid
     // as fresh input, what was paid as output. A session that only knows its
     // output still says so rather than falling silent.
-    var tokens_plain_buf: [96]u8 = undefined;
+    // The write band only exists when the provider reported writes, so a
+    // session without them reads exactly as before.
+    var write_seg_buf: [40]u8 = undefined;
+    const write_seg = if (has_write) std.mem.print(&write_seg_buf, " · write {s}", .{write_text}) catch "" else "";
+    var tokens_plain_buf: [128]u8 = undefined;
     const tokens_plain = if (has_input)
-        std.mem.print(&tokens_plain_buf, "cached {s} · uncached {s} · out {s}", .{
+        std.mem.print(&tokens_plain_buf, "cached {s} · uncached {s}{s} · out {s}", .{
             cached_text,
             uncached_text,
+            write_seg,
             if (has_output) output_text else "0",
         }) catch ""
     else if (has_output)
@@ -543,17 +558,32 @@ pub fn buildUsageBadge(statusline: StatuslineItems, width: u16, out: []u8) []con
     // Only the cached band carries a share: it answers how much of the input
     // the provider served from cache, which is the number a reader acts on.
     // A sole output count does not need a 100% label.
-    const input_total = statusline.cached_tokens +| statusline.uncached_tokens;
-    var tokens_pct_buf: [128]u8 = undefined;
+    const input_total = statusline.cached_tokens +| statusline.uncached_tokens +| statusline.cache_write_tokens;
+    const cached_share = bandPercent(statusline.cached_tokens, input_total, &cached_pct_buf);
+    var tokens_pct_buf: [160]u8 = undefined;
     const tokens_pct = if (has_input)
-        std.mem.print(&tokens_pct_buf, "cached {s} {s} · uncached {s} · out {s}", .{
+        std.mem.print(&tokens_pct_buf, "cached {s} {s} · uncached {s}{s} · out {s}", .{
             cached_text,
-            bandPercent(statusline.cached_tokens, input_total, &cached_pct_buf),
+            cached_share,
             uncached_text,
+            write_seg,
             if (has_output) output_text else "0",
         }) catch ""
     else
         tokens_plain;
+    // Narrow rows keep the hit before the band detail: it is the number a
+    // reader acts on (PLAN_PARIDAD_CACHE_DSH T9: under ~79 columns the hit
+    // used to be the first thing dropped).
+    var hit_short_buf: [64]u8 = undefined;
+    const hit_short = if (has_input and cached_share.len > 0)
+        std.mem.print(&hit_short_buf, "hit {s} · out {s}", .{
+            cached_share,
+            if (has_output) output_text else "0",
+        }) catch tokens_pct
+    else
+        // Without a share there is no hit form: repeating the full form
+        // keeps the candidate order exactly as before.
+        tokens_pct;
     // Two bands for very narrow rows: the input total as fresh+cached, then
     // the output.
     var tokens_short_buf: [48]u8 = undefined;
@@ -588,10 +618,12 @@ pub fn buildUsageBadge(statusline: StatuslineItems, width: u16, out: []u8) []con
     const candidates = [_][]const []const u8{
         &[_][]const u8{ tokens_pct, context_seg_final },
         &[_][]const u8{ tokens_pct, context_short },
+        &[_][]const u8{ hit_short, context_short },
         &[_][]const u8{ tokens_plain, context_seg_final },
         &[_][]const u8{ tokens_plain, context_short },
         &[_][]const u8{ tokens_short, context_short },
         &[_][]const u8{tokens_pct},
+        &[_][]const u8{hit_short},
         &[_][]const u8{tokens_plain},
         &[_][]const u8{tokens_short},
         &[_][]const u8{context_seg_final},
@@ -1462,7 +1494,9 @@ test "buildUsageBadge drops the window size before it drops a band" {
         .context_used = 43_000,
         .context_total = 200_000,
     }, 60, &buf);
-    try std.testing.expectEqualStrings("in 3.1k+12.4k · out 800 · ctx 21%", badge);
+    // PLAN_PARIDAD_CACHE_DSH T9 (contrato #42): en fila angosta se conserva
+    // el hit antes que el detalle de bandas.
+    try std.testing.expectEqualStrings("hit 80% · out 800 · ctx 21%", badge);
 }
 
 test "buildUsageBadge keeps the token bands when the window no longer fits" {
@@ -1474,7 +1508,7 @@ test "buildUsageBadge keeps the token bands when the window no longer fits" {
         .context_used = 43_000,
         .context_total = 200_000,
     }, 50, &buf);
-    try std.testing.expectEqualStrings("in 3.1k+12.4k · out 800", badge);
+    try std.testing.expectEqualStrings("hit 80% · out 800", badge);
 }
 
 test "buildUsageBadge falls back to the window on a narrow row" {

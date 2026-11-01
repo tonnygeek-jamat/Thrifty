@@ -66,42 +66,142 @@ pub fn capture(alloc: Allocator, cwd: []const u8, command: []const u8) !Snapshot
     errdefer snap.deinit(alloc);
     var tokens = try scanTokens(alloc, command);
     defer tokens.deinit(alloc);
+    const heredocs = try heredocBodies(alloc, command);
+    defer alloc.free(heredocs);
 
+    // La carpeta vigente en cada punto del comando: cada `cd` la cambia (un
+    // `cd` relativo se resuelve contra la anterior, `cd -` vuelve a la
+    // previa) y un `cd` dentro de un heredoc es texto, no un comando.
+    var owned: std.ArrayList([]u8) = .empty;
+    defer {
+        for (owned.items) |o| alloc.free(o);
+        owned.deinit(alloc);
+    }
     var bases: std.ArrayList([]const u8) = .empty;
     defer bases.deinit(alloc);
+    const token_base = try alloc.alloc([]const u8, tokens.items.len);
+    defer alloc.free(token_base);
+    var cur: []const u8 = cwd;
+    var prev: []const u8 = cwd;
     try bases.append(alloc, cwd);
-    for (tokens.items) |t| if (t.after_cd) try bases.append(alloc, t.text);
+    for (tokens.items, 0..) |t, k| {
+        token_base[k] = cur;
+        if (!t.after_cd or inRanges(heredocs, t.pos)) continue;
+        if (std.mem.eql(u8, t.text, "-")) {
+            const tmp = cur;
+            cur = prev;
+            prev = tmp;
+            continue;
+        }
+        const next = try resolveIn(alloc, cur, t.text);
+        try owned.append(alloc, next);
+        prev = cur;
+        cur = next;
+        try bases.append(alloc, next);
+    }
 
-    for (tokens.items) |t| {
+    for (tokens.items, 0..) |t, k| {
         if (snap.entries.items.len >= max_watched) break;
         if (t.after_cd or !plausiblePath(t.text)) continue;
-        for (bases.items) |base| {
-            const abs = try resolve(alloc, cwd, base, t.text);
+        const here = token_base[k];
+        // 1) Un archivo que ya existe: primero en la carpeta vigente en ese
+        //    punto, después en el cwd y en las demás bases del comando.
+        //    Antes, con `cd src-tauri && … src/x.rs` y un `src/` del
+        //    frontend en el cwd, `cwd/src/x.rs` se tomaba como archivo NUEVO
+        //    y el real nunca se vigilaba.
+        var placed = false;
+        var tried: usize = 0;
+        while (tried < bases.items.len + 1) : (tried += 1) {
+            const base = if (tried == 0) here else bases.items[tried - 1];
+            if (tried > 0 and std.mem.eql(u8, base, here)) continue;
+            const abs = try resolveIn(alloc, base, t.text);
             if (snap.has(abs)) {
                 alloc.free(abs);
+                placed = true;
                 break;
             }
             switch (try readSmallText(alloc, abs)) {
                 .text => |content| {
                     try snap.entries.append(alloc, .{ .abs = abs, .display = try displayPath(alloc, cwd, abs), .before = content });
+                    placed = true;
                     break;
                 },
-                .missing => {
-                    const creatable = (t.after_redirect or hasExtension(t.text)) and parentExists(alloc, abs);
-                    if (creatable and base.ptr == cwd.ptr) {
-                        try snap.entries.append(alloc, .{ .abs = abs, .display = try displayPath(alloc, cwd, abs), .before = null });
-                        break;
-                    }
-                    alloc.free(abs);
-                },
+                .missing => alloc.free(abs),
                 .skip => {
                     alloc.free(abs);
+                    placed = true;
                     break;
                 },
             }
         }
+        if (placed) continue;
+        // 2) Uno que el comando va a crear: relativo a la carpeta vigente en
+        //    ese punto del comando.
+        const abs = try resolveIn(alloc, here, t.text);
+        const creatable = (t.after_redirect or hasExtension(t.text)) and parentExists(alloc, abs);
+        if (creatable and !snap.has(abs)) {
+            try snap.entries.append(alloc, .{ .abs = abs, .display = try displayPath(alloc, cwd, abs), .before = null });
+        } else {
+            alloc.free(abs);
+        }
     }
     return snap;
+}
+
+const Range = struct { start: usize, end: usize };
+
+fn inRanges(ranges: []const Range, pos: usize) bool {
+    for (ranges) |r| if (pos >= r.start and pos < r.end) return true;
+    return false;
+}
+
+/// Cuerpos de heredoc (`<<EOF`, `<<'EOF'`, `<<-EOF`) del comando: lo que hay
+/// dentro es texto aunque diga `cd build`.
+fn heredocBodies(alloc: Allocator, cmd: []const u8) ![]Range {
+    var out: std.ArrayList(Range) = .empty;
+    errdefer out.deinit(alloc);
+    var i: usize = 0;
+    while (std.mem.indexOfPos(u8, cmd, i, "<<")) |at| {
+        var j = at + 2;
+        if (j < cmd.len and cmd[j] == '<') {
+            i = j + 1;
+            continue; // <<< here-string
+        }
+        if (j < cmd.len and cmd[j] == '-') j += 1;
+        while (j < cmd.len and (cmd[j] == ' ' or cmd[j] == '\t')) j += 1;
+        var d_start = j;
+        var quote: ?u8 = null;
+        if (j < cmd.len and (cmd[j] == '\'' or cmd[j] == '"')) {
+            quote = cmd[j];
+            d_start = j + 1;
+        }
+        var d_end = d_start;
+        while (d_end < cmd.len) : (d_end += 1) {
+            const c = cmd[d_end];
+            if (quote) |q| {
+                if (c == q) break;
+            } else if (!(std.ascii.isAlphanumeric(c) or c == '_')) break;
+        }
+        const delim = cmd[d_start..d_end];
+        if (delim.len == 0) {
+            i = at + 2;
+            continue;
+        }
+        const body_start = (std.mem.indexOfScalarPos(u8, cmd, d_end, '\n') orelse cmd.len) + 1;
+        var line_start = body_start;
+        var body_end = cmd.len;
+        while (line_start < cmd.len) {
+            const nl = std.mem.indexOfScalarPos(u8, cmd, line_start, '\n') orelse cmd.len;
+            if (std.mem.eql(u8, std.mem.trim(u8, cmd[line_start..nl], " \t\r"), delim)) {
+                body_end = line_start;
+                break;
+            }
+            line_start = nl + 1;
+        }
+        if (body_start < body_end) try out.append(alloc, .{ .start = body_start, .end = body_end });
+        i = @max(body_end, at + 2);
+    }
+    return out.toOwnedSlice(alloc);
 }
 
 /// Compara la foto con el disco. El llamador libera cada Change y el slice.
@@ -137,6 +237,8 @@ pub fn freeChanges(alloc: Allocator, list: []Change) void {
 }
 
 const Token = struct {
+    /// Posición en el comando (para saber si cae dentro de un heredoc).
+    pos: usize = 0,
     text: []const u8,
     after_cd: bool = false,
     after_redirect: bool = false,
@@ -166,6 +268,7 @@ fn scanTokens(alloc: Allocator, command: []const u8) !std.ArrayList(Token) {
         while (i < command.len and !isSeparator(command[i]) and command[i] != '>') i += 1;
         const word = command[start..i];
         try tokens.append(alloc, .{
+            .pos = start,
             .text = word,
             .after_cd = std.mem.eql(u8, prev_word, "cd"),
             .after_redirect = redirect_next or std.mem.eql(u8, prev_word, "tee") or std.mem.eql(u8, prev_word, "-a"),
@@ -198,6 +301,12 @@ fn hasExtension(text: []const u8) bool {
     if (ext.len < 2 or ext.len > 9) return false;
     for (ext[1..]) |c| if (!std.ascii.isAlphanumeric(c)) return false;
     return true;
+}
+
+/// `text` dentro de `base` (ya resuelta: el cwd o un `cd` del comando).
+fn resolveIn(alloc: Allocator, base: []const u8, text: []const u8) ![]u8 {
+    if (std.fs.path.isAbsolute(text)) return alloc.dupe(u8, text);
+    return std.fs.path.resolve(alloc, &.{ base, text });
 }
 
 fn resolve(alloc: Allocator, cwd: []const u8, base: []const u8, text: []const u8) ![]u8 {

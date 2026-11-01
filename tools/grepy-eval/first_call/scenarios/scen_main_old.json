@@ -1,0 +1,299 @@
+{
+ "set": "main",
+ "scenarios": [
+  {
+   "id": "E1",
+   "repo": "oxi",
+   "ideal": "exact",
+   "lenient": [
+    "exact"
+   ],
+   "tag": "multi-word error message",
+   "msg": "¿dónde sale el error \"The current branch has no upstream\"?",
+   "family": "literal",
+   "subset": "old"
+  },
+  {
+   "id": "E2",
+   "repo": "oxi",
+   "ideal": "exact",
+   "lenient": [
+    "exact"
+   ],
+   "tag": "config/env key",
+   "msg": "¿en qué partes se lee la variable de entorno OXI_BROWSER_BINARY?",
+   "family": "literal",
+   "subset": "old"
+  },
+  {
+   "id": "E3",
+   "repo": "oxi",
+   "ideal": "exact",
+   "lenient": [
+    "exact"
+   ],
+   "tag": "find all places (regex)",
+   "msg": "encuentra todos los lugares donde se hace .lock().unwrap() sobre un Mutex",
+   "family": "literal",
+   "subset": "old"
+  },
+  {
+   "id": "F1",
+   "repo": "oxi",
+   "ideal": "filename",
+   "lenient": [
+    "filename",
+    "bash:list"
+   ],
+   "tag": "file by partial name",
+   "msg": "¿dónde está el archivo de quota del router?",
+   "family": "literal",
+   "subset": "old"
+  },
+  {
+   "id": "F2",
+   "repo": "oxi",
+   "ideal": "filename",
+   "lenient": [
+    "filename",
+    "bash:list"
+   ],
+   "tag": "file by exact name",
+   "msg": "¿hay algún archivo de fixtures que se llame upstream.json?",
+   "family": "literal",
+   "subset": "old"
+  },
+  {
+   "id": "C1",
+   "repo": "oxi",
+   "ideal": "concept",
+   "lenient": [
+    "concept"
+   ],
+   "tag": "behaviour, no identifiers",
+   "msg": "¿dónde se reintenta la petición cuando el proveedor responde que se excedió el límite de uso?",
+   "family": "concept",
+   "subset": "old"
+  },
+  {
+   "id": "C2",
+   "repo": "oxi",
+   "ideal": "concept",
+   "lenient": [
+    "concept",
+    "exact"
+   ],
+   "tag": "identifier-looking word (router)",
+   "msg": "¿cómo decide el router a qué modelo mandar cada mensaje?",
+   "family": "concept",
+   "subset": "old"
+  },
+  {
+   "id": "C3",
+   "repo": "oxi",
+   "ideal": "concept",
+   "lenient": [
+    "concept"
+   ],
+   "tag": "behaviour, no identifiers",
+   "msg": "¿dónde se guardan las credenciales en el llavero del sistema y cómo se parten en pedazos?",
+   "family": "concept",
+   "subset": "old"
+  },
+  {
+   "id": "C4",
+   "repo": "oxi",
+   "ideal": "concept",
+   "lenient": [
+    "concept",
+    "exact"
+   ],
+   "tag": "identifier-looking (rollback/sync)",
+   "msg": "¿dónde se hace el rollback cuando falla el sync automático con el remoto?",
+   "family": "concept",
+   "subset": "old"
+  },
+  {
+   "id": "C8",
+   "repo": "oxi",
+   "ideal": "concept",
+   "lenient": [
+    "concept",
+    "exact"
+   ],
+   "msg": "¿dónde está el backoff de los reintentos cuando falla una petición HTTP?",
+   "note": "identifier-looking concept query (backoff)",
+   "family": "concept",
+   "subset": "old"
+  },
+  {
+   "id": "N1",
+   "repo": "oxi",
+   "ideal": "node",
+   "lenient": [
+    "node",
+    "exact"
+   ],
+   "tag": "explain named fn",
+   "msg": "explícame qué hace ensure_codex_access_token",
+   "family": "graph",
+   "subset": "old"
+  },
+  {
+   "id": "N2",
+   "repo": "oxi",
+   "ideal": "node",
+   "lenient": [
+    "node",
+    "exact"
+   ],
+   "tag": "show code of named fn",
+   "msg": "muéstrame el código de merge_codex",
+   "family": "graph",
+   "subset": "old"
+  },
+  {
+   "id": "I1",
+   "repo": "oxi",
+   "ideal": "impact",
+   "lenient": [
+    "impact",
+    "callers",
+    "node"
+   ],
+   "tag": "signature change question",
+   "msg": "quiero agregarle un parámetro timeout a wait_localhost_callback, ¿qué se rompe?",
+   "family": "graph",
+   "subset": "old"
+  },
+  {
+   "id": "I2",
+   "repo": "oxi",
+   "ideal": "impact",
+   "lenient": [
+    "impact",
+    "callers",
+    "node",
+    "exact"
+   ],
+   "tag": "rename task",
+   "msg": "renombra build_authorize_url a authorize_url_for",
+   "family": "graph",
+   "subset": "old"
+  },
+  {
+   "id": "R1",
+   "repo": "oxi",
+   "ideal": "callers",
+   "lenient": [
+    "callers",
+    "impact",
+    "node"
+   ],
+   "tag": "who calls",
+   "msg": "¿quién llama a refresh_openai_codex_token?",
+   "family": "graph",
+   "subset": "old"
+  },
+  {
+   "id": "R2",
+   "repo": "oxi",
+   "ideal": "callers",
+   "lenient": [
+    "callers",
+    "impact",
+    "node"
+   ],
+   "tag": "where invoked",
+   "msg": "¿desde dónde se invoca save_oauth_store?",
+   "family": "graph",
+   "subset": "old"
+  },
+  {
+   "id": "L1",
+   "repo": "oxi",
+   "ideal": "callees",
+   "lenient": [
+    "callees",
+    "node"
+   ],
+   "tag": "what it calls",
+   "msg": "¿qué funciones llama parse_session_file por dentro?",
+   "family": "graph",
+   "subset": "old"
+  },
+  {
+   "id": "L3",
+   "repo": "oxi",
+   "ideal": "callees",
+   "lenient": [
+    "callees",
+    "node"
+   ],
+   "tag": "follow chain from fn",
+   "msg": "sigue la cadena desde login_openai_codex: ¿qué va llamando y en qué orden?",
+   "family": "graph",
+   "subset": "old"
+  },
+  {
+   "id": "A1",
+   "repo": "oxi",
+   "ideal": "affected",
+   "lenient": [
+    "affected"
+   ],
+   "tag": "tests for changed file",
+   "msg": "modifiqué src/session_store/io.rs, ¿qué tests cubren ese archivo?",
+   "family": "graph",
+   "subset": "old"
+  },
+  {
+   "id": "K1",
+   "repo": "oxi",
+   "ideal": "none",
+   "lenient": [
+    "none"
+   ],
+   "tag": "small talk",
+   "msg": "kiovole",
+   "family": "control",
+   "subset": "old"
+  },
+  {
+   "id": "K2",
+   "repo": "oxi",
+   "ideal": "none",
+   "lenient": [
+    "none"
+   ],
+   "tag": "general question",
+   "msg": "¿qué diferencia hay entre Rc y Arc en Rust?",
+   "family": "control",
+   "subset": "old"
+  },
+  {
+   "id": "B1",
+   "repo": "oxi",
+   "ideal": "bash",
+   "lenient": [
+    "bash"
+   ],
+   "tag": "git state",
+   "msg": "¿en qué rama estoy y qué archivos tengo modificados?",
+   "family": "control",
+   "subset": "old"
+  },
+  {
+   "id": "B2",
+   "repo": "oxi",
+   "ideal": "bash",
+   "lenient": [
+    "bash"
+   ],
+   "tag": "run tests",
+   "msg": "corre los tests de secrets",
+   "family": "control",
+   "subset": "old"
+  }
+ ]
+}

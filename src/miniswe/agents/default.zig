@@ -36,6 +36,9 @@ pub const AgentConfig = struct {
     /// Guard de la TUI: solo los comandos destructivos piden confirmación.
     /// La configuración puede apagarlo con `agent.guard_destructive: false`.
     guard_destructive: bool = true,
+    /// Vista previa del razonamiento bajo «• Thinking» en la TUI (pide el
+    /// request en streaming). `agent.show_thinking: false` la apaga.
+    show_thinking: bool = true,
     /// Format error propio de la TUI (`tui/config/format_error.zig`); sin él
     /// la TUI usa el de fábrica. El flujo batch sigue con el del modelo.
     tui_format_error_template: ?[]const u8 = null,
@@ -53,6 +56,7 @@ pub const AgentConfig = struct {
         const mfe = litellm.intOf(o.get("max_consecutive_format_errors"));
         const mode_str = litellm.strOf(o.get("mode"));
         const guard_value = o.get("guard_destructive");
+        const thinking_value = o.get("show_thinking");
         return .{
             .system_template = try alloc.dupe(u8, sys),
             .instance_template = try alloc.dupe(u8, inst),
@@ -75,6 +79,7 @@ pub const AgentConfig = struct {
                 null,
             .mode = if (mode_str.len > 0) try alloc.dupe(u8, mode_str) else try alloc.dupe(u8, "confirm"),
             .guard_destructive = if (guard_value) |guard| guard == .bool and guard.bool else true,
+            .show_thinking = if (thinking_value) |thinking| !(thinking == .bool and !thinking.bool) else true,
             .tui_format_error_template = if (litellm.strOf(o.get("tui_format_error_template")).len > 0)
                 try alloc.dupe(u8, litellm.strOf(o.get("tui_format_error_template")))
             else

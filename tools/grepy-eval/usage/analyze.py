@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Grepy in real multi-step sessions: join the local usage log with sessions.db
+and measure what the model does after each Grepy result. No network.
+
+usage: analyze.py <usage.jsonl> <sessions.db> [--json out.json]
+       analyze.py --selftest      (synthetic data, no network, no files)
+
+usage.jsonl: ~/.thrifty/cache/grepy/usage.jsonl (one line per Grepy call,
+written by the TUI; MSWEA_GREPY_USAGE_LOG=0 turns it off).
+sessions.db: ~/.thrifty/sessions/sessions.db (or THRIFTY_SESSIONS_DIR).
+"""
+import collections
+import json
+import re
+import sqlite3
+import sys
+
+
+def actions_of(body):
+    out = []
+    for tc in body.get("tool_calls") or []:
+        fn = tc.get("function") or {}
+        try:
+            args = json.loads(fn.get("arguments") or "{}")
+        except Exception:
+            args = {}
+        out.append({"id": tc.get("id"), "name": fn.get("name"), "args": args})
+    return out
+
+
+def classify(a):
+    if a["name"] == "Grepy":
+        g = a["args"]
+        m = g.get("mode") or ("graph" if g.get("graph_op") else "auto")
+        return "grepy:" + m + ((":" + g["graph_op"]) if m == "graph" and g.get("graph_op") else "")
+    cmd = (a["args"].get("command") or "").strip()
+    if re.search(r"\bsed -n\b|\bcat\b|\bhead\b|\btail\b|\bnl\b", cmd) and not re.search(r"sed -i|>|tee ", cmd):
+        return "bash:read"
+    if re.search(r"sed -i|python3|perl -pi|cat >|tee |>", cmd):
+        return "bash:write"
+    if re.search(r"\b(rg|grep|ag|find)\b", cmd):
+        return "bash:search"
+    return "bash:other"
+
+
+def analyze(usage, con):
+    by_call = {(u["session"], u["call_id"]): u for u in usage}
+    stats = collections.Counter()
+    mode_counts = collections.Counter()
+    kind_counts = collections.Counter()
+    engine_counts = collections.Counter()
+    after = collections.defaultdict(collections.Counter)
+    radius = collections.Counter()
+    concept = collections.Counter()
+    per_session = []
+    sessions = [r[0] for r in con.execute("select id from sessions order by created_at_ms")]
+    for sid in sessions:
+        msgs = [(r[0], json.loads(r[1])) for r in con.execute(
+            "select role, body from messages where session_id=? order by seq", (sid,))]
+        steps = [actions_of(b) for role, b in msgs if role == "assistant"]
+        obs = {b.get("tool_call_id"): (b.get("content") or "") for role, b in msgs if role == "tool"}
+        n_grepy = 0
+        for i, st in enumerate(steps):
+            nxt = steps[i + 1] if i + 1 < len(steps) else []
+            nxt_cls = [classify(a) for a in nxt] or ["final_answer"]
+            for a in st:
+                stats["actions"] += 1
+                o = obs.get(a["id"], "")
+                if a["name"] == "bash":
+                    if classify(a) == "bash:search":
+                        stats["bash_search"] += 1
+                    if "<edit_radius>" in o:
+                        radius["shown"] += 1
+                        block = o.split("<edit_radius>", 1)[1]
+                        files = {f.strip() for f, _ in re.findall(r"\n([^\n:]+): ([^\n]+)", block) if "/" in f or "." in f}
+                        touched = any(f in json.dumps(b["args"]) for st2 in steps[i + 1:] for b in st2 for f in files)
+                        radius["followed_by_edit_of_listed_file" if touched else "not_followed"] += 1
+                    continue
+                if a["name"] != "Grepy":
+                    continue
+                n_grepy += 1
+                mode_counts[classify(a)] += 1
+                if a["args"].get("mode") == "concept":
+                    shown = set(re.findall(r"^([\w./-]+\.\w+)", o, re.M))
+                    used = any(any(f in json.dumps(b["args"]) for f in shown) for b in nxt)
+                    concept["calls"] += 1
+                    concept["next_uses_a_shown_file" if used else "next_other"] += 1
+                u = by_call.get((sid, a["id"]))
+                if not u:
+                    stats["grepy_without_usage_row"] += 1
+                    continue
+                engine_counts[u["mode"] + "/" + (u.get("engine") or "-")] += 1
+                for k in (u.get("kinds") or ["plain"]):
+                    kind_counts[k] += 1
+                    for c in nxt_cls:
+                        after[k][c] += 1
+                stats["chars_out_total"] += u.get("chars_out", 0)
+        per_session.append({"session": sid, "steps": len(steps), "actions": sum(len(s) for s in steps), "grepy": n_grepy})
+    return {
+        "sessions": len(sessions),
+        "per_session": per_session,
+        "totals": dict(stats),
+        "grepy_calls_by_mode": dict(mode_counts),
+        "engines": dict(engine_counts),
+        "postprocess_kinds": dict(kind_counts),
+        "next_action_after_kind": {k: dict(v) for k, v in after.items()},
+        "concept_ranges": dict(concept),
+        "edit_radius": dict(radius),
+    }
+
+
+SCHEMA = """CREATE TABLE sessions(id TEXT PRIMARY KEY, created_at_ms INTEGER NOT NULL);
+CREATE TABLE messages(session_id TEXT, seq INTEGER, role TEXT, body TEXT);"""
+
+
+def selftest():
+    con = sqlite3.connect(":memory:")
+    con.executescript(SCHEMA)
+    con.execute("insert into sessions values ('s1', 1)")
+    msgs = [
+        ("user", {"role": "user", "content": "q"}),
+        ("assistant", {"role": "assistant", "tool_calls": [{"id": "c1", "function": {"name": "Grepy", "arguments": json.dumps({"query": "x", "mode": "exact"})}}]}),
+        ("tool", {"role": "tool", "tool_call_id": "c1", "content": "a.ts:1:x"}),
+        ("assistant", {"role": "assistant", "tool_calls": [{"id": "c2", "function": {"name": "bash", "arguments": json.dumps({"command": "sed -n '1,9p' a.ts"})}}]}),
+        ("tool", {"role": "tool", "tool_call_id": "c2", "content": "x"}),
+        ("assistant", {"role": "assistant", "content": "done"}),
+    ]
+    for i, (role, body) in enumerate(msgs):
+        con.execute("insert into messages values ('s1', ?, ?, ?)", (i, role, json.dumps(body)))
+    usage = [{"session": "s1", "call_id": "c1", "mode": "exact", "op": "", "engine": "rg", "rc": 0,
+              "chars_raw": 8, "chars_out": 8, "kinds": ["cut"]}]
+    r = analyze(usage, con)
+    assert r["sessions"] == 1, r
+    assert r["grepy_calls_by_mode"] == {"grepy:exact": 1}, r
+    assert r["engines"] == {"exact/rg": 1}, r
+    assert r["next_action_after_kind"]["cut"] == {"bash:read": 1}, r
+    print(json.dumps({"selftest": "ok"}))
+
+
+if __name__ == "__main__":
+    if "--selftest" in sys.argv:
+        selftest()
+        sys.exit(0)
+    if len(sys.argv) < 3:
+        print(__doc__)
+        sys.exit(2)
+    usage = [json.loads(line) for line in open(sys.argv[1]) if line.strip()]
+    con = sqlite3.connect("file:%s?mode=ro" % sys.argv[2], uri=True)
+    report = analyze(usage, con)
+    print(json.dumps(report, indent=1, ensure_ascii=False))
+    if "--json" in sys.argv:
+        json.dump(report, open(sys.argv[sys.argv.index("--json") + 1], "w"), indent=1, ensure_ascii=False)

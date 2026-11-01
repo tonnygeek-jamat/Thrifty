@@ -409,3 +409,224 @@ justificación. Esta firma NO ratifica cambios anteriores: esos siguen
   la base.
 - **Autorización:** orden directa del 2026-10-29 («termina lo pendiente» /
   «el que queda ese uno solo hazlo»).
+
+## #41 — multitask: el ejecutor del grupo reemplaza al worker viejo
+
+- **Archivos:** `src/miniswe/tui/execution/parallel_execution.zig` (test
+  inline `parallelWorkerSlot runs command and records result`, borrado) y
+  `src/miniswe/tui/app.zig` (el guard destructivo se mudó sin cambios a
+  `src/miniswe/tui/execution/command_guard.zig`).
+- **Cambio:** `ParallelWorkerSlot`/`parallelWorkerMain` ya no existen: el
+  grupo lo corre `Group` (como fx `runParallelCalls`), que devuelve un
+  resultado por índice copiado a la memoria del dueño. El test inline del
+  worker viejo se borró porque su API desapareció; la cobertura pasó a
+  `unit:tui-multitask` (resultados por índice tras liberar las arenas,
+  spawn que falla con y sin hermanos en vuelo, abort antes de arrancar,
+  tope de 8 en vuelo). El guard destructivo conserva su lógica byte a byte;
+  sus contratos (`tui-yolo`, `tui-ux-parity`) no cambian.
+- **Justificación:** auditoría de multitask (2026-10-30): el worker viejo
+  dejaba la entrega de un grupo apuntando a su arena liberada y obligaba a
+  duplicar el post-proceso en `app.zig`.
+- **Autorización:** orden directa del 2026-10-30 («Haz todos los fixes en
+  el orden que indicas» y «si debemos romper algun TDD con tal de que esto
+  quede bien optimizado te autorizo lo hagas»).
+
+## #42 — medidor de cache honesto (PLAN_PARIDAD_CACHE_DSH fase B)
+
+- **Archivos:** `src/miniswe/tui/render.zig` (tests inline
+  `buildUsageBadge drops the window size before it drops a band` y
+  `buildUsageBadge keeps the token bands when the window no longer fits`) y
+  `tests/unit/tui_geometry_test.zig:461`.
+- **Cambio:**
+  - El badge angosto ya no cae a `in 3.1k+12.4k · out 800 · ctx 21%`: antes
+    de soltar el hit prueba `hit 80% · out 800 · ctx 21%` (y `hit 80% · out
+    800` sin ventana). Los dos tests inline pedían la forma sin hit.
+  - La etiqueta en vivo del turno escribe `1.2M` en vez de `1200k` desde el
+    millón. Bajo el millón la gramática de fx no cambia (los tests inline de
+    `activity_status` siguen igual).
+- **Justificación:** son los defectos T9 (por debajo de ~79 columnas el hit
+  era lo primero que se perdía) y T3 (la etiqueta en vivo de un turno largo
+  decía `↑12115k`) del análisis de paridad de cache con DSH. Los contratos
+  fijaban el defecto, no una semántica de fx: fx solo garantiza que las
+  bandas no se recorten a medias, y eso sigue igual.
+- **Autorización:** orden directa del 2026-10-31 («adelante con el plan,
+  ejecutar hasta terminar A,B, C. D, E, F»), sobre `PLAN_PARIDAD_CACHE_DSH.md`
+  §7 fase B, puntos 2 y 6.
+
+## #43 — codegraph no acepta `--limit` en `impact` (PLAN_GREPY_INDEXACION fase 2)
+
+- **Archivo:** `tests/unit/grepy_test.zig`, test «concept y graph con
+  filtros y query con guion».
+- **Cambio:** el test esperaba `--limit 10` en `codegraph impact`. Ahora
+  espera que no esté, y un test nuevo fija `--limit 10` en `callers`. La
+  matriz completa (por op: `--file` solo en node/callers/callees/impact,
+  `--limit` solo en callers/callees, `affected` con rutas posicionales) la
+  fija `unit:grepy-commands`.
+  - Mismo lote, sin cambio de aserciones: el test «exact: count, files y
+    only_match son excluyentes con -n» decía en su nombre que `-o` va sin
+    `-n`. `only_match` ahora lleva `-n`, porque sin número de línea la
+    coincidencia no se puede ubicar (exact-shaping, defecto C8). Sus
+    aserciones no cambian.
+- **Justificación:** codegraph 1.6.2 rechaza `impact --limit` con rc 1
+  («unknown option '--limit'»), así que el contrato fijaba un comando que
+  fallaba (audit-model-guidance F6). Lo mismo pasa con `affected --file`,
+  que el modelo mandó en 10 de 18 llamadas.
+- **Autorización:** orden directa del 2026-10-31: «haz todos los cambios
+  necesarios» (punto 5), sobre `PLAN_GREPY_INDEXACION.md` §6.
+
+## #44 — `filename` con `file_type` filtra el nombre aparte (PLAN_GREPY_INDEXACION fase 3)
+
+- **Archivo:** `tests/unit/grepy_test.zig`, test «filename busca por nombre
+  de archivo sin find -name».
+- **Cambio:**
+  - Antes, con `file_type`, el comando esperado era `rg --files -t 'zig'
+    --iglob='*q*' …`. Ahora es `set -o pipefail; rg --files -t 'zig' [path]
+    | rg -i -- '<nombre escapado>' | head -n N`.
+  - El query sigue citado e inerte. La aserción del glob `*audit; rm -rf /*`
+    pasó a ser la del regex `'audit; rm -rf /'`; como el query trae `/`,
+    esta forma ejercita la rama de ruta completa de `nameFilterRegex`.
+  - El `' src/tui'` suelto quedó dentro del `startsWith`.
+  - Sin `file_type` ni `include`, el comando histórico no cambia (lo fija
+    `unit:grepy-commands`).
+- **Justificación:** en rg un glob de include manda sobre `-t`, así que la
+  forma vieja devolvía archivos de CUALQUIER tipo: 438 contra 1 en la
+  medición de exact-shaping. El contrato fijaba ese defecto.
+- **Autorización:** orden directa del 2026-10-31: «haz todos los cambios
+  necesarios» (punto 5) y «necesito que le uso de las herramientas quede
+  super optimizado» (punto 4).
+
+## #45 — descripción y schema de Grepy v6d (PLAN_GREPY_INDEXACION fase 4)
+
+- **Archivos:**
+  - `tests/unit/grepy_graph_test.zig`, test «schema: cuándo mirar el radio,
+    qué hace cada op, y el veto intacto»;
+  - `tests/integration/tui_system_prompt_test.zig:231`.
+- **Cambio:**
+  - Las frases fijadas ("Before changing a function, run graph impact on
+    it", "impact:", "callers/callees:", "node:", "affected:", "explore:"
+    en la descripción de `graph_op`) y el enum de 6 ops pasan a la
+    semántica de v6d.
+  - Ahora se fija:
+    - "before renaming, deleting or changing its signature";
+    - una viñeta por op en la descripción del tool;
+    - "default impact" en `graph_op`;
+    - un enum de 5 ops sin `explore`.
+  - Un test nuevo fija que el parser sigue aceptando `explore`.
+  - Se conservan "ONLY way to search" y "default impact".
+  - `required` pasa a `["query","mode"]`; el parser sigue aceptando
+    llamadas sin `mode` (contrato «parse: el tool call que manda el modelo
+    ({query, graph_op} sin mode) corre codegraph», intacto).
+- **Texto final:** "V6R", que es v6d más la frase completa de multiline
+  con el corte real. El gate final (PLAN_GREPY_INDEXACION §9.4) dio, contra
+  la descripción anterior:
+  - recall en tareas de forma +0.17 [+0.06, +0.27];
+  - precisión 0.60 → 0.995;
+  - controles 25/25.
+- **Justificación:** v6d se midió con el request real capturado (70
+  escenarios × 6 muestras):
+  - +18 pp en la primera llamada contra la descripción vieja en
+    glm-5.3-flash (p = 4·10⁻⁶);
+  - +22 pp en DeepSeek (p = 1.2·10⁻⁴);
+  - el modo explícito pasa de 44 % a 95 %.
+  `explore` tuvo 0 usos reales en 407 llamadas y vuelca ~20 KB.
+- **Autorización:** orden directa del 2026-10-31: «necesito que le uso de
+  las herramientas quede super optimizado, que entren siempre que deban
+  entrar» (punto 4) y «haz todos los cambios necesarios» (punto 5).
+
+## #46 — el e2e del radio fija los motores clásicos (PLAN_GREPY_INDEXACION fase 8)
+
+- **Archivo:** `tests/e2e/edit_radius_test.zig` (entorno del binario).
+- **Cambio:** el test agrega `MSWEA_GREPY_ENGINES=classic` al entorno del
+  binario. Nada de lo que comprueba cambia: codegraph impact real, callers
+  en la observación, orden Update → Grepy.
+- **Justificación:**
+  - Este contrato usa el PATH real del host, así que encuentra `uv`.
+  - Con los motores nuevos que ganaron el versus (semble para concept, cbm
+    para Rust y Zig), Thrifty ofrece instalarlos con [Y/n] en el HOME
+    aislado del test, y el prompt tapaba la TUI.
+  - `classic` deja solo zg + codegraph, que es justo lo que este contrato
+    prueba. La variable es pública (documentada en `Grepy.md`) para quien
+    quiera los motores de antes.
+  - El primer build de un repo chico sigue siendo bloqueante, como lo exige
+    el contrato.
+- **Autorización:** orden directa del 2026-10-31: «si las hay reemplazalos,
+  pero para dictaminar que realmente lo hacen mejor has versus» y «si hay
+  que agregar un tercero hazlo» (punto 3).
+
+## #47 — cbm `affected` usa el archivo pedido (pendientes de Grepy, 2026-11-01)
+
+- **Archivo:** `tests/unit/grepy_shape_test.zig`, test «cbm: cada op arma su
+  comando, escapado dos veces».
+- **Cambio:**
+  - La aserción fijaba `detect_changes --project 'grepy-abc' --scope impact
+    --since HEAD --depth 3` para `affected`.
+  - Ahora fija `query_graph` con `MATCH (c)-[:CALLS*1..3]->(f) WHERE
+    f.file_path = 'src/a.zig' AND c.file_path <> 'src/a.zig'`, y que
+    `detect_changes` ya no aparece.
+  - Lo demás del test (callers, callees, node, el nombre del proyecto)
+    sigue igual.
+- **Justificación:**
+  - `detect_changes --since HEAD` ignoraba el archivo que pedía el modelo
+    y contestaba con lo que difería de HEAD. Lo encontró la auditoría A del
+    2026-11-01 (PLAN_GREPY_INDEXACION §9.6), y quedó pendiente en
+    `Grepy.md` (Pendientes #10).
+  - Verificado en vivo con cbm 0.12.1 real (§9.7):
+    - oxi: 5 archivos de test para `src/secrets.rs` (codegraph daba 62),
+      más el aviso de los tests internos del archivo;
+    - Thrifty: 10 para `src/miniswe/grepy.zig`.
+- **Cambios aditivos en la misma tanda, sin aserciones tocadas:**
+  - `tests/e2e/grepy_lifecycle_test.zig`: el servidor falso acepta una
+    lista de calls, y `Project` gana `files`, `classic` (default `true`,
+    el entorno de siempre), `cbm_bin` y `git_init` para la e2e nueva con
+    cbm real.
+  - `tests/integration/grepy_v2_test.zig`: casos nuevos del cbm falso
+    para `CALLS*1..3` y `MATCH (n)`.
+- **Autorización:** orden directa del 2026-11-01: «termina pues los
+  pendientes», sobre la lista de Pendientes #10 de `Grepy.md`.
+
+## #48 — la e2e del ciclo de vida fija el rebuild en sombra (pendiente #4 de Grepy, 2026-11-01)
+
+- **Archivo:** `tests/e2e/grepy_lifecycle_test.zig` (entorno del binario y el
+  codegraph falso).
+- **Cambio:**
+  - `start()` pasa `MSWEA_GREPY_SHADOW` al binario. El default de `Project`
+    es `"0"`: los tests de siempre siguen con el `sync` de siempre, sin
+    importar la memoria libre de la máquina.
+  - La e2e nueva del rebuild en sombra pasa `"1"`.
+  - El codegraph falso respeta `CODEGRAPH_DIR` en `init` y `status`, y
+    anota `init-done dir=<carpeta>`. Las aserciones que buscan `init-done`
+    siguen encontrándolo.
+  - Ninguna aserción existente cambió.
+  - Los puertos del servidor falso de este archivo pasan de 20981–20987 a
+    21091–21097. `tui-latency` (e2e e integration) y `answer-render`
+    (integration) usan los mismos números, y la suite corre los binarios en
+    paralelo.
+- **Justificación:**
+  - El rebuild en sombra elige su camino según los archivos pendientes y la
+    memoria libre (al menos 6 GB).
+  - La e2e «índice viejo» tiene 4 384 pendientes. En una máquina con más
+    memoria libre habría tomado la sombra y esperado un `sync-done` que no
+    llega.
+  - Fijar la política deja cada e2e determinista y prueba los dos caminos.
+- **Autorización:** orden directa del 2026-11-01: «HAZ LOS PENDIENTES no
+  quiero nada pendiente».
+
+## #49 — el radio consulta un nivel más arriba (pendiente #7 de Grepy, 2026-11-01)
+
+- **Archivo:** `tests/integration/edit_radius_test.zig`, test «firma cambiada:
+  radio del símbolo viejo antes del sync, en la observación y en pantalla».
+- **Cambio:** la secuencia de comandos que el test fija pasa de
+  `impact … --depth 1 --json` + `sync -q` a
+  `impact … --depth 1 --json` + `impact … --depth 2 --json` + `sync -q`.
+  Lo demás del test (la observación, la pantalla, el orden respecto del sync)
+  sigue igual.
+- **Justificación:**
+  - El radio era solo de profundidad 1 (pendiente #7 de `Grepy.md`).
+  - Ahora, cuando hay dependientes directos, se consulta un nivel más y la
+    observación gana una sola línea con los indirectos («One level further,
+    N more symbols…»).
+  - Con codegraph real, en vivo, `price` → `useAll:27` lista además
+    `checkout (src/checkout.ts)`.
+  - Sin dependientes directos no hay consulta extra.
+- **Autorización:** orden directa del 2026-11-01: «HAZ LOS PENDIENTES no
+  quiero nada pendiente».

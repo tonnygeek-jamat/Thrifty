@@ -201,7 +201,8 @@ pub const Options = struct {
     litellm_model_name_override: ?[]const u8 = null,
     format_error_template: []const u8 = "{{ error }}",
     action_regex: ?[]const u8 = null,
-    multitask: bool = true,
+    /// Multitask de la TUI (ver litellm.parallelToolCallsFor).
+    multitask: bool = false,
 };
 
 pub const ProviderModel = struct {
@@ -251,6 +252,7 @@ pub const ProviderModel = struct {
                     break :blk_fmt try alloc.dupe(u8, opts.format_error_template);
                 },
                 .action_regex = if (opts.action_regex) |ar| try alloc.dupe(u8, ar) else null,
+                .multitask = opts.multitask,
             },
             .spec = spec,
             .env = env_copy,
@@ -522,8 +524,8 @@ pub const ProviderModel = struct {
                 var tools = std.json.Array.init(alloc);
                 try tools.append(try actions_toolcall.bashTool(alloc));
                 try body.put(alloc, "tools", .{ .array = tools });
-                if (self.opts.multitask) {
-                    try body.put(alloc, "parallel_tool_calls", .{ .bool = true });
+                if (litellm.parallelToolCallsFor(self.opts.model_name, self.opts.multitask)) |parallel| {
+                    try body.put(alloc, "parallel_tool_calls", .{ .bool = parallel });
                 }
             }
         }
@@ -544,7 +546,7 @@ pub const ProviderModel = struct {
             try headers.append(alloc, .{ .name = "authorization", .value = val });
         }
         for (self.spec.extra_headers) |h| try headers.append(alloc, h);
-        const req = litellm.Request{ .url = self.spec.base_url, .headers = headers.items, .body = body_str, .cancel = &ib.abort, .timeout_s = self.timeout_s };
+        const req = litellm.Request{ .url = self.spec.base_url, .headers = headers.items, .body = body_str, .cancel = &ib.abort, .timeout_s = self.timeout_s, .keep_alive = litellm.keepAliveFrom(&self.env) };
 
         const response = try self.runTransport(alloc, req);
         // Un 200 cuyo JSON no es objeto es un error del proveedor, no un panic.

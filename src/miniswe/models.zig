@@ -18,6 +18,7 @@ pub const error_text = @import("models/error_text.zig");
 pub const anthropic_utils = @import("models/anthropic_utils.zig");
 pub const retry = @import("models/retry.zig");
 pub const test_models = @import("models/test_models.zig");
+pub const sse_stream = @import("models/sse_stream.zig");
 pub const litellm = @import("models/litellm.zig");
 pub const litellm_response = @import("models/litellm_response.zig");
 pub const providers = @import("models/providers.zig");
@@ -178,6 +179,16 @@ pub const Model = union(enum) {
     roulette: roulette.RouletteModel,
     interleaving: roulette.InterleavingModel,
 
+    /// El modelo pide acciones como tool calls (varias por respuesta); los de
+    /// texto parsean un único bloque de comando por respuesta.
+    pub fn returnsToolCalls(self: Model) bool {
+        return switch (self) {
+            .litellm, .litellm_response, .deterministic_toolcall, .deterministic_response => true,
+            .provider => |m| m.spec.sends_tools,
+            .deterministic, .litellm_textbased, .roulette, .interleaving => false,
+        };
+    }
+
     pub fn query(self: Model, alloc: std.mem.Allocator, messages: []const Value, ib: anytype) anyerror!Value {
         return switch (self) {
             .deterministic => |m| m.query(alloc, messages, ib),
@@ -312,7 +323,9 @@ pub fn configWithReasoningEffort(alloc: std.mem.Allocator, cfg: Value, effort: [
 // ---------- get_model ----------
 
 pub const GetModelOptions = struct {
-    multitask: bool = true,
+    /// Multitask de la TUI (el binario pasa su valor efectivo: flag, env o
+    /// agent.multitask). Los CLIs batch corren en serie y no lo piden.
+    multitask: bool = false,
 };
 
 pub fn getModel(
@@ -351,10 +364,6 @@ pub fn getModel(
     }
     const kv = Value{ .object = kwargs };
     const runtime = litellm.defaultRuntime();
-    const multitask_flag = if (kv.object.get("multitask")) |mt|
-        (if (mt == .bool) mt.bool else opts.multitask)
-    else
-        opts.multitask;
 
     switch (kind) {
         .litellm => {
@@ -368,7 +377,8 @@ pub fn getModel(
                 .format_error_template = if (litellm.strOf(kv.object.get("format_error_template")).len > 0) litellm.strOf(kv.object.get("format_error_template")) else litellm.DEFAULT_FORMAT_ERROR_TEMPLATE,
                 .observation_template = if (litellm.strOf(kv.object.get("observation_template")).len > 0) litellm.strOf(kv.object.get("observation_template")) else litellm.DEFAULT_OBSERVATION_TEMPLATE,
                 .multimodal_regex = litellm.strOf(kv.object.get("multimodal_regex")),
-                .multitask = multitask_flag,
+                .multitask = opts.multitask,
+                .replay_reasoning = if (kv.object.get("replay_reasoning")) |r| (if (r == .bool) r.bool else true) else true,
             }, env, runtime);
             return .{ .litellm = m };
         },
@@ -407,7 +417,7 @@ pub fn getModel(
                 .model_kwargs = kv.object.get("model_kwargs") orelse Value{ .object = std.json.ObjectMap.empty },
                 .provider = if (kv.object.get("provider")) |p| (if (p == .string) p.string else null) else null,
                 .litellm_model_name_override = if (kv.object.get("litellm_model_name_override")) |o| (if (o == .string) o.string else null) else null,
-                .multitask = multitask_flag,
+                .multitask = opts.multitask,
             }, env, runtime);
             return .{ .provider = m };
         },

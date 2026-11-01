@@ -150,6 +150,86 @@ pub const RetryStatus = struct {
     }
 };
 
+/// Razonamiento en vivo del request en streaming (vista previa del
+/// «Thinking»): el transporte publica los deltas de reasoning y el hilo de
+/// render lee la cola. Solo se guarda la cola: la vista previa muestra las
+/// últimas líneas. Lock de giro: las secciones críticas copian ≤ 4 KiB.
+pub const ReasoningTap = struct {
+    pub const capacity: usize = 4096;
+
+    pub const Snapshot = struct {
+        text: []const u8,
+        /// Se descartó texto del inicio para conservar la cola.
+        truncated: bool,
+    };
+
+    /// La UI lo enciende (vista previa activa): sin nadie mirando, el
+    /// request no pide streaming y queda como siempre.
+    listening: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    busy: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    buf: [capacity]u8 = undefined,
+    len: usize = 0,
+    dropped: bool = false,
+
+    pub fn setListening(self: *ReasoningTap, on: bool) void {
+        self.listening.store(on, .release);
+    }
+
+    pub fn isListening(self: *const ReasoningTap) bool {
+        return self.listening.load(.acquire);
+    }
+
+    fn lock(self: *ReasoningTap) void {
+        while (self.busy.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+    }
+
+    fn unlock(self: *ReasoningTap) void {
+        self.busy.store(false, .release);
+    }
+
+    pub fn reset(self: *ReasoningTap) void {
+        self.lock();
+        defer self.unlock();
+        self.len = 0;
+        self.dropped = false;
+    }
+
+    pub fn append(self: *ReasoningTap, bytes: []const u8) void {
+        if (bytes.len == 0) return;
+        self.lock();
+        defer self.unlock();
+        if (bytes.len >= capacity) {
+            @memcpy(self.buf[0..capacity], bytes[bytes.len - capacity ..]);
+            self.len = capacity;
+            self.dropped = true;
+            return;
+        }
+        const overflow = (self.len + bytes.len) -| capacity;
+        if (overflow > 0) {
+            std.mem.copyForwards(u8, self.buf[0 .. self.len - overflow], self.buf[overflow..self.len]);
+            self.len -= overflow;
+            self.dropped = true;
+        }
+        @memcpy(self.buf[self.len..][0..bytes.len], bytes);
+        self.len += bytes.len;
+    }
+
+    /// Copia la cola a `out`. Si se recortó, el texto arranca en el primer
+    /// carácter completo (nunca a mitad de una secuencia UTF-8).
+    pub fn snapshot(self: *ReasoningTap, out: *[capacity]u8) Snapshot {
+        self.lock();
+        const n = self.len;
+        const truncated = self.dropped;
+        @memcpy(out[0..n], self.buf[0..n]);
+        self.unlock();
+        var start: usize = 0;
+        if (truncated) {
+            while (start < n and (out[start] & 0xC0) == 0x80) start += 1;
+        }
+        return .{ .text = out[start..n], .truncated = truncated };
+    }
+};
+
 pub const InterruptBuffer = struct {
     inner: ?Interrupt = null,
     /// Abort del usuario (Esc) en vuelo: la TUI la levanta desde su hilo y
@@ -158,6 +238,9 @@ pub const InterruptBuffer = struct {
     /// Reintento en vuelo (politica-reintentos): lo publica el transporte,
     /// lo lee el footer.
     retry: RetryStatus = .{},
+    /// Razonamiento en vivo (vista previa del «Thinking»): lo publica el
+    /// transporte en streaming, lo lee la TUI.
+    reasoning: ReasoningTap = .{},
 
     pub fn aborted(self: *const InterruptBuffer) bool {
         return self.abort.load(.acquire);

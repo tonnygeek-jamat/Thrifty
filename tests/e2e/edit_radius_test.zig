@@ -217,6 +217,10 @@ test "e2e: cambiar una firma corre codegraph impact real y los callers viajan al
     try env.put("MSWEA_SILENT_STARTUP", "1");
     try env.put("MSWEA_CONFIGURED", "true");
     try env.put("MSWEA_SEARCH_TOOL", "grepy");
+    // Contrato #46: este contrato prueba codegraph impact real; sin esto
+    // Thrifty ofrecería instalar semble y cbm (motores nuevos) en el HOME
+    // aislado y el [Y/n] taparía la TUI.
+    try env.put("MSWEA_GREPY_ENGINES", "classic");
     try env.put("OPENAI_API_KEY", "fake-key");
     try env.put("OPENAI_API_BASE", base);
 

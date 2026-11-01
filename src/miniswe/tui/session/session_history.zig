@@ -97,12 +97,15 @@ pub const Loaded = struct {
     bodies: [][]u8,
     /// Estado de compactación en JSON, o null si la sesión nunca compactó.
     compaction: ?[]u8,
+    /// Uso de las llamadas auxiliares en JSON (`aux_usage`), o null.
+    aux_usage: ?[]u8 = null,
 
     pub fn deinit(self: *Loaded, alloc: Allocator) void {
         self.meta.deinit(alloc);
         for (self.bodies) |b| alloc.free(b);
         alloc.free(self.bodies);
         if (self.compaction) |cj| alloc.free(cj);
+        if (self.aux_usage) |aj| alloc.free(aj);
         self.* = undefined;
     }
 };
@@ -133,6 +136,8 @@ pub const Write = struct {
     roles: []const []const u8,
     bodies: []const []const u8,
     compaction: ?[]const u8 = null,
+    /// null = no tocar la columna (escritores que no la conocen).
+    aux_usage: ?[]const u8 = null,
 };
 
 pub const PruneOptions = struct {
@@ -150,6 +155,20 @@ pub const PruneReport = struct {
 };
 
 const PruneCandidate = struct { id: []u8, updated_at_ms: i64 };
+
+/// Uso de las llamadas que no son mensajes (resúmenes de compactación,
+/// llamadas abortadas): `sessions.aux_usage`, JSON. Columna agregada sin
+/// subir `user_version`: los binarios anteriores no la nombran en sus
+/// consultas, así que siguen abriendo la base y no la pisan.
+fn ensureAuxUsageColumn(db: sqlite.Db) !void {
+    const has = try db.scalarInt("SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name='aux_usage'");
+    if (has > 0) return;
+    db.exec("ALTER TABLE sessions ADD COLUMN aux_usage TEXT") catch |err| {
+        // Otra terminal pudo agregarla entre la consulta y el ALTER.
+        const again = try db.scalarInt("SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name='aux_usage'");
+        if (again == 0) return err;
+    };
+}
 
 pub const Store = struct {
     db: sqlite.Db,
@@ -187,6 +206,7 @@ pub const Store = struct {
         const version = try db.scalarInt("PRAGMA user_version");
         if (version > schema_version) return error.SessionDbTooNew;
         try db.exec(schema);
+        try ensureAuxUsageColumn(db);
         std.Io.Dir.cwd().setFilePermissions(io, path, private_file, .{}) catch {};
         const wal = try std.fs.path.joinZ(alloc, &.{ dir, "sessions.db-wal" });
         defer alloc.free(wal);
@@ -221,6 +241,7 @@ pub const Store = struct {
             try bindMeta(&insert, w.meta);
             try insert.bindOptionalText(10, w.compaction);
             try insert.run();
+            if (w.aux_usage) |aux| try self.setAuxUsage(w.meta.id, aux);
         } else {
             var update = try self.db.prepare(
                 "UPDATE sessions SET title=?2, model=?3, effort=?4, updated_at_ms=?5, message_count=?6, user_turns=?7, compaction=?8 WHERE id=?1",
@@ -235,6 +256,7 @@ pub const Store = struct {
             try update.bindInt(7, @intCast(w.meta.user_turns));
             try update.bindOptionalText(8, w.compaction);
             try update.run();
+            if (w.aux_usage) |aux| try self.setAuxUsage(w.meta.id, aux);
         }
         var trim = try self.db.prepare("DELETE FROM messages WHERE session_id=?1 AND seq>=?2");
         defer trim.deinit();
@@ -253,6 +275,14 @@ pub const Store = struct {
             }
         }
         try self.db.commit();
+    }
+
+    fn setAuxUsage(self: *Store, id: []const u8, aux: []const u8) !void {
+        var stmt = try self.db.prepare("UPDATE sessions SET aux_usage=?2 WHERE id=?1");
+        defer stmt.deinit();
+        try stmt.bindText(1, id);
+        try stmt.bindText(2, aux);
+        try stmt.run();
     }
 
     pub fn exists(self: *Store, id: []const u8) !bool {
@@ -406,12 +436,15 @@ pub const Store = struct {
         errdefer meta.deinit(alloc);
         var compaction: ?[]u8 = null;
         errdefer if (compaction) |cj| alloc.free(cj);
+        var aux_usage: ?[]u8 = null;
+        errdefer if (aux_usage) |aj| alloc.free(aj);
         {
-            var stmt = try self.db.prepare("SELECT compaction FROM sessions WHERE id=?1");
+            var stmt = try self.db.prepare("SELECT compaction, aux_usage FROM sessions WHERE id=?1");
             defer stmt.deinit();
             try stmt.bindText(1, id);
             if (try stmt.step()) {
                 if (stmt.columnOptionalText(0)) |text| compaction = try alloc.dupe(u8, text);
+                if (stmt.columnOptionalText(1)) |text| aux_usage = try alloc.dupe(u8, text);
             }
         }
         var bodies: std.ArrayList([]u8) = .empty;
@@ -423,7 +456,7 @@ pub const Store = struct {
         defer stmt.deinit();
         try stmt.bindText(1, id);
         while (try stmt.step()) try bodies.append(alloc, try alloc.dupe(u8, stmt.columnText(0)));
-        return .{ .meta = meta, .bodies = try bodies.toOwnedSlice(alloc), .compaction = compaction };
+        return .{ .meta = meta, .bodies = try bodies.toOwnedSlice(alloc), .compaction = compaction, .aux_usage = aux_usage };
     }
 
     /// Borra una sesión y sus mensajes. El candado se toma primero: una

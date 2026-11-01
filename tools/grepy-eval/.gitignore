@@ -1,0 +1,4 @@
+# default outputs of the harnesses (results/<...>) and tool state ($GREPY_EVAL_WORK defaults to <bench>/work)
+*/results/
+*/work/
+__pycache__/

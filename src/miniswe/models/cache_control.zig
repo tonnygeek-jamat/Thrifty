@@ -15,10 +15,59 @@ pub fn parseMode(s: ?[]const u8) error{InvalidCacheControlMode}!?Mode {
     return error.InvalidCacheControlMode;
 }
 
+/// TTL del punto de cache. null = el default de Anthropic (5 min). `"1h"`
+/// lo pide DSH con `PI_CACHE_RETENTION=long` y en sus datos sobrevive a
+/// idles de 20 a 32 min (PLAN_PARIDAD_CACHE_DSH fase E). Lo fija
+/// `setCacheControlTtl` antes de marcar; los marcadores de un mismo request
+/// llevan el mismo TTL.
+threadlocal var marker_ttl: ?[]const u8 = null;
+
 fn ephemeral(alloc: std.mem.Allocator) std.mem.Allocator.Error!Value {
     var o: std.json.ObjectMap = .empty;
     try o.put(alloc, "type", .{ .string = "ephemeral" });
+    if (marker_ttl) |ttl| try o.put(alloc, "ttl", .{ .string = ttl });
     return .{ .object = o };
+}
+
+/// Bloques de contenido que el mensaje aporta al request de Anthropic: el
+/// texto, cada tool_use y cada tool_result cuentan uno.
+fn blockCount(entry: Value) usize {
+    if (entry != .object) return 1;
+    var n: usize = 0;
+    if (entry.object.get("content")) |c| {
+        switch (c) {
+            .array => |arr| n += arr.items.len,
+            .string => |text| n += @intFromBool(text.len > 0),
+            else => {},
+        }
+    }
+    if (entry.object.get("tool_calls")) |calls| {
+        if (calls == .array) n += calls.array.items.len;
+    }
+    return @max(n, 1);
+}
+
+/// Anthropic busca el hit hasta ~20 bloques antes del punto de cache. Un
+/// paso con 10 o más tools paralelas mete más que eso entre el punto del
+/// request anterior y el nuevo, y la búsqueda ya no llega a la entrada
+/// escrita: miss completo. Con un punto intermedio en el último mensaje del
+/// request anterior (justo antes del assistant que abrió el paso), la entrada
+/// se encuentra. 18 deja margen bajo el lookback.
+pub const lookback_blocks: usize = 18;
+
+fn intermediateIndex(out: []const Value) ?usize {
+    if (out.len < 3) return null;
+    var i = out.len - 1;
+    var blocks: usize = 0;
+    while (i > 0) : (i -= 1) {
+        blocks += blockCount(out[i]);
+        const role = if (out[i] == .object) out[i].object.get("role") else null;
+        if (role != null and role.? == .string and std.mem.eql(u8, role.?.string, "assistant")) {
+            if (blocks <= lookback_blocks) return null;
+            return i - 1;
+        }
+    }
+    return null;
 }
 
 fn clearCacheControl(alloc: std.mem.Allocator, entry: *Value) std.mem.Allocator.Error!void {
@@ -92,6 +141,18 @@ fn setCacheControlOnEntry(alloc: std.mem.Allocator, entry: *Value) std.mem.Alloc
     }
 }
 
+/// `setCacheControl` con TTL explícito en los marcadores (null = 5 min).
+pub fn setCacheControlTtl(
+    alloc: std.mem.Allocator,
+    messages: []const Value,
+    mode: ?Mode,
+    ttl: ?[]const u8,
+) std.mem.Allocator.Error![]Value {
+    marker_ttl = ttl;
+    defer marker_ttl = null;
+    return setCacheControl(alloc, messages, mode, 0);
+}
+
 pub fn setCacheControl(
     alloc: std.mem.Allocator,
     messages: []const Value,
@@ -133,6 +194,10 @@ pub fn setCacheControl(
     // único mensaje, la marca de cola ya lo cubre.
     if (out.items.len > 1 and isSystemEntry(out.items[0])) {
         try setCacheControlOnEntry(alloc, &out.items[0]);
+    }
+    // Tercer punto (de 4) solo cuando el último paso supera el lookback.
+    if (intermediateIndex(out.items)) |at| {
+        if (at > 0 or !isSystemEntry(out.items[0])) try setCacheControlOnEntry(alloc, &out.items[at]);
     }
     return out.items;
 }

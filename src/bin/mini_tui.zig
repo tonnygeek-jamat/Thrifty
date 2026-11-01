@@ -24,6 +24,14 @@ const HELP =
     "  -c, --continue       Restaura la sesión más reciente de este directorio\n" ++
     "  -r, --resume [ID]    Restaura la sesión ID (o un prefijo único);\n" ++
     "                       sin ID abre la lista para elegir\n" ++
+    "  --yolo               Full access: ningún comando pide confirmación\n" ++
+    "                       (ni rm -rf, git push --force, sudo…) y Grepy se\n" ++
+    "                       instala sin preguntar. Alias: --full-access.\n" ++
+    "                       En la sesión, /yolo [on|off] lo cambia\n" ++
+    "  --multitask          Las lecturas de un mismo paso corren en paralelo\n" ++
+    "                       (default; lo que escribe va solo y en orden)\n" ++
+    "  --no-multitask       Todo en serie. También THRIFTY_MULTITASK=0 o\n" ++
+    "                       agent.multitask: false en el mini.yaml\n" ++
     "  --help\n" ++
     "\n  PROMPT               Pregunta inicial: se envía cuando la TUI queda lista\n" ++
     "\n" ++
@@ -50,6 +58,16 @@ fn sessionsDir(a: std.mem.Allocator, env: anytype) !?[]const u8 {
     const home = env.get("HOME") orelse return null;
     if (home.len == 0) return null;
     return try std.fmt.allocPrint(a, "{s}/.thrifty/sessions", .{home});
+}
+
+/// `TX_THEME=light|dark` fija el tema sin preguntarle al terminal (como fx).
+/// Se lee del entorno del proceso (incluye el .env global): el getenv del io
+/// de la TUI no tiene entorno instalado en el binario y la ignoraba.
+fn themeOverride(env: anytype) ?bool {
+    const value = env.get("TX_THEME") orelse return null;
+    if (std.ascii.eqlIgnoreCase(value, "light")) return true;
+    if (std.ascii.eqlIgnoreCase(value, "dark")) return false;
+    return null;
 }
 
 /// `thrifty sessions ...`: lista, borra o poda el historial; sale sin TUI.
@@ -493,17 +511,21 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     var model_name: ?[]const u8 = null;
     var resume_request: ?tui.app.ResumeRequest = null;
     var yolo_override = false;
+    // Multitask: --multitask/--no-multitask > THRIFTY_MULTITASK >
+    // agent.multitask > encendido. Un valor que no se entiende avisa y no
+    // cambia nada (antes "yes" lo apagaba en silencio).
     var multitask_override: ?bool = null;
     if (env.get("THRIFTY_MULTITASK")) |v| {
-        multitask_override = std.mem.eql(u8, v, "1") or std.ascii.eqlIgnoreCase(v, "true") or std.ascii.eqlIgnoreCase(v, "on");
-    } else if (env.get("MULTITASK")) |v| {
-        multitask_override = std.mem.eql(u8, v, "1") or std.ascii.eqlIgnoreCase(v, "true") or std.ascii.eqlIgnoreCase(v, "on");
+        multitask_override = tui.parallel_execution.parseSwitch(v);
+        if (multitask_override == null) {
+            std.debug.print("aviso: THRIFTY_MULTITASK={s} no se entiende (usa on/off, 1/0, true/false); se ignora\n", .{v});
+        }
     }
     var initial_prompt: ?[]const u8 = null;
     var i: usize = 1;
     while (i < argv.len) : (i += 1) {
         const s = argv[i];
-        if (std.mem.eql(u8, s, "--yolo")) {
+        if (std.mem.eql(u8, s, "--yolo") or std.mem.eql(u8, s, "--full-access")) {
             yolo_override = true;
             continue;
         }
@@ -676,75 +698,47 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         }
         return e;
     };
-    // Gate de Grepy (MSWEA_SEARCH_TOOL): o el buscador puede trabajar en
-    // este proyecto, o el proceso no arranca.
+    // Gate de Grepy (MSWEA_SEARCH_TOOL), PLAN_GREPY_INDEXACION fase 6c:
+    // los binarios se instalan (avisando) y los índices NUNCA se construyen
+    // bloqueando: la detección cuesta ≤3 s y lo que falte o esté viejo lo
+    // construye el indexador de fondo mientras la sesión ya corre.
+    var grepy_started: ?miniswe.grepy_setup.Started = null;
     if (search_tool == .grepy) {
+        const policy: miniswe.grepy.InstallPolicy = if (yolo_override) .assume_yes else .ask;
+        const home = env.get("HOME") orelse "";
+        const gpaths = try miniswe.grepy_setup.Paths.init(a, home);
+        const genvp = try miniswe.grepy_indexer.childEnv(a);
+        // concept: semble (ganó el versus) si hay con qué instalarlo; si no,
+        // zg como siempre.
+        const classic = miniswe.grepy_setup.classicEngines(env.get("MSWEA_GREPY_ENGINES"));
+        const semble_ok = !classic and miniswe.grepy_setup.sembleCandidate(a, genvp, gpaths) and
+            miniswe.grepy_setup.ensureSemble(a, genvp, gpaths, policy);
         // 1) Motor instalado (se instala solo si falta, avisando en terminal).
-        const binaries = miniswe.grepy.ensureBinaries(a) catch |e| {
+        // Con --yolo (full access) tampoco se pregunta [Y/n] por instalar.
+        const binaries = miniswe.grepy.ensureBinariesFor(a, policy, !semble_ok) catch |e| {
             std.debug.print("Grepy could not verify this project: {s}\n", .{@errorName(e)});
             std.debug.print("Tip: Disable Grepy (MSWEA_SEARCH_TOOL=bash) and try again.\n", .{});
             return 1;
         };
         if (binaries == .failed) return 1;
+        // Rechazar la instalación es terminar ahí: nada se indexa (antes el
+        // índice se construía igual).
         if (binaries == .declined) search_tool = .bash;
-        // 2) Hechos reales del proyecto.
-        var facts = miniswe.grepy.collectFacts(a) catch |e| {
-            std.debug.print("Grepy could not verify this project: {s}\n", .{@errorName(e)});
-            std.debug.print("Tip: Disable Grepy (MSWEA_SEARCH_TOOL=bash) and try again.\n", .{});
-            return 1;
-        };
-        // 3) Indice: se construye solo si el proyecto es soportado y falta.
-        if (miniswe.grepy.needsBuild(miniswe.grepy.verdict(facts))) {
-            const built = miniswe.grepy.ensureIndex(a) catch miniswe.grepy.Built{ .outcome = .failed };
-            switch (built.outcome) {
-                .ready => {},
-                .failed => {
-                    std.debug.print("Tip: Disable Grepy (MSWEA_SEARCH_TOOL=bash) and try again.\n", .{});
-                    return 1;
-                },
-                .unsupported => {
-                    if (built.files == 0) {
-                        std.debug.print("Grepy: No source files found in this workspace yet. Falling back to bash search tool.\n", .{});
-                        search_tool = .bash;
-                    } else {
-                        refuseUnsupported(built.files, 0);
-                        std.debug.print("Tip: Disable Grepy (MSWEA_SEARCH_TOOL=bash) and try again.\n", .{});
-                        return 1;
-                    }
-                },
-            }
-            if (search_tool == .grepy) {
-                facts = miniswe.grepy.collectFacts(a) catch |e| {
-                    std.debug.print("Grepy could not verify this project: {s}\n", .{@errorName(e)});
-                    std.debug.print("Tip: Disable Grepy (MSWEA_SEARCH_TOOL=bash) and try again.\n", .{});
-                    return 1;
-                };
-            }
-        }
-        // 4) Veredicto final: o funciona o no se arranca.
-        if (search_tool == .grepy) switch (miniswe.grepy.verdict(facts)) {
-            .ok => {},
-            .codegraph_inactive, .codegraph_missing => {
-                // El motivo importa: "sin indice" y "sin gramatica" se
-                // confunden, y solo el segundo es definitivo.
-                refuseUnsupported(facts.files, facts.nodes);
-                std.debug.print("Tip: Disable Grepy (MSWEA_SEARCH_TOOL=bash) and try again.\n", .{});
-                return 1;
-            },
-            .zg_missing => {
-                std.debug.print("Grepy needs its search engine installed. Disable Grepy (MSWEA_SEARCH_TOOL=bash) and try again.\n", .{});
-                return 1;
-            },
-            .zg_not_indexed, .codegraph_not_indexed => {
-                std.debug.print("Grepy could not build its index for this project. Disable Grepy (MSWEA_SEARCH_TOOL=bash) and try again.\n", .{});
-                return 1;
-            },
-            .rg_missing => {
+        if (search_tool == .grepy) {
+            if (!miniswe.grepy_setup.which(a, genvp, "rg")) {
                 std.debug.print("Grepy needs ripgrep for exact searches. Install ripgrep (or disable Grepy).\n", .{});
                 return 1;
-            },
-        };
+            }
+            grepy_started = miniswe.grepy_setup.start(a, .{ .policy = policy, .home = home, .cwd = try miniswe.fsutil.getCwd(a), .semble_ok = semble_ok, .classic = classic, .shadow = miniswe.grepy_setup.shadowPolicy(env.get("MSWEA_GREPY_SHADOW")) }) catch |e| {
+                std.debug.print("Grepy could not verify this project: {s}\n", .{@errorName(e)});
+                std.debug.print("Tip: Disable Grepy (MSWEA_SEARCH_TOOL=bash) and try again.\n", .{});
+                return 1;
+            };
+        }
     }
+    // Al salir, lo que el indexador esté corriendo se aborta; la próxima
+    // sesión detecta lo que quedó a medias y lo repara.
+    defer if (grepy_started) |g| g.indexer.stop();
     // Ventana de contexto REAL del modelo (CONTRATO_CACHE_TOKENS §ventana):
     // `model.context_window` del config, con `MSWEA_CONTEXT_WINDOW` como
     // override. Si no se conoce, no se inventa denominador: el statusline
@@ -846,6 +840,12 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     try default_env.put(a, "LESS", .{ .string = "-R" });
     try default_env.put(a, "PIP_PROGRESS_BAR", .{ .string = "off" });
     try default_env.put(a, "TQDM_DISABLE", .{ .string = "1" });
+    // Con Grepy, toda la sesión lleva DO_NOT_TRACK=1: codegraph encolaba
+    // telemetría en cada consulta y la mandaba en cada sync (solo el
+    // preflight lo tenía). El `environment.env` del usuario sigue mandando.
+    if (search_tool == .grepy) {
+        for (miniswe.grepy.sessionEnvDefaults()) |kv| try default_env.put(a, kv[0], .{ .string = kv[1] });
+    }
     var env_opts: miniswe.environments.local.Options = .{
         .cwd = cwd,
         .timeout = 30,
@@ -886,7 +886,10 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     try template_vars.object.put(a, "model_cost", .{ .float = 0 });
     try template_vars.object.put(a, "elapsed_seconds", .{ .integer = 0 });
     try template_vars.object.put(a, "model_name", .{ .string = model_label });
-    try template_vars.object.put(a, "multitask", .{ .bool = effective_multitask });
+    // La nota de multitask solo sirve a modelos que piden varias tool calls
+    // por respuesta (el parser de texto rechaza más de un comando).
+    try template_vars.object.put(a, "multitask", .{ .bool = effective_multitask and model.returnsToolCalls() });
+    try template_vars.object.put(a, "grepy", .{ .bool = search_tool == .grepy });
     // El prompt de la TUI (charla vs trabajo, entorno, cierre del turno), no
     // el system_template batch de mini-swe-agent.
     var system_prompt = try tui.system_prompt.render(a, agent_conf.tui_system_template, template_vars);
@@ -931,7 +934,7 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     // Tema del terminal: OSC 11/COLORFGBG con valla DA y timeout corto. Se
     // pregunta DESPUÉS del probe CPR para no comerse prompt/teclas iniciales;
     // la preferencia guardada por /theme puede sobreescribirla en App.init.
-    const detected_theme = tui.render.detectTheme(a, &state);
+    const theme_light = themeOverride(&env) orelse tui.render.detectTheme(a, &state).light;
     // Arranque limpio estilo fx (startup_scrollback): las filas del shell se
     // EMPUJAN al scrollback con saltos de línea y el welcome cae en la fila
     // 1. Nada se borra: el historial del shell, el banner y los avisos de
@@ -1040,10 +1043,24 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         // Guard destructivo: solo rm -r, sudo, curl|sh y similares piden
         // aprobación. `mode: confirm` ya no frena los comandos benignos.
         .confirm_mode = agent_conf.guard_destructive and !yolo_override,
+        // --yolo: full access, cero confirmaciones y "full access" en el footer.
+        .full_access = yolo_override,
+        // Cola del razonamiento en vivo bajo «• Thinking» (request en
+        // streaming); `agent.show_thinking: false` o /thinking off la apagan.
+        .show_thinking = agent_conf.show_thinking,
         .multitask = effective_multitask,
         // Con Grepy codegraph está listo (preflight): tras editar una firma
         // el arnés corre su radio sin esperar a que el modelo lo pida.
         .edit_radius = search_tool == .grepy,
+        // Lo que la sesión escribe despierta al indexador de fondo.
+        .grepy_kick = if (grepy_started) |g| .{ .ctx = g.indexer, .call = miniswe.grepy_indexer.Indexer.kickOpaque } else null,
+        // Cada turno compara la huella git (cambios de fuera de la sesión).
+        .grepy_turn = if (grepy_started) |g| .{ .ctx = g.indexer, .call = miniswe.grepy_indexer.Indexer.turnOpaque } else null,
+        // Registro local de uso de Grepy (MSWEA_GREPY_USAGE_LOG=0 lo apaga).
+        .grepy_usage_path = if (grepy_started != null and !std.mem.eql(u8, env.get("MSWEA_GREPY_USAGE_LOG") orelse "1", "0"))
+            (if (env.get("HOME")) |h| try std.fmt.allocPrint(a, "{s}/.thrifty/cache/grepy/usage.jsonl", .{h}) else "")
+        else
+            "",
         .model = model,
         .env = .{ .local = local_env },
         .system_prompt = system_prompt,
@@ -1078,7 +1095,7 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         // El header con el robot de Thrifty y el cwd con `~`.
         .welcome_art = true,
         .home = env.get("HOME") orelse "",
-        .initial_theme_light = detected_theme.light,
+        .initial_theme_light = theme_light,
     });
     defer app.deinit();
 

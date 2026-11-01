@@ -240,8 +240,12 @@ test "concept y graph con filtros y query con guion" {
 
     const cg_filtered = try cmd(a, .{ .query = "-foo", .mode = .graph, .graph_op = .impact, .path = "src/main.zig", .limit = 10 });
     try std.testing.expect(std.mem.indexOf(u8, cg_filtered, "--file 'src/main.zig'") != null);
-    try std.testing.expect(std.mem.indexOf(u8, cg_filtered, "--limit 10") != null);
+    // Contrato #43: codegraph 1.6.2 rechaza `impact --limit` con rc 1; el
+    // límite solo viaja a callers/callees.
+    try std.testing.expect(std.mem.indexOf(u8, cg_filtered, "--limit") == null);
     try std.testing.expect(std.mem.indexOf(u8, cg_filtered, "-- '-foo'") != null);
+    const cg_callers = try cmd(a, .{ .query = "foo", .mode = .graph, .graph_op = .callers, .path = "src/main.zig", .limit = 10 });
+    try std.testing.expect(std.mem.indexOf(u8, cg_callers, "--limit 10") != null);
 }
 
 test "filename busca por nombre de archivo sin find -name" {
@@ -256,9 +260,11 @@ test "filename busca por nombre de archivo sin find -name" {
         .ignore_case = true,
         .limit = 10,
     });
-    try std.testing.expect(std.mem.startsWith(u8, command, "set -o pipefail; rg --files -t 'zig' --iglob="));
-    try std.testing.expect(std.mem.indexOf(u8, command, "*audit; rm -rf /*") != null);
-    try std.testing.expect(std.mem.indexOf(u8, command, " 'src/tui'") != null);
+    // Contrato #44: rg ignora `-t` junto a un glob de include y devolvía
+    // archivos de cualquier tipo; con file_type se listan los del tipo y el
+    // nombre se filtra aparte (el query sigue citado e inerte).
+    try std.testing.expect(std.mem.startsWith(u8, command, "set -o pipefail; rg --files -t 'zig' 'src/tui' | rg -i -- "));
+    try std.testing.expect(std.mem.indexOf(u8, command, "'audit; rm -rf /'") != null);
     try std.testing.expect(std.mem.endsWith(u8, command, " | head -n 10"));
     const label = try grepy.displayLabel(a, .{ .query = "audit", .mode = .filename });
     try std.testing.expectEqualStrings("filename 'audit'", label);

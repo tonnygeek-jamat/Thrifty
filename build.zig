@@ -92,6 +92,11 @@ const contracts = [_]Contract{
     // system prompt de la TUI (charla vs trabajo) y uso del grafo de Grepy
     .{ .name = "tui-system-prompt", .path = "tests/unit/tui_system_prompt_test.zig", .kind = .unit },
     .{ .name = "grepy-graph", .path = "tests/unit/grepy_graph_test.zig", .kind = .unit },
+    // Grepy v2: comandos válidos por motor, ruteo, veto parcial (PLAN_GREPY_INDEXACION)
+    .{ .name = "grepy-commands", .path = "tests/unit/grepy_commands_test.zig", .kind = .unit },
+    .{ .name = "grepy-shape", .path = "tests/unit/grepy_shape_test.zig", .kind = .unit },
+    .{ .name = "grepy-radius", .path = "tests/unit/grepy_radius_test.zig", .kind = .unit },
+    .{ .name = "grepy-lifecycle", .path = "tests/unit/grepy_lifecycle_test.zig", .kind = .unit },
     // radio obligatorio (codegraph impact) tras editar una definición
     .{ .name = "edit-radius", .path = "tests/unit/edit_radius_test.zig", .kind = .unit },
     .{ .name = "session-history", .path = "tests/unit/session_history_test.zig", .kind = .unit },
@@ -103,10 +108,22 @@ const contracts = [_]Contract{
     .{ .name = "tui-doc-cap", .path = "tests/unit/tui_doc_cap_test.zig", .kind = .unit },
     // menú slash solo con lo cableado (/quit), aire sobre Thinking, robot
     .{ .name = "tui-retoques", .path = "tests/unit/tui_retoques_test.zig", .kind = .unit },
+    // --yolo / /yolo: full access, ningún comando pide confirmación
+    .{ .name = "tui-yolo", .path = "tests/unit/tui_yolo_test.zig", .kind = .unit },
+    .{ .name = "tui-thinking", .path = "tests/unit/tui_thinking_test.zig", .kind = .unit },
+    .{ .name = "tui-multitask", .path = "tests/unit/tui_multitask_test.zig", .kind = .unit },
+    // sin esperas fijas entre la respuesta del modelo y el resto del turno
+    .{ .name = "tui-latency", .path = "tests/unit/tui_latency_test.zig", .kind = .unit },
+    // Respuesta del asistente: tablas en caja ajustadas al ancho y paleta
+    .{ .name = "answer-render", .path = "tests/unit/answer_render_test.zig", .kind = .unit },
     // UTF-8: tojson sin bytes inválidos ni panic, salida saneada, plantillas
     // en code points y repairMojibake con texto truncado (lote utf8-plantillas)
     .{ .name = "fix-utf8-plantillas", .path = "tests/unit/fix_utf8_plantillas_test.zig", .kind = .unit },
     .{ .name = "build-e2e-inputs", .path = "tests/unit/build_e2e_inputs_test.zig", .kind = .unit },
+    // PLAN_PARIDAD_CACHE_DSH §5 B1: Esc/steering/plazo con el cuerpo a medias
+    .{ .name = "stream-abort", .path = "tests/unit/stream_abort_test.zig", .kind = .unit },
+    // PLAN_PARIDAD_CACHE_DSH fases A/B/D: medidor de cache honesto
+    .{ .name = "cache-meter", .path = "tests/unit/cache_meter_test.zig", .kind = .unit },
     .{ .name = "src-inline", .path = "src/miniswe/inline_tests_root.zig", .kind = .unit },
     .{ .name = "src-inline-roots", .path = "tests/unit/src_inline_roots_test.zig", .kind = .unit },
     .{ .name = "tui-teclas-kitty", .path = "tests/unit/tui_teclas_kitty_test.zig", .kind = .unit },
@@ -149,18 +166,28 @@ const contracts = [_]Contract{
     .{ .name = "tui-system-prompt", .path = "tests/integration/tui_system_prompt_test.zig", .kind = .integration },
     // radio obligatorio tras editar una firma, con transporte y shell reales
     .{ .name = "edit-radius", .path = "tests/integration/edit_radius_test.zig", .kind = .integration },
+    // Grepy v2: post-proceso (shaping, cross-check, brg, frescura) y veto parcial
+    .{ .name = "grepy-v2", .path = "tests/integration/grepy_v2_test.zig", .kind = .integration },
+    .{ .name = "grepy-eval-sync", .path = "tests/integration/grepy_eval_sync_test.zig", .kind = .integration },
     .{ .name = "session-resume", .path = "tests/integration/session_resume_test.zig", .kind = .integration },
     .{ .name = "session-prune", .path = "tests/integration/session_prune_test.zig", .kind = .integration },
     .{ .name = "tui-model-filter", .path = "tests/integration/tui_model_filter_test.zig", .kind = .integration },
     .{ .name = "cache-call-config", .path = "tests/integration/cache_call_config_test.zig", .kind = .integration },
     .{ .name = "tui-doc-cap", .path = "tests/integration/tui_doc_cap_test.zig", .kind = .integration },
     .{ .name = "tui-retoques", .path = "tests/integration/tui_retoques_test.zig", .kind = .integration },
+    .{ .name = "tui-yolo", .path = "tests/integration/tui_yolo_test.zig", .kind = .integration },
+    .{ .name = "tui-thinking", .path = "tests/integration/tui_thinking_test.zig", .kind = .integration },
+    .{ .name = "tui-multitask", .path = "tests/integration/tui_multitask_test.zig", .kind = .integration },
+    .{ .name = "tui-latency", .path = "tests/integration/tui_latency_test.zig", .kind = .integration },
+    .{ .name = "answer-render", .path = "tests/integration/answer_render_test.zig", .kind = .integration },
     .{ .name = "fix-utf8-plantillas", .path = "tests/integration/fix_utf8_plantillas_test.zig", .kind = .integration },
     .{ .name = "tui-teclas-kitty", .path = "tests/integration/tui_teclas_kitty_test.zig", .kind = .integration },
     .{ .name = "fix-terminal-salida", .path = "tests/integration/fix_terminal_salida_test.zig", .kind = .integration },
     .{ .name = "tui-job-control-tmux", .path = "tests/integration/tui_job_control_tmux_test.zig", .kind = .integration },
     // auditoría modelos-http con ThriftyApp y transporte HTTP real
     .{ .name = "fix-modelos-http", .path = "tests/integration/fix_modelos_http_test.zig", .kind = .integration },
+    .{ .name = "stream-abort", .path = "tests/integration/stream_abort_test.zig", .kind = .integration },
+    .{ .name = "cache-meter", .path = "tests/integration/cache_meter_test.zig", .kind = .integration },
     // ---- e2e ----
     .{ .name = "mini-cli", .path = "tests/e2e/mini_cli_test.zig", .kind = .e2e },
     .{ .name = "exit-statuses", .path = "tests/e2e/exit_statuses_test.zig", .kind = .e2e },
@@ -186,17 +213,26 @@ const contracts = [_]Contract{
     .{ .name = "tui-system-prompt", .path = "tests/e2e/tui_system_prompt_test.zig", .kind = .e2e },
     // radio obligatorio con el binario y el codegraph reales (PTY)
     .{ .name = "edit-radius", .path = "tests/e2e/edit_radius_test.zig", .kind = .e2e },
+    // arranque de Grepy sin bloquear, refresco de fondo y Zig (PTY + fakes)
+    .{ .name = "grepy-lifecycle", .path = "tests/e2e/grepy_lifecycle_test.zig", .kind = .e2e },
     .{ .name = "tui-sessions", .path = "tests/e2e/tui_sessions_test.zig", .kind = .e2e },
     .{ .name = "session-prune", .path = "tests/e2e/session_prune_test.zig", .kind = .e2e },
     .{ .name = "tui-model-filter", .path = "tests/e2e/tui_model_filter_test.zig", .kind = .e2e },
     .{ .name = "tui-doc-cap", .path = "tests/e2e/tui_doc_cap_test.zig", .kind = .e2e },
     .{ .name = "tui-retoques", .path = "tests/e2e/tui_retoques_test.zig", .kind = .e2e },
+    .{ .name = "tui-yolo", .path = "tests/e2e/tui_yolo_test.zig", .kind = .e2e },
+    .{ .name = "tui-thinking", .path = "tests/e2e/tui_thinking_test.zig", .kind = .e2e },
+    .{ .name = "tui-multitask", .path = "tests/e2e/tui_multitask_test.zig", .kind = .e2e },
+    .{ .name = "tui-latency", .path = "tests/e2e/tui_latency_test.zig", .kind = .e2e },
+    .{ .name = "answer-render", .path = "tests/e2e/answer_render_test.zig", .kind = .e2e },
     .{ .name = "fix-utf8-plantillas", .path = "tests/e2e/fix_utf8_plantillas_test.zig", .kind = .e2e },
     .{ .name = "tui-teclas-kitty", .path = "tests/e2e/tui_teclas_kitty_test.zig", .kind = .e2e },
     .{ .name = "fix-terminal-salida", .path = "tests/e2e/fix_terminal_salida_test.zig", .kind = .e2e },
     .{ .name = "tui-job-control-tmux", .path = "tests/e2e/tui_job_control_tmux_test.zig", .kind = .e2e },
     // auditoría modelos-http en el binario real (PTY + servidor falso)
     .{ .name = "fix-modelos-http", .path = "tests/e2e/fix_modelos_http_test.zig", .kind = .e2e },
+    .{ .name = "stream-abort", .path = "tests/e2e/stream_abort_test.zig", .kind = .e2e },
+    .{ .name = "cache-meter", .path = "tests/e2e/cache_meter_test.zig", .kind = .e2e },
 };
 
 const ExeSpec = struct {
@@ -322,6 +358,14 @@ pub fn build(b: *std.Build) void {
         });
 
         const run = b.addRunArtifact(t);
+        // El contrato de multitask comprueba que lo que deja un grupo
+        // paralelo no apunte a la arena ya liberada de su hilo: con la
+        // memoria liberada sobrescrita (macOS MallocScribble, glibc
+        // MALLOC_PERTURB_) un uso tras liberar se ve como 'U' en el texto.
+        if (std.mem.eql(u8, c.name, "tui-multitask") and c.kind == .unit) {
+            run.setEnvironmentVariable("MallocScribble", "1");
+            run.setEnvironmentVariable("MALLOC_PERTURB_", "85");
+        }
 
         // Paso individual: `zig build unit:serialize`, etc.
         const own = b.step(

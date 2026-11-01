@@ -296,6 +296,13 @@ fn writeActivityPart(writer: *std.Io.Writer, first: *bool, part: ActivityPart) !
 
 pub fn formatTokenCountCompact(buf: []u8, tokens: u64) []const u8 {
     if (tokens < 1000) return std.mem.print(buf, "{d}", .{tokens}) catch "0";
+    // Millones con unidad: la etiqueta en vivo de un turno largo decía
+    // `↑12115k` (PLAN_PARIDAD_CACHE_DSH T3). Bajo el millón, fx sin cambios.
+    if (tokens >= 1_000_000) {
+        const tenths = (tokens +| 50_000) / 100_000;
+        if (tenths % 10 == 0) return std.mem.print(buf, "{d}M", .{tenths / 10}) catch "1M";
+        return std.mem.print(buf, "{d}.{d}M", .{ tenths / 10, tenths % 10 }) catch "1M";
+    }
 
     const whole = tokens / 1000;
     const tenths = (tokens % 1000) / 100;

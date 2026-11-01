@@ -48,3 +48,38 @@ pub fn sparkline(alloc: std.mem.Allocator, pcts: []const u8, max_samples: usize)
     }
     return out.items;
 }
+
+/// Una llamada de la serie con su peso: lo cacheado y la entrada total.
+pub const Sample = struct {
+    cached: u64,
+    total: u64,
+};
+
+/// Como `sparkline`, pero cada cubeta promedia ponderando por tokens: una
+/// llamada de 2k al 0% ya no tapa a una de 200k al 99%
+/// (PLAN_PARIDAD_CACHE_DSH T11). Con una muestra por glifo es idéntica a
+/// `sparkline` sobre los porcentajes enteros de cada llamada.
+pub fn sparklineWeighted(alloc: std.mem.Allocator, samples: []const Sample, max_samples: usize) ![]const u8 {
+    if (samples.len == 0) return "";
+    const buckets = if (max_samples == 0 or max_samples >= samples.len) samples.len else max_samples;
+    var out: std.ArrayList(u8) = .empty;
+    try out.ensureTotalCapacity(alloc, buckets * 3);
+    var i: usize = 0;
+    while (i < buckets) : (i += 1) {
+        const start = i * samples.len / buckets;
+        const end = (i + 1) * samples.len / buckets;
+        var cached: u128 = 0;
+        var total: u128 = 0;
+        for (samples[start..end]) |s| {
+            cached += @min(s.cached, s.total);
+            total += s.total;
+        }
+        const mean: u8 = if (total == 0) 0 else blk: {
+            if (cached >= total) break :blk 100;
+            const units = (2 * cached * 100 + total) / (2 * total);
+            break :blk @intCast(@min(units, 99));
+        };
+        try out.appendSlice(alloc, glyph(level(mean)));
+    }
+    return out.items;
+}

@@ -1,0 +1,43 @@
+{
+ "set": "heldout",
+ "note": "new v6 held-out scenarios, written before any v6 result was seen",
+ "scenarios": [
+  {
+   "id": "NH4",
+   "repo": "oxi",
+   "ideal": "exact",
+   "lenient": [
+    "exact"
+   ],
+   "family": "literal",
+   "probe": "multiline-struct-shape",
+   "msg": "¿dónde se construye un ToolResult con is_error: true?",
+   "subset": "new"
+  },
+  {
+   "id": "NH5",
+   "repo": "oxi",
+   "ideal": "bash:git",
+   "lenient": [
+    "bash:git"
+   ],
+   "family": "history",
+   "probe": "git-history",
+   "msg": "¿cuándo se introdujo la variable de entorno OXI_BROWSER_BINARY y en qué commit?",
+   "subset": "new"
+  },
+  {
+   "id": "NH6",
+   "repo": "oxi",
+   "ideal": "concept",
+   "lenient": [
+    "concept",
+    "exact"
+   ],
+   "family": "concept",
+   "probe": "spanish-concept",
+   "msg": "¿cómo se entera el worker de git de que el usuario cambió de workspace?",
+   "subset": "new"
+  }
+ ]
+}

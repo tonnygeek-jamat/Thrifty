@@ -27,6 +27,11 @@ pub const theme = @import("theme.zig");
 pub const app = @import("app.zig");
 pub const render = @import("render.zig");
 pub const usage_series = @import("usage_series.zig");
+/// Medidor de cache honesto (formateador de hit de DSH, llamadas frías,
+/// particiones de effort): PLAN_PARIDAD_CACHE_DSH fase B.
+pub const cache_meter = @import("cache_meter.zig");
+/// Etiquetas de actividad del turno (gramática de fx).
+pub const activity_status = @import("output/activity_status.zig");
 /// Compactación de contexto (`/compact` y la automática por presupuesto).
 pub const compaction = @import("compaction/root.zig");
 /// Índice y búsqueda del picker `@`.
@@ -37,6 +42,12 @@ pub const workspace_ignore = @import("workspace/ignore.zig");
 pub const wildmatch = @import("workspace/wildmatch.zig");
 /// Presentación detallada de herramientas (⏺ título, ⎿ comando, diffs).
 pub const tool_rows = @import("output/tool_rows.zig");
+/// Vista previa del razonamiento en vivo bajo «• Thinking».
+pub const thinking_preview = @import("output/thinking_preview.zig");
+/// Multitask: qué acciones corren en grupo y el ejecutor del grupo.
+pub const parallel_execution = @import("execution/parallel_execution.zig");
+/// Ancho visible de texto en la terminal (columnas).
+pub const display_width = @import("shared/display_width.zig");
 /// Qué archivos cambió un comando de bash (foto antes/después).
 pub const edit_watch = @import("execution/edit_watch.zig");
 /// Diario de ediciones por turno para `/revert`.
@@ -47,6 +58,14 @@ pub const edit_radius = @import("execution/edit_radius.zig");
 pub const system_prompt = @import("config/system_prompt.zig");
 /// Re-flow de la respuesta al ancho vigente.
 pub const answer_reflow = @import("assistant/answer_reflow.zig");
+/// Tablas de la respuesta en caja, ajustadas al ancho de la terminal.
+pub const table_layout = @import("assistant/table_layout.zig");
+/// Espaciado entre bloques del markdown de la respuesta (antes del render).
+pub const block_spacing = @import("assistant/block_spacing.zig");
+/// Colores de la respuesta (encabezados, marcadores, citas, código, tablas).
+pub const answer_palette = @import("assistant/answer_palette.zig");
+/// Tema de Thrifty: el de fx con color en código en línea, tareas y sintaxis.
+pub const thrifty_theme = @import("shared/thrifty_theme.zig");
 /// Captura y validación de imágenes para /paste y /image.
 pub const clipboard_image = @import("images/clipboard_image.zig");
 pub const image_attachments = @import("images/image_attachments.zig");

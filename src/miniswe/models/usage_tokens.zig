@@ -48,6 +48,12 @@ pub const Tokens = struct {
     pub fn uncached(self: Tokens) u64 {
         return @max(self.prompt -| self.cached, self.cache_miss);
     }
+
+    /// Entrada fresca SIN las escrituras de cache: lo que se pagó como input
+    /// normal. `uncached()` las incluye (el denominador del hit no cambia).
+    pub fn fresh(self: Tokens) u64 {
+        return self.uncached() -| self.cache_write;
+    }
 };
 
 fn count(v: ?Value) ?u64 {
@@ -87,7 +93,22 @@ pub fn normalize(usage: ?Value) Tokens {
             count(o.get("cached_tokens")) orelse
             0;
         out.cache_miss = count(o.get("prompt_cache_miss_tokens")) orelse 0;
+        // Escrituras de cache en el dialecto chat (Claude vía cliproxy u
+        // OpenRouter): sin esto se publicaban como entrada fresca y en Claude
+        // eran entre el 48% y el 99.6% de la banda uncached.
+        out.cache_write = nested(o, "prompt_tokens_details", "cache_write_tokens") orelse
+            nested(o, "prompt_tokens_details", "cache_creation_tokens") orelse
+            count(o.get("cache_creation_input_tokens")) orelse
+            0;
         out.completion = count(o.get("completion_tokens")) orelse 0;
+    } else if (o.get("cache_read_input_tokens") != null or o.get("cache_creation_input_tokens") != null) {
+        // Anthropic Messages (también el endpoint de DeepSeek que usa DSH):
+        // `input_tokens` NO incluye el cache; la entrada total es la suma.
+        const input = count(o.get("input_tokens")) orelse 0;
+        out.cached = count(o.get("cache_read_input_tokens")) orelse 0;
+        out.cache_write = count(o.get("cache_creation_input_tokens")) orelse 0;
+        out.prompt = clampSane(input +| out.cached +| out.cache_write);
+        out.completion = count(o.get("output_tokens")) orelse 0;
     } else if (count(o.get("input_tokens"))) |input| {
         // Responses API: `input_tokens` es el total, el cache va en details.
         out.prompt = input;

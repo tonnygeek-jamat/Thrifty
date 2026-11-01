@@ -1,0 +1,119 @@
+{
+ "model": "glm-5.3-flash",
+ "messages": [
+  {
+   "role": "system",
+   "content": "You are Thrifty, a coding agent in the user's terminal.\n\nJudge what each message asks for:\n- Greetings, small talk, thanks or general questions: reply briefly and directly, without tools.\n- Questions about this project: check the code before answering.\n- Tasks: carry them out end to end (inspect, edit the files, run or test the result) without asking about routine steps; if details are missing, pick sensible defaults and say which.\n- If you can't tell what the user means, ask one short question; don't search the code to decode it.\n\nA reply without tool calls ends your turn: give the answer, or what changed and how you verified it, in the user's language.\n"
+  },
+  {
+   "role": "user",
+   "content": "<harness_note>\nWorking directory: __CWD__ (system: Darwin, user locale en_US).\nEach command runs in a fresh shell in that directory (cd doesn't persist) and is killed after 30 s. Read files by line range and keep output small. On macOS use sed -i ''.\nCalls in one response that only read (grepy searches, cat, sed -n, ls, find, git status/diff/log) run in parallel; a command that writes runs alone, in order. Ask for independent reads together in one response.\n</harness_note>\n\n¿qué hace load_unified?"
+  }
+ ],
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "bash",
+    "description": "Execute a bash command",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "command": {
+       "type": "string",
+       "description": "The bash command to execute"
+      },
+      "description": {
+       "type": "string",
+       "description": "Short title of what this command does, shown to the user (3-8 words, active voice), e.g. \"Read the project memory index\" or \"Run the unit tests\""
+      }
+     },
+     "required": [
+      "command"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "Grepy",
+    "description": "Search and map the code. The ONLY way to search files or code: never run rg, grep, ag, find -name or codegraph in bash. Pick the mode by what you bring: exact (a string or regex), concept (an idea, no name), graph (a symbol: its code or its relations).\ngraph reads the code graph, not the text, so one short call answers what takes exact several:\n- node: a function's source plus who calls it and what it calls. Use it to find and read a function you know by name.\n- impact: everything that breaks if the symbol changes. Before changing a function, run graph impact on it to see what breaks.\n- callers / callees: follow a call chain.\n- affected: the test files that cover a changed file.\nUse exact for strings, messages, config keys and non-code text. When you change a function's signature, the harness also runs graph impact on it and appends the result to that command's output.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "query": {
+       "type": "string",
+       "description": "Regex or string for exact, filename substring for filename, plain-language question for concept, symbol name for graph (file path for affected)."
+      },
+      "mode": {
+       "type": "string",
+       "enum": [
+        "exact",
+        "filename",
+        "concept",
+        "graph",
+        "auto"
+       ],
+       "description": "What you bring: exact (text or regex inside files), filename (part of a path/name), concept (an idea, no name), graph (a symbol: its code or relations), auto (unsure)."
+      },
+      "graph_op": {
+       "type": "string",
+       "enum": [
+        "callers",
+        "callees",
+        "impact",
+        "explore",
+        "node",
+        "affected"
+       ],
+       "description": "For graph (default impact). impact: everything affected if the symbol changes; callers/callees: direct calls; node: its source and call trail without reading the file; affected: test files for a changed file; explore: broad, large dump. When codegraph is available, the harness appends impact evidence after signature edits; if it is absent, run graph yourself or inspect callers."
+      },
+      "path": {
+       "type": "string"
+      },
+      "include": {
+       "type": "string",
+       "description": "One positive glob filter, e.g. *.zig"
+      },
+      "ignore_case": {
+       "type": "boolean"
+      },
+      "word": {
+       "type": "boolean"
+      },
+      "fixed": {
+       "type": "boolean",
+       "description": "Literal, not regex"
+      },
+      "context": {
+       "type": "number"
+      },
+      "file_type": {
+       "type": "string"
+      },
+      "count": {
+       "type": "boolean"
+      },
+      "files": {
+       "type": "boolean"
+      },
+      "only_match": {
+       "type": "boolean"
+      },
+      "limit": {
+       "type": "number"
+      }
+     },
+     "required": [
+      "query"
+     ]
+    }
+   }
+  }
+ ],
+ "stream": true,
+ "stream_options": {
+  "include_usage": true
+ }
+}

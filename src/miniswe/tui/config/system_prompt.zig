@@ -72,11 +72,20 @@ pub fn environmentNote(alloc: std.mem.Allocator, vars: std.json.Value) ![]const 
     if (std.mem.eql(u8, system, "Darwin")) {
         try note.appendSlice(alloc, " On macOS use sed -i ''.");
     }
-    const multitask = if (obj.get("multitask")) |m| (if (m == .bool) m.bool else true) else true;
-    if (multitask) {
-        try note.appendSlice(alloc, "\nYou can run multiple inspection/search tool calls in parallel within a single turn to save latency.");
+    // Multitask: solo cuando el binario lo pide (y solo para modelos de tool
+    // calls). Dice qué califica, porque el arnés solo agrupa lecturas.
+    if (boolOf(obj.get("multitask"))) {
+        try note.appendSlice(alloc, if (boolOf(obj.get("grepy")))
+            "\nCalls in one response that only read (grepy searches, cat, sed -n, ls, find, git status/diff/log) run in parallel; a command that writes runs alone, in order. Ask for independent reads together in one response."
+        else
+            "\nCalls in one response that only read (cat, sed -n, grep, ls, find, git status/diff/log) run in parallel; a command that writes runs alone, in order. Ask for independent reads together in one response.");
     }
     return note.toOwnedSlice(alloc);
+}
+
+fn boolOf(v: ?std.json.Value) bool {
+    const value = v orelse return false;
+    return value == .bool and value.bool;
 }
 
 fn stringOf(v: ?std.json.Value) []const u8 {

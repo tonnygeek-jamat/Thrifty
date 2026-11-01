@@ -10,6 +10,12 @@ const bp = @import("block_parse.zig");
 const payload = @import("payload.zig");
 const inline_render = @import("inline_render.zig");
 
+/// Thrifty (aditivo, no está en fx): aperturas con color de H1..H6 para la
+/// respuesta del asistente. En null —siempre en fx y en sus tests— el
+/// encabezado sale byte a byte como en fx; answer_reflow lo fija solo
+/// mientras renderiza una respuesta.
+pub var heading_styles: ?*const [6][]const u8 = null;
+
 pub fn writeHeading(
     alloc: Allocator,
     level: usize,
@@ -18,6 +24,9 @@ pub fn writeHeading(
     footnotes: ?*const payload.FootnoteSink,
     link_id: *u32,
 ) !void {
+    if (heading_styles) |styles| {
+        return writeColoredHeading(alloc, level, styles[level - 1], content, out, footnotes, link_id);
+    }
     switch (level) {
         1 => {
             try out.appendSlice(alloc, ansi.bold_open);
@@ -57,6 +66,44 @@ pub fn writeHeading(
         },
         else => unreachable,
     }
+}
+
+/// Thrifty: encabezado con `open` (negrita + color; H1 además subrayado).
+/// Un código en línea o un enlace cierran su color con 39m (y la URL con
+/// 0m), así que la apertura del encabezado se reabre detrás de cada cierre.
+fn writeColoredHeading(
+    alloc: Allocator,
+    level: usize,
+    open: []const u8,
+    content: []const u8,
+    out: *std.ArrayList(u8),
+    footnotes: ?*const payload.FootnoteSink,
+    link_id: *u32,
+) !void {
+    const underline = level == 1;
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(alloc);
+    try inline_render.writeInlineNoBold(alloc, content, &body, underline, footnotes, link_id);
+    try out.appendSlice(alloc, open);
+    if (underline) try out.appendSlice(alloc, ansi.underline_open);
+    var i: usize = 0;
+    while (i < body.items.len) {
+        if (body.items[i] != 0x1b) {
+            try out.append(alloc, body.items[i]);
+            i += 1;
+            continue;
+        }
+        const end = display_width.ansiSequenceEnd(body.items, i);
+        const seq = body.items[i..end];
+        try out.appendSlice(alloc, seq);
+        i = end;
+        if (std.mem.eql(u8, seq, "\x1b[39m") or std.mem.eql(u8, seq, "\x1b[0m") or std.mem.eql(u8, seq, "\x1b[22m")) {
+            try out.appendSlice(alloc, open);
+        }
+    }
+    if (underline) try out.appendSlice(alloc, ansi.underline_close);
+    try out.appendSlice(alloc, ansi.bold_close);
+    try out.appendSlice(alloc, "\x1b[39m");
 }
 
 pub fn writeBlockquoteLine(

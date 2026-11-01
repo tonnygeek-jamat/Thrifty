@@ -458,8 +458,9 @@ test "el label del turno usa la gramática fx: 18m0s y tokens compactos" {
     const label = try app.thinkingLabel(alloc);
     try testing.expect(std.mem.indexOf(u8, label, "18m0s") != null);
     try testing.expect(std.mem.indexOf(u8, label, "4.3k") != null);
-    // La gramática compacta de fx llega hasta "k" (activity_status): 1.2M tokens → "1200k".
-    try testing.expect(std.mem.indexOf(u8, label, "1200k") != null);
+    // Desde el millón la etiqueta usa M (contrato #42, PLAN_PARIDAD_CACHE_DSH
+    // T3: un turno largo decía «↑12115k»). Bajo el millón, fx sin cambios.
+    try testing.expect(std.mem.indexOf(u8, label, "1.2M") != null);
 }
 
 test "el blink del marcador sigue el half-period de 500 ms de fx" {

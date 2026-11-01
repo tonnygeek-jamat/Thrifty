@@ -113,13 +113,28 @@ test "schema: cuándo mirar el radio, qué hace cada op, y el veto intacto" {
     const fnv = tool.object.get("function").?.object;
     const desc = helpers.str(fnv.get("description").?);
     try testing.expect(std.mem.indexOf(u8, desc, "ONLY way to search") != null);
-    try testing.expect(std.mem.indexOf(u8, desc, "Before changing a function, run graph impact on it") != null);
+    // Contrato #45 (v6d): el radio se pide antes de renombrar, borrar o
+    // cambiar la firma; cada op se explica en la descripción, no en el enum.
+    try testing.expect(std.mem.indexOf(u8, desc, "before renaming, deleting or changing its signature") != null);
+    for ([_][]const u8{ "- node:", "- impact:", "- callers:", "callees:", "- affected:" }) |op| {
+        try testing.expect(std.mem.indexOf(u8, desc, op) != null);
+    }
     const props = fnv.get("parameters").?.object.get("properties").?.object;
     const op_desc = helpers.str(props.get("graph_op").?.object.get("description").?);
     try testing.expect(std.mem.indexOf(u8, op_desc, "default impact") != null);
-    for ([_][]const u8{ "impact:", "callers/callees:", "node:", "affected:", "explore:" }) |op| {
-        try testing.expect(std.mem.indexOf(u8, op_desc, op) != null);
-    }
+    // explore (20 KB de volcado, 0 usos reales) sale del enum; el parser lo
+    // sigue aceptando (test de abajo).
     const ops = props.get("graph_op").?.object.get("enum").?.array.items;
-    try testing.expectEqual(@as(usize, 6), ops.len);
+    try testing.expectEqual(@as(usize, 5), ops.len);
+    for (ops) |op| try testing.expect(!std.mem.eql(u8, op.string, "explore"));
+}
+
+test "parse: explore sigue aceptado aunque salió del schema" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const act = try parsedAction(a,
+        \\{"query":"load_unified","mode":"graph","graph_op":"explore"}
+    );
+    try testing.expectEqualStrings("codegraph explore 'load_unified'", helpers.str(act.get("command").?));
 }

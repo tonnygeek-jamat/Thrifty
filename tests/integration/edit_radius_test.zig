@@ -9,6 +9,8 @@
 //!    misma observación y el paso se pinta como Grepy(graph impact …).
 //! 2. Solo cambia el cuerpo: no hay radio, pero el índice se sincroniza.
 //! 3. Sin `edit_radius` (default) no se toca codegraph: cambio aditivo.
+//! 4. Misma firma, pero cambió lo que devuelve: una línea con sus callers
+//!    (pendiente #6 de Grepy.md).
 const std = @import("std");
 const builtin = @import("builtin");
 const helpers = @import("test_helpers");
@@ -22,6 +24,7 @@ const SERVER_SCRIPT =
     \\port, log = int(sys.argv[1]), sys.argv[2]
     \\EDITS = {
     \\    "FIRMA": ("python3 -c \"import pathlib; p = pathlib.Path('src/lib.rs'); p.write_text(p.read_text().replace('fn load_config(path', 'fn load_config(strict: bool, path'))\"", "Add the strict flag"),
+    \\    "RETORNO": ("python3 -c \"import pathlib; p = pathlib.Path('src/lib.rs'); p.write_text(p.read_text().replace('    path.to_string()', '    if path.is_empty() { return String::new(); }\\n    path.to_string()'))\"", "Return early on an empty path"),
     \\    "CUERPO": ("python3 -c \"import pathlib; p = pathlib.Path('src/lib.rs'); p.write_text(p.read_text().replace('path.to_string()', 'path.trim().to_string()'))\"", "Trim the path"),
     \\}
     \\def reply(msg):
@@ -214,9 +217,10 @@ test "firma cambiada: radio del símbolo viejo antes del sync, en la observació
     // La edición fue real.
     const lib = try helpers.readFileAlloc(alloc, try std.fmt.allocPrint(alloc, "{s}/src/lib.rs", .{fx.dir}));
     try expectContains(lib, "fn load_config(strict: bool, path: &str)");
-    // Orden: impact sobre la firma vieja con el índice de antes, luego sync.
+    // Orden: impact sobre la firma vieja con el índice de antes (directos y,
+    // con dependientes, un nivel más: contrato #49), luego sync.
     try testing.expectEqualStrings(
-        "impact load_config --file src/lib.rs --depth 1 --json\nsync -q\n",
+        "impact load_config --file src/lib.rs --depth 1 --json\nimpact load_config --file src/lib.rs --depth 2 --json\nsync -q\n",
         try fx.codegraphCalls(),
     );
     // El modelo recibe los dependientes en la observación de su comando.
@@ -267,4 +271,24 @@ test "sin edit_radius (default) no se toca codegraph" {
     try testing.expectEqualStrings("", try fx.codegraphCalls());
     try expectMissing(try fx.bodies(), "<edit_radius>");
     try expectContains(try fx.transcript(), "⏺ Update(src/lib.rs)");
+}
+
+test "misma firma, otro retorno: una línea con los callers que manejan su resultado" {
+    if (!supports_shell) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fx = try setup(alloc, &tmp, 18780, true);
+    defer fx.deinit();
+
+    try submit(fx.app, "RETORNO en vacío");
+    const lib = try helpers.readFileAlloc(alloc, try std.fmt.allocPrint(alloc, "{s}/src/lib.rs", .{fx.dir}));
+    try expectContains(lib, "return String::new();");
+    const sent = try fx.bodies();
+    try expectContains(sent, "<edit_radius>");
+    try expectContains(sent, "This edit changed what load_config returns or throws (src/lib.rs:1) without changing its signature. 2 direct callers handle its result: start (src/main.rs), helper (src/main.rs)");
+    // No es un cambio de firma.
+    try testing.expect(std.mem.indexOf(u8, sent, "changed the definition of load_config") == null);
 }

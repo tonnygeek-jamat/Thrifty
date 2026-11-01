@@ -1,0 +1,819 @@
+{
+ "tool": "codegraph",
+ "version": "1.6.2",
+ "corpus": "oxi-gui",
+ "corpus_dir": "oxi-gui",
+ "commit": "f5d49ee0bb5ca957be89c9403a4ecbd5d704f803",
+ "started": "2026-10-31 16:59:09",
+ "loadavg_start": [
+  4.28515625,
+  2.533203125,
+  1.7197265625
+ ],
+ "repeat": 3,
+ "variants": [
+  "hinted",
+  "bare",
+  "qualified"
+ ],
+ "loadavg_end": [
+  3.697265625,
+  2.9384765625,
+  1.97607421875
+ ],
+ "finished": "2026-10-31 17:00:57",
+ "queries": [
+  {
+   "id": "oxi-gui/callers/redact_json",
+   "op": "callers",
+   "variant": "hinted",
+   "query": "redact_json",
+   "collision": false,
+   "category": "free fn (private, recursive)",
+   "truth_n": 4,
+   "n_items": 4,
+   "tp": 4,
+   "fp": 0,
+   "fn": 0,
+   "dup": 0,
+   "dropped": 0,
+   "fp_noncall": 0,
+   "precision": 1.0,
+   "precision_calls_only": 1.0,
+   "recall": 1.0,
+   "f1": 1.0,
+   "ok": true,
+   "error": "",
+   "ambiguous": false,
+   "latency_s": [
+    0.20920850000038627,
+    0.20867420799913816,
+    0.22507679100090172
+   ],
+   "model_bytes": 413,
+   "model_tokens": 104,
+   "cmd": "codegraph callers --file src/agent/activity_log.rs redact_json",
+   "extra": {
+    "parse_secs": 0.21059716599847889,
+    "targets": 1,
+    "filteredOut": false,
+    "truncated": false,
+    "text_rc": 0
+   },
+   "fp_items": [],
+   "fn_items": []
+  },
+  {
+   "id": "oxi-gui/callers/redact_json",
+   "op": "callers",
+   "variant": "bare",
+   "query": "redact_json",
+   "collision": false,
+   "category": "free fn (private, recursive)",
+   "truth_n": 4,
+   "n_items": 4,
+   "tp": 4,
+   "fp": 0,
+   "fn": 0,
+   "dup": 0,
+   "dropped": 0,
+   "fp_noncall": 0,
+   "precision": 1.0,
+   "precision_calls_only": 1.0,
+   "recall": 1.0,
+   "f1": 1.0,
+   "ok": true,
+   "error": "",
+   "ambiguous": false,
+   "latency_s": [
+    0.21678608400179655,
+    0.20058679200155893,
+    0.19980054199913866
+   ],
+   "model_bytes": 413,
+   "model_tokens": 104,
+   "cmd": "codegraph callers redact_json",
+   "extra": {
+    "parse_secs": 0.21080083300330443,
+    "targets": 1,
+    "filteredOut": false,
+    "truncated": false,
+    "text_rc": 0
+   },
+   "fp_items": [],
+   "fn_items": []
+  },
+  {
+   "id": "oxi-gui/callers/load_unified",
+   "op": "callers",
+   "variant": "hinted",
+   "query": "load_unified",
+   "collision": false,
+   "category": "free fn, crate::secrets:: calls",
+   "truth_n": 3,
+   "n_items": 3,
+   "tp": 3,
+   "fp": 0,
+   "fn": 0,
+   "dup": 0,
+   "dropped": 0,
+   "fp_noncall": 0,
+   "precision": 1.0,
+   "precision_calls_only": 1.0,
+   "recall": 1.0,
+   "f1": 1.0,
+   "ok": true,
+   "error": "",
+   "ambiguous": false,
+   "latency_s": [
+    0.2417805840013898,
+    0.23902054200152634,
+    0.26365249999798834
+   ],
+   "model_bytes": 255,
+   "model_tokens": 64,
+   "cmd": "codegraph callers --file src/secrets.rs load_unified",
+   "extra": {
+    "parse_secs": 0.2461263750010403,
+    "targets": 1,
+    "filteredOut": false,
+    "truncated": false,
+    "text_rc": 0
+   },
+   "fp_items": [],
+   "fn_items": []
+  },
+  {
+   "id": "oxi-gui/callers/load_unified",
+   "op": "callers",
+   "variant": "bare",
+   "query": "load_unified",
+   "collision": false,
+   "category": "free fn, crate::secrets:: calls",
+   "truth_n": 3,
+   "n_items": 3,
+   "tp": 3,
+   "fp": 0,
+   "fn": 0,
+   "dup": 0,
+   "dropped": 0,
+   "fp_noncall": 0,
+   "precision": 1.0,
+   "precision_calls_only": 1.0,
+   "recall": 1.0,
+   "f1": 1.0,
+   "ok": true,
+   "error": "",
+   "ambiguous": false,
+   "latency_s": [
+    0.2522460410000349,
+    0.24289912499807542,
+    0.23072350000074948
+   ],
+   "model_bytes": 255,
+   "model_tokens": 64,
+   "cmd": "codegraph callers load_unified",
+   "extra": {
+    "parse_secs": 0.24998062500162632,
+    "targets": 1,
+    "filteredOut": false,
+    "truncated": false,
+    "text_rc": 0
+   },
+   "fp_items": [],
+   "fn_items": []
+  },
+  {
+   "id": "oxi-gui/callers/catalog::parse_hex_color",
+   "op": "callers",
+   "variant": "hinted",
+   "query": "parse_hex_color",
+   "collision": true,
+   "category": "same-name collision (pub fn)",
+   "truth_n": 2,
+   "n_items": 1,
+   "tp": 1,
+   "fp": 0,
+   "fn": 1,
+   "dup": 0,
+   "dropped": 0,
+   "fp_noncall": 0,
+   "precision": 1.0,
+   "precision_calls_only": 1.0,
+   "recall": 0.5,
+   "f1": 0.6666666666666666,
+   "ok": true,
+   "error": "",
+   "ambiguous": false,
+   "latency_s": [
+    0.2831302919985319,
+    0.24109312500149827,
+    0.22533491600188427
+   ],
+   "model_bytes": 148,
+   "model_tokens": 37,
+   "cmd": "codegraph callers --file src/theme/catalog.rs parse_hex_color",
+   "extra": {
+    "parse_secs": 0.28505608400155324,
+    "targets": 1,
+    "filteredOut": false,
+    "truncated": false,
+    "text_rc": 0
+   },
+   "fp_items": [],
+   "fn_items": [
+    {
+     "file": "src/theme/catalog.rs",
+     "enclosing": "parse_hex_color_valid_and_invalid",
+     "call_lines": [
+      260,
+      261,
+      262,
+      263,
+      264,
+      265
+     ]
+    }
+   ]
+  },
+  {
+   "id": "oxi-gui/callers/catalog::parse_hex_color",
+   "op": "callers",
+   "variant": "bare",
+   "query": "parse_hex_color",
+   "collision": true,
+   "category": "same-name collision (pub fn)",
+   "truth_n": 2,
+   "n_items": 2,
+   "tp": 1,
+   "fp": 1,
+   "fn": 1,
+   "dup": 0,
+   "dropped": 0,
+   "fp_noncall": 0,
+   "precision": 0.5,
+   "precision_calls_only": 0.5,
+   "recall": 0.5,
+   "f1": 0.5,
+   "ok": true,
+   "error": "",
+   "ambiguous": true,
+   "latency_s": [
+    0.23367229200084694,
+    0.23187487500035786,
+    0.21104812500198022
+   ],
+   "model_bytes": 396,
+   "model_tokens": 99,
+   "cmd": "codegraph callers parse_hex_color",
+   "extra": {
+    "parse_secs": 0.231187499997759,
+    "targets": 2,
+    "filteredOut": false,
+    "truncated": false,
+    "text_rc": 0
+   },
+   "fp_items": [
+    {
+     "file": "src/app/settings_ui/appearance_panel/message_typography.rs",
+     "line": 152,
+     "name": "color_control",
+     "kind": "function",
+     "rel": "calls"
+    }
+   ],
+   "fn_items": [
+    {
+     "file": "src/theme/catalog.rs",
+     "enclosing": "parse_hex_color_valid_and_invalid",
+     "call_lines": [
+      260,
+      261,
+      262,
+      263,
+      264,
+      265
+     ]
+    }
+   ]
+  },
+  {
+   "id": "oxi-gui/callers/catalog::parse_hex_color",
+   "op": "callers",
+   "variant": "qualified",
+   "query": "catalog::parse_hex_color",
+   "collision": true,
+   "category": "same-name collision (pub fn)",
+   "truth_n": 2,
+   "n_items": 1,
+   "tp": 1,
+   "fp": 0,
+   "fn": 1,
+   "dup": 0,
+   "dropped": 0,
+   "fp_noncall": 0,
+   "precision": 1.0,
+   "precision_calls_only": 1.0,
+   "recall": 0.5,
+   "f1": 0.6666666666666666,
+   "ok": true,
+   "error": "",
+   "ambiguous": false,
+   "latency_s": [
+    0.21329074999812292,
+    0.21096925000165356,
+    0.20861779199913144
+   ],
+   "model_bytes": 157,
+   "model_tokens": 40,
+   "cmd": "codegraph callers catalog::parse_hex_color",
+   "extra": {
+    "parse_secs": 0.20585395799935213,
+    "targets": 1,
+    "filteredOut": false,
+    "truncated": false,
+    "text_rc": 0
+   },
+   "fp_items": [],
+   "fn_items": [
+    {
+     "file": "src/theme/catalog.rs",
+     "enclosing": "parse_hex_color_valid_and_invalid",
+     "call_lines": [
+      260,
+      261,
+      262,
+      263,
+      264,
+      265
+     ]
+    }
+   ]
+  },
+  {
+   "id": "oxi-gui/callers/message_typography::parse_hex_color",
+   "op": "callers",
+   "variant": "hinted",
+   "query": "parse_hex_color",
+   "collision": true,
+   "category": "same-name collision (private fn, 1 caller)",
+   "truth_n": 1,
+   "n_items": 1,
+   "tp": 1,
+   "fp": 0,
+   "fn": 0,
+   "dup": 0,
+   "dropped": 0,
+   "fp_noncall": 0,
+   "precision": 1.0,
+   "precision_calls_only": 1.0,
+   "recall": 1.0,
+   "f1": 1.0,
+   "ok": true,
+   "error": "",
+   "ambiguous": false,
+   "latency_s": [
+    0.2066646249986661,
+    0.21072245899995323,
+    0.21238833300230908
+   ],
+   "model_bytes": 227,
+   "model_tokens": 57,
+   "cmd": "codegraph callers --file src/app/settings_ui/appearance_panel/message_typography.rs parse_hex_color",
+   "extra": {
+    "parse_secs": 0.21401274999880116,
+    "targets": 1,
+    "filteredOut": false,
+    "truncated": false,
+    "text_rc": 0
+   },
+   "fp_items": [],
+   "fn_items": []
+  },
+  {
+   "id": "oxi-gui/callers/message_typography::parse_hex_color",
+   "op": "callers",
+   "variant": "bare",
+   "query": "parse_hex_color",
+   "collision": true,
+   "category": "same-name collision (private fn, 1 caller)",
+   "truth_n": 1,
+   "n_items": 2,
+   "tp": 1,
+   "fp": 1,
+   "fn": 0,
+   "dup": 0,
+   "dropped": 0,
+   "fp_noncall": 0,
+   "precision": 0.5,
+   "precision_calls_only": 0.5,
+   "recall": 1.0,
+   "f1": 0.6666666666666666,
+   "ok": true,
+   "error": "",
+   "ambiguous": true,
+   "latency_s": [
+    0.21497654199993121,
+    0.22507095800028765,
+    0.21723291599846561
+   ],
+   "model_bytes": 396,
+   "model_tokens": 99,
+   "cmd": "codegraph callers parse_hex_color",
+   "extra": {
+    "parse_secs": 0.21342141700006323,
+    "targets": 2,
+    "filteredOut": false,
+    "truncated": false,
+    "text_rc": 0
+   },
+   "fp_items": [
+    {
+     "file": "src/theme/catalog.rs",
+     "line": 92,
+     "name": "into_palette",
+     "kind": "method",
+     "rel": "calls"
+    }
+   ],
+   "fn_items": []
+  },
+  {
+   "id": "oxi-gui/callers/message_typography::parse_hex_color",
+   "op": "callers",
+   "variant": "qualified",
+   "query": "message_typography::parse_hex_color",
+   "collision": true,
+   "category": "same-name collision (private fn, 1 caller)",
+   "truth_n": 1,
+   "n_items": 1,
+   "tp": 1,
+   "fp": 0,
+   "fn": 0,
+   "dup": 0,
+   "dropped": 0,
+   "fp_noncall": 0,
+   "precision": 1.0,
+   "precision_calls_only": 1.0,
+   "recall": 1.0,
+   "f1": 1.0,
+   "ok": true,
+   "error": "",
+   "ambiguous": false,
+   "latency_s": [
+    0.21558041699972819,
+    0.21800174999953015,
+    0.23918062499797088
+   ],
+   "model_bytes": 247,
+   "model_tokens": 62,
+   "cmd": "codegraph callers message_typography::parse_hex_color",
+   "extra": {
+    "parse_secs": 0.2135609589968226,
+    "targets": 1,
+    "filteredOut": false,
+    "truncated": false,
+    "text_rc": 0
+   },
+   "fp_items": [],
+   "fn_items": []
+  },
+  {
+   "id": "oxi-gui/callees/session_file_path",
+   "op": "callees",
+   "variant": "hinted",
+   "query": "session_file_path",
+   "collision": false,
+   "category": "",
+   "truth_n": 4,
+   "n_items": 4,
+   "tp": 3,
+   "fp": 1,
+   "fn": 1,
+   "dup": 0,
+   "dropped": 0,
+   "fp_noncall": 1,
+   "precision": 0.75,
+   "precision_calls_only": 1.0,
+   "recall": 0.75,
+   "f1": 0.75,
+   "ok": true,
+   "error": "",
+   "ambiguous": false,
+   "latency_s": [
+    0.16255537499819184,
+    0.15930237500288058,
+    0.16189487500014366
+   ],
+   "model_bytes": 346,
+   "model_tokens": 87,
+   "cmd": "codegraph callees --file src/session_store/paths.rs session_file_path",
+   "extra": {
+    "parse_secs": 0.1653241660023923,
+    "targets": 1,
+    "filteredOut": false,
+    "truncated": false,
+    "text_rc": 0
+   },
+   "fp_items": [
+    {
+     "file": "src/model.rs",
+     "line": 371,
+     "name": "Session",
+     "kind": "struct",
+     "rel": "references"
+    }
+   ],
+   "fn_items": [
+    "generate_session_id @ src/session_store/paths.rs"
+   ]
+  },
+  {
+   "id": "oxi-gui/callees/session_file_path",
+   "op": "callees",
+   "variant": "bare",
+   "query": "session_file_path",
+   "collision": false,
+   "category": "",
+   "truth_n": 4,
+   "n_items": 4,
+   "tp": 3,
+   "fp": 1,
+   "fn": 1,
+   "dup": 0,
+   "dropped": 0,
+   "fp_noncall": 1,
+   "precision": 0.75,
+   "precision_calls_only": 1.0,
+   "recall": 0.75,
+   "f1": 0.75,
+   "ok": true,
+   "error": "",
+   "ambiguous": false,
+   "latency_s": [
+    0.16444674999729614,
+    0.16283883299911395,
+    0.16202237499965122
+   ],
+   "model_bytes": 346,
+   "model_tokens": 87,
+   "cmd": "codegraph callees session_file_path",
+   "extra": {
+    "parse_secs": 0.1635669159986719,
+    "targets": 1,
+    "filteredOut": false,
+    "truncated": false,
+    "text_rc": 0
+   },
+   "fp_items": [
+    {
+     "file": "src/model.rs",
+     "line": 371,
+     "name": "Session",
+     "kind": "struct",
+     "rel": "references"
+    }
+   ],
+   "fn_items": [
+    "generate_session_id @ src/session_store/paths.rs"
+   ]
+  },
+  {
+   "id": "oxi-gui/impact/session_file_path",
+   "op": "impact",
+   "variant": "hinted",
+   "query": "session_file_path",
+   "collision": false,
+   "category": "free fn re-exported (pub(crate) use) + path-qualified calls",
+   "truth_n": 3,
+   "n_items": 3,
+   "tp": 1,
+   "fp": 2,
+   "fn": 2,
+   "dup": 0,
+   "dropped": 0,
+   "fp_noncall": 2,
+   "precision": 0.3333333333333333,
+   "precision_calls_only": 1.0,
+   "recall": 0.3333333333333333,
+   "f1": 0.3333333333333333,
+   "ok": true,
+   "error": "",
+   "ambiguous": false,
+   "latency_s": [
+    0.22039904200210003,
+    0.21332658299797913,
+    0.25188004200026626
+   ],
+   "model_bytes": 422,
+   "model_tokens": 106,
+   "cmd": "codegraph impact --file src/session_store/paths.rs session_file_path",
+   "extra": {
+    "parse_secs": 0.2090654160019767,
+    "targets": 1,
+    "filteredOut": false,
+    "truncated": false,
+    "text_rc": 0,
+    "text_depth1_bytes": 329,
+    "text_depth1_secs": 0.2106174589971488
+   },
+   "fp_items": [
+    {
+     "file": "src/session_store.rs",
+     "line": 1,
+     "name": "session_store.rs",
+     "kind": "file",
+     "rel": "imports"
+    },
+    {
+     "file": "src/session_store/io.rs",
+     "line": 1,
+     "name": "io.rs",
+     "kind": "file",
+     "rel": "imports"
+    }
+   ],
+   "fn_items": [
+    {
+     "file": "src/app/maky_copies.rs",
+     "enclosing": "prepare",
+     "call_lines": [
+      51
+     ]
+    },
+    {
+     "file": "src/app/maky_session_commands.rs",
+     "enclosing": "OxiApp::new_maky_chat",
+     "call_lines": [
+      22
+     ]
+    }
+   ]
+  },
+  {
+   "id": "oxi-gui/impact/session_file_path",
+   "op": "impact",
+   "variant": "bare",
+   "query": "session_file_path",
+   "collision": false,
+   "category": "free fn re-exported (pub(crate) use) + path-qualified calls",
+   "truth_n": 3,
+   "n_items": 3,
+   "tp": 1,
+   "fp": 2,
+   "fn": 2,
+   "dup": 0,
+   "dropped": 0,
+   "fp_noncall": 2,
+   "precision": 0.3333333333333333,
+   "precision_calls_only": 1.0,
+   "recall": 0.3333333333333333,
+   "f1": 0.3333333333333333,
+   "ok": true,
+   "error": "",
+   "ambiguous": false,
+   "latency_s": [
+    0.28689370899883215,
+    0.18382050000218442,
+    0.2171707499983313
+   ],
+   "model_bytes": 422,
+   "model_tokens": 106,
+   "cmd": "codegraph impact session_file_path",
+   "extra": {
+    "parse_secs": 0.23792608300209395,
+    "targets": 1,
+    "filteredOut": false,
+    "truncated": false,
+    "text_rc": 0,
+    "text_depth1_bytes": 329,
+    "text_depth1_secs": 0.1977724170028523
+   },
+   "fp_items": [
+    {
+     "file": "src/session_store.rs",
+     "line": 1,
+     "name": "session_store.rs",
+     "kind": "file",
+     "rel": "imports"
+    },
+    {
+     "file": "src/session_store/io.rs",
+     "line": 1,
+     "name": "io.rs",
+     "kind": "file",
+     "rel": "imports"
+    }
+   ],
+   "fn_items": [
+    {
+     "file": "src/app/maky_copies.rs",
+     "enclosing": "prepare",
+     "call_lines": [
+      51
+     ]
+    },
+    {
+     "file": "src/app/maky_session_commands.rs",
+     "enclosing": "OxiApp::new_maky_chat",
+     "call_lines": [
+      22
+     ]
+    }
+   ]
+  }
+ ],
+ "node": [
+  {
+   "id": "oxi-gui/callers/redact_json",
+   "symbol": "redact_json",
+   "file": "src/agent/activity_log.rs",
+   "variant": "hinted",
+   "ok": true,
+   "error": "",
+   "bytes": 2392,
+   "tokens": 598,
+   "lines": 49,
+   "latency_s": 0.20342533299844945,
+   "cmd": "codegraph node --file src/agent/activity_log.rs redact_json",
+   "shows_this_definition": true,
+   "collision": false
+  },
+  {
+   "id": "oxi-gui/callers/redact_json",
+   "symbol": "redact_json",
+   "file": "src/agent/activity_log.rs",
+   "variant": "bare",
+   "ok": true,
+   "error": "",
+   "bytes": 2392,
+   "tokens": 598,
+   "lines": 49,
+   "latency_s": 0.32846300000164774,
+   "cmd": "codegraph node redact_json",
+   "shows_this_definition": true,
+   "collision": false
+  },
+  {
+   "id": "oxi-gui/callers/load_unified",
+   "symbol": "load_unified",
+   "file": "src/secrets.rs",
+   "variant": "hinted",
+   "ok": true,
+   "error": "",
+   "bytes": 694,
+   "tokens": 174,
+   "lines": 16,
+   "latency_s": 0.18056058299771394,
+   "cmd": "codegraph node --file src/secrets.rs load_unified",
+   "shows_this_definition": true,
+   "collision": false
+  },
+  {
+   "id": "oxi-gui/callers/load_unified",
+   "symbol": "load_unified",
+   "file": "src/secrets.rs",
+   "variant": "bare",
+   "ok": true,
+   "error": "",
+   "bytes": 694,
+   "tokens": 174,
+   "lines": 16,
+   "latency_s": 0.18132524999964517,
+   "cmd": "codegraph node load_unified",
+   "shows_this_definition": true,
+   "collision": false
+  },
+  {
+   "id": "oxi-gui/callers/catalog::parse_hex_color",
+   "symbol": "parse_hex_color",
+   "file": "src/theme/catalog.rs",
+   "variant": "hinted",
+   "ok": true,
+   "error": "",
+   "bytes": 769,
+   "tokens": 193,
+   "lines": 22,
+   "latency_s": 0.1985967910004547,
+   "cmd": "codegraph node --file src/theme/catalog.rs parse_hex_color",
+   "shows_this_definition": true,
+   "collision": true
+  },
+  {
+   "id": "oxi-gui/callers/catalog::parse_hex_color",
+   "symbol": "parse_hex_color",
+   "file": "src/theme/catalog.rs",
+   "variant": "bare",
+   "ok": true,
+   "error": "",
+   "bytes": 1676,
+   "tokens": 419,
+   "lines": 48,
+   "latency_s": 0.19795287499800907,
+   "cmd": "codegraph node parse_hex_color",
+   "shows_this_definition": true,
+   "collision": true
+  }
+ ],
+ "fixture_note": "subset of a codegraph 1.6.2 run on oxi-gui f5d49ee0 (2026-10-31): a few queries per op/variant, for offline report/compare"
+}

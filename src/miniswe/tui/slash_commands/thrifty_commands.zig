@@ -29,7 +29,8 @@ pub const slash_specs = [_]SlashSpec{
     .{ .kind = .paste, .command = "/paste", .help_entry = "/paste", .completion_description = "attach an image from the clipboard", .presentation_category = .media },
     .{ .kind = .settings, .command = "/verbose", .help_entry = "/verbose [on|off]", .completion_description = "show the model's intermediate reasoning", .presentation_category = .appearance, .has_args = true, .accepts_payload = true },
     .{ .kind = .settings, .command = "/tools", .help_entry = "/tools [on|off]", .completion_description = "show or hide tool activity", .presentation_category = .appearance, .has_args = true, .accepts_payload = true },
-    .{ .kind = .settings, .command = "/yolo", .help_entry = "/yolo [on|off]", .completion_description = "toggle command confirmation mode", .presentation_category = .appearance, .has_args = true, .accepts_payload = true },
+    .{ .kind = .settings, .command = "/thinking", .help_entry = "/thinking [on|off]", .completion_description = "show the model's reasoning live while it thinks", .presentation_category = .appearance, .has_args = true, .accepts_payload = true },
+    .{ .kind = .settings, .command = "/yolo", .help_entry = "/yolo [on|off]", .completion_description = "full access: run every command without confirmation", .presentation_category = .appearance, .has_args = true, .accepts_payload = true },
     .{ .kind = .settings, .command = "/theme", .help_entry = "/theme light|dark", .completion_description = "switch color theme", .presentation_category = .appearance, .has_args = true, .accepts_payload = true },
     .{ .kind = .quit, .command = "/quit", .aliases = &.{"/exit"}, .help_entry = "/quit (/exit)", .completion_description = "end the session", .presentation_category = .general, .show_in_welcome = true },
 };

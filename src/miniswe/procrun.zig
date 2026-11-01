@@ -48,7 +48,13 @@ pub const RunError = error{ SpawnFailed, OutOfMemory, ReadFailed };
 // grupo seguía corriendo huérfano y sin timeout. Solo átomos y arreglos
 // fijos, porque se lee desde contexto de señal.
 
-const max_live_groups = 8;
+/// Cubre un grupo paralelo lleno de la TUI (parallel_execution.max_in_flight)
+/// con holgura para el resto de procesos que corran a la vez: el indexador
+/// de Grepy, el primer build, los follow-ups y un segundo grupo. Con 16, un
+/// grupo de 8 más el indexador ya dejaba poco margen, y un comando sin slot
+/// corría sin limpieza ante una señal (auditoría C, 2026-11-01). Cada slot
+/// cuesta ~100 B estáticos.
+pub const max_live_groups = 64;
 /// Estado de un slot: 0 libre, `slot_reserving` mientras se anota, >0 el
 /// pid vivo, `slot_reaped` cuando el hilo del comando ya cosechó al líder
 /// (su pid puede reciclarse; solo queda borrar el temporal).
@@ -57,8 +63,17 @@ const slot_reaped: std.c.pid_t = -2;
 var live_pids: [max_live_groups]std.atomic.Value(std.c.pid_t) = @splat(std.atomic.Value(std.c.pid_t).init(0));
 var live_paths: [max_live_groups][96]u8 = @splat(@splat(0));
 
+/// Comandos que corrieron sin slot (la tabla estaba llena): sin limpieza
+/// ante una señal. Debe quedar en 0; lo miran los contratos.
+var unregistered_sessions = std.atomic.Value(usize).init(0);
+
+/// Comandos que no cupieron en la tabla de limpieza desde el arranque.
+pub fn unregisteredSessionCount() usize {
+    return unregistered_sessions.load(.acquire);
+}
+
 /// Anota un grupo vivo. Sin slot libre devuelve null y el comando corre
-/// igual (solo pierde la limpieza ante una señal).
+/// igual (solo pierde la limpieza ante una señal) y se cuenta.
 fn registerLiveGroup(pid: std.c.pid_t, out_path: []const u8) ?usize {
     for (&live_pids, 0..) |*slot, i| {
         if (slot.cmpxchgStrong(0, slot_reserving, .acq_rel, .monotonic) != null) continue;
@@ -71,6 +86,7 @@ fn registerLiveGroup(pid: std.c.pid_t, out_path: []const u8) ?usize {
         slot.store(pid, .release);
         return i;
     }
+    _ = unregistered_sessions.fetchAdd(1, .acq_rel);
     return null;
 }
 
@@ -153,7 +169,7 @@ pub fn runSession(
     return runSessionAbortable(alloc, argv, cwd, envp, timeout_s, merge_stderr, null);
 }
 
-/// runSession con bandera de abort: se sondea en cada vuelta de 20 ms; al
+/// runSession con bandera de abort: se sondea en cada vuelta (hasta 20 ms); al
 /// levantarse, SIGTERM al grupo, gracia corta y SIGKILL si sigue vivo.
 pub fn runSessionAbortable(
     alloc: std.mem.Allocator,
@@ -256,6 +272,10 @@ pub fn runSessionAbortable(
     var aborted = false;
     const start_time_s = fsutil.nowF64();
     const timeout_limit_s: f64 = @floatFromInt(timeout_s);
+    // Sondeo con backoff (1, 2, 4… hasta 20 ms): un comando de 3 ms vuelve
+    // en ~3 ms en vez de pagar siempre los 20 ms del primer sueño; abort y
+    // timeout se siguen mirando en cada vuelta.
+    var poll_ms: u64 = 1;
     while (true) {
         const r = waitpid(pid, &status, WNOHANG);
         if (r == pid) break;
@@ -287,7 +307,8 @@ pub fn runSessionAbortable(
             _ = waitpid(pid, &status, 0);
             break;
         }
-        sleepMs(alloc, 20);
+        sleepMs(alloc, poll_ms);
+        poll_ms = @min(poll_ms * 2, 20);
     }
     // El líder ya se cosechó: su pid puede reciclarse. Desde aquí el handler
     // solo borra el temporal.

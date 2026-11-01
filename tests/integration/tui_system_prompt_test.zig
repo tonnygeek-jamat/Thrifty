@@ -228,7 +228,9 @@ test "el prompt real viaja con el schema del grafo y un saludo cierra en una lla
     try expectContains(sys, "reply briefly and directly, without tools.");
     // El schema de Grepy que viajó explica el grafo.
     const grepy_fn = try grepyFunction(reqs[0]);
-    try expectContains(helpers.str(grepy_fn.get("description").?), "Before changing a function, run graph impact on it");
+    // Contrato #45 (v6d): el radio se pide antes de renombrar, borrar o
+    // cambiar la firma.
+    try expectContains(helpers.str(grepy_fn.get("description").?), "before renaming, deleting or changing its signature");
     const op = grepy_fn.get("parameters").?.object.get("properties").?.object.get("graph_op").?.object;
     try expectContains(helpers.str(op.get("description").?), "default impact");
     try expectContains(try fx.transcript(), "QUE-ONDA-RESPUESTA");

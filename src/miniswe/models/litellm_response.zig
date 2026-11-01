@@ -160,7 +160,7 @@ pub const LitellmResponseModel = struct {
         const base = litellm.providerBaseUrl(self.opts.model_name, &self.env);
         const url = try std.fmt.allocPrint(alloc, "{s}/responses", .{base});
         const auth = try litellm.authHeaders(alloc, self.opts.model_name, &self.env);
-        const req = litellm.Request{ .url = url, .headers = auth, .body = body_str, .cancel = &ib.abort, .timeout_s = self.timeout_s, .retry = @constCast(&ib.retry) };
+        const req = litellm.Request{ .url = url, .headers = auth, .body = body_str, .cancel = &ib.abort, .timeout_s = self.timeout_s, .retry = @constCast(&ib.retry), .keep_alive = litellm.keepAliveFrom(&self.env) };
 
         defer if (req.retry) |r| r.clear();
         var state = retry_mod.RetryState{ .policy = retry_mod.policyFromEnv(&self.env) };

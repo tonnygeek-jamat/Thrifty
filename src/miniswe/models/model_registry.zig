@@ -256,14 +256,14 @@ pub const entries = [_]Entry{
     .{ .id = "muse-spark-1.2", .route = .cliproxy, .context_window = 1048576, .max_output = 131072, .vision = true, .efforts = &.{ "minimal", "low", "medium", "high", "xhigh" } },
     // opencode
     .{ .id = "muse-spark-1.3", .route = .cliproxy, .context_window = 1048576, .max_output = 131072, .vision = true, .efforts = &.{ "minimal", "low", "medium", "high", "xhigh" } },
-    // inferido
-    .{ .id = "muse-wonder-1.0", .route = .cliproxy, .context_window = 1048576, .max_output = 131072, .vision = true, .efforts = &.{ "minimal", "low", "medium", "high", "xhigh", "max" } },
-    // inferido
-    .{ .id = "muse-wonder-1.0-contributor", .route = .cliproxy, .context_window = 1048576, .max_output = 131072, .vision = true, .efforts = &.{ "minimal", "low", "medium", "high", "xhigh", "max" } },
-    // inferido
-    .{ .id = "muse-wonder-full-1.0", .route = .cliproxy, .context_window = 1048576, .max_output = 131072, .vision = true, .efforts = &.{ "minimal", "low", "medium", "high", "xhigh", "max" } },
-    // inferido
-    .{ .id = "muse-wonder-full-1.0-contributor", .route = .cliproxy, .context_window = 1048576, .max_output = 131072, .vision = true, .efforts = &.{ "minimal", "low", "medium", "high", "xhigh", "max" } },
+    // observado: la sesión a64byxde colapsó en 262 144 (PLAN_PARIDAD_CACHE_DSH B2)
+    .{ .id = "muse-wonder-1.0", .route = .cliproxy, .context_window = 262144, .max_output = 131072, .vision = true, .efforts = &.{ "minimal", "low", "medium", "high", "xhigh", "max" } },
+    // observado: la sesión a64byxde colapsó en 262 144 (PLAN_PARIDAD_CACHE_DSH B2)
+    .{ .id = "muse-wonder-1.0-contributor", .route = .cliproxy, .context_window = 262144, .max_output = 131072, .vision = true, .efforts = &.{ "minimal", "low", "medium", "high", "xhigh", "max" } },
+    // observado: la sesión a64byxde colapsó en 262 144 (PLAN_PARIDAD_CACHE_DSH B2)
+    .{ .id = "muse-wonder-full-1.0", .route = .cliproxy, .context_window = 262144, .max_output = 131072, .vision = true, .efforts = &.{ "minimal", "low", "medium", "high", "xhigh", "max" } },
+    // observado: la sesión a64byxde colapsó en 262 144 (PLAN_PARIDAD_CACHE_DSH B2)
+    .{ .id = "muse-wonder-full-1.0-contributor", .route = .cliproxy, .context_window = 262144, .max_output = 131072, .vision = true, .efforts = &.{ "minimal", "low", "medium", "high", "xhigh", "max" } },
 };
 
 // ---------------------------------------------------------------------------

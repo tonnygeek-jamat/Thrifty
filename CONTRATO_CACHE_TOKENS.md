@@ -17,6 +17,28 @@ lo declara, se cobra al precio de input fresco: subestimar el gasto es peor
 que ser conservador. La llamada de resumen de compactación también se registra
 en `/usage`, el badge y `cost_limit`.
 
+**Actualización (31-oct-2026, `PLAN_PARIDAD_CACHE_DSH.md` fase B):** hasta esta
+fecha la frase anterior solo era cierta para el costo; los tokens del resumen
+no entraban al badge ni a `/usage`. Ahora sí:
+
+- Cada resumen se guarda como registro auxiliar (`aux_calls`, columna
+  `sessions.aux_usage`) con las mismas claves de uso que un mensaje. Entra al
+  badge, a `/usage` (`summary ×N`), a la línea del turno y a `-c`.
+- **Escrituras de cache:** `prompt_tokens_details.cache_write_tokens`,
+  `cache_creation_tokens` y `cache_creation_input_tokens` se leen. El badge
+  las publica como banda `write` solo si son mayores que 0; la banda
+  `uncached` pasa a ser la entrada fresca sin escrituras. El denominador del
+  hit no cambia.
+- **Anthropic Messages:** si el uso trae `cache_read_input_tokens` o
+  `cache_creation_input_tokens`, la entrada total es `input + read + write`.
+- **Uso faltante:** una respuesta sin `usage` guarda los ceros de siempre
+  más `usage_missing: true`. No entra al hit, ni a «last call», ni al
+  segmento `ctx`. `/usage` dice cuántas fueron.
+- **Porcentaje:** un solo formateador, el `formatCacheHitPercent` de DSH
+  (`tui/cache_meter.zig`). Redondea half-up, nunca publica 100% con un hit
+  parcial y usa decimales solo cuando hacen falta. El badge y `/usage`
+  ahora coinciden.
+
 - **Maka** (`apps/desktop/src/renderer/application/contracts/session-inspector/session-inspector-overview-model.ts`,
   `usageTokenSplit`): bandas `cacheRead` / `cacheMiss` / `output`; el total es
   la suma de las filas dibujadas ("the legend and its total cannot disagree");

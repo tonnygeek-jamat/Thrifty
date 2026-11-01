@@ -46,3 +46,48 @@ pub fn lookup(model_name: []const u8) ?u32 {
     }
     return null;
 }
+
+/// Límite de contexto que declara el error de overflow del proveedor:
+/// `This model's maximum context length is 131072 tokens` → 131 072;
+/// `prompt is too long: 210000 tokens > 200000 maximum` → 200 000;
+/// `... exceeds the limit of 262144 tokens` → 262 144. null si el texto no
+/// trae una cifra creíble (≥ 1 000) junto a «maximum», «limit» o «context».
+/// Con ella la TUI aprende la ventana real cuando el registro la sobrestima
+/// (PLAN_PARIDAD_CACHE_DSH B2: muse-wonder registrado en 1M colapsó en 262k).
+pub fn limitFromOverflowText(text: []const u8) ?u32 {
+    var buf: [4096]u8 = undefined;
+    const n = @min(text.len, buf.len);
+    const lower = std.ascii.lowerString(buf[0..n], text[0..n]);
+    // `N maximum`: la cifra justo antes de la palabra.
+    if (std.mem.indexOf(u8, lower, " maximum")) |at| {
+        var end = at;
+        while (end > 0 and lower[end - 1] == ' ') end -= 1;
+        var start = end;
+        while (start > 0 and std.ascii.isDigit(lower[start - 1])) start -= 1;
+        if (end > start) {
+            if (credible(lower[start..end])) |v| return v;
+        }
+    }
+    // `maximum context length is N`, `limit of N`, `context window of N`.
+    for ([_][]const u8{ "maximum", "limit", "context" }) |word| {
+        var from: usize = 0;
+        while (std.mem.indexOfPos(u8, lower, from, word)) |at| {
+            from = at + word.len;
+            var i = from;
+            // La cifra tiene que llegar pronto: «maximum context length is».
+            const stop = @min(lower.len, from + 40);
+            while (i < stop and !std.ascii.isDigit(lower[i])) i += 1;
+            if (i >= stop) continue;
+            var j = i;
+            while (j < lower.len and std.ascii.isDigit(lower[j])) j += 1;
+            if (credible(lower[i..j])) |v| return v;
+        }
+    }
+    return null;
+}
+
+fn credible(digits: []const u8) ?u32 {
+    const v = std.fmt.parseInt(u64, digits, 10) catch return null;
+    if (v < 1000 or v > std.math.maxInt(u32)) return null;
+    return @intCast(v);
+}

@@ -1,0 +1,4 @@
+src/agent/subagent.rs:459
+src/agent/subagent.rs:462
+src/agent/tools/scratchpad.rs:75
+src/agent/tools/scratchpad.rs:81
