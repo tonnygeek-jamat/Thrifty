@@ -23,6 +23,7 @@ pub const grepy_cbm = @import("miniswe/grepy_cbm.zig");
 pub const grepy_runtime = @import("miniswe/grepy_runtime.zig");
 pub const grepy_shape = @import("miniswe/grepy_shape.zig");
 pub const grepy_read = @import("miniswe/grepy_read.zig");
+pub const aider = @import("miniswe/aider.zig");
 pub const grepy_state = @import("miniswe/grepy_state.zig");
 pub const grepy_indexer = @import("miniswe/grepy_indexer.zig");
 pub const grepy_setup = @import("miniswe/grepy_setup.zig");

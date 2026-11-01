@@ -112,6 +112,7 @@ const grepy_shape = @import("../grepy_shape.zig");
 const grepy_runtime = @import("../grepy_runtime.zig");
 const grepy_cbm = @import("../grepy_cbm.zig");
 const grepy_read = @import("../grepy_read.zig");
+const aider = @import("../aider.zig");
 const utf8safe = @import("../utf8safe.zig");
 const serialize_mod = @import("../serialize.zig");
 const ui_render = @import("render.zig");
@@ -233,6 +234,39 @@ pub const Options = struct {
     /// Registro local de uso de Grepy (una línea JSON por llamada); "" = no
     /// se registra (pendiente #1 de Grepy.md).
     grepy_usage_path: []const u8 = "",
+    /// AIDER (src/miniswe/aider.zig): revisión de sintaxis tras editar
+    /// (edit_check, a lo más 3 notas por turno), mapa de Grepy de los
+    /// archivos largos que nombra el usuario, turnos de "solo análisis" sin
+    /// escrituras y las convenciones del proyecto en la nota del primer
+    /// turno. El binario la enciende (`MSWEA_AIDER=0` la apaga); los
+    /// contratos la dejan apagada y nada cambia. Los mapas requieren
+    /// además `grepy_reads`.
+    aider: bool = false,
+    /// Registro local de uso de AIDER (una línea JSON por evento); "" = no
+    /// se registra (`MSWEA_AIDER_USAGE_LOG=0` lo apaga en el binario).
+    aider_usage_path: []const u8 = "",
+    /// Convenciones del proyecto (para el registro de uso): archivo
+    /// relativo, bytes del bloque y si se recortó. "" = no hubo.
+    aider_conventions_file: []const u8 = "",
+    aider_conventions_bytes: usize = 0,
+    aider_conventions_truncated: bool = false,
+    /// AIDER F4: el bloque de convenciones (aider.conventions.render). Viaja
+    /// en la nota del turno cuando NO está ya en lo que se manda: el primer
+    /// turno, y otra vez si una compactación lo sacó; /resume no lo duplica
+    /// (revisión 2026-11-01). "" = sin convenciones.
+    aider_conventions_note: []const u8 = "",
+    /// AIDER F1, para contratos: entorno de los revisores de edit_check
+    /// (terminado en null). null = el del proceso sin NODE_OPTIONS.
+    aider_checker_env: ?[]const ?[*:0]const u8 = null,
+    /// AIDER F3: veto de los comandos que escriben en un turno de "solo
+    /// análisis". false (el default) = solo el aviso en la nota del turno
+    /// (`advisory_note`), sin veto: todo corre y una escritura queda en el
+    /// registro de uso (`analysis_only_write`). true = la nota del veto
+    /// (`turn_note`) y el veto (`veto_output`). Decisión del usuario
+    /// 2026-11-01: el veto frenaba scripts de Python que solo inspeccionaban
+    /// y, sin él, ningún modelo escribió. El binario lo enciende con
+    /// `MSWEA_AIDER_ANALYSIS_VETO=1`.
+    aider_analysis_veto: bool = false,
     /// Header de bienvenida con el robot de Thrifty (welcomeArtHeader). Lo
     /// enciende el binario; apagado, el header es la línea de fx que fijan
     /// los contratos de geometría (2 filas con la de aire).
@@ -1294,6 +1328,35 @@ pub const ThriftyApp = struct {
     /// Pistas de exact ya dadas en esta sesión (una de cada tipo).
     read_hint_definition: bool = false,
     read_hint_concept: bool = false,
+    /// AIDER F1+F5: notas de edit_check ya dadas (archivo + contenido) y
+    /// cuántas lleva el turno del usuario en curso.
+    aider_checks: aider.edit_check.Ledger = .{},
+    /// AIDER: archivos con un error de edit_check avisado y sin arreglar →
+    /// `steps_used` cuando se avisó (para `edit_check_resolved`).
+    aider_pending_errors: std.StringHashMapUnmanaged(usize) = .empty,
+    /// AIDER F3: el mensaje del usuario de este turno pidió solo análisis
+    /// (o el último steering, si lo hubo: `injectSteering` lo vuelve a
+    /// decidir).
+    aider_analysis_only: bool = false,
+    /// AIDER F2: el último mapa COMPLETO mostrado de cada archivo (clave de
+    /// Grepy): hash del contenido de entonces y la llamada del ledger que lo
+    /// trae (graph o un adjunto). Un mapa parcial (lo que falta leer, una
+    /// lectura cortada) no lo reemplaza mientras el contenido sea el mismo.
+    aider_map_hashes: std.StringHashMapUnmanaged(AiderMapShown) = .empty,
+    /// AIDER F2: el ledger tiene llamadas seudo de mensajes del usuario
+    /// (mapas adjuntos): readLedgerValid también mira los mensajes user.
+    aider_user_calls: bool = false,
+    /// AIDER F2: largos de los mensajes del usuario con mapas adjuntos. La
+    /// compactación funde su resumen DELANTE del primer mensaje que queda:
+    /// el mensaje original sigue entero como sufijo y su mapa sigue ahí.
+    aider_user_call_lens: std.ArrayList(usize) = .empty,
+    /// AIDER F2: notas cortas ("already in your context") de este paso que
+    /// todavía no viajaron. Si una compactación saca el mapa que nombran
+    /// antes del request, se reemplazan por el mapa (revisión 2026-11-01).
+    aider_stubs: std.ArrayList(AiderStub) = .empty,
+    /// AIDER F4: las convenciones de la nota del primer turno ya se
+    /// registraron en esta conversación.
+    aider_conventions_logged: bool = false,
     /// Sesiones: directorio, id de esta sesión y catálogo de /resume.
     sessions_dir: []const u8 = "",
     session_id: []const u8 = "",
@@ -1550,6 +1613,11 @@ pub const ThriftyApp = struct {
         self.read_ledger.deinit(self.alloc);
         for (self.read_step_calls.items) |c| self.alloc.free(c);
         self.read_step_calls.deinit(self.alloc);
+        self.aiderResetConversation();
+        self.aider_pending_errors.deinit(self.alloc);
+        self.aider_map_hashes.deinit(self.alloc);
+        self.aider_stubs.deinit(self.alloc);
+        self.aider_user_call_lens.deinit(self.alloc);
         self.alloc.destroy(self);
     }
 
@@ -2554,7 +2622,20 @@ pub const ThriftyApp = struct {
             const harness_note = if (self.pending_harness_note) |note| note else null;
             self.pending_harness_note = null;
             defer if (harness_note) |note| self.alloc.free(note);
-            const model_text = if (harness_note) |note|
+            // AIDER: lo que pide ESTE mensaje (solo análisis, mapas de los
+            // archivos largos que nombra) va en la nota del turno, después
+            // de la de entorno.
+            var aider_turn: AiderTurn = if (self.opts.aider) try self.aiderBeginTurn(text, harness_note) else .{};
+            defer aider_turn.deinit(self.alloc);
+            const aider_note: ?[]u8 = if (aider_turn.note.items.len == 0)
+                null
+            else if (harness_note) |note|
+                try std.fmt.allocPrint(self.alloc, "{s}\n\n{s}", .{ note, aider_turn.note.items })
+            else
+                try self.alloc.dupe(u8, aider_turn.note.items);
+            defer if (aider_note) |note| self.alloc.free(note);
+            const turn_note: ?[]const u8 = if (aider_note) |note| note else harness_note;
+            const model_text = if (turn_note) |note|
                 try std.fmt.allocPrint(self.alloc, "<harness_note>\n{s}\n</harness_note>\n\n{s}", .{ note, text })
             else
                 text;
@@ -2576,6 +2657,15 @@ pub const ThriftyApp = struct {
             try user_msg.put(self.alloc, "role", .{ .string = "user" });
             try user_msg.put(self.alloc, "content", try self.buildUserContent(model_text, send_images));
             try self.messages.append(self.alloc, .{ .object = user_msg });
+            // AIDER F2: los mapas adjuntos cuentan como mostrados mientras
+            // este mensaje siga en el contexto.
+            if (aider_turn.maps.items.len > 0) {
+                if (userTextOf(self.messages.items[self.messages.items.len - 1])) |sent| {
+                    self.aiderRegisterAttachments(sent, aider_turn.maps.items) catch |err| {
+                        if (err == error.OutOfMemory) return err;
+                    };
+                }
+            }
             // finding `limite-imagenes-sesion`:
             // Sacar de attached_images las imágenes referenciadas (sin reiniciar image_counter)
             for (images) |img| {
@@ -2940,6 +3030,11 @@ pub const ThriftyApp = struct {
             try user_msg.put(self.alloc, "role", .{ .string = "user" });
             try user_msg.put(self.alloc, "content", try self.buildUserContent(wrapped, send_images));
             try self.messages.append(self.alloc, .{ .object = user_msg });
+            // AIDER F3: el modo de solo análisis sigue al último mensaje del
+            // usuario, también a un steering: "ok, ahora arreglalo" lo saca
+            // (el arreglo pedido ni se veta ni cuenta como escritura) y "solo
+            // análisis" lo pone (revisión 2026-11-01, F3-W2).
+            if (self.opts.aider) self.aider_analysis_only = aider.analysis_only.detect(text);
             self.composer.composer_history.record(self.alloc, 100, text, &.{}, &.{}, &.{}, &.{}) catch {};
             self.syncComposerHistory();
         }
@@ -3145,6 +3240,8 @@ pub const ThriftyApp = struct {
         // Grepy en la lectura: las llamadas del paso anterior ya están (o
         // no) en el historial; el ledger las valida desde ahí.
         self.clearStepCalls();
+        // AIDER: las notas cortas del paso anterior ya viajaron.
+        self.aiderClearStubs();
         // El contenido intermedio del assistant (el que acompaña a un tool
         // call) NO es una respuesta: solo se pinta en dim si /verbose está
         // activo, y nunca en el paso que hace submit (esa es la respuesta).
@@ -3443,11 +3540,31 @@ pub const ThriftyApp = struct {
                 if (fsutil.readFileAlloc(a, key)) |content| {
                     if (content.len <= grepy_read.max_file_bytes) {
                         const fl = try grepy_read.splitFileLines(a, content);
-                        const map = try grepy_read.fileMapFor(a, engine, text, key, fl.lines);
-                        text = try grepy_read.formatFullMap(a, query, @intCast(fl.lines.len), map);
-                        rc = 0;
-                        map_key = key;
-                        engine = @tagName(map.source);
+                        const hash: u64 = if (self.opts.aider) aiderContentHash(content) else 0;
+                        // AIDER: el mapa ya está en el contexto (otro graph,
+                        // el de lo que falta leer o un adjunto) y el archivo
+                        // no cambió desde entonces: la nota corta, no otra
+                        // copia. Si cambió o el mapa salió del contexto, como
+                        // siempre.
+                        if (self.opts.aider and self.opts.grepy_reads and self.aiderMapAbove(key, hash, try self.readLedgerValid(a))) {
+                            text = try aider.mentions.mapRepeatNote(a, query);
+                            rc = 0;
+                            self.logAider(.{ .feature = .map_repeat_avoided, .file = query, .lines = fl.lines.len, .source = "graph" });
+                            // Si una compactación saca ese mapa antes del
+                            // request, la nota se cambia por el mapa.
+                            self.aiderRecordStub(callIdOf(action), key, query, text, hash);
+                        } else {
+                            const map = try grepy_read.fileMapFor(a, engine, text, key, fl.lines);
+                            text = try grepy_read.formatFullMap(a, query, @intCast(fl.lines.len), map);
+                            rc = 0;
+                            map_key = key;
+                            engine = @tagName(map.source);
+                            if (self.opts.aider and self.opts.grepy_reads) {
+                                const call_id = callIdOf(action);
+                                const ci: ?u32 = if (call_id.len > 0) try self.read_ledger.callIndex(self.alloc, call_id) else null;
+                                self.aiderNoteMapHash(key, hash, ci);
+                            }
+                        }
                     }
                 } else |_| {}
             } else |_| {}
@@ -3640,6 +3757,28 @@ pub const ThriftyApp = struct {
             }
             try present.put(a, id.string, {});
         }
+        // AIDER F2: un mapa adjunto a un mensaje del usuario vale mientras
+        // ese mensaje siga, tal cual, en lo que se manda.
+        if (self.aider_user_calls) {
+            var first_user = true;
+            for (view) |msg| {
+                if (msg != .object) continue;
+                const role = msg.object.get("role") orelse continue;
+                if (role != .string or !std.mem.eql(u8, role.string, "user")) continue;
+                const t = userTextOf(msg) orelse continue;
+                const merged = first_user;
+                first_user = false;
+                if (std.mem.indexOf(u8, t, "<elided_chars>") != null) continue;
+                var buf: [aider_user_call_len]u8 = undefined;
+                try present.put(a, try a.dupe(u8, aiderUserCallId(&buf, t)), {});
+                // El resumen de una compactación va DELANTE del primer
+                // mensaje que queda: el original sigue entero al final.
+                if (merged) for (self.aider_user_call_lens.items) |l| {
+                    if (l >= t.len) continue;
+                    try present.put(a, try a.dupe(u8, aiderUserCallId(&buf, t[t.len - l ..])), {});
+                };
+            }
+        }
         for (self.read_step_calls.items) |id| try present.put(a, id, {});
         for (calls, 0..) |c, i| valid[i] = present.contains(c);
         return valid;
@@ -3721,6 +3860,9 @@ pub const ThriftyApp = struct {
         const base = self.sessionDirAlloc(a) catch return out;
         const files = try a.alloc(?grepy_read.FileLines, rc.pieces.len);
         const infos = try a.alloc(?grepy_read.FileInfo, rc.pieces.len);
+        // AIDER: hash del contenido de cada archivo (para no repetir su mapa).
+        const hashes = try a.alloc(u64, rc.pieces.len);
+        @memset(hashes, 0);
         var op: []const u8 = "";
         for (rc.pieces, 0..) |p, i| {
             files[i] = null;
@@ -3730,6 +3872,7 @@ pub const ThriftyApp = struct {
             const key = std.fs.path.resolve(a, &.{ base, rc.dir, p.file.path }) catch return out;
             const content = fsutil.readFileAlloc(a, key) catch return out;
             if (content.len > grepy_read.max_file_bytes) return out;
+            if (self.opts.aider) hashes[i] = aiderContentHash(content);
             const fl = try grepy_read.splitFileLines(a, content);
             files[i] = fl;
             infos[i] = .{ .key = key, .shown_path = p.file.path, .lines = fl.lines };
@@ -3750,6 +3893,15 @@ pub const ThriftyApp = struct {
         const ci = try self.read_ledger.callIndex(self.alloc, call_id);
         for (p.shown) |s| try self.read_ledger.record(self.alloc, s.key, s.line, s.text, ci);
         for (p.maps) |k| try self.read_ledger.recordMap(self.alloc, k, ci);
+        if (self.opts.aider) for (p.maps) |k| {
+            for (infos, 0..) |maybe, i| {
+                const info = maybe orelse continue;
+                if (std.mem.eql(u8, info.key, k)) {
+                    self.aiderNoteMapHash(k, hashes[i], null);
+                    break;
+                }
+            }
+        };
         self.noteStepCall(call_id);
         const final = p.text orelse actual;
         self.logReadUsage(a, call_id, op, if (p.maps.len > 0) map_source else "", actual.len, final.len, p.kinds);
@@ -3776,6 +3928,499 @@ pub const ThriftyApp = struct {
             .kinds = kinds,
         }) catch return;
         fsutil.appendFile(a, self.opts.grepy_usage_path, line, grepy_usage_max_bytes) catch {};
+    }
+
+    // ---------------------------------------------------------------------
+    // AIDER (src/miniswe/aider.zig, 2026-11-01): ideas de aider bajo la
+    // bandera `opts.aider`. Con la bandera apagada nada de esto corre.
+    // ---------------------------------------------------------------------
+
+    /// Una línea por evento en el registro local de uso de AIDER (si está
+    /// activo). Un error al escribir nunca afecta a la sesión.
+    fn logAider(self: *ThriftyApp, ev: aider.usage.Event) void {
+        if (!self.opts.aider or self.opts.aider_usage_path.len == 0) return;
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const line = aider.usage.line(a, fsutil.nowF64(), self.session_id, ev) catch return;
+        fsutil.appendFile(a, self.opts.aider_usage_path, line, aider.usage.max_bytes) catch {};
+    }
+
+    /// Veto de solo análisis: solo el programa vetado (nunca argumentos).
+    fn logAiderVeto(self: *ThriftyApp, cmd: []const u8) void {
+        if (self.opts.aider_usage_path.len == 0) return;
+        const summary = aider.usage.cmdSummary(self.alloc, cmd) catch return;
+        defer self.alloc.free(summary);
+        self.logAider(.{ .feature = .analysis_only_veto, .cmd = summary });
+    }
+
+    /// Escrituras en un turno de solo análisis sin veto: solo el programa
+    /// (nunca argumentos ni contenido) y cuántos archivos cambió; sin rutas.
+    /// Las del proyecto son `analysis_only_write`; las de afuera (un script
+    /// de prueba en /tmp) van aparte, `analysis_only_outside_write`: no
+    /// cambian el proyecto (revisión 2026-11-01, F3-W1).
+    fn logAiderWrites(self: *ThriftyApp, cmd: []const u8, changes: []const edit_watch.Change) void {
+        if (self.opts.aider_usage_path.len == 0) return;
+        var inside: usize = 0;
+        for (changes) |ch| {
+            if (aider.analysis_only.insideProject(ch.path)) inside += 1;
+        }
+        const outside = changes.len - inside;
+        const summary = aider.usage.cmdSummary(self.alloc, cmd) catch return;
+        defer self.alloc.free(summary);
+        if (inside > 0) self.logAider(.{ .feature = .analysis_only_write, .cmd = summary, .files = inside });
+        if (outside > 0) self.logAider(.{ .feature = .analysis_only_outside_write, .cmd = summary, .files = outside });
+    }
+
+    /// Conversación nueva (/clear, /new, /resume): el modelo no vio ninguna
+    /// nota de AIDER de la anterior; tope, avisos y modo vuelven a cero.
+    fn aiderResetConversation(self: *ThriftyApp) void {
+        self.aider_checks.deinit(self.alloc);
+        self.aider_checks = .{};
+        var it = self.aider_pending_errors.iterator();
+        while (it.next()) |e| self.alloc.free(e.key_ptr.*);
+        self.aider_pending_errors.clearRetainingCapacity();
+        var mit = self.aider_map_hashes.iterator();
+        while (mit.next()) |e| self.alloc.free(e.key_ptr.*);
+        self.aider_map_hashes.clearRetainingCapacity();
+        self.aiderClearStubs();
+        self.aider_analysis_only = false;
+        self.aider_conventions_logged = false;
+    }
+
+    /// Tope de tiempo de edit_check por comando (cada revisión tarda ~45 ms;
+    /// el plazo de una sola es de 5 s).
+    const aider_check_budget_s: f64 = 10;
+
+    /// Un archivo editado que hay que revisar (lo arma el hilo de la TUI;
+    /// el resultado lo llena el hilo revisor).
+    const AiderCheckJob = struct {
+        path: []const u8,
+        lang: aider.edit_check.Lang,
+        before: ?[]const u8,
+        after: []const u8,
+        key: u64,
+        /// Tenía un error avisado sin arreglar: si la edición no trae
+        /// errores nuevos, se revisa si quedó limpio del todo.
+        pending: bool,
+        done: bool = false,
+        issues: ?[]aider.edit_check.Issue = null,
+        clean: ?bool = null,
+        ms: u64 = 0,
+    };
+
+    /// Lo que comparte el hilo revisor con la TUI. Solo el revisor escribe
+    /// en `arena` y en los jobs hasta que `finished` sube.
+    const AiderCheckBatch = struct {
+        jobs: []AiderCheckJob,
+        arena: std.heap.ArenaAllocator,
+        /// Notas que todavía caben en el turno: con tantos archivos con
+        /// errores nuevos el revisor para (lo demás ni se revisa).
+        room: u32,
+        opts: aider.edit_check.RunOptions,
+        finished: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    };
+
+    fn runAiderChecksThread(batch: *AiderCheckBatch) void {
+        defer {
+            batch.finished.store(1, .release);
+            std.Io.futexWake(io_mod.getIo(), u32, &batch.finished.raw, 1);
+        }
+        const ec = aider.edit_check;
+        const a = batch.arena.allocator();
+        const started = fsutil.nowF64();
+        var found: u32 = 0;
+        for (batch.jobs) |*job| {
+            if (found >= batch.room) break;
+            if (batch.opts.abort) |flag| if (flag.load(.acquire)) break;
+            // Un comando que editó muchos archivos con un revisor lento: lo
+            // que falta no se revisa (mejor callar que frenar).
+            if (fsutil.nowF64() - started > aider_check_budget_s) break;
+            const t0 = fsutil.nowF64();
+            job.issues = ec.checkEditWith(a, job.path, job.before, job.after, batch.opts) catch null;
+            if (job.issues) |list| {
+                if (list.len > 0) {
+                    found += 1;
+                } else if (job.pending) {
+                    // ¿Arregló un error avisado? Tiene que quedar limpio del
+                    // todo, no solo sin errores nuevos.
+                    if (ec.runCheckWith(a, job.lang, job.after, batch.opts) catch null) |now| job.clean = now.len == 0;
+                }
+            }
+            job.ms = @intFromFloat(@max(0, (fsutil.nowF64() - t0) * 1000));
+            job.done = true;
+        }
+    }
+
+    /// AIDER F1+F5: revisa la sintaxis de cada archivo que el comando editó
+    /// y devuelve las notas (sin las etiquetas `<edit_check>`) con los
+    /// errores NUEVOS respecto de antes de la edición; null si no hay nada
+    /// que decir. A lo más `edit_check.max_notes_per_turn` notas por turno
+    /// del usuario y nunca la misma (archivo + contenido) dos veces: con el
+    /// tope alcanzado o la nota ya dada, ni se revisa. Los revisores corren
+    /// en un hilo mientras la TUI sigue pintando y leyendo el teclado: Esc
+    /// mata el revisor en curso (revisión 2026-11-01).
+    fn aiderEditCheck(self: *ThriftyApp, changes: []const edit_watch.Change) !?[]u8 {
+        const ec = aider.edit_check;
+        if (self.aider_checks.exhausted()) return null;
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var jobs: std.ArrayList(AiderCheckJob) = .empty;
+        for (changes) |c| {
+            const after = c.after orelse continue;
+            const lang = ec.langFor(c.path) orelse continue;
+            const key = ec.contentKey(c.path, after);
+            if (self.aider_checks.seen.contains(key)) continue;
+            try jobs.append(a, .{ .path = c.path, .lang = lang, .before = c.before, .after = after, .key = key, .pending = self.aider_pending_errors.contains(c.path) });
+        }
+        if (jobs.items.len == 0) return null;
+
+        const batch = try a.create(AiderCheckBatch);
+        batch.* = .{
+            .jobs = jobs.items,
+            .arena = std.heap.ArenaAllocator.init(std.heap.page_allocator),
+            .room = ec.max_notes_per_turn -| self.aider_checks.turn_notes,
+            .opts = .{ .envp = self.opts.aider_checker_env, .abort = &self.ib.abort },
+        };
+        defer batch.arena.deinit();
+        if (std.Thread.spawn(.{}, runAiderChecksThread, .{batch})) |thread| {
+            // Repinta cada ~90 ms (reloj, teclado, Esc) y sale en cuanto el
+            // revisor termina, como un comando.
+            while (batch.finished.load(.acquire) == 0) {
+                _ = self.pollCancelled();
+                waitWord(&batch.finished, 0, command_repaint_ms);
+                if (batch.finished.load(.acquire) != 0) break;
+                self.paintFrame() catch {};
+            }
+            thread.join();
+        } else |_| {
+            runAiderChecksThread(batch);
+        }
+
+        var block: std.ArrayList(u8) = .empty;
+        for (batch.jobs) |job| {
+            if (!job.done) break;
+            const issues = job.issues orelse continue;
+            if (issues.len == 0) {
+                if (job.clean) |clean| if (clean) {
+                    if (self.aider_pending_errors.get(job.path)) |noted_at| {
+                        self.logAider(.{ .feature = .edit_check_resolved, .file = job.path, .lang = @tagName(job.lang), .steps = self.steps_used -| noted_at });
+                    }
+                    if (self.aider_pending_errors.fetchRemove(job.path)) |kv| self.alloc.free(kv.key);
+                };
+                self.logAider(.{ .feature = .edit_check, .file = job.path, .lang = @tagName(job.lang), .new_errors = 0, .ms = job.ms });
+                continue;
+            }
+            const noted = try self.aider_checks.admit(self.alloc, job.key);
+            self.logAider(.{ .feature = .edit_check, .file = job.path, .lang = @tagName(job.lang), .new_errors = issues.len, .noted = noted, .ms = job.ms });
+            if (!noted) continue;
+            try block.appendSlice(a, try ec.renderNote(a, job.path, issues, job.after));
+            const gop = try self.aider_pending_errors.getOrPut(self.alloc, job.path);
+            if (!gop.found_existing) {
+                gop.key_ptr.* = self.alloc.dupe(u8, job.path) catch |err| {
+                    self.aider_pending_errors.removeByPtr(gop.key_ptr);
+                    return err;
+                };
+            }
+            gop.value_ptr.* = self.steps_used;
+        }
+        if (block.items.len == 0) return null;
+        return try self.alloc.dupe(u8, block.items);
+    }
+
+    /// Lo que AIDER suma a un turno nuevo del usuario.
+    const AiderTurn = struct {
+        /// Texto para la nota del arnés de este turno (vacío = nada).
+        note: std.ArrayList(u8) = .empty,
+        /// Mapas adjuntos (se registran en el ledger cuando el mensaje ya
+        /// tiene su contenido final).
+        maps: std.ArrayList(AiderAttachedMap) = .empty,
+
+        fn deinit(self: *AiderTurn, alloc: std.mem.Allocator) void {
+            self.note.deinit(alloc);
+            for (self.maps.items) |m| alloc.free(m.key);
+            self.maps.deinit(alloc);
+        }
+    };
+
+    /// `full`: el adjunto vale por el mapa que daría `graph node <archivo>`
+    /// (mismo motor y sin recortar más que graph).
+    const AiderAttachedMap = struct { key: []u8, hash: u64, full: bool };
+
+    /// El último mapa COMPLETO de un archivo que vio el modelo: hash del
+    /// contenido de entonces y la llamada del ledger que lo trae.
+    const AiderMapShown = struct { hash: u64, full_call: ?u32 };
+
+    /// Una nota corta de `graph` que todavía no viajó.
+    const AiderStub = struct { call_id: []u8, key: []u8, query: []u8, note: []u8, hash: u64 };
+
+    fn aiderClearStubs(self: *ThriftyApp) void {
+        for (self.aider_stubs.items) |st| {
+            self.alloc.free(st.call_id);
+            self.alloc.free(st.key);
+            self.alloc.free(st.query);
+            self.alloc.free(st.note);
+        }
+        self.aider_stubs.clearRetainingCapacity();
+    }
+
+    fn aiderRecordStub(self: *ThriftyApp, call_id: []const u8, key: []const u8, query: []const u8, note: []const u8, hash: u64) void {
+        if (call_id.len == 0) return;
+        const st: AiderStub = .{
+            .call_id = self.alloc.dupe(u8, call_id) catch return,
+            .key = self.alloc.dupe(u8, key) catch return,
+            .query = self.alloc.dupe(u8, query) catch return,
+            .note = self.alloc.dupe(u8, note) catch return,
+            .hash = hash,
+        };
+        self.aider_stubs.append(self.alloc, st) catch {};
+    }
+
+    /// Tras una compactación ANTES del request: cada nota corta de este
+    /// paso cuyo mapa ya no está en lo que se manda se reemplaza, en su
+    /// observación, por el mapa completo (revisión 2026-11-01,
+    /// autocompact-race-stale-stub). Nunca viaja un "ya está arriba" falso.
+    fn aiderRepairStubs(self: *ThriftyApp) void {
+        if (!self.opts.aider or self.aider_stubs.items.len == 0) return;
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const valid = self.readLedgerValid(a) catch return;
+        for (self.aider_stubs.items) |st| {
+            if (self.aiderMapAbove(st.key, st.hash, valid)) continue;
+            self.aiderRepairStub(a, st) catch {};
+        }
+        self.aiderClearStubs();
+    }
+
+    fn aiderRepairStub(self: *ThriftyApp, a: std.mem.Allocator, st: AiderStub) !void {
+        const content = try fsutil.readFileAlloc(a, st.key);
+        if (content.len > grepy_read.max_file_bytes) return;
+        const fl = try grepy_read.splitFileLines(a, content);
+        const map = (try self.readMapFor(a, st.key, fl.lines)) orelse return;
+        const full = try grepy_read.formatFullMap(a, st.query, @intCast(fl.lines.len), map);
+        const text = try grepy_shape.budgetPlain(a, full, grepy_shape.budget_cp);
+        var i = self.messages.items.len;
+        while (i > 0) {
+            i -= 1;
+            const msg = self.messages.items[i];
+            if (msg != .object) continue;
+            const id = msg.object.get("tool_call_id") orelse continue;
+            if (id != .string or !std.mem.eql(u8, id.string, st.call_id)) continue;
+            const c = msg.object.get("content") orelse return;
+            if (c != .string) return;
+            const at = std.mem.indexOf(u8, c.string, st.note) orelse return;
+            const fixed = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}", .{ c.string[0..at], text, c.string[at + st.note.len ..] });
+            try self.messages.items[i].object.put(self.alloc, "content", .{ .string = fixed });
+            const ci = try self.read_ledger.callIndex(self.alloc, st.call_id);
+            try self.read_ledger.recordMap(self.alloc, st.key, ci);
+            self.aiderNoteMapHash(st.key, aiderContentHash(content), ci);
+            return;
+        }
+    }
+
+    /// ¿La compactación automática correrá antes del próximo request si se
+    /// suman `extra_chars`? (Entonces lo que está arriba puede no viajar.)
+    fn aiderCompactionSoon(self: *const ThriftyApp, extra_chars: usize) bool {
+        const threshold = self.compactionThreshold() orelse return false;
+        if (self.messages.items.len + 1 < 4) return false;
+        return self.estimatedContextTokens() +| (extra_chars / 4) >= threshold;
+    }
+
+    /// Turno nuevo del usuario: el tope de edit_check vuelve a cero, el modo
+    /// de solo análisis se decide con ESTE mensaje, las convenciones viajan
+    /// si no están ya en lo que se manda y los archivos largos que nombra
+    /// traen su mapa.
+    fn aiderBeginTurn(self: *ThriftyApp, text: []const u8, sent_note: ?[]const u8) !AiderTurn {
+        var turn: AiderTurn = .{};
+        errdefer turn.deinit(self.alloc);
+        self.aider_checks.startTurn();
+        self.aiderClearStubs();
+        // F4 primero: así sigue a la nota de entorno, como antes.
+        if (self.opts.aider_conventions_note.len > 0 and !self.aiderConventionsInView(sent_note)) {
+            try turn.note.appendSlice(self.alloc, self.opts.aider_conventions_note);
+            self.logAider(.{
+                .feature = .conventions,
+                .file = self.opts.aider_conventions_file,
+                .bytes = self.opts.aider_conventions_bytes,
+                .truncated = self.opts.aider_conventions_truncated,
+            });
+        }
+        self.aider_analysis_only = aider.analysis_only.detect(text);
+        if (self.aider_analysis_only) {
+            if (turn.note.items.len > 0) try turn.note.appendSlice(self.alloc, "\n\n");
+            // Sin veto (el default), el aviso; con el veto, la nota que
+            // anuncia los 'Not run'.
+            try turn.note.appendSlice(self.alloc, if (self.opts.aider_analysis_veto) aider.analysis_only.turn_note else aider.analysis_only.advisory_note);
+            self.logAider(.{ .feature = .analysis_only_turn });
+        }
+        if (self.opts.grepy_reads) {
+            self.aiderMentionMaps(text, &turn) catch |err| {
+                if (err == error.OutOfMemory) return err;
+            };
+        }
+        // F4 (binarios que aún meten las convenciones en la nota de
+        // entorno): se registran una vez por conversación, al mandarla.
+        if (self.opts.aider_conventions_note.len == 0 and !self.aider_conventions_logged and self.opts.aider_conventions_file.len > 0) {
+            if (sent_note) |n| if (self.opts.initial_harness_note.len > 0 and std.mem.startsWith(u8, n, self.opts.initial_harness_note)) {
+                self.aider_conventions_logged = true;
+                self.logAider(.{
+                    .feature = .conventions,
+                    .file = self.opts.aider_conventions_file,
+                    .bytes = self.opts.aider_conventions_bytes,
+                    .truncated = self.opts.aider_conventions_truncated,
+                });
+            };
+        }
+        return turn;
+    }
+
+    /// ¿El bloque de convenciones ya viaja? En la nota pendiente o en algún
+    /// mensaje del usuario de lo que se manda (una compactación lo saca;
+    /// /resume lo trae de vuelta con la conversación restaurada).
+    fn aiderConventionsInView(self: *ThriftyApp, sent_note: ?[]const u8) bool {
+        const block = self.opts.aider_conventions_note;
+        if (sent_note) |n| if (std.mem.indexOf(u8, n, block) != null) return true;
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const view = self.prunedMessagesForQuery(arena.allocator()) catch return false;
+        for (view) |msg| {
+            if (msg != .object) continue;
+            const role = msg.object.get("role") orelse continue;
+            if (role != .string or !std.mem.eql(u8, role.string, "user")) continue;
+            const t = userTextOf(msg) orelse continue;
+            if (std.mem.indexOf(u8, t, block) != null) return true;
+        }
+        return false;
+    }
+
+    /// AIDER F2: el mapa de Grepy de cada archivo largo del proyecto que
+    /// nombra el mensaje (el mismo de `graph node <ruta>`), salvo que ese
+    /// mapa ya esté en el contexto con el mismo contenido. Todos los mapas
+    /// de un mensaje caben en el presupuesto de UNA salida de graph.
+    fn aiderMentionMaps(self: *ThriftyApp, text: []const u8, turn: *AiderTurn) !void {
+        const m = aider.mentions;
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const cands = try m.extractCandidates(a, text);
+        if (cands.len == 0) return;
+        const base = try self.sessionDirAlloc(a);
+        var fsr = m.FsResolver.init(a, base) catch return;
+        defer fsr.deinit();
+        const rels = try m.resolve(a, base, cands, fsr.resolver(), m.max_files);
+        if (rels.len == 0) return;
+        const valid = try self.readLedgerValid(a);
+        // Si la compactación correrá antes del request, lo de arriba puede
+        // no viajar: se adjunta igual.
+        const compaction_soon = self.aiderCompactionSoon(text.len + grepy_shape.budget_cp);
+        var room: usize = grepy_shape.budget_cp;
+        for (rels) |rel| {
+            if (room < m.min_attachment_cp) break;
+            const key = std.fs.path.resolve(a, &.{ base, rel }) catch continue;
+            const content = fsutil.readFileAlloc(a, key) catch continue;
+            if (content.len > grepy_read.max_file_bytes) continue;
+            const fl = try grepy_read.splitFileLines(a, content);
+            if (fl.lines.len < m.min_lines) continue;
+            const hash = aiderContentHash(content);
+            if (!compaction_soon and self.aiderMapAbove(key, hash, valid)) {
+                self.logAider(.{ .feature = .map_repeat_avoided, .file = rel, .lines = fl.lines.len, .source = "mention" });
+                continue;
+            }
+            const map = (self.readMapFor(a, key, fl.lines) catch null) orelse continue;
+            const map_full = try grepy_read.formatFullMap(a, rel, @intCast(fl.lines.len), map);
+            const map_text = try grepy_shape.budgetPlain(a, map_full, room);
+            const cut_below_graph = room < grepy_shape.budget_cp and map_text.len < map_full.len;
+            const block = try m.renderAttachment(a, rel, fl.lines.len, map_text);
+            room -|= std.unicode.utf8CountCodepoints(map_text) catch map_text.len;
+            if (turn.note.items.len > 0) try turn.note.appendSlice(self.alloc, "\n\n");
+            try turn.note.appendSlice(self.alloc, block);
+            const owned = try self.alloc.dupe(u8, key);
+            const full = !cut_below_graph and m.attachmentStandsForGraph(@tagName(map.source), self.aiderGraphMapEngine(key));
+            turn.maps.append(self.alloc, .{ .key = owned, .hash = hash, .full = full }) catch |err| {
+                self.alloc.free(owned);
+                return err;
+            };
+            self.logAider(.{ .feature = .mention_map, .file = rel, .lines = fl.lines.len, .chars = block.len, .source = @tagName(map.source) });
+        }
+    }
+
+    /// El motor que usaría `graph node <key>` para el mapa del archivo.
+    fn aiderGraphMapEngine(self: *ThriftyApp, key: []const u8) []const u8 {
+        _ = self;
+        const r = grepy_runtime.current orelse return "native";
+        const args: grepy_mod.Args = .{ .query = key, .mode = .graph, .graph_op = .node };
+        return @tagName(grepy_mod.fileMapEngineFor(args, r.buildOptions()));
+    }
+
+    /// Los mapas adjuntos quedan en el ledger de Grepy con una llamada seudo
+    /// que vale mientras ESTE mensaje del usuario siga, tal cual, en lo que
+    /// se manda (una compactación o un rewind lo sacan).
+    fn aiderRegisterAttachments(self: *ThriftyApp, user_text: []const u8, maps: []const AiderAttachedMap) !void {
+        if (maps.len == 0) return;
+        var buf: [aider_user_call_len]u8 = undefined;
+        const ci = try self.read_ledger.callIndex(self.alloc, aiderUserCallId(&buf, user_text));
+        for (maps) |mp| {
+            try self.read_ledger.recordMap(self.alloc, mp.key, ci);
+            self.aiderNoteMapHash(mp.key, mp.hash, if (mp.full) ci else null);
+        }
+        self.aider_user_calls = true;
+        for (self.aider_user_call_lens.items) |l| if (l == user_text.len) return;
+        try self.aider_user_call_lens.append(self.alloc, user_text.len);
+    }
+
+    const aider_user_call_prefix = "aider-user-";
+    const aider_user_call_len = aider_user_call_prefix.len + 16;
+
+    /// Id seudo de un mensaje del usuario: el hash de su texto.
+    fn aiderUserCallId(buf: *[aider_user_call_len]u8, text: []const u8) []const u8 {
+        const h = std.hash.Wyhash.hash(0x6169_6465_725f_7573, text);
+        return std.fmt.bufPrint(buf, "{s}{x:0>16}", .{ aider_user_call_prefix, h }) catch unreachable;
+    }
+
+    fn aiderContentHash(content: []const u8) u64 {
+        return std.hash.Wyhash.hash(0x6169_6465_725f_6d70, content);
+    }
+
+    /// El mapa COMPLETO de `key` (de un graph o un adjunto) sigue en el
+    /// contexto y el archivo no cambió desde que se mostró. Los mapas
+    /// parciales (lo que faltaba leer, el de una lectura cortada) no cuentan.
+    fn aiderMapAbove(self: *ThriftyApp, key: []const u8, hash: u64, valid: []const bool) bool {
+        const shown = self.aider_map_hashes.get(key) orelse return false;
+        const ci = shown.full_call orelse return false;
+        if (ci >= valid.len or !valid[ci]) return false;
+        return shown.hash == hash;
+    }
+
+    /// Se mostró un mapa de `key` con este contenido. `full_call` = la
+    /// llamada del ledger que trae el mapa COMPLETO; null = uno parcial, que
+    /// no borra un completo del mismo contenido (revisión 2026-11-01,
+    /// cut-read-downgrades-full-map).
+    fn aiderNoteMapHash(self: *ThriftyApp, key: []const u8, hash: u64, full_call: ?u32) void {
+        const gop = self.aider_map_hashes.getOrPut(self.alloc, key) catch return;
+        if (!gop.found_existing) {
+            gop.key_ptr.* = self.alloc.dupe(u8, key) catch {
+                self.aider_map_hashes.removeByPtr(gop.key_ptr);
+                return;
+            };
+        } else if (full_call == null and gop.value_ptr.hash == hash) {
+            return;
+        }
+        gop.value_ptr.* = .{ .hash = hash, .full_call = full_call };
+    }
+
+    /// Texto de un mensaje del usuario (cadena o la parte de texto).
+    fn userTextOf(msg: std.json.Value) ?[]const u8 {
+        if (msg != .object) return null;
+        const c = msg.object.get("content") orelse return null;
+        if (c == .string) return c.string;
+        if (c == .array) for (c.array.items) |p| {
+            if (p != .object) continue;
+            const t = p.object.get("text") orelse continue;
+            if (t == .string) return t.string;
+        };
+        return null;
     }
 
     const FollowupResult = struct { text: []const u8, rc: i64 };
@@ -3808,6 +4453,19 @@ pub const ThriftyApp = struct {
             try results.append(self.alloc, .{ .cmd = cmd, .out = out, .label = null, .title = "Not run: search with Grepy" });
             return .next;
         }
+        // AIDER F3 con el veto encendido (`aider_analysis_veto`, opcional):
+        // el usuario pidió solo análisis en este turno: lo que escribe no
+        // corre (lecturas, Grepy, builds y tests sí). Mismo flujo que el
+        // veto de Grepy: la observación explica y el resto sigue.
+        if (self.opts.aider and self.opts.aider_analysis_veto and self.aider_analysis_only and label == null and
+            !parallel_execution.isReadOnlyAction(action) and !aider.analysis_only.isAllowedCommand(cmd))
+        {
+            const out = try self.rejectedOutput(aider.analysis_only.veto_output);
+            try outputs.append(self.alloc, out);
+            try results.append(self.alloc, .{ .cmd = cmd, .out = out, .label = null, .title = "Not run: analysis only" });
+            self.logAiderVeto(cmd);
+            return .next;
+        }
         self.stream.command_count += 1;
         // Mientras corre un comando de la sesión (y su radio), el indexador
         // de Grepy no arranca pasos: el radio consulta el índice de ANTES.
@@ -3823,7 +4481,7 @@ pub const ThriftyApp = struct {
         // Foto de los archivos que el comando nombra: al terminar se sabe
         // qué editó, se pinta su diff y, si cambió una firma, se corre su
         // radio (las búsquedas de Grepy no editan).
-        var watch: ?edit_watch.Snapshot = if ((self.opts.tool_rows == .detailed or self.opts.edit_radius) and label == null)
+        var watch: ?edit_watch.Snapshot = if ((self.opts.tool_rows == .detailed or self.opts.edit_radius or self.opts.aider) and label == null)
             edit_watch.capture(self.alloc, if (self.opts.cwd.len > 0) self.opts.cwd else ".", cmd) catch null
         else
             null;
@@ -3850,6 +4508,12 @@ pub const ThriftyApp = struct {
         // esos archivos: se anotan (también si el paso se interrumpe) y el
         // indexador los refresca cuando termine el comando y su radio.
         if (label == null) self.noteWorkspaceWrite(action, changes);
+        // AIDER F3 sin veto (el default): una escritura en un turno de solo
+        // análisis queda en el registro de uso (solo lo que edit_watch ve;
+        // las de fuera del proyecto, aparte).
+        if (self.opts.aider and !self.opts.aider_analysis_veto and self.aider_analysis_only and changes.len > 0) {
+            self.logAiderWrites(cmd, changes);
+        }
         if (self.ib.take()) |interrupt| {
             // El comando actual SÍ corrió (p. ej. el echo que dispara
             // COMPLETE_TASK): su bloque se conserva antes de cerrar.
@@ -3878,6 +4542,31 @@ pub const ThriftyApp = struct {
             var obj = try out_v.object.clone(self.alloc);
             try obj.put(self.alloc, "output", .{ .string = try self.alloc.dupe(u8, note.items) });
             out_v = .{ .object = obj };
+        }
+        // AIDER F1+F5: los errores de sintaxis NUEVOS de lo que el comando
+        // editó viajan en la misma observación, después del radio (la fila
+        // del TUI conserva la salida sin anotar, como con el radio).
+        if (self.opts.aider and changes.len > 0 and !self.cancel_requested and out_v == .object) {
+            if (try self.aiderEditCheck(changes)) |block| {
+                defer self.alloc.free(block);
+                var note: std.ArrayList(u8) = .empty;
+                defer note.deinit(self.alloc);
+                try note.appendSlice(self.alloc, outputTextOf(out_v));
+                try note.appendSlice(self.alloc, "\n\n<edit_check>\n");
+                try note.appendSlice(self.alloc, block);
+                try note.appendSlice(self.alloc, "</edit_check>");
+                const text = try self.alloc.dupe(u8, note.items);
+                if (radius.len > 0) {
+                    // El radio ya clonó la salida: se reemplaza su texto.
+                    const old = outputTextOf(out_v);
+                    try out_v.object.put(self.alloc, "output", .{ .string = text });
+                    self.alloc.free(old);
+                } else {
+                    var obj = try out_v.object.clone(self.alloc);
+                    try obj.put(self.alloc, "output", .{ .string = text });
+                    out_v = .{ .object = obj };
+                }
+            }
         }
         try outputs.append(self.alloc, out_v);
         try results.append(self.alloc, .{ .cmd = cmd, .out = out, .label = label, .title = title, .changes = changes, .radius = radius });
@@ -4483,7 +5172,9 @@ pub const ThriftyApp = struct {
         // presupuesto, se resume ANTES de enviarlo. El turno sigue aunque la
         // compactación no pueda hacer nada (siempre hay fallback determinista).
         if (self.shouldAutoCompact()) {
-            _ = self.runCompaction(m, null) catch {};
+            const compacted = self.runCompaction(m, null) catch false;
+            // AIDER: una nota "ya está arriba" de este paso no viaja sin su mapa.
+            if (compacted) self.aiderRepairStubs();
             try self.paintFrame();
         }
         // Guardas de terminación del original (default.py query()): el
@@ -4569,6 +5260,7 @@ pub const ThriftyApp = struct {
                 self.learnWindowFromOverflow(m.lastProviderErrorText()) catch {};
                 const reduced = self.runCompactionMode(m, null, .overflow) catch false;
                 if (reduced) {
+                    self.aiderRepairStubs();
                     try self.paintFrame();
                     return try self.fetchReply(m);
                 }
@@ -5609,6 +6301,8 @@ pub const ThriftyApp = struct {
         // La conversación nueva vuelve a empezar sin contexto: la nota de
         // entorno del primer turno es lo que le dice al modelo dónde está.
         self.reseedEnvironmentNote();
+        // AIDER: tope, avisos y modo de solo análisis son de la anterior.
+        self.aiderResetConversation();
         self.undo.clear(self.alloc);
         if (self.session_lock) |*lock| lock.release();
         self.session_lock = null;
@@ -5802,6 +6496,8 @@ pub const ThriftyApp = struct {
         // restaurada puede venir de otro directorio y su nota dice el cwd de
         // entonces (correcto para esos turnos; el nuevo turno actualiza).
         self.reseedEnvironmentNote();
+        // AIDER: la sesión restaurada empieza sin tope ni modo de análisis.
+        self.aiderResetConversation();
         self.undo.clear(self.alloc);
 
         // Mensajes: el system prompt es el de ESTE proceso (directorio,

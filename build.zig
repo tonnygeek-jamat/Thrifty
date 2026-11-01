@@ -96,6 +96,11 @@ const contracts = [_]Contract{
     .{ .name = "grepy-commands", .path = "tests/unit/grepy_commands_test.zig", .kind = .unit },
     .{ .name = "grepy-shape", .path = "tests/unit/grepy_shape_test.zig", .kind = .unit },
     .{ .name = "grepy-read", .path = "tests/unit/grepy_read_test.zig", .kind = .unit },
+    // AIDER (MSWEA_AIDER): ideas de aider adaptadas, bajo una bandera
+    .{ .name = "aider-edit-check", .path = "tests/unit/aider_edit_check_test.zig", .kind = .unit },
+    .{ .name = "aider-mentions", .path = "tests/unit/aider_mentions_test.zig", .kind = .unit },
+    .{ .name = "aider-analysis-only", .path = "tests/unit/aider_analysis_only_test.zig", .kind = .unit },
+    .{ .name = "aider-conventions", .path = "tests/unit/aider_conventions_test.zig", .kind = .unit },
     .{ .name = "grepy-radius", .path = "tests/unit/grepy_radius_test.zig", .kind = .unit },
     .{ .name = "grepy-lifecycle", .path = "tests/unit/grepy_lifecycle_test.zig", .kind = .unit },
     // radio obligatorio (codegraph impact) tras editar una definición
@@ -171,6 +176,8 @@ const contracts = [_]Contract{
     .{ .name = "grepy-v2", .path = "tests/integration/grepy_v2_test.zig", .kind = .integration },
     .{ .name = "grepy-eval-sync", .path = "tests/integration/grepy_eval_sync_test.zig", .kind = .integration },
     .{ .name = "grepy-read", .path = "tests/integration/grepy_read_test.zig", .kind = .integration },
+    // AIDER (MSWEA_AIDER) con transporte HTTP y shell reales
+    .{ .name = "aider", .path = "tests/integration/aider_test.zig", .kind = .integration },
     .{ .name = "session-resume", .path = "tests/integration/session_resume_test.zig", .kind = .integration },
     .{ .name = "session-prune", .path = "tests/integration/session_prune_test.zig", .kind = .integration },
     .{ .name = "tui-model-filter", .path = "tests/integration/tui_model_filter_test.zig", .kind = .integration },
@@ -216,6 +223,8 @@ const contracts = [_]Contract{
     // radio obligatorio con el binario y el codegraph reales (PTY)
     .{ .name = "edit-radius", .path = "tests/e2e/edit_radius_test.zig", .kind = .e2e },
     .{ .name = "grepy-read", .path = "tests/e2e/grepy_read_test.zig", .kind = .e2e },
+    // AIDER en el binario real (PTY + servidor falso + zig real)
+    .{ .name = "aider", .path = "tests/e2e/aider_test.zig", .kind = .e2e },
     // arranque de Grepy sin bloquear, refresco de fondo y Zig (PTY + fakes)
     .{ .name = "grepy-lifecycle", .path = "tests/e2e/grepy_lifecycle_test.zig", .kind = .e2e },
     .{ .name = "tui-sessions", .path = "tests/e2e/tui_sessions_test.zig", .kind = .e2e },

@@ -897,6 +897,28 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     // del PRIMER turno, no dentro del system prompt: así el prefijo del cache
     // no depende del proyecto y el proveedor lo reusa entre sesiones.
     const environment_note = try tui.system_prompt.environmentNote(a, template_vars);
+    // AIDER (src/miniswe/aider.zig): encendida por defecto, MSWEA_AIDER=0 la
+    // apaga. Independiente de Grepy (solo los mapas de archivos nombrados
+    // necesitan además MSWEA_GREPY_READS).
+    const aider_on = !std.mem.eql(u8, env.get("MSWEA_AIDER") orelse "1", "0");
+    // F4: las convenciones del proyecto (AGENTS.md, CONVENTIONS.md o
+    // CLAUDE.md: la primera con contenido real, recortada) viajan en la nota
+    // del turno, después del entorno, cuando no están ya en lo que se manda:
+    // el primer turno y, si una compactación las sacó, el siguiente; /resume
+    // no las repite (la app decide; revisión 2026-11-01).
+    var aider_conv_file: []const u8 = "";
+    var aider_conv_bytes: usize = 0;
+    var aider_conv_truncated = false;
+    var aider_conv_note: []const u8 = "";
+    if (aider_on) {
+        if (try miniswe.aider.conventions.find(a, cwd, env.get("HOME"))) |found| {
+            const block = try miniswe.aider.conventions.render(a, found);
+            aider_conv_file = found.rel_path;
+            aider_conv_bytes = block.len;
+            aider_conv_truncated = miniswe.aider.conventions.truncated(found);
+            aider_conv_note = block;
+        }
+    }
     // Con Grepy encendido el prompt explica el unico buscador permitido.
     if (search_tool == .grepy) {
         if (agent_conf.search_template) |search_block| {
@@ -1063,6 +1085,24 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
             (if (env.get("HOME")) |h| try std.fmt.allocPrint(a, "{s}/.thrifty/cache/grepy/usage.jsonl", .{h}) else "")
         else
             "",
+        // AIDER: edit_check, mapas de archivos nombrados, solo análisis y
+        // convenciones (MSWEA_AIDER=0 la apaga).
+        .aider = aider_on,
+        // Registro local de uso de AIDER (MSWEA_AIDER_USAGE_LOG=0 lo apaga).
+        .aider_usage_path = if (aider_on and !std.mem.eql(u8, env.get("MSWEA_AIDER_USAGE_LOG") orelse "1", "0"))
+            (if (env.get("HOME")) |h| try std.fmt.allocPrint(a, "{s}/.thrifty/cache/aider/usage.jsonl", .{h}) else "")
+        else
+            "",
+        .aider_conventions_file = aider_conv_file,
+        .aider_conventions_bytes = aider_conv_bytes,
+        .aider_conventions_truncated = aider_conv_truncated,
+        .aider_conventions_note = aider_conv_note,
+        // AIDER F3: por defecto un turno de "solo análisis" lleva solo el
+        // aviso y nada se veta (decisión del usuario 2026-11-01: el veto
+        // frenaba scripts de Python que solo inspeccionaban y, sin él,
+        // ningún modelo escribió). MSWEA_AIDER_ANALYSIS_VETO=1 devuelve el
+        // veto.
+        .aider_analysis_veto = aider_on and std.mem.eql(u8, env.get("MSWEA_AIDER_ANALYSIS_VETO") orelse "0", "1"),
         .model = model,
         .env = .{ .local = local_env },
         .system_prompt = system_prompt,

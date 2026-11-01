@@ -303,6 +303,10 @@ descubría leyéndolo por pedazos de 100–230 líneas. Grepy ahora ayuda a leer
 - **Registro de uso.** Una fila `mode: read` por lectura pura, con op,
   tamaños y lo que hizo el arnés (`dedupe`, `cut`, `map`), sin rutas ni
   contenido. Los mapas pedidos llevan `op: map`.
+- **Con AIDER** (`MSWEA_AIDER`, encendida por defecto; ver `AIDER.md`): el
+  mapa de los archivos largos que nombra el usuario va en la nota de su turno,
+  y un `graph node <archivo>` cuyo mapa completo ya está en el contexto, sin
+  cambios, recibe una nota corta en lugar de otra copia.
 
 Por qué no «`node` en lugar de `sed -n`» (la idea vieja): en TonnyShop las
 funciones que rodean a los hits suman ~2,6 veces lo que el modelo leyó de
@@ -744,6 +748,38 @@ código, y ahí Grepy todavía no ayuda».
 
 Suite completa con caché limpia: 389 de 389 pasos, 8 269 de 8 270 tests (1
 omitido: la e2e de cbm real, sin cbm en el HOME) y exit 0.
+
+### 2026-11-01 — AIDER toca el mapa de archivo (bandera `MSWEA_AIDER`)
+
+Detalle en `AIDER.md`. Lo que cambia para Grepy, solo con AIDER encendido
+(default del binario) y Grepy en la lectura:
+
+- **Mapas de los archivos que nombra el usuario.** Un archivo de 200 líneas o
+  más nombrado en el mensaje lleva su mapa completo en la nota del arnés de
+  ese turno (hasta 2, dentro del presupuesto de `graph`). Entra al registro
+  de lecturas con una llamada seudo, así que el «mapa de lo que falta» de ese
+  archivo no se repite.
+- **Nota corta en vez del mapa repetido.** `graph node <archivo>` con el mapa
+  completo ya en el contexto (de otro `graph`, de un adjunto) y el archivo sin
+  cambios responde «The map of '<query>' is already in your context above
+  (the file has not changed since). Read only the lines you need.». Lo
+  decide un hash del contenido por archivo y la validez de la llamada que
+  mostró el mapa; editado, compactado o con rewind, sale el mapa de siempre.
+  El «mapa de lo que falta» (40 entradas) y un mapa cortado cuentan como
+  parciales: no disparan la nota. Si una compactación saca el mapa antes del
+  request, la nota se cambia por el mapa. Con un `.zig` o `.rs` y cbm listo,
+  el adjunto nativo no bloquea el mapa de cbm.
+- **Con la bandera apagada**, Grepy da byte a byte lo de antes (request bodies
+  idénticos contra HEAD, en modo Grepy y en modo bash).
+- **En vivo con GLM** (las 8 tareas de lectura del A/B de arriba, AIDER
+  encendido contra apagado): el mapa se adjuntó en las 8 y el modelo no volvió
+  a pedirlo en ninguna; la nota corta no hizo falta. Tokens de entrada −30 %,
+  requests −29 % (ruido grande: contra el brazo nuevo del A/B de arriba, −9 %).
+  Con DeepSeek (4 tareas × 3): tokens +1 %, sin caché −5 %, requests −17 %;
+  gana en archivos medianos (`grepy.zig` −71 %) y pierde en `app.zig` (+16 %),
+  donde el mapa pesa ~3 k tokens y el modelo lee lo mismo.
+- **Contratos:** integration `aider` d, i, j, k, l (nota corta, compactación,
+  lectura cortada, presupuesto, resumen fundido) y unit `aider-mentions`.
 
 ## Pendientes
 
