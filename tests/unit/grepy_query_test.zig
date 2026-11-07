@@ -152,9 +152,17 @@ test "orientationQuery (2.4): las primeras 40 palabras, sin rutas ni menciones" 
     try testing.expectEqualStrings("In the footer clock stops see fix it", out);
     // Las frases que hablan con el modelo y las palabras de encargo no van a semble.
     const clean = try gq.orientationQuery(a, "Please explain where the retry delay is computed. Walk me through the flow with file and line references. Analysis only, do not edit anything.");
-    try testing.expectEqualStrings("where the retry delay is computed", clean);
+    try testing.expectEqualStrings("where the retry delay is computed the flow", clean);
     const es = try gq.orientationQuery(a, "¿Dónde se decide el presupuesto de los mapas? Solo análisis, no edites nada.");
     try testing.expectEqualStrings("¿Dónde se decide el presupuesto de los mapas", es);
+    // Auditoría H4: el giro se quita, la frase se queda; "edit", "point",
+    // "trace", "help", "look" son vocabulario de código y no se tocan.
+    const point = try gq.orientationQuery(a, "Point me to where the footer clock is painted. Do not edit anything.");
+    try testing.expectEqualStrings("where the footer clock is painted", point);
+    const edit = try gq.orientationQuery(a, "Where is the edit radius computed after a signature change, and how does it trace the callers?");
+    try testing.expectEqualStrings("Where is the edit radius computed after a signature change and how does it trace the callers", edit);
+    const help = try gq.orientationQuery(a, "Show me the code that prints the --help text and looks up the ThriftyApp options");
+    try testing.expectEqualStrings("the code that prints the --help text and looks up the ThriftyApp options", help);
     var long: std.ArrayList(u8) = .empty;
     for (0..60) |_| try long.appendSlice(a, "word ");
     const cut = try gq.orientationQuery(a, long.items);

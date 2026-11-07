@@ -53,12 +53,31 @@ def analyze(usage, con):
     radius = collections.Counter()
     concept = collections.Counter()
     per_session = []
+    # PLAN_CONCEPT 2.4: each orientation block in a user turn, and whether the
+    # model later read or cited one of its files (any later tool-call argument,
+    # or the final answer, names it).
+    orient = collections.Counter()
     sessions = [r[0] for r in con.execute("select id from sessions order by created_at_ms")]
     for sid in sessions:
         msgs = [(r[0], json.loads(r[1])) for r in con.execute(
             "select role, body from messages where session_id=? order by seq", (sid,))]
         steps = [actions_of(b) for role, b in msgs if role == "assistant"]
         obs = {b.get("tool_call_id"): (b.get("content") or "") for role, b in msgs if role == "tool"}
+        later_text = []
+        for role, b in reversed(msgs):
+            if role == "user":
+                c = b.get("content")
+                text = c if isinstance(c, str) else "".join(p.get("text", "") for p in (c or []) if isinstance(p, dict))
+                if "already searched this request" in text:
+                    note = text.split("</harness_note>", 1)[0]
+                    block = note.split("already searched this request", 1)[1]
+                    files = set(re.findall(r"^([\w./-]+\.\w+):\d+", block, re.M))
+                    orient["blocks"] += 1
+                    hay = "\n".join(later_text)
+                    orient["used_later" if files and any(f in hay for f in files) else "not_used"] += 1
+                later_text = []
+            elif role == "assistant":
+                later_text.append(json.dumps(b.get("tool_calls") or []) + "\n" + (b.get("content") or ""))
         n_grepy = 0
         for i, st in enumerate(steps):
             nxt = steps[i + 1] if i + 1 < len(steps) else []
@@ -149,6 +168,8 @@ def analyze(usage, con):
         "search_steps_with_concept_output_pct": pct(touched, n_search),
         "orientation_turns": len(orientation),
         "orientation_turns_with_files": harness.get("orientation_block", 0),
+        "orientation_blocks_in_transcripts": orient.get("blocks", 0),
+        "orientation_file_used_later_pct": pct(orient.get("used_later", 0), orient.get("blocks", 0)),
         "exact_guessing_names": guessing,
         "hint_to_concept_next_step_pct": pct(hint_next.get("grepy:concept", 0), hint_total),
         "exact_misses": len(misses),
@@ -186,7 +207,7 @@ def selftest():
     con.executescript(SCHEMA)
     con.execute("insert into sessions values ('s1', 1)")
     msgs = [
-        ("user", {"role": "user", "content": "q"}),
+        ("user", {"role": "user", "content": "<harness_note>\n[Grepy: concept (by meaning) already searched this request; best files first.]\na.ts:3-9 (chunk 1-12)\n    3: x\nb.ts:1-1\nStart from these.\n</harness_note>\n\nq"}),
         ("assistant", {"role": "assistant", "tool_calls": [{"id": "c1", "function": {"name": "Grepy", "arguments": json.dumps({"query": "x", "mode": "exact"})}}]}),
         ("tool", {"role": "tool", "tool_call_id": "c1", "content": "a.ts:1:x"}),
         ("assistant", {"role": "assistant", "tool_calls": [{"id": "c2", "function": {"name": "bash", "arguments": json.dumps({"command": "sed -n '1,9p' a.ts"})}}]}),
@@ -226,6 +247,7 @@ def selftest():
     assert cp["concept_by_harness"] == {"concept_after_miss": 1, "concept_after_flood": 1, "orientation_block": 1, "orientation_none": 1}, cp
     assert cp["search_steps_with_concept_output_pct"] == 75.0, cp
     assert cp["orientation_turns"] == 2 and cp["orientation_turns_with_files"] == 1, cp
+    assert cp["orientation_blocks_in_transcripts"] == 1 and cp["orientation_file_used_later_pct"] == 100.0, cp
     assert cp["exact_guessing_names"] == 1, cp
     assert cp["exact_misses"] == 1 and cp["exact_misses_answered_by_concept"] == 1, cp
     assert cp["hints"] == {"hint_concept_names": 1} and cp["sessions_with_a_hint"] == 1, cp

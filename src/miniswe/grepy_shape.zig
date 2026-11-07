@@ -529,8 +529,12 @@ pub const BrgFilter = struct {
     /// las 42 preguntas de Thrifty: fileR@10 0,57 → 0,76, fileR@5 0,48 → 0,64,
     /// fileR@1 0,12 → 0,31.
     stems: []const []const u8 = &.{},
-    /// Extensión dominante del proyecto (`.zig`): sus archivos van primero,
-    /// los demás detrás en su orden. null o "" = sin partición.
+    /// Extensión dominante del proyecto (`.zig`): los archivos de otra
+    /// extensión pagan una penalización en la fusión (no una partición: un
+    /// `.py` que semble puso primero y tiene todas las raíces sigue entre
+    /// los mejores). null o "" = sin penalización. No se aplica cuando el
+    /// modelo acotó por `file_type`/`include` ni cuando el query nombra
+    /// el lenguaje minoritario (una raíz es `python`, `script`, `py`…).
     dominant_ext: ?[]const u8 = null,
 };
 
@@ -539,6 +543,32 @@ pub const BrgFilter = struct {
 /// como subir ~60 puestos; medido mejor que RRF puro en las 42 preguntas.
 pub const rrf_k: f64 = 60.0;
 pub const lex_weight: f64 = 2.0;
+/// Penalización de un archivo fuera de la extensión dominante: equivale a
+/// bajar ~20 puestos de rank (1/60 - 1/80 ≈ 0,004), menos que una raíz
+/// de un query de 4 (2 · 0,25 / 60 ≈ 0,008): el léxico decide, la
+/// extensión desempata. Con la partición anterior un `.py` nunca entraba
+/// en los 5 mejores de un repo Zig aunque fuera la respuesta.
+pub const ext_penalty: f64 = 1.0 / 60.0 - 1.0 / 80.0;
+
+/// Palabras del query que nombran un lenguaje o un tipo de archivo: con
+/// ellas la extensión dominante no penaliza (el usuario habla del otro
+/// lenguaje a propósito). Minúsculas, comparadas con las raíces.
+const language_words = [_][]const u8{
+    "python", "script", "scripts", "typescript", "javascript", "rust", "java", "kotlin", "swift", "ruby",
+    "golang", "shell", "bash", "yaml", "json", "markdown", "docs", "readme", "html", "css",
+    "sql", "lua", "dart", "scala", "php", "csharp", "cpp", "zig", "eval", "harness", "benchmark",
+    "notebook", "pipeline", "workflow", "makefile", "dockerfile", "config", "configuration",
+};
+
+/// ¿Alguna raíz del query nombra un lenguaje o un tipo de archivo?
+pub fn mentionsLanguage(stems: []const []const u8) bool {
+    for (stems) |st| {
+        for (language_words) |w| {
+            if (std.mem.eql(u8, st, w) or (w.len > st.len and std.mem.startsWith(u8, w, st) and st.len >= 4)) return true;
+        }
+    }
+    return false;
+}
 
 /// Carpetas que nunca son una respuesta de concept: copias del árbol
 /// (worktrees) e índices de Grepy. Las mismas van al `.sembleignore`.
@@ -769,23 +799,34 @@ fn stemHits(alloc: Allocator, stems: []const []const u8, path: []const u8, conte
     return mask;
 }
 
-/// Orden final de los archivos de concept (PLAN_CONCEPT 1.4):
-/// 1. Rank de semble fundido con el léxico (fracción de las raíces del
-///    query presentes en ruta + snippet; empate = orden de semble), si hay
-///    raíces.
-/// 2. Los archivos de la extensión dominante del proyecto delante, el resto
-///    detrás en su orden, si se conoce.
-/// Sin raíces ni extensión devuelve el orden de semble intacto.
+/// ¿Se penaliza la extensión no dominante en este filtro? No con un
+/// `file_type`/`include` del modelo (ya acotó), ni si el query nombra un
+/// lenguaje.
+pub fn extPenaltyApplies(f: BrgFilter) bool {
+    const ext = f.dominant_ext orelse return false;
+    if (ext.len == 0) return false;
+    if (f.file_type != null or f.include != null) return false;
+    return !mentionsLanguage(f.stems);
+}
+
+/// Orden final de los archivos de concept (PLAN_CONCEPT 1.4): una
+/// puntuación por archivo = 1/(k + rank_semble) + w · (raíces presentes /
+/// raíces) − penalización si no es de la extensión dominante; empate =
+/// orden de semble. Sin raíces ni extensión devuelve el orden de semble
+/// intacto.
 pub fn rerankFiles(alloc: Allocator, files: []const Chunk, lex_masks: []const u32, f: BrgFilter) ![]Chunk {
+    std.debug.assert(lex_masks.len == files.len);
     const n = files.len;
     const order = try alloc.alloc(usize, n);
     for (order, 0..) |*o, i| o.* = i;
-    if (f.stems.len > 0 and n > 1) {
-        const total: f64 = @floatFromInt(@min(f.stems.len, 32));
+    const penalize = extPenaltyApplies(f);
+    if ((f.stems.len > 0 or penalize) and n > 1) {
+        const total: f64 = @floatFromInt(@max(@min(f.stems.len, 32), 1));
         const score = try alloc.alloc(f64, n);
         for (score, 0..) |*s, i| {
-            const frac = @as(f64, @floatFromInt(@popCount(lex_masks[i]))) / total;
+            const frac: f64 = if (f.stems.len > 0) @as(f64, @floatFromInt(@popCount(lex_masks[i]))) / total else 0;
             s.* = 1.0 / (rrf_k + @as(f64, @floatFromInt(i + 1))) + lex_weight * frac / rrf_k;
+            if (penalize and !std.mem.endsWith(u8, files[i].file, f.dominant_ext.?)) s.* -= ext_penalty;
         }
         const S = struct {
             score: []const f64,
@@ -797,11 +838,6 @@ pub fn rerankFiles(alloc: Allocator, files: []const Chunk, lex_masks: []const u3
         std.mem.sort(usize, order, S{ .score = score }, S.less);
     }
     var out: std.ArrayList(Chunk) = .empty;
-    if (f.dominant_ext) |ext| if (ext.len > 0) {
-        for (order) |i| if (std.mem.endsWith(u8, files[i].file, ext)) try out.append(alloc, files[i]);
-        for (order) |i| if (!std.mem.endsWith(u8, files[i].file, ext)) try out.append(alloc, files[i]);
-        return out.items;
-    };
     for (order) |i| try out.append(alloc, files[i]);
     return out.items;
 }
@@ -1038,9 +1074,14 @@ pub fn formatConceptBlock(alloc: Allocator, brg_text: []const u8, header: []cons
 /// único que el modelo tiene antes de su primer paso.
 pub const orientation_budget_cp: usize = 900;
 
-/// ¿La salida de exact quedó recortada por el presupuesto (2.6)?
+/// ¿La salida de exact quedó recortada por el presupuesto (2.6)? El pie
+/// del recorte es la ÚLTIMA línea de la salida (una línea de código que
+/// cita ese texto, como en Thrifty sobre Thrifty, no cuenta).
 pub fn wasCut(final_text: []const u8) bool {
-    return std.mem.indexOf(u8, final_text, "[Grepy: showing ") != null;
+    const t = std.mem.trimEnd(u8, final_text, " \r\n");
+    const nl = std.mem.lastIndexOfScalar(u8, t, '\n');
+    const last = if (nl) |i| t[i + 1 ..] else t;
+    return std.mem.startsWith(u8, last, "[Grepy: showing ");
 }
 
 /// Rutas de concept relativas al cwd de la sesión cuando corre en una
@@ -1322,7 +1363,7 @@ pub fn noteKinds(alloc: std.mem.Allocator, final_text: []const u8) ![]const []co
         // El marcador del respaldo solo cuenta al principio de la salida:
         // una línea de evidencia que cita el código del propio marcador no
         // es un respaldo (pasó al evaluar Thrifty con Thrifty).
-        if (row[0].ptr == concept_fallback_marker.ptr) {
+        if (std.mem.eql(u8, row[0], concept_fallback_marker)) {
             if (!isConceptFallback(final_text)) continue;
         } else if (std.mem.indexOf(u8, final_text, row[0]) == null) continue;
         const seen = for (out.items) |k| {

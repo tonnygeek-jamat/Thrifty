@@ -151,6 +151,9 @@ const root = @import("../../miniswe.zig");
 /// Señal al indexador de Grepy ("algo cambió en el workspace").
 /// Tope del registro local de uso de Grepy: al pasarlo se rota a `.1`.
 pub const grepy_usage_max_bytes: u64 = 8 * 1024 * 1024;
+/// PLAN_CONCEPT 2.5: respaldos de concept por cadena de adivinanzas, por
+/// sesión (como el tope de la pista 2.2).
+pub const concept_chain_max: u8 = 3;
 
 pub const GrepyKick = struct {
     ctx: *anyopaque,
@@ -280,6 +283,9 @@ pub const Options = struct {
     /// Registro local de uso de Grepy (una línea JSON por llamada); "" = no
     /// se registra (pendiente #1 de Grepy.md).
     grepy_usage_path: []const u8 = "",
+    /// PLAN_CONCEPT 2.4: la orientación del turno (concept antes del primer
+    /// paso del modelo). `MSWEA_GREPY_ORIENTATION=0` la apaga.
+    grepy_orientation: bool = true,
     /// AIDER (src/miniswe/aider.zig): revisión de sintaxis tras editar
     /// (edit_check, a lo más 3 notas por turno), mapa de Grepy de los
     /// archivos largos que nombra el usuario, turnos de "solo análisis" sin
@@ -1858,6 +1864,12 @@ pub const ThriftyApp = struct {
     /// lote (≤ 1 por grupo) y ya se dijo una vez qué motor es.
     after_miss_in_batch: bool = false,
     after_miss_engine_told: bool = false,
+    /// PLAN_CONCEPT 2.5: respaldos de concept por cadena de adivinanzas
+    /// dados en la sesión (tope `concept_chain_max`).
+    concept_chain_given: u8 = 0,
+    /// PLAN_CONCEPT 2.4: la nota de orientación en español ya viajó (una
+    /// vez por sesión).
+    orientation_spanish_told: bool = false,
     /// #46: en una sesión en subcarpeta, una vez se dice que graph da rutas
     /// desde la raíz.
     graph_root_paths_told: bool = false,
@@ -3373,33 +3385,9 @@ pub const ThriftyApp = struct {
             const harness_note = if (self.pending_harness_note) |note| note else null;
             self.pending_harness_note = null;
             defer if (harness_note) |note| self.alloc.free(note);
-            // AIDER: lo que pide ESTE mensaje (solo análisis, mapas de los
-            // archivos largos que nombra) va en la nota del turno, después
-            // de la de entorno.
-            var aider_turn: AiderTurn = if (self.opts.aider) try self.aiderBeginTurn(text, harness_note) else .{};
-            defer aider_turn.deinit(self.alloc);
-            const aider_note: ?[]u8 = if (aider_turn.note.items.len == 0)
-                null
-            else if (harness_note) |note|
-                try std.fmt.allocPrint(self.alloc, "{s}\n\n{s}", .{ note, aider_turn.note.items })
-            else
-                try self.alloc.dupe(u8, aider_turn.note.items);
-            defer if (aider_note) |note| self.alloc.free(note);
-            // PLAN_CONCEPT 2.4: si el mensaje describe un comportamiento y
-            // concept está listo, concept ya buscó antes del primer paso.
-            const orientation: ?[]u8 = self.grepyOrientationNote(text) catch |err| blk: {
-                if (err == error.OutOfMemory) return err;
-                break :blk null;
-            };
-            defer if (orientation) |note| self.alloc.free(note);
-            const base_note: ?[]const u8 = if (aider_note) |note| note else harness_note;
-            const joined_note: ?[]u8 = if (orientation) |o| (if (base_note) |b| try std.fmt.allocPrint(self.alloc, "{s}\n\n{s}", .{ b, o }) else null) else null;
-            defer if (joined_note) |note| self.alloc.free(note);
-            const turn_note: ?[]const u8 = if (joined_note) |n| n else if (orientation) |o| o else base_note;
-            const model_text = if (turn_note) |note|
-                try std.fmt.allocPrint(self.alloc, "<harness_note>\n{s}\n</harness_note>\n\n{s}", .{ note, text })
-            else
-                text;
+            // El turno del usuario se pinta ANTES de cualquier trabajo del
+            // arnés (mapas de AIDER, orientación de concept): lo que tarde
+            // eso no retrasa ver lo que uno escribió.
             const turn: types.UserTurn = .{ .text = @constCast(owned), .images = @constCast(images) };
             // fx (BlockGapPolicy): el turno del usuario es un bloque más: una
             // fila en blanco lo separa de lo anterior.
@@ -3414,6 +3402,35 @@ pub const ThriftyApp = struct {
                 self.alloc.free(owned);
                 return err;
             };
+            try self.paintFrame();
+            // AIDER: lo que pide ESTE mensaje (solo análisis, mapas de los
+            // archivos largos que nombra) va en la nota del turno, después
+            // de la de entorno.
+            var aider_turn: AiderTurn = if (self.opts.aider) try self.aiderBeginTurn(text, harness_note) else .{};
+            defer aider_turn.deinit(self.alloc);
+            const aider_note: ?[]u8 = if (aider_turn.note.items.len == 0)
+                null
+            else if (harness_note) |note|
+                try std.fmt.allocPrint(self.alloc, "{s}\n\n{s}", .{ note, aider_turn.note.items })
+            else
+                try self.alloc.dupe(u8, aider_turn.note.items);
+            defer if (aider_note) |note| self.alloc.free(note);
+            // PLAN_CONCEPT 2.4: si el mensaje describe un comportamiento y
+            // concept está listo, concept ya buscó antes del primer paso
+            // (con su actividad en el pie mientras corre).
+            const orientation: ?[]u8 = self.grepyOrientationNote(text) catch |err| blk: {
+                if (err == error.OutOfMemory) return err;
+                break :blk null;
+            };
+            defer if (orientation) |note| self.alloc.free(note);
+            const base_note: ?[]const u8 = if (aider_note) |note| note else harness_note;
+            const joined_note: ?[]u8 = if (orientation) |o| (if (base_note) |b| try std.fmt.allocPrint(self.alloc, "{s}\n\n{s}", .{ b, o }) else null) else null;
+            defer if (joined_note) |note| self.alloc.free(note);
+            const turn_note: ?[]const u8 = if (joined_note) |n| n else if (orientation) |o| o else base_note;
+            const model_text = if (turn_note) |note|
+                try std.fmt.allocPrint(self.alloc, "<harness_note>\n{s}\n</harness_note>\n\n{s}", .{ note, text })
+            else
+                text;
             var user_msg: std.json.ObjectMap = .empty;
             try user_msg.put(self.alloc, "role", .{ .string = "user" });
             try user_msg.put(self.alloc, "content", try self.buildUserContent(model_text, send_images));
@@ -4363,11 +4380,19 @@ pub const ThriftyApp = struct {
         //       palabras: concept ordena los archivos por significado.
         //     A lo sumo uno por paso; nunca durante el primer build; nunca
         //     con Esc.
+        //     2.5 solo cuando el exact NO resolvió (vacío o desbordado): si la
+        //     grafía adivinada acertó y la salida es legible, el modelo ya
+        //     tiene su respuesta y el bloque sería ruido (auditoría: un
+        //     bloque cayó sobre 6 872 caracteres que ya contestaban). Hasta
+        //     `concept_chain_max` por sesión; al correr, la cadena se reinicia
+        //     como hacía la pista 2.2.
         var concept_block_ran = false;
+        const exact_unresolved = rc != 0 or grepy_shape.wasCut(text);
         const concept_block_header: ?[]const u8 = blk: {
             if (plan.concept_after_miss) break :blk grepy_query.after_miss_header;
             if (!std.mem.eql(u8, mode, "exact") or !concept_ready_semble or self.after_miss_in_batch) break :blk null;
-            if (grepy_query.guessingIdentifiers(query) or self.exactChainContinues(query)) break :blk grepy_query.after_chain_header;
+            if (exact_unresolved and self.concept_chain_given < concept_chain_max and
+                (grepy_query.guessingIdentifiers(query) or self.exactChainContinues(query))) break :blk grepy_query.after_chain_header;
             if (rc == 0 and grepy_shape.wasCut(text) and grepy_shape.conceptWorthMiss(query)) break :blk grepy_query.after_flood_header;
             break :blk null;
         };
@@ -4388,6 +4413,10 @@ pub const ThriftyApp = struct {
                         .include = metaStr(meta, "include"),
                     }, header, 5, grepy_shape.after_miss_budget_cp, root_dir)) |block| {
                         concept_block_ran = true;
+                        if (std.mem.eql(u8, header, grepy_query.after_chain_header)) {
+                            self.concept_chain_given += 1;
+                            self.resetExactChain();
+                        }
                         const head = std.mem.trimEnd(u8, text, "\n");
                         text = if (head.len > 0) try std.fmt.allocPrint(a, "{s}\n{s}", .{ head, block }) else block;
                     }
@@ -4640,6 +4669,7 @@ pub const ThriftyApp = struct {
     /// que concept está listo. null si nada aplica. Se registra en el log de
     /// uso como una llamada de concept con op "orientation".
     fn grepyOrientationNote(self: *ThriftyApp, text: []const u8) !?[]u8 {
+        if (!self.opts.grepy_orientation) return null;
         if (!grepy_query.orientationWorth(text)) return null;
         const r = grepy_runtime.current orelse return null;
         if (!(r.concept_semble and r.isReady(.semble) and !r.conceptUnavailable() and !r.conceptBuilding())) return null;
@@ -4648,11 +4678,17 @@ pub const ThriftyApp = struct {
         const a = arena.allocator();
         const t0 = fsutil.nowF64();
         if (grepy_query.langOf(text) == .es) {
+            // Una vez por sesión: la nota no cambia de un turno a otro.
+            if (self.orientation_spanish_told) return null;
+            self.orientation_spanish_told = true;
             self.logConceptOrientation(a, "note", 0, 0, grepy_query.orientation_spanish_note.len, t0);
             return try self.alloc.dupe(u8, grepy_query.orientation_spanish_note);
         }
         const query = try grepy_query.orientationQuery(a, text);
         if (query.len < 12) return null;
+        // El pie dice qué pasa mientras semble corre (≈0,6 s en caliente).
+        self.setCurrentActivityAs("Grepy", "concept orientation");
+        defer self.clearCurrentActivity();
         const block = (try self.conceptBlockFor(a, r, query, .{}, grepy_query.orientation_header, 5, grepy_shape.orientation_budget_cp, r.root)) orelse {
             self.logConceptOrientation(a, "none", 1, query.len, 0, t0);
             return null;
@@ -4663,7 +4699,8 @@ pub const ThriftyApp = struct {
     }
 
     /// Línea del log de uso para la orientación (misma forma que las
-    /// llamadas de Grepy; call_id "orientation-<n>").
+    /// llamadas de Grepy; call_id "orientation", op "orientation";
+    /// `waited_s` guarda aquí lo que tardó la orientación entera).
     fn logConceptOrientation(self: *ThriftyApp, a: std.mem.Allocator, kind: []const u8, rc: i64, query_chars: usize, out_chars: usize, t0: f64) void {
         if (self.opts.grepy_usage_path.len == 0) return;
         const kinds = [_][]const u8{ "concept_orientation", kind };

@@ -1102,6 +1102,8 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         .grepy_kick = if (grepy_started) |g| .{ .ctx = g.indexer, .call = miniswe.grepy_indexer.Indexer.kickOpaque } else null,
         // Cada turno compara la huella git (cambios de fuera de la sesión).
         .grepy_turn = if (grepy_started) |g| .{ .ctx = g.indexer, .call = miniswe.grepy_indexer.Indexer.turnOpaque } else null,
+        // Orientación de concept al empezar el turno (MSWEA_GREPY_ORIENTATION=0 la apaga).
+        .grepy_orientation = !std.mem.eql(u8, env.get("MSWEA_GREPY_ORIENTATION") orelse "1", "0"),
         // Registro local de uso de Grepy (MSWEA_GREPY_USAGE_LOG=0 lo apaga).
         .grepy_usage_path = if (grepy_started != null and !std.mem.eql(u8, env.get("MSWEA_GREPY_USAGE_LOG") orelse "1", "0"))
             (if (env.get("HOME")) |h| try std.fmt.allocPrint(a, "{s}/.thrifty/cache/grepy/usage.jsonl", .{h}) else "")

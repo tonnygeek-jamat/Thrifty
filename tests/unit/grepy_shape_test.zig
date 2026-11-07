@@ -130,7 +130,8 @@ test "concept/semble: re-rank léxico (RRF) y extensión dominante (PLAN_CONCEPT
     try testing.expectEqualStrings("src/net/pool.zig", lex.files[2].file);
     // El mejor chunk sigue siendo el no-cabecera.
     try testing.expectEqual(@as(u32, 30), lex.files[0].start);
-    // Extensión dominante sola: los .zig delante en su orden, el .py detrás.
+    // Extensión dominante sola: el .py de rank 1 paga ~20 puestos y los dos
+    // .zig (ranks 2 y 3) le pasan delante; entre ellos, el orden de semble.
     const dom = (try shape.parseSemble(a, semble_lex, .{ .dominant_ext = ".zig" })).?;
     try testing.expectEqualStrings("src/net/pool.zig", dom.files[0].file);
     try testing.expectEqualStrings("src/net/retry.zig", dom.files[1].file);
@@ -139,9 +140,77 @@ test "concept/semble: re-rank léxico (RRF) y extensión dominante (PLAN_CONCEPT
     const both = (try shape.parseSemble(a, semble_lex, .{ .stems = stems, .dominant_ext = ".zig", .max_files = 1 })).?;
     try testing.expectEqual(@as(usize, 1), both.files.len);
     try testing.expectEqualStrings("src/net/retry.zig", both.files[0].file);
-    // "" como extensión = sin partición.
+    // "" como extensión = sin penalización.
     const none = (try shape.parseSemble(a, semble_lex, .{ .dominant_ext = "" })).?;
     try testing.expectEqualStrings("tools/eval/run.py", none.files[0].file);
+}
+
+test "concept/semble: la extensión dominante es una penalización, no una partición (auditoría H1)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Un .py que semble puso primero y tiene las raíces ("eval", "score",
+    // "recall") sigue primero aunque el repo sea Zig: con la partición
+    // anterior caía detrás de todos los .zig.
+    const json =
+        \\{"query": "q", "results": [{"file_path": "tools/eval/score.py", "start_line": 10, "end_line": 20, "score": 0.03, "content": "def score_recall(rows): # eval"}, {"file_path": "src/a.zig", "start_line": 5, "end_line": 9, "score": 0.02, "content": "pub fn a() void {}"}, {"file_path": "src/b.zig", "start_line": 5, "end_line": 9, "score": 0.02, "content": "pub fn b() void {}"}, {"file_path": "src/c.zig", "start_line": 5, "end_line": 9, "score": 0.02, "content": "pub fn c() void {}"}, {"file_path": "src/d.zig", "start_line": 5, "end_line": 9, "score": 0.02, "content": "pub fn d() void {}"}, {"file_path": "src/e.zig", "start_line": 5, "end_line": 9, "score": 0.02, "content": "pub fn e() void {}"}]}
+    ;
+    // "eval"/"harness" nombran el lenguaje de los evaluadores: ahí no hay
+    // penalización. Con raíces neutras sí, y el .py se queda igual primero.
+    const stems = try grepy.queryStems(a, "where does the scorer compute recall rows");
+    const hits = (try shape.parseSemble(a, json, .{ .stems = stems, .dominant_ext = ".zig", .max_files = 5 })).?;
+    try testing.expectEqualStrings("tools/eval/score.py", hits.files[0].file);
+    // Sin raíces a su favor, el .py de rank 1 baja ~20 puestos (detrás de
+    // estos cinco .zig), pero sigue en la lista: no es una partición que lo
+    // mande al final de 30.
+    const plain = (try shape.parseSemble(a, json, .{ .dominant_ext = ".zig" })).?;
+    try testing.expectEqualStrings("src/a.zig", plain.files[0].file);
+    try testing.expectEqual(@as(usize, 6), plain.files.len);
+    try testing.expectEqualStrings("tools/eval/score.py", plain.files[5].file);
+    // La penalización equivale a ~20 puestos: con 25 .zig detrás, el .py
+    // queda alrededor del 21, no el 26.
+    var many: std.ArrayList(u8) = .empty;
+    try many.appendSlice(a, "{\"query\": \"q\", \"results\": [{\"file_path\": \"tools/eval/score.py\", \"start_line\": 10, \"end_line\": 20, \"score\": 0.03}");
+    for (0..25) |i| try many.print(a, ", {{\"file_path\": \"src/f{d}.zig\", \"start_line\": 5, \"end_line\": 9, \"score\": 0.02}}", .{i});
+    try many.appendSlice(a, "]}");
+    const spread = (try shape.parseSemble(a, many.items, .{ .dominant_ext = ".zig", .max_files = 30 })).?;
+    const pos = for (spread.files, 0..) |c, i| {
+        if (std.mem.eql(u8, c.file, "tools/eval/score.py")) break i;
+    } else spread.files.len;
+    try testing.expect(pos >= 15 and pos <= 22);
+    // Cuando el modelo acotó por tipo o el query nombra el lenguaje, no se
+    // penaliza.
+    try testing.expect(!shape.extPenaltyApplies(.{ .dominant_ext = ".zig", .file_type = "py" }));
+    try testing.expect(!shape.extPenaltyApplies(.{ .dominant_ext = ".zig", .include = "tools/**" }));
+    try testing.expect(!shape.extPenaltyApplies(.{ .dominant_ext = ".zig", .stems = try grepy.queryStems(a, "the python script that scores") }));
+    try testing.expect(!shape.extPenaltyApplies(.{ .dominant_ext = ".zig", .stems = try grepy.queryStems(a, "how does the eval harness score recall") }));
+    try testing.expect(shape.extPenaltyApplies(.{ .dominant_ext = ".zig", .stems = stems }));
+    try testing.expect(!shape.extPenaltyApplies(.{ .dominant_ext = "", .stems = stems }));
+    try testing.expect(!shape.extPenaltyApplies(.{ .stems = stems }));
+}
+
+test "wasCut: el pie del recorte cuenta solo como última línea (auditoría M5)" {
+    try testing.expect(shape.wasCut("a.zig:1:x\n[Grepy: showing 3 of 900 matches. Narrow with path/include, or count:true for per-file counts.]\n"));
+    try testing.expect(shape.wasCut("[Grepy: showing 10 of 20 lines. Narrow with path/include.]"));
+    // Una línea de código que cita el texto del pie no es un recorte.
+    try testing.expect(!shape.wasCut("grepy_shape.zig:364:    try out.print(alloc, \"[Grepy: showing {d} of {d} matches\", .{ a, b });\ngrepy_shape.zig:412: more"));
+    try testing.expect(!shape.wasCut(""));
+}
+
+test "noteKinds: el respaldo de concept se detecta al principio, no citado en una evidencia (auditoría)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const hasKind = struct {
+        fn f(kinds: []const []const u8, k: []const u8) bool {
+            for (kinds) |x| if (std.mem.eql(u8, x, k)) return true;
+            return false;
+        }
+    }.f;
+    const real = try shape.noteKinds(a, "[Grepy: the semantic index for concept is still being built in the background; …]\nsrc/a.zig:3\n");
+    try testing.expect(hasKind(real, "concept_fallback"));
+    const quoted = try shape.noteKinds(a, "concept matches, best first:\ngrepy_shape.zig:33-47\n    33: pub const concept_fallback_marker = \"[Grepy: the semantic index for concept is still being built\";\n");
+    try testing.expect(!hasKind(quoted, "concept_fallback"));
 }
 
 test "concept/semble: brg corre rg de las raíces en los 5 mejores y elige la ventana" {

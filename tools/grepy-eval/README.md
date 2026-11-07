@@ -42,9 +42,17 @@ El bloque `concept_plan` de `usage/analyze.py` es la medida del plan de
 concept: cuota de concept elegida por el modelo, cuántas veces la corrió el
 arnés sin pedirla (orientación del turno 2.4, cadena de adivinanzas 2.5,
 desborde 2.6, exact vacío 2.3) y en qué fracción de los pasos de búsqueda el
-modelo vio salida de concept. `usage/fixtures/live_concept_2026-11-06.json`
-guarda la primera medición real (6 sesiones con GLM) frente al punto de
-partida (1 % de concept en 413 búsquedas).
+modelo vio salida de concept, y `orientation_file_used_later_pct`: de las
+orientaciones que viajaron, cuántas listaban un archivo que el modelo leyó o
+citó después (la medida de si la orientación sirvió).
+`usage/fixtures/live_concept_2026-11-06.json` guarda la primera medición
+real (6 sesiones con GLM) frente al punto de partida (1 % de concept en 413
+búsquedas); `live_concept_2026-11-07.json`, la de después de la auditoría
+(penalización de extensión en vez de partición, giros de encargo fuera del
+query de orientación, 2.5 solo con exact sin resolver).
+
+Al copiar una `sessions.db` para analizarla, copia también `-wal` y
+`-shm`: sin ellos falta la última sesión.
 
 ## Con el modelo real
 
@@ -59,6 +67,7 @@ python3 -I first_call/analyze.py first_call/results/mi_prueba.jsonl --arms v6r,o
 # HOME aislado (las sesiones no se mezclan con tu historial).
 python3 -I usage/drive_real.py zig-out/bin/mini-tui <home_aislado> <copia_del_config> tareas.json salida/ 480
 python3 -I usage/analyze.py <home_aislado>/.thrifty/cache/grepy/usage.jsonl salida/sessions/sessions.db
+# MSWEA_GREPY_ORIENTATION=0 apaga la orientación del turno (2.4) para medir sin ella.
 ```
 
 `tareas.json` es una lista de `{"id", "cwd", "prompt"}`. Haz las tareas que
