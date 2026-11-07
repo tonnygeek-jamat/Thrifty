@@ -149,25 +149,45 @@ pub fn snapshot() Snapshot {
     };
 }
 
+/// CUP a la columna 1 de `row` (el borde vivo del documento) para después
+/// de la restauración: su `?6l` (DECOM) lleva el cursor a home en tmux,
+/// xterm y Ghostty, y el shell escribiría su prompt (o «suspended») encima
+/// del transcript visible.
+fn writeBackToBand(w: *std.Io.Writer, row: u16) !void {
+    if (row > 0) try w.print("\x1b[{d};1H", .{row});
+}
+
 /// Restauración de una salida ANORMAL, pura (cabe en 256 bytes): cierra el
 /// synchronized update que pudo quedar abierto, sale del visor si estaba en
-/// la pantalla alterna, borra la franja propia como prepareInlineExit y
-/// escribe la restauración inline completa. Sin modos armados no hay nada
-/// que revertir.
+/// la pantalla alterna, borra la franja propia como prepareInlineExit,
+/// escribe la restauración inline completa y deja el cursor en el borde del
+/// documento, donde el shell retoma. Sin modos armados no hay nada que
+/// revertir.
 pub fn buildAbnormalRestore(buf: []u8, s: Snapshot) []const u8 {
     if (!s.modes) return "";
     var w: std.Io.Writer = .fixed(buf);
     w.writeAll("\x1b[?2026l") catch return "";
     if (s.alt_screen) w.writeAll(terminal.alternate_screen_leave_sequence) catch return "";
-    if (s.band_top > 0) w.print("\x1b[{d};1H\x1b[0J", .{s.band_top}) catch return "";
-    w.writeAll("\r\n") catch return "";
+    if (s.band_top > 0) {
+        w.print("\x1b[{d};1H\x1b[0J", .{s.band_top}) catch return "";
+    } else {
+        w.writeAll("\r\n") catch return "";
+    }
     w.writeAll(normalExitRestoreSequence(s.tmux)) catch return "";
+    if (s.band_top > 0) {
+        writeBackToBand(&w, s.band_top) catch return "";
+        // Lo último sigue siendo autowrap y cursor visibles.
+        w.writeAll("\x1b[?7h\x1b[?25h") catch return "";
+    }
     return w.buffered();
 }
 
 /// Ciclo Ctrl-Z del proceso: deja el terminal en modo cocido, entrega TSTP al
 /// proceso (o al stub del test), y al volver con CONT relee el termios,
 /// rearma raw + los modos interactivos y marca el frame para reconciliar.
+/// Tras la restauración el cursor vuelve al borde del documento (la app ya
+/// borró la franja con prepareInlineExit): el «suspended» del shell cae bajo
+/// la conversación, como en fx.
 pub fn suspendCycle(
     state: *shell_runtime.TerminalState,
     out: anytype,
@@ -175,6 +195,10 @@ pub fn suspendCycle(
     stop: *const fn () void,
 ) void {
     out.write(normalExitRestoreSequence(tmux != null));
+    var cup: [16]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&cup);
+    writeBackToBand(&w, band_top.load(.acquire)) catch {};
+    if (w.buffered().len > 0) out.write(w.buffered());
     noteNormalRestoreDone();
     state.disableRawMode();
     noteRawMode(false);

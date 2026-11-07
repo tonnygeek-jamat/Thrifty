@@ -278,8 +278,16 @@ class Semble:
     T = os.path.join(WORK, "semble")
     ENV = {"SEMBLE_CACHE_LOCATION": os.environ.get("VC_SEMBLE_CACHE", os.path.join(T, "cache")),
            "HF_HOME": os.environ.get("SEMBLE_HF_HOME", os.path.join(T, "hf")),
-           "HOME": os.path.join(T, "home"), "HF_HUB_OFFLINE": "1", "HF_HUB_DISABLE_TELEMETRY": "1",
+           "HOME": os.path.join(T, "home"), "HF_HUB_OFFLINE": os.environ.get("SEMBLE_HF_OFFLINE", "1"),
+           "HF_HUB_DISABLE_TELEMETRY": "1",
            "DO_NOT_TRACK": "1", "PYTHONDONTWRITEBYTECODE": "1", "TOKENIZERS_PARALLELISM": "false"}
+    # PLAN_CONCEPT_SEMBLE 3.1: another Model2Vec model (e.g. a multilingual one for Spanish queries).
+    # Pass SEMBLE_MODEL_NAME=<hf id or local path>; its index goes to its own cache dir so the
+    # potion-code-16M results stay comparable. SEMBLE_HF_OFFLINE=0 allows the first download.
+    if os.environ.get("SEMBLE_MODEL_NAME"):
+        ENV["SEMBLE_MODEL_NAME"] = os.environ["SEMBLE_MODEL_NAME"]
+        if "VC_SEMBLE_CACHE" not in os.environ:
+            ENV["SEMBLE_CACHE_LOCATION"] = os.path.join(T, "cache-" + re.sub(r"[^A-Za-z0-9._-]+", "_", os.environ["SEMBLE_MODEL_NAME"]))
 
     def __init__(self, name="semble", snippet_lines=0):
         self.name, self.snip = name, snippet_lines

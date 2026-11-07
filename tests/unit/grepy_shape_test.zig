@@ -108,6 +108,42 @@ test "concept/semble: por archivo el mejor chunk no-cabecera, en orden de rank" 
     try testing.expect((try shape.parseSemble(a, "Traceback: model missing", .{})) == null);
 }
 
+const semble_lex =
+    \\{"query": "where is the retry delay computed", "results": [{"file_path": "tools/eval/run.py", "start_line": 10, "end_line": 20, "score": 0.03, "content": "def retry_delay(): pass"}, {"file_path": "src/net/pool.zig", "start_line": 5, "end_line": 15, "score": 0.02, "content": "pub fn poolSize() usize {}"}, {"file_path": "src/net/retry.zig", "start_line": 30, "end_line": 50, "score": 0.01, "content": "fn computeDelay(attempt: u32) u64 { // retry backoff"}, {"file_path": "src/net/retry.zig", "start_line": 1, "end_line": 4, "score": 0.009, "content": "const std = @import(\"std\");"}]}
+;
+
+test "concept/semble: re-rank léxico (RRF) y extensión dominante (PLAN_CONCEPT 1.4)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Sin raíces ni extensión: el orden de semble, intacto.
+    const plain = (try shape.parseSemble(a, semble_lex, .{})).?;
+    try testing.expectEqual(@as(usize, 3), plain.files.len);
+    try testing.expectEqualStrings("tools/eval/run.py", plain.files[0].file);
+    try testing.expectEqualStrings("src/net/retry.zig", plain.files[2].file);
+    // Raíces "retry", "delay", "comput": retry.zig tiene las tres (ruta +
+    // snippet), run.py dos, pool.zig ninguna → RRF sube retry.zig al frente.
+    const stems = try grepy.queryStems(a, "where is the retry delay computed");
+    const lex = (try shape.parseSemble(a, semble_lex, .{ .stems = stems })).?;
+    try testing.expectEqualStrings("src/net/retry.zig", lex.files[0].file);
+    try testing.expectEqualStrings("tools/eval/run.py", lex.files[1].file);
+    try testing.expectEqualStrings("src/net/pool.zig", lex.files[2].file);
+    // El mejor chunk sigue siendo el no-cabecera.
+    try testing.expectEqual(@as(u32, 30), lex.files[0].start);
+    // Extensión dominante sola: los .zig delante en su orden, el .py detrás.
+    const dom = (try shape.parseSemble(a, semble_lex, .{ .dominant_ext = ".zig" })).?;
+    try testing.expectEqualStrings("src/net/pool.zig", dom.files[0].file);
+    try testing.expectEqualStrings("src/net/retry.zig", dom.files[1].file);
+    try testing.expectEqualStrings("tools/eval/run.py", dom.files[2].file);
+    // Las dos cosas, y el límite se aplica DESPUÉS del re-rank.
+    const both = (try shape.parseSemble(a, semble_lex, .{ .stems = stems, .dominant_ext = ".zig", .max_files = 1 })).?;
+    try testing.expectEqual(@as(usize, 1), both.files.len);
+    try testing.expectEqualStrings("src/net/retry.zig", both.files[0].file);
+    // "" como extensión = sin partición.
+    const none = (try shape.parseSemble(a, semble_lex, .{ .dominant_ext = "" })).?;
+    try testing.expectEqualStrings("tools/eval/run.py", none.files[0].file);
+}
+
 test "concept/semble: brg corre rg de las raíces en los 5 mejores y elige la ventana" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -129,6 +165,156 @@ test "concept/semble: brg corre rg de las raíces en los 5 mejores y elige la ve
     try testing.expect(has(out, "src/net/retry.ts:44-58 (chunk 40-61)"));
     try testing.expect(has(out, "\nsrc/math.ts:1-1"));
     try testing.expect(out.len < 600);
+}
+
+test "concept/semble: la línea de evidencia bajo cada uno de los 5 mejores (PLAN_CONCEPT 1.2)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const hits = (try shape.parseSemble(a, semble_real, .{})).?;
+    const stems = try grepy.queryStems(a, "where does the client retry requests with exponential backoff?");
+    const rg_out =
+        \\src/net/retry.ts:44:export async function retryRequest(client, req) {
+        \\src/net/retry.ts:47:  const delay = exponential(backoff, attempt);
+        \\src/net/retry.ts:90:  // retry later
+    ;
+    const out = try shape.formatBrg(a, hits, rg_out, stems, .{});
+    // La línea con más raíces distintas de la ventana (44: client, retry, request), sin sangría propia.
+    try testing.expect(has(out, "src/net/retry.ts:44-58 (chunk 40-61)\n    44: export async function retryRequest(client, req) {\n"));
+    // Un archivo sin ventana no lleva evidencia.
+    try testing.expect(has(out, "\nsrc/math.ts:1-1\n"));
+    try testing.expect(!has(out, "    1:"));
+    // Una línea larga se recorta a 110 code points con …
+    var long: std.ArrayList(u8) = .empty;
+    try long.appendSlice(a, "src/net/retry.ts:44:");
+    var i: usize = 0;
+    while (i < 200) : (i += 1) try long.appendSlice(a, "retry ");
+    const cut = try shape.formatBrg(a, hits, long.items, stems, .{});
+    var it = std.mem.splitScalar(u8, cut, '\n');
+    while (it.next()) |l| {
+        if (!std.mem.startsWith(u8, l, "    44: ")) continue;
+        try testing.expect(try std.unicode.utf8CountCodepoints(l["    44: ".len..]) <= shape.evidence_max_cp);
+        try testing.expect(std.mem.endsWith(u8, l, "\u{2026}"));
+    }
+    try testing.expectEqualStrings("retry with exponential backoff", try shape.evidenceText(a, "   retry with exponential backoff  "));
+}
+
+/// semble real en este checkout (2026-11-06): 15 de 30 hits eran gemelos
+/// de `.claude/worktrees/` porque semble no lee `.git/info/exclude`.
+const semble_twins =
+    \\{"query": "retry", "results": [
+    \\ {"file_path": ".claude/worktrees/x/src/net/retry.ts", "start_line": 40, "end_line": 61, "score": 0.03},
+    \\ {"file_path": "src/net/retry.ts", "start_line": 40, "end_line": 61, "score": 0.03},
+    \\ {"file_path": ".claude/worktrees/x/src/math.ts", "start_line": 1, "end_line": 9, "score": 0.02},
+    \\ {"file_path": "src/math.ts", "start_line": 1, "end_line": 9, "score": 0.02},
+    \\ {"file_path": "pkg/.worktrees/y/src/a.ts", "start_line": 3, "end_line": 9, "score": 0.01},
+    \\ {"file_path": ".codegraph/x.ts", "start_line": 3, "end_line": 9, "score": 0.01},
+    \\ {"file_path": "src/a.ts", "start_line": 3, "end_line": 9, "score": 0.01}]}
+;
+
+test "concept/semble: los gemelos de worktrees e índices no son respuestas; con más de un tercio de ruido se pide -k 60 (PLAN_CONCEPT 1.1)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const hits = (try shape.parseSemble(a, semble_twins, .{})).?;
+    try testing.expectEqual(@as(usize, 3), hits.files.len);
+    try testing.expectEqualStrings("src/net/retry.ts", hits.files[0].file);
+    try testing.expectEqualStrings("src/math.ts", hits.files[1].file);
+    try testing.expectEqualStrings("src/a.ts", hits.files[2].file);
+    try testing.expectEqual(@as(usize, 4), hits.dropped_noise);
+    try testing.expectEqual(@as(usize, 7), hits.total_before_filter);
+    try testing.expectEqual(@as(?u32, 60), shape.sembleRetryK(hits));
+    const clean = (try shape.parseSemble(a, semble_real, .{})).?;
+    try testing.expect(shape.sembleRetryK(clean) == null);
+    try testing.expect(shape.inNoiseDir("./.claude/worktrees/x/a.ts", &shape.noise_dirs));
+    try testing.expect(!shape.inNoiseDir("src/worktrees.ts", &shape.noise_dirs));
+    // La red de seguridad: lo que git check-ignore imprime también sale.
+    const cmd = (try shape.checkIgnoreCommand(a, hits, "/repo")).?;
+    try testing.expect(std.mem.startsWith(u8, cmd, "cd '/repo' && if git check-ignore -q . 2>/dev/null; then exit 3; fi; printf '%s\\n' 'src/net/retry.ts' 'src/math.ts' 'src/a.ts' | git check-ignore --stdin"));
+    const after = try shape.dropIgnored(a, hits, "src/math.ts\n");
+    try testing.expectEqual(@as(usize, 2), after.files.len);
+    try testing.expectEqualStrings("src/a.ts", after.files[1].file);
+    try testing.expectEqual(@as(usize, 5), after.dropped_noise);
+    try testing.expectEqual(@as(usize, 3), (try shape.dropIgnored(a, hits, "\n")).files.len);
+    try testing.expectEqualStrings("semble search -k 60 --format json -- 'q' '/r'", try grepy.withSembleK(a, "semble search -k 30 --format json -- 'q' '/r'", 60));
+}
+
+test "concept tras un exact vacío (PLAN_CONCEPT 2.3): postPlan, el bloque y su tope" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Solo exact, rc 1 (rg sin matches), concept listo y un query con idea o grafías.
+    try testing.expect(shape.postPlan(.{ .mode = "exact", .engine = "rg", .rc = 1, .query = "retry backoff delay", .concept_ready = true }).concept_after_miss);
+    try testing.expect(shape.postPlan(.{ .mode = "exact", .engine = "rg", .rc = 1, .query = "payTotalDebt|payDebtTotal", .concept_ready = true }).concept_after_miss);
+    try testing.expect(shape.postPlan(.{ .mode = "exact", .engine = "rg", .rc = 1, .query = "dirty|unsaved|changed", .concept_ready = true }).concept_after_miss);
+    try testing.expect(!shape.postPlan(.{ .mode = "exact", .engine = "rg", .rc = 1, .query = "linkPagoId", .concept_ready = true }).concept_after_miss);
+    try testing.expect(!shape.postPlan(.{ .mode = "exact", .engine = "rg", .rc = 1, .query = "foo\\(\\s*bar", .concept_ready = true }).concept_after_miss);
+    try testing.expect(!shape.postPlan(.{ .mode = "exact", .engine = "rg", .rc = 0, .query = "retry backoff delay", .concept_ready = true }).concept_after_miss);
+    try testing.expect(!shape.postPlan(.{ .mode = "exact", .engine = "rg", .rc = 2, .query = "retry backoff delay", .concept_ready = true }).concept_after_miss);
+    try testing.expect(!shape.postPlan(.{ .mode = "exact", .engine = "rg", .rc = 1, .query = "retry backoff delay", .concept_ready = false }).concept_after_miss);
+    try testing.expect(!shape.postPlan(.{ .mode = "concept", .engine = "semble", .rc = 1, .query = "retry backoff delay", .concept_ready = true }).concept_after_miss);
+    try testing.expect(!shape.postPlan(.{ .mode = "graph", .engine = "codegraph", .rc = 1, .query = "retry backoff", .concept_ready = true }).concept_after_miss);
+    // El bloque: cabecera (con la nota del motor solo la primera vez) y el cuerpo de brg sin su cabecera.
+    const brg = "concept matches, best first (line ranges; the first is where the query's words meet):\nsrc/net/retry.ts:44-58 (chunk 40-61)\n    44: export async function retryRequest(client, req) {\nsrc/math.ts:1-1";
+    const first = (try shape.formatAfterMiss(a, brg, true)).?;
+    try testing.expectEqualStrings("[Grepy: concept (by meaning) suggests, best first: (concept uses a semantic index of this project, refreshed on each call)]\nsrc/net/retry.ts:44-58 (chunk 40-61)\n    44: export async function retryRequest(client, req) {\nsrc/math.ts:1-1", first);
+    const later = (try shape.formatAfterMiss(a, brg, false)).?;
+    try testing.expect(std.mem.startsWith(u8, later, "[Grepy: concept (by meaning) suggests, best first:]\nsrc/net/retry.ts"));
+    try testing.expect(!has(later, "semantic index"));
+    try testing.expect((try shape.formatAfterMiss(a, "No concept matches. Rephrase in the code's words (in English), or use exact.", false)) == null);
+    // Tope de 600 code points en líneas enteras.
+    var big: std.ArrayList(u8) = .empty;
+    try big.appendSlice(a, "concept matches, best first (line ranges; the first is where the query's words meet):\n");
+    var k: usize = 0;
+    while (k < 12) : (k += 1) try big.print(a, "src/dir{d}/file.ts:10-24 (chunk 1-30)\n    12: const value_{d} = compute(input, options, more, and_more, still_more);\n", .{ k, k });
+    const capped = (try shape.formatAfterMiss(a, big.items, false)).?;
+    try testing.expect(try std.unicode.utf8CountCodepoints(capped) <= shape.after_miss_budget_cp);
+    try testing.expect(std.mem.endsWith(u8, capped, ");") or std.mem.endsWith(u8, capped, ")"));
+}
+
+test "#46: rutas de concept desde el cwd en una sesión en subcarpeta; path desde la raíz" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const brg = "concept matches, best first (line ranges; the first is where the query's words meet):\npkg/src/net/retry.ts:44-58 (chunk 40-61)\n    44: export async function retryRequest(client, req) {\nother/math.ts:1-1\n[Grepy: only 2 matches inside the filter.]";
+    const rel = try shape.relativizeToCwd(a, brg, "pkg");
+    try testing.expect(has(rel, "\nsrc/net/retry.ts:44-58 (chunk 40-61)\n    44: export async function retryRequest(client, req) {\n"));
+    try testing.expect(has(rel, "\n../other/math.ts:1-1\n"));
+    try testing.expect(has(rel, "[Grepy: only 2 matches inside the filter.]"));
+    try testing.expectEqualStrings(brg, try shape.relativizeToCwd(a, brg, ""));
+    const deep = try shape.relativizeToCwd(a, "a/b.ts:1-2", "pkg/web");
+    try testing.expectEqualStrings("../../a/b.ts:1-2", deep);
+    // rg con una ruta inexistente: rc 2 y su mensaje.
+    try testing.expect(shape.rgPathMissing(2, "rg: pkg/src: No such file or directory (os error 2)\n"));
+    try testing.expect(!shape.rgPathMissing(1, ""));
+    try testing.expect(!shape.rgPathMissing(2, "regex parse error"));
+    const note = try shape.pathFromRootNote(a, "pkg/src", "../pkg/src");
+    try testing.expect(std.mem.startsWith(u8, note, "[Grepy: path resolved from the project root: 'pkg/src' does not exist in the current directory; searched '../pkg/src'."));
+}
+
+test "registro de uso (PLAN_CONCEPT 0.1/0.2): las pistas y los respaldos de concept tienen tipo; la fila lleva forma e idioma" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const final = "src/a.ts:1:x\n[Grepy: guessing names? concept 'pay total debt' finds it by meaning in one call; then graph node on what it returns.]\n[Grepy: guessing the code's words? concept finds code by meaning: describe the behaviour in English, in the code's terms.]\n[Grepy: to read a definition you know by name, graph node 'load' returns its code plus its callers and callees in one call.]";
+    const kinds = try shape.noteKinds(a, final);
+    try testing.expectEqual(@as(usize, 3), kinds.len);
+    try testing.expectEqualStrings("hint_concept", kinds[0]);
+    try testing.expectEqualStrings("hint_definition", kinds[1]);
+    try testing.expectEqualStrings("hint_concept_names", kinds[2]);
+    const miss = try shape.noteKinds(a, "No matches.\n[Grepy: concept (by meaning) suggests, best first: (concept uses a semantic index of this project, refreshed on each call)]\nsrc/a.ts:1-10\n[Grepy: concept works in English, in the code's words; results for a Spanish query are weak. Rephrase in English (the words the code would use) and retry.]");
+    try testing.expectEqual(@as(usize, 2), miss.len);
+    try testing.expectEqualStrings("concept_after_miss", miss[0]);
+    try testing.expectEqualStrings("concept_spanish", miss[1]);
+    try testing.expectEqualStrings("path_from_root", (try shape.noteKinds(a, "[Grepy: path resolved from the project root: 'x' does not exist…]"))[0]);
+    // La nota de "fuera del proyecto" no se confunde con la de ruta desde la raíz.
+    const outside = try shape.noteKinds(a, "[Grepy: path '/tmp/x' is outside the indexed project (/repo); concept and graph only cover that project. exact can search any folder.]");
+    try testing.expectEqual(@as(usize, 1), outside.len);
+    try testing.expectEqualStrings("outside", outside[0]);
+    const line = try shape.usageLine(a, .{ .ts = 1.5, .session = "abcd1234", .mode = "exact", .engine = "rg", .shape = "ident_alternation", .lang = "?" });
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, line, .{});
+    try testing.expectEqualStrings("ident_alternation", v.object.get("shape").?.string);
+    try testing.expectEqualStrings("?", v.object.get("lang").?.string);
 }
 
 test "concept/semble: sin hits lo dice y sugiere inglés o exact" {

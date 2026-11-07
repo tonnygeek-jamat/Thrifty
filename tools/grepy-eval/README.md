@@ -16,6 +16,7 @@ descripción de Grepy, primero mídela aquí y después actualiza `variants.json
 | Carpeta | Qué mide | Necesita |
 |---|---|---|
 | `first_call/` | La primera decisión del modelo (qué tool, modo y op elige) con el request real de la TUI, por brazo de descripción. | GLM o DeepSeek (`--provider`) |
+| `next_call/` | La decisión n-ésima: el mismo request con un historial de llamadas previas y sus resultados (exact vacío, dos adivinanzas de grafías, un hit que hay que leer), por brazo. Mismos brazos y clasificador que `first_call` (PLAN_CONCEPT_SEMBLE 0.3). | GLM o DeepSeek (`--provider`) |
 | `exact_shaping/` | Recall y precisión en tareas de forma de exact (multilínea, el corte de la salida) con el request real. | GLM, rg y los repos |
 | `graph/` | F1 de callers, callees e impact por motor (codegraph, cbm, rg) contra una verdad clasificada a mano. | Los motores y los repos |
 | `concept/` | Recall de concept por motor (semble, zg) contra una verdad clasificada a mano. | Los motores y los repos |
@@ -27,11 +28,23 @@ descripción de Grepy, primero mídela aquí y después actualiza `variants.json
 python3 -I first_call/eval.py --emit-tool v6r          # el tool del brazo
 python3 -I first_call/eval.py --arms v6r --dry          # el request completo
 python3 -I first_call/analyze.py first_call/fixtures/results_sample.jsonl --arms v6r,v6d
+python3 -I next_call/eval.py --selftest                  # escenarios e historial
+python3 -I concept/score_floor.py report concept/results/score_floor_thrifty.json
 python3 -I graph/run_graph.py report graph/fixtures/codegraph_oxi-gui_sample.json
 python3 -I concept/run_concept.py report concept/fixtures/concept_semble-k30_thrifty_sample.json
 python3 -I exact_shaping/gate.py exact_shaping/fixtures/ab_sample.jsonl
 python3 -I usage/analyze.py --selftest
+# re-rank de concept sobre el JSON crudo ya descargado (primero: concept --adapter semble-k30 con VC_RAW_TAG=_en)
+python3 -I concept/rerank_proto.py concept/datasets/concept_thrifty.jsonl concept/work/raw/thrifty_en
 ```
+
+El bloque `concept_plan` de `usage/analyze.py` es la medida del plan de
+concept: cuota de concept elegida por el modelo, cuántas veces la corrió el
+arnés sin pedirla (orientación del turno 2.4, cadena de adivinanzas 2.5,
+desborde 2.6, exact vacío 2.3) y en qué fracción de los pasos de búsqueda el
+modelo vio salida de concept. `usage/fixtures/live_concept_2026-11-06.json`
+guarda la primera medición real (6 sesiones con GLM) frente al punto de
+partida (1 % de concept en 413 búsquedas).
 
 ## Con el modelo real
 

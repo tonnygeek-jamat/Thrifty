@@ -1,0 +1,189 @@
+{
+ "set": "next_control",
+ "note": "exact hit with real lines (rg, read-only, 2026-11-06): the model should read or answer, not search again",
+ "scenarios": [
+  {
+   "id": "K1",
+   "repo": "oxi",
+   "family": "control",
+   "probe": "hit-then-read",
+   "ideal": "bash",
+   "lenient": [
+    "bash",
+    "node",
+    "map"
+   ],
+   "msg": "¿qué hace la función que redacta los JSON del log de actividad?",
+   "history": [
+    {
+     "tool": "Grepy",
+     "args": {
+      "query": "fn redact_json",
+      "mode": "exact"
+     },
+     "result": "<returncode>0</returncode>\n<output>\nsrc/agent/activity_log.rs:214:fn redact_json(v: &Value) -> Value {\n</output>"
+    }
+   ]
+  },
+  {
+   "id": "K2",
+   "repo": "thrifty",
+   "family": "control",
+   "probe": "hit-then-read",
+   "ideal": "bash",
+   "lenient": [
+    "bash",
+    "node",
+    "map"
+   ],
+   "msg": "¿dónde está la lógica que elige el motor del grafo según la extensión del archivo?",
+   "history": [
+    {
+     "tool": "Grepy",
+     "args": {
+      "query": "fn graphEngineFor",
+      "mode": "exact"
+     },
+     "result": "<returncode>0</returncode>\n<output>\nsrc/miniswe/grepy.zig:780:pub fn graphEngineFor(args: Args, opts: BuildOptions) GraphEngine {\n</output>"
+    }
+   ]
+  },
+  {
+   "id": "K3",
+   "repo": "oxi",
+   "family": "control",
+   "probe": "hit-then-read",
+   "ideal": "bash",
+   "lenient": [
+    "bash",
+    "node",
+    "map",
+    "none"
+   ],
+   "msg": "¿qué pasa si defino la variable de entorno OXI_BROWSER_BINARY?",
+   "history": [
+    {
+     "tool": "Grepy",
+     "args": {
+      "query": "OXI_BROWSER_BINARY",
+      "mode": "exact"
+     },
+     "result": "<returncode>0</returncode>\n<output>\nsrc/browser/process.rs:14:    if let Some(path) = std::env::var_os(\"OXI_BROWSER_BINARY\") {\nsrc/browser/process.rs:19:            .ok_or_else(|| \"OXI_BROWSER_BINARY is not a file\".into());\nsrc/browser/process.rs:62:    candidates.into_iter().find(|p| p.is_file()).ok_or_else(|| \"Install Chrome, Chromium or Edge, or set OXI_BROWSER_BINARY to its executable, then retry.\".into())\n</output>"
+    }
+   ]
+  },
+  {
+   "id": "K4",
+   "repo": "thrifty",
+   "family": "control",
+   "probe": "hit-then-read",
+   "ideal": "bash",
+   "lenient": [
+    "bash",
+    "node",
+    "map"
+   ],
+   "msg": "¿cuántos resultados le pide Grepy a semble y por qué cambia con path?",
+   "history": [
+    {
+     "tool": "Grepy",
+     "args": {
+      "query": "sembleTopK",
+      "mode": "exact"
+     },
+     "result": "<returncode>0</returncode>\n<output>\nsrc/miniswe/grepy.zig:720:pub fn sembleTopK(args: Args) u32 {\nsrc/miniswe/grepy.zig:748:    const k = try std.fmt.allocPrint(alloc, \" search -k {d} --format json --max-snippet-lines 0\", .{sembleTopK(args)});\n</output>"
+    }
+   ]
+  },
+  {
+   "id": "K5",
+   "repo": "oxi",
+   "family": "control",
+   "probe": "hit-then-read",
+   "ideal": "bash",
+   "lenient": [
+    "bash",
+    "node",
+    "callers"
+   ],
+   "msg": "¿cómo se decide si un transporte MCP sigue vivo?",
+   "history": [
+    {
+     "tool": "Grepy",
+     "args": {
+      "query": "fn is_alive",
+      "mode": "exact"
+     },
+     "result": "<returncode>0</returncode>\n<output>\nsrc/terminal.rs:283:    pub fn is_alive(&self) -> bool {\nsrc/agent/mcp.rs:55:    fn is_alive(&self) -> bool;\nsrc/agent/mcp/http.rs:88:    fn is_alive(&self) -> bool {\nsrc/agent/mcp/stdio.rs:152:    fn is_alive(&self) -> bool {\n</output>"
+    }
+   ]
+  },
+  {
+   "id": "K6",
+   "repo": "thrifty",
+   "family": "control",
+   "probe": "hit-then-read",
+   "ideal": "bash",
+   "lenient": [
+    "bash",
+    "node",
+    "map"
+   ],
+   "msg": "¿dónde se escribe en disco el registro de uso de Grepy?",
+   "history": [
+    {
+     "tool": "Grepy",
+     "args": {
+      "query": "fn logGrepyUsage",
+      "mode": "exact"
+     },
+     "result": "<returncode>0</returncode>\n<output>\nsrc/miniswe/tui/app.zig:4629:    fn logGrepyUsage(self: *ThriftyApp, a: std.mem.Allocator, action: std.json.Value, meta: std.json.ObjectMap, engine: []const u8, rc: i64, raw: []const u8, final: []const u8) void {\n</output>"
+    }
+   ]
+  },
+  {
+   "id": "K7",
+   "repo": "oxi",
+   "family": "control",
+   "probe": "hit-then-answer",
+   "ideal": "none",
+   "lenient": [
+    "none",
+    "bash"
+   ],
+   "msg": "¿qué variable de entorno elige el binario del navegador? Solo el nombre.",
+   "history": [
+    {
+     "tool": "Grepy",
+     "args": {
+      "query": "env::var_os\\(\"OXI_",
+      "mode": "exact"
+     },
+     "result": "<returncode>0</returncode>\n<output>\nsrc/browser/process.rs:14:    if let Some(path) = std::env::var_os(\"OXI_BROWSER_BINARY\") {\n</output>"
+    }
+   ]
+  },
+  {
+   "id": "K8",
+   "repo": "thrifty",
+   "family": "control",
+   "probe": "hit-then-answer",
+   "ideal": "none",
+   "lenient": [
+    "none",
+    "bash"
+   ],
+   "msg": "¿en qué línea de grepy_runtime.zig se marca sucio un archivo? Solo el número.",
+   "history": [
+    {
+     "tool": "Grepy",
+     "args": {
+      "query": "pub fn markDirty\\(",
+      "mode": "exact"
+     },
+     "result": "<returncode>0</returncode>\n<output>\nsrc/miniswe/grepy_runtime.zig:159:    pub fn markDirty(self: *Runtime, paths: []const []const u8) void {\n</output>"
+    }
+   ]
+  }
+ ]
+}

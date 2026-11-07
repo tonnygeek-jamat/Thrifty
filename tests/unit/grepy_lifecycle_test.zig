@@ -129,6 +129,11 @@ test "lenguajes: qué motor de grafo hace falta" {
     // Tauri: más TS que Rust → codegraph primario; las rutas .rs van a cbm.
     const tauri = state.countLangs("src/a.ts\nsrc/b.ts\nsrc/c.tsx\nsrc-tauri/src/main.rs\n");
     try testing.expectEqual(grepy.GraphEngine.codegraph, state.primaryGraph(tauri, true, true));
+    // Extensión dominante (1.4): ≥ 60 % de los archivos; si no, "".
+    try testing.expectEqualStrings(".zig", zig.dominant_ext);
+    try testing.expectEqualStrings("", tauri.dominant_ext);
+    try testing.expectEqualStrings("", mono.dominant_ext);
+    try testing.expectEqualStrings("", state.countLangs("").dominant_ext);
 }
 
 test "aviso del primer build: dice el tamaño, no 'a few seconds'" {
@@ -395,7 +400,6 @@ test "e2e con cbm real: lo que falta se construye antes de abrir; lo viejo, en s
     try testing.expect(setup_mod.newEngineNotice(indexer.splitPlan(.{ .codegraph = .missing }).missing) == null);
 }
 
-
 // ---------------------------------------------------------------------------
 // Huella por turno (pendiente de §9.6): un cambio de fuera de la sesión se
 // ve al empezar el turno, no a los 30 s del poll.
@@ -482,4 +486,108 @@ test "rebuild en sombra: memoria libre de vm_stat (macOS) y de /proc/meminfo (Li
     try testing.expectEqual(setup_mod.ShadowPolicy.on, setup_mod.shadowPolicy("on"));
     try testing.expectEqual(setup_mod.ShadowPolicy.auto, setup_mod.shadowPolicy(null));
     try testing.expectEqual(setup_mod.ShadowPolicy.auto, setup_mod.shadowPolicy("maybe"));
+}
+
+// ---------------------------------------------------------------------------
+// PLAN_CONCEPT_SEMBLE (2026-11-06): 1.1 `.sembleignore`, 1.4 #19 y #44.
+// ---------------------------------------------------------------------------
+
+test "PLAN_CONCEPT 1.1: el .sembleignore lleva los worktrees, los índices y lo que git excluye localmente; uno del usuario no se pisa" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const text = try setup_mod.sembleIgnoreContent(a, "# propio\n*.log\n.claude/worktrees/\n\n", "~/.DS_Store\n.idea/\n");
+    try testing.expect(std.mem.startsWith(u8, text, setup_mod.semble_ignore_header));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, ".claude/worktrees/\n"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, ".codegraph/\n"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, ".zvec-grep/\n"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "*.log\n"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, ".idea/\n"));
+    try testing.expect(std.mem.indexOf(u8, text, "# propio") == null);
+    // El propio .sembleignore no se indexa y no sale en git status.
+    try testing.expect(std.mem.indexOf(u8, text, "\n.sembleignore\n") != null);
+    try testing.expect(setup_mod.sembleIgnoreOurs(null));
+    try testing.expect(setup_mod.sembleIgnoreOurs(text));
+    try testing.expect(!setup_mod.sembleIgnoreOurs("docs/\n"));
+    // Y en las exclusiones locales de git.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    const ex = try std.fmt.allocPrint(a, "{s}/.git/info/exclude", .{root});
+    try miniswe.fsutil.makeDirPath(a, try std.fmt.allocPrint(a, "{s}/.git/info", .{root}));
+    setup_mod.ensureExcludesAt(a, ex);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, try miniswe.fsutil.readFileAlloc(a, ex), ".sembleignore\n"));
+    // Los mismos patrones fijos que grepy_shape descarta de los resultados.
+    for (miniswe.grepy_shape.noise_dirs) |d| {
+        if (std.mem.eql(u8, d, "node_modules/") or std.mem.eql(u8, d, ".git/")) continue; // semble ya los salta
+        const covered = for (setup_mod.semble_ignore_fixed) |p| {
+            if (std.mem.startsWith(u8, p, d) or std.mem.startsWith(u8, d, std.mem.trimEnd(u8, p, "*/"))) break true;
+        } else false;
+        if (!covered) {
+            std.debug.print("\n--- noise dir sin patrón en .sembleignore: {s}\n", .{d});
+            return error.TestExpectedCovered;
+        }
+    }
+}
+
+test "PLAN_CONCEPT 1.1: en un repo git real el .sembleignore se escribe una vez y solo si cambia" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const helpers = @import("test_helpers");
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/repo", .{tmp.sub_path[0..]});
+    try miniswe.fsutil.makeDirPath(a, root);
+    const host_path = if (std.c.getenv("PATH")) |pp| std.mem.span(pp) else return error.SkipZigTest;
+    var env = try helpers.makeEnv(a, &.{ .{ "PATH", host_path }, .{ "HOME", "/tmp" } });
+    defer env.deinit();
+    const init = try helpers.runChild(a, &.{ "git", "init", "-q", root }, &env);
+    if (init.code != 0) return error.SkipZigTest;
+    const abs_root = try std.fs.path.resolve(a, &.{ try std.process.currentPathAlloc(std.Io.Threaded.global_single_threaded.io(), a), root });
+    try miniswe.fsutil.writeFile(a, try std.fmt.allocPrint(a, "{s}/.git/info/exclude", .{abs_root}), "/.claude/worktrees/\n*.tmp\n");
+    setup_mod.ensureGitExcludes(a, abs_root);
+    setup_mod.ensureSembleIgnore(a, abs_root);
+    const path = try std.fmt.allocPrint(a, "{s}/.sembleignore", .{abs_root});
+    const first = try miniswe.fsutil.readFileAlloc(a, path);
+    try testing.expect(std.mem.indexOf(u8, first, "/.claude/worktrees/\n") != null);
+    try testing.expect(std.mem.indexOf(u8, first, "*.tmp\n") != null);
+    // Sin cambios no se reescribe (mismo inode y misma mtime en ns).
+    const stat_cmd: []const []const u8 = if (@import("builtin").os.tag == .macos) &.{ "stat", "-f", "%i %Fm", path } else &.{ "stat", "-c", "%i %.9Y", path };
+    const st1 = try helpers.runChild(a, stat_cmd, &env);
+    setup_mod.ensureSembleIgnore(a, abs_root);
+    const st2 = try helpers.runChild(a, stat_cmd, &env);
+    try testing.expectEqualStrings(st1.stdout, st2.stdout);
+    // Y git no lo ve como archivo nuevo.
+    const status = try helpers.runChild(a, &.{ "git", "-C", abs_root, "status", "--porcelain" }, &env);
+    try testing.expect(std.mem.indexOf(u8, status.stdout, ".sembleignore") == null);
+    // Uno del usuario se respeta.
+    try miniswe.fsutil.writeFile(a, path, "docs/\n");
+    setup_mod.ensureSembleIgnore(a, abs_root);
+    try testing.expectEqualStrings("docs/\n", try miniswe.fsutil.readFileAlloc(a, path));
+}
+
+test "PLAN_CONCEPT 1.4 (#44): sin red solo con el marcador de un warm completo" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings("/c/hf/.thrifty-model-ok", try setup_mod.sembleModelOkPath(a, "/c/hf"));
+}
+
+test "PLAN_CONCEPT 1.4 (#19): con la huella igual y todos los motores listos no hay nada que refrescar" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var rt = try runtime.Runtime.init(testing.allocator, "/repo", "");
+    defer rt.deinit();
+    const ix = try indexer.Indexer.init(a, &rt, .{ .root = "/repo", .use_semble = true, .use_cbm = true, .use_codegraph = true }, .{}, 7);
+    try testing.expect(!ix.allEnginesReady());
+    rt.setReady(.semble, true);
+    rt.setReady(.cbm, true);
+    try testing.expect(!ix.allEnginesReady());
+    rt.setReady(.codegraph, true);
+    try testing.expect(ix.allEnginesReady());
+    // Un motor que no se usa no cuenta.
+    const ix2 = try indexer.Indexer.init(a, &rt, .{ .root = "/repo", .use_semble = true }, .{}, 7);
+    try testing.expect(ix2.allEnginesReady());
 }

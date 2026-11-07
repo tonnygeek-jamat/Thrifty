@@ -15,6 +15,7 @@ const std = @import("std");
 const grepy = @import("grepy.zig");
 const grepy_state = @import("grepy_state.zig");
 const grepy_runtime = @import("grepy_runtime.zig");
+const grepy_setup = @import("grepy_setup.zig");
 const procrun = @import("procrun.zig");
 const fsutil = @import("fsutil.zig");
 
@@ -332,6 +333,15 @@ pub const Indexer = struct {
             // Todo motor en uso, listo o no: lo que falló o se saltó al
             // arrancar se vuelve a intentar aquí.
             const fp_before = workingTreeFingerprint(self.alloc, self.setup.root, self.envp) catch self.last_fp;
+            // #19: la huella no cambió y todos los motores están listos: no
+            // hay nada que refrescar (antes corrían semble warm ~1 GB, cbm y
+            // codegraph sync unas 50 veces de más por sesión de editar →
+            // build → editar; el build solo toca carpetas ignoradas). Lo
+            // marcado como sucio sin cambio real se limpia.
+            if (fp_before != 0 and fp_before == self.last_fp and self.allEnginesReady()) {
+                self.rt.clearDirtyUpTo(gen);
+                continue;
+            }
             var p: Plan = .{};
             if (self.setup.use_semble) p.add(.semble_build);
             if (self.setup.use_zg) p.add(.zg_index);
@@ -348,6 +358,16 @@ pub const Indexer = struct {
                 self.rt.clearDirtyUpTo(gen);
             }
         }
+    }
+
+    /// Todo motor en uso tiene índice listo: un refresco sin cambios en el
+    /// árbol no tendría nada que hacer.
+    pub fn allEnginesReady(self: *const Indexer) bool {
+        if (self.setup.use_semble and !self.rt.isReady(.semble)) return false;
+        if (self.setup.use_zg and !self.rt.isReady(.zg)) return false;
+        if (self.setup.use_cbm and !self.rt.isReady(.cbm)) return false;
+        if (self.setup.use_codegraph and !self.rt.isReady(.codegraph)) return false;
+        return true;
     }
 
     pub const StepResult = enum { ok, failed, skipped };
@@ -429,12 +449,25 @@ pub const Indexer = struct {
     fn runStepBody(self: *Indexer, a: Allocator, s: Step, fp_before: u64) !StepResult {
         switch (s) {
             .semble_build => {
-                const cmd = try sembleWarmCommand(a, self.setup, self.rt.semble_offline.load(.acquire));
-                const res = try self.exec(a, cmd);
+                const offline = self.rt.semble_offline.load(.acquire);
+                var res = try self.exec(a, try sembleWarmCommand(a, self.setup, offline));
                 const meta = try std.fmt.allocPrint(a, "{s}/metadata.json", .{self.setup.semble_index_dir});
+                if (res.returncode != 0 and offline and !self.aborted()) {
+                    // #44: un snapshot del modelo a medias con HF_HUB_OFFLINE=1
+                    // falla para siempre; una vez con red lo completa.
+                    self.rt.semble_offline.store(false, .release);
+                    res = try self.exec(a, try sembleWarmCommand(a, self.setup, false));
+                }
                 if (res.returncode != 0 or !fsutil.fileExists(a, meta)) return .failed;
-                // El modelo ya está en cache: sin red de aquí en adelante.
+                // El modelo ya está completo en cache: sin red de aquí en
+                // adelante, y el marcador lo recuerda para las próximas
+                // sesiones (antes bastaba que existiera `hf/hub`).
                 self.rt.semble_offline.store(true, .release);
+                if (self.setup.semble.hf_home.len > 0) {
+                    if (grepy_setup.sembleModelOkPath(a, self.setup.semble.hf_home)) |mark| {
+                        fsutil.writeFile(a, mark, "ok\n") catch {};
+                    } else |_| {}
+                }
                 self.rt.setReady(.semble, true);
                 writeStamp(a, self.setup.semble_stamp_path, fp_before);
                 return .ok;
@@ -639,7 +672,7 @@ pub fn codegraphLockAlive(alloc: Allocator, root: []const u8) bool {
     const path = std.fmt.allocPrint(alloc, "{s}/.codegraph/codegraph.lock", .{root}) catch return false;
     const text = fsutil.readFileAlloc(alloc, path) catch return false;
     const pid = std.fmt.parseInt(std.c.pid_t, std.mem.trim(u8, text, " \r\n\t"), 10) catch return true;
-    return std.c.kill(pid, @enumFromInt(0)) == 0;
+    return std.c.kill(pid, @fromBackingInt(@intCast(0))) == 0;
 }
 
 fn clearDeadCodegraphLock(alloc: Allocator, root: []const u8) void {

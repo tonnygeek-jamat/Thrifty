@@ -2,9 +2,11 @@
 //! Grepy (tools/grepy-eval, pendiente #11 de Grepy.md) miden lo que el
 //! código manda de verdad.
 //!
-//! 1. El brazo `v6r` del eval de primera llamada produce el MISMO tool Grepy
-//!    que `actions_toolcall.grepyTool` (descripción, schema, enum, required).
-//!    Si alguien cambia la descripción sin medirla, este test lo frena.
+//! 1. El brazo vigente del eval de primera llamada (`current_arm`: v8a,
+//!    adoptado el 2026-11-06 con la puerta `results/v8_gate_glm.json`)
+//!    produce el MISMO tool Grepy que `actions_toolcall.grepyTool`
+//!    (descripción, schema, enum, required). Si alguien cambia la
+//!    descripción sin medirla, este test lo frena.
 //! 2. El bloque `v6r_blk_new` es el `search_template` del mini.yaml builtin.
 //! 3. Los harness corren sin red: `--dry`, `report` sobre sus fixtures.
 const std = @import("std");
@@ -45,13 +47,16 @@ fn jsonEqual(a: std.json.Value, b: std.json.Value) bool {
     }
 }
 
-test "el brazo v6r del harness es el tool Grepy que manda el código" {
+/// El brazo de `variants.json` que es la descripción vigente del código.
+const current_arm = "v8a";
+
+test "el brazo vigente del harness es el tool Grepy que manda el código" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var env = (try hostEnv(a)) orelse return error.SkipZigTest;
     defer env.deinit();
-    const res = try helpers.runChild(a, &.{ "python3", "-I", "tools/grepy-eval/first_call/eval.py", "--emit-tool", "v6r" }, &env);
+    const res = try helpers.runChild(a, &.{ "python3", "-I", "tools/grepy-eval/first_call/eval.py", "--emit-tool", current_arm }, &env);
     if (res.code != 0) std.debug.print("\n--- stderr:\n{s}\n", .{res.stderr});
     try testing.expectEqual(@as(u8, 0), res.code);
     const from_harness = try std.json.parseFromSliceLeaky(std.json.Value, a, res.stdout, .{});
@@ -92,6 +97,10 @@ test "los harness corren sin red sobre sus fixtures" {
         // Sin escribir en el árbol (por defecto deja gate.json junto al input).
         &.{ "python3", "-I", "tools/grepy-eval/exact_shaping/gate.py", "tools/grepy-eval/exact_shaping/fixtures/ab_sample.jsonl", "--json-out", "/dev/null" },
         &.{ "python3", "-I", "tools/grepy-eval/usage/analyze.py", "--selftest" },
+        // PLAN_CONCEPT_SEMBLE 0.3: la decisión n-ésima (historial de llamadas
+        // previas) con los mismos brazos y el mismo clasificador.
+        &.{ "python3", "-I", "tools/grepy-eval/next_call/eval.py", "--selftest" },
+        &.{ "python3", "-I", "tools/grepy-eval/next_call/eval.py", "--arms", "v6r,v8a", "--dry", "--only", "M1" },
     };
     for (cmds) |argv| {
         const res = try helpers.runChild(a, argv, &env);

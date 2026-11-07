@@ -44,6 +44,9 @@ pub const Runtime = struct {
     /// Hay un índice zg (respaldo mientras semble construye el suyo).
     zg_index: bool = false,
     graph_primary: grepy.GraphEngine = .codegraph,
+    /// Extensión de código dominante del proyecto ("" si no hay): concept
+    /// pone sus archivos primero (PLAN_CONCEPT 1.4).
+    dominant_ext: []const u8 = "",
 
     /// Bits de `Engine` con índice usable.
     ready: std.atomic.Value(u8) = .init(0),

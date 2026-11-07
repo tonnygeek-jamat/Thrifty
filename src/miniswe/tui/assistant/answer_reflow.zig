@@ -11,40 +11,54 @@ const block_render = @import("../agent/presentation/block_render.zig");
 const answer_palette = @import("answer_palette.zig");
 const table_layout = @import("table_layout.zig");
 
-pub const anchor_len = 64;
-
 /// Respuesta viva y su posición en el caché inline por contenido (no por un
 /// offset absoluto: el caché puede compactar por delante).
+///
+/// El ancla son las filas de la RESPUESTA tal como quedan en el caché (todo
+/// su envoltorio, no solo el principio: un comienzo que la respuesta repite
+/// más abajo no confunde el tramo). Antes se anclaba al inicio del caché
+/// entero: `start` devolvía 0 y el reflow cambiaba TODO el documento
+/// (welcome, turnos previos, pasos) por la respuesta sola, así que el
+/// reconcile del resize ya no tenía qué repintar sobre ella.
 pub const State = struct {
     raw: ?[]u8 = null,
-    anchor: [anchor_len]u8 = undefined,
-    anchor_used: usize = 0,
+    /// Las filas de la respuesta como están escritas en el caché.
+    rows: ?[]u8 = null,
     span_len: usize = 0,
     cols: u16 = 0,
     detailed: bool = false,
 
+    /// `rows`: las filas de la respuesta que se van a escribir al caché
+    /// (`renderAnswerRows` de `raw` a `cols`).
     pub fn begin(
         self: *State,
         alloc: std.mem.Allocator,
         raw: []const u8,
-        transcript_at: []const u8,
+        rows: []const u8,
         cols: u16,
         detailed: bool,
     ) !void {
         self.clear(alloc);
         self.raw = try alloc.dupe(u8, raw);
-        const n = @min(anchor_len, transcript_at.len);
-        @memcpy(self.anchor[0..n], transcript_at[0..n]);
-        self.anchor_used = n;
+        try self.anchorOn(alloc, rows);
         self.span_len = 0;
         self.cols = cols;
         self.detailed = detailed;
     }
 
+    /// Vuelve a anclar en `rows` (las filas que la respuesta ocupa ahora en
+    /// el caché, p. ej. tras re-envolverla al ancho nuevo).
+    pub fn anchorOn(self: *State, alloc: std.mem.Allocator, rows: []const u8) !void {
+        const copy = try alloc.dupe(u8, rows);
+        if (self.rows) |old| alloc.free(old);
+        self.rows = copy;
+    }
+
     pub fn clear(self: *State, alloc: std.mem.Allocator) void {
         if (self.raw) |text| alloc.free(text);
+        if (self.rows) |text| alloc.free(text);
         self.raw = null;
-        self.anchor_used = 0;
+        self.rows = null;
         self.span_len = 0;
         self.cols = 0;
     }
@@ -53,12 +67,15 @@ pub const State = struct {
         return self.raw != null;
     }
 
-    /// Posición actual del inicio; null si el caché compactó y el ancla se
-    /// perdió (entonces ya no se puede reflow sin romper el documento).
+    /// Posición actual del inicio (la última aparición de las filas: si la
+    /// misma respuesta salió dos veces, la viva es la de abajo); null si el
+    /// caché compactó y el ancla se perdió (entonces ya no se puede reflow
+    /// sin romper el documento) o la respuesta todavía no está entera.
     pub fn start(self: *const State, doc: []const u8) ?usize {
-        if (!self.active() or self.anchor_used == 0) return null;
-        const needle = self.anchor[0..self.anchor_used];
-        return std.mem.lastIndexOf(u8, doc, needle) orelse null;
+        if (!self.active()) return null;
+        const needle = self.rows orelse return null;
+        if (needle.len == 0) return null;
+        return std.mem.lastIndexOf(u8, doc, needle);
     }
 };
 

@@ -952,7 +952,23 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     // del terminal (buscable, copiable, tmux) y la TUI solo posee la franja
     // inferior. El probe CPR pregunta dónde dejó el shell el cursor (y
     // rescata las teclas que lleguen mientras tanto).
-    const probe = tui.startup_probe.probeLiveRow(io, 0, tui.startup_probe.fallback_row_after_clear);
+    // XTVERSION va antes de la sonda (ronda 4): los terminales contestan en
+    // orden, así que su respuesta llega antes que la de la sonda (entre las
+    // teclas a reinyectar, de donde se saca) y no cuesta otra espera. La
+    // contesta quien de verdad recibe la salida (tmux por sí mismo): con eso
+    // se elige el modelo del resize aunque el entorno no diga nada.
+    io.write(tui.resize_model.xtversion_query);
+    var probe = tui.startup_probe.probeLiveRow(io, 0, tui.startup_probe.fallback_row_after_clear);
+    var xtversion_buf: [64]u8 = undefined;
+    var xtversion_name: ?[]const u8 = null;
+    if (tui.resize_model.findXtversionReply(probe.forwarded[0..probe.forwarded_len])) |reply| {
+        const name_len = @min(reply.name.len, xtversion_buf.len);
+        @memcpy(xtversion_buf[0..name_len], reply.name[0..name_len]);
+        xtversion_name = xtversion_buf[0..name_len];
+        const rest = probe.forwarded_len - reply.end;
+        std.mem.copyForwards(u8, probe.forwarded[reply.start .. reply.start + rest], probe.forwarded[reply.end..probe.forwarded_len]);
+        probe.forwarded_len = reply.start + rest;
+    }
     // Tema del terminal: OSC 11/COLORFGBG con valla DA y timeout corto. Se
     // pregunta DESPUÉS del probe CPR para no comerse prompt/teclas iniciales;
     // la preferencia guardada por /theme puede sobreescribirla en App.init.
@@ -980,9 +996,15 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         }
     };
 
-    // Resize (post-entrega 13): sondeo de TIOCGWINSZ por commit de frame.
+    // Resize (post-entrega 13): sondeo de TIOCGWINSZ por commit de frame,
+    // más la marca de SIGWINCH (ronda 4: una ráfaga que vuelve al tamaño de
+    // antes entre dos lecturas igual movió la pantalla).
+    tui.resize_signal.install();
     const SizeProbe = struct {
         state: *tui.shell_runtime.TerminalState,
+        fn signaled(_: *anyopaque) bool {
+            return tui.resize_signal.take();
+        }
         fn read(ctx: *anyopaque) ?tui.app.Layout {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             if (self.state.queryDimensions()) |dims| {
@@ -1122,13 +1144,36 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         // Tras el empuje el cursor queda en home: la sesión arranca en la
         // fila 1, contestara o no la sonda.
         .start_row = tui.startup_probe.fallback_row_after_clear,
+        // Dentro de tmux el reconcile de un resize sabe que tmux borra las
+        // filas bajo el cursor antes de subir filas al historial.
+        .tmux = tmux_env != null,
+        // Fuera de tmux, cada terminal cambia la pantalla a su manera en un
+        // resize (iTerm2 re-envuelve y baja filas del historial, Ghostty no):
+        // se deduce de XTVERSION (lo contesta quien recibe la salida: tmux
+        // aunque $TMUX no esté), TERM y TERM_PROGRAM; LC_TERMINAL solo ya no
+        // decide (un panel de tmux y el ssh lo arrastran). Sin datos, el
+        // modelo conservador.
+        .terminal = tui.resize_model.detect(.{
+            .tmux = tmux_env != null,
+            .term = env.get("TERM"),
+            .term_program = env.get("TERM_PROGRAM"),
+            .lc_terminal = env.get("LC_TERMINAL"),
+            .xtversion = xtversion_name,
+        }),
+        // Ronda 4: tras cada resize, esperar a que el tamaño se asiente (100
+        // ms, como fx) y medir dónde quedó el cursor antes de repintar; sin
+        // respuesta, el modelo, con el empuje topado por lo que el arranque
+        // subió al historial.
+        .resize_measure = true,
+        .resize_settle_ms = 100,
+        .launch_history_rows = tui.startup_probe.launchPushCount(layout.rows, if (probe.answered) probe.row else null),
         .model_label = model_label,
         .model_name = model_label,
         .model_factory = .{ .ctx = &factory_ctx, .make = ModelFactory.make },
         .context_window = context_window,
         .explicit_context_window = explicit_context_window,
         .job_control = .{ .ctx = &job_ctl, .suspend_now = JobCtl.suspendNow },
-        .size_probe = .{ .ctx = &size_probe, .read = SizeProbe.read },
+        .size_probe = .{ .ctx = &size_probe, .read = SizeProbe.read, .signaled = SizeProbe.signaled },
         .frame_sink = .{ .ctx = &frame_writer, .write = FrameWriter.write },
         // Historial de sesiones con candado entre terminales.
         .sessions_dir = sessions_dir orelse "",
@@ -1180,16 +1225,23 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         };
     }
 
-    // Salida INLINE (fx app_lifecycle normalExitRestoreSequence): la franja
-    // propia se borra y el cursor baja bajo el contenido; el restore NO
-    // lleva ?1049l — la sesión nunca entró a la pantalla alterna y la
-    // conversación queda en el scrollback nativo del terminal. Le sigue la
-    // limpieza final de fx (SGR 0, ?7h, ?25h): sin ella el shell queda sin
-    // autowrap tras /quit o Ctrl+C.
-    app.prepareInlineExit();
+    // Salida INLINE (fx shutdownInteractiveShell): primero la restauración
+    // de modos (normalExitRestoreSequence, sin ?1049l — la sesión nunca
+    // entró a la pantalla alterna y la conversación queda en el scrollback
+    // nativo — más la limpieza final SGR 0, ?7h, ?25h: sin ella el shell
+    // queda sin autowrap tras /quit o Ctrl+C). DESPUÉS se borra la franja y
+    // el cursor queda en el borde del documento: el ?6l de la restauración
+    // manda el cursor a home (tmux, xterm, Ghostty) y, escrita al final,
+    // dejaba el aviso de la sesión y el prompt del shell encima del
+    // transcript visible. Sin '\n' extra: el aviso cae pegado al documento.
+    //
+    // Antes de todo, un resize que todavía no se repintó (/quit justo
+    // después de cambiar el tamaño) se asienta y se mide: la franja se borra
+    // desde el borde de verdad del documento (ronda 5).
+    app.settleResizeBeforeExit();
     io.write(tui.exit_guard.normalExitRestoreSequence(tmux_env != null));
     tui.exit_guard.noteNormalRestoreDone();
-    io.write("\n");
+    app.prepareInlineExit();
     if (loop_err) |err| {
         std.debug.print("Error: event loop: {s}\n", .{@errorName(err)});
         return 1;

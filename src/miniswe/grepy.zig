@@ -12,6 +12,7 @@
 const std = @import("std");
 const cbm_query = @import("grepy_cbm.zig");
 const grepy_read = @import("grepy_read.zig");
+const grepy_query = @import("grepy_query.zig");
 const shell_lex = @import("tui/execution/shell_lex.zig");
 
 pub const Mode = enum { exact, filename, concept, graph, auto, unknown };
@@ -358,20 +359,20 @@ const ext_not_rg_type = [_][]const u8{ "rs", "yml", "tsx", "jsx", "mjs", "cjs", 
 /// Tipos de rg 15 que el modelo usa (rg rechaza con rc 2 un tipo que no
 /// conoce: un nombre fuera de esta lista se busca como `*.ext`).
 const rg_known_types = [_][]const u8{
-    "zig",  "rust", "ts",   "js",     "py",    "go",     "java",  "c",      "cpp",  "cs",
-    "ruby", "php",  "swift", "kotlin", "scala", "vue",   "html",  "css",    "json", "yaml",
-    "toml", "md",   "markdown", "sh", "sql",  "xml",   "lua",   "dart",   "elixir", "erlang",
-    "haskell", "ocaml", "r", "perl", "protobuf", "docker", "make", "cmake", "sass", "less",
-    "svelte", "txt", "lock", "csv", "graphql", "jsonl", "nix", "tf", "terraform", "julia",
-    "objc", "matlab", "groovy", "clojure", "elm", "fsharp", "vim", "zsh", "fish", "ps",
-    "h",    "hs",   "rb",   "py",     "ml",    "ex",
+    "zig",     "rust",   "ts",       "js",      "py",       "go",     "java", "c",     "cpp",       "cs",
+    "ruby",    "php",    "swift",    "kotlin",  "scala",    "vue",    "html", "css",   "json",      "yaml",
+    "toml",    "md",     "markdown", "sh",      "sql",      "xml",    "lua",  "dart",  "elixir",    "erlang",
+    "haskell", "ocaml",  "r",        "perl",    "protobuf", "docker", "make", "cmake", "sass",      "less",
+    "svelte",  "txt",    "lock",     "csv",     "graphql",  "jsonl",  "nix",  "tf",    "terraform", "julia",
+    "objc",    "matlab", "groovy",   "clojure", "elm",      "fsharp", "vim",  "zsh",   "fish",      "ps",
+    "h",       "hs",     "rb",       "py",      "ml",       "ex",
 };
 const type_aliases = [_]struct { from: []const u8, to: []const u8 }{
-    .{ .from = "javascript", .to = "js" },   .{ .from = "typescript", .to = "ts" },
-    .{ .from = "golang", .to = "go" },       .{ .from = "python", .to = "py" },
-    .{ .from = "proto", .to = "protobuf" },  .{ .from = "dockerfile", .to = "docker" },
-    .{ .from = "shell", .to = "sh" },        .{ .from = "bash", .to = "sh" },
-    .{ .from = "c++", .to = "cpp" },         .{ .from = "csharp", .to = "cs" },
+    .{ .from = "javascript", .to = "js" },  .{ .from = "typescript", .to = "ts" },
+    .{ .from = "golang", .to = "go" },      .{ .from = "python", .to = "py" },
+    .{ .from = "proto", .to = "protobuf" }, .{ .from = "dockerfile", .to = "docker" },
+    .{ .from = "shell", .to = "sh" },       .{ .from = "bash", .to = "sh" },
+    .{ .from = "c++", .to = "cpp" },        .{ .from = "csharp", .to = "cs" },
 };
 
 pub fn normalizeFileType(alloc: std.mem.Allocator, v: []const u8) !FileType {
@@ -649,13 +650,13 @@ fn buildConceptZg(alloc: std.mem.Allocator, out: *std.ArrayList(u8), args: Args,
 }
 
 const stop_words = [_][]const u8{
-    "the",     "and",   "for",     "with",    "that",   "this",   "from",  "into",  "when",   "where",
-    "what",    "which", "while",   "does",    "doing",  "done",   "are",   "was",   "were",   "been",
-    "have",    "has",   "had",     "will",    "would",  "should", "could", "can",   "not",    "but",
-    "all",     "any",   "each",    "its",     "their",  "there",  "then",  "than",  "them",   "they",
-    "your",    "you",   "our",     "about",   "after",  "before", "over",  "under", "between", "code",
-    "file",    "files", "function", "method", "find",   "show",   "used",  "uses",  "using",  "make",
-    "made",    "gets",  "sets",    "how",     "who",    "why",    "logic", "handled", "handles", "handle",
+    "the",  "and",   "for",      "with",   "that",  "this",   "from",  "into",    "when",    "where",
+    "what", "which", "while",    "does",   "doing", "done",   "are",   "was",     "were",    "been",
+    "have", "has",   "had",      "will",   "would", "should", "could", "can",     "not",     "but",
+    "all",  "any",   "each",     "its",    "their", "there",  "then",  "than",    "them",    "they",
+    "your", "you",   "our",      "about",  "after", "before", "over",  "under",   "between", "code",
+    "file", "files", "function", "method", "find",  "show",   "used",  "uses",    "using",   "make",
+    "made", "gets",  "sets",     "how",    "who",   "why",    "logic", "handled", "handles", "handle",
 };
 
 /// Raíces de las palabras del query (4+ letras, sin palabras vacías, sin
@@ -696,7 +697,7 @@ fn regexEscape(alloc: std.mem.Allocator, s: []const u8) ![]const u8 {
 /// query, con un aviso para que el modelo sepa qué recibió.
 fn buildConceptFallback(alloc: std.mem.Allocator, out: *std.ArrayList(u8), args: Args) !void {
     try out.appendSlice(alloc, "printf '%s\\n' '[Grepy: the semantic index for concept is still being built in the background; these are the files that mention the words of your query most. Retry concept in a minute, or use exact.]'; ");
-    const stems = try queryStems(alloc, args.query);
+    const stems = try queryStems(alloc, try grepy_query.conceptQueryText(alloc, args.query));
     if (stems.len == 0) {
         try out.appendSlice(alloc, "true");
         return;
@@ -713,6 +714,10 @@ fn buildConceptFallback(alloc: std.mem.Allocator, out: *std.ArrayList(u8), args:
     try out.appendSlice(alloc, " | sort -t: -k2,2nr | head -n 10");
 }
 
+/// Líneas de snippet que se le piden a semble por hit (para el re-rank
+/// léxico; el modelo no las ve).
+pub const semble_snippet_lines: u32 = 10;
+
 /// Resultados que se le piden a semble: 30 sin filtros; con `path` o
 /// `file_type` se post-filtra el índice de la raíz (una sub-ruta crearía un
 /// segundo índice), así que se piden más.
@@ -727,6 +732,16 @@ fn appendEnvAssign(alloc: std.mem.Allocator, out: *std.ArrayList(u8), key: []con
     try out.append(alloc, ' ');
 }
 
+/// `file_type` de documentación: semble indexa código por defecto
+/// (`--content code`, la razón de que no devuelva el ruido `.md`/`.html` de
+/// la era zg); quien pide `md` a propósito busca docs (PLAN_CONCEPT 3.4).
+pub fn sembleContentDocs(args: Args) bool {
+    const t0 = args.file_type orelse return false;
+    const t = std.mem.trim(u8, if (t0.len > 1 and t0[0] == '.') t0[1..] else t0, " ");
+    for ([_][]const u8{ "md", "markdown", "*.md", "rst", "txt", "mdx", "*.mdx" }) |d| if (std.mem.eql(u8, t, d)) return true;
+    return false;
+}
+
 fn buildConceptSemble(alloc: std.mem.Allocator, out: *std.ArrayList(u8), args: Args, opts: BuildOptions) !void {
     const s = opts.semble;
     if (s.cache_dir.len > 0) try appendEnvAssign(alloc, out, "SEMBLE_CACHE_LOCATION", s.cache_dir);
@@ -734,11 +749,28 @@ fn buildConceptSemble(alloc: std.mem.Allocator, out: *std.ArrayList(u8), args: A
     if (s.offline) try out.appendSlice(alloc, "HF_HUB_OFFLINE=1 ");
     try out.appendSlice(alloc, "HF_HUB_DISABLE_TELEMETRY=1 TOKENIZERS_PARALLELISM=false ");
     try out.appendSlice(alloc, try quoted(alloc, s.bin));
-    const k = try std.fmt.allocPrint(alloc, " search -k {d} --format json --max-snippet-lines 0 -- ", .{sembleTopK(args)});
+    // 10 líneas de snippet por hit: no llegan al modelo (brg muestra su
+    // propia línea de evidencia); alimentan el re-rank léxico de
+    // `grepy_shape.parseSemble` (PLAN_CONCEPT 1.4).
+    const k = try std.fmt.allocPrint(alloc, " search -k {d} --format json --max-snippet-lines {d}", .{ sembleTopK(args), semble_snippet_lines });
     try out.appendSlice(alloc, k);
-    try out.appendSlice(alloc, try quoted(alloc, args.query));
+    if (sembleContentDocs(args)) try out.appendSlice(alloc, " --content docs");
+    try out.appendSlice(alloc, " -- ");
+    // Higiene del query (PLAN_CONCEPT 1.3): un regex o una alternancia de
+    // nombres llega a semble como palabras; una frase limpia no cambia.
+    try out.appendSlice(alloc, try quoted(alloc, try grepy_query.conceptQueryText(alloc, args.query)));
     try out.append(alloc, ' ');
     try out.appendSlice(alloc, try quoted(alloc, if (opts.root.len > 0) opts.root else "."));
+}
+
+/// El mismo comando de semble con otro `-k` (el reintento cuando los
+/// duplicados se comieron más de un tercio de la lista; PLAN_CONCEPT 1.1).
+pub fn withSembleK(alloc: std.mem.Allocator, cmd: []const u8, k: u32) ![]const u8 {
+    const marker = " search -k ";
+    const at = std.mem.indexOf(u8, cmd, marker) orelse return cmd;
+    var end = at + marker.len;
+    while (end < cmd.len and std.ascii.isDigit(cmd[end])) end += 1;
+    return std.fmt.allocPrint(alloc, "{s}{d}{s}", .{ cmd[0 .. at + marker.len], k, cmd[end..] });
 }
 
 const cbm_exts = [_][]const u8{ ".zig", ".rs" };
@@ -772,8 +804,8 @@ pub const FileMapEngine = enum { codegraph, cbm, native };
 /// Lo que codegraph 1.6.x indexa (en TonnyShop: Swift, Kotlin, Rust, TS,
 /// TSX, JS, Python y Java).
 const codegraph_map_exts = [_][]const u8{
-    ".ts",   ".tsx", ".js",    ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".vue", ".py",    ".go",   ".rs", ".java",
-    ".kt",   ".kts", ".swift", ".c",   ".h",   ".cc",  ".cpp", ".hpp", ".cs",  ".php", ".rb", ".scala", ".dart",
+    ".ts", ".tsx", ".js",    ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".vue", ".py",  ".go", ".rs",    ".java",
+    ".kt", ".kts", ".swift", ".c",   ".h",   ".cc",  ".cpp", ".hpp", ".cs",  ".php", ".rb", ".scala", ".dart",
 };
 
 /// `graph node` (u op omitida) con la ruta de un archivo como query: el
@@ -921,8 +953,8 @@ pub fn decodeEntities(alloc: std.mem.Allocator, q: []const u8) !?[]const u8 {
             if (semi) |s| if (s - i <= 10) {
                 const name = q[i + 1 .. s];
                 const named = [_]struct { n: []const u8, v: []const u8 }{
-                    .{ .n = "lt", .v = "<" },     .{ .n = "gt", .v = ">" },
-                    .{ .n = "amp", .v = "&" },    .{ .n = "quot", .v = "\"" },
+                    .{ .n = "lt", .v = "<" },   .{ .n = "gt", .v = ">" },
+                    .{ .n = "amp", .v = "&" },  .{ .n = "quot", .v = "\"" },
                     .{ .n = "apos", .v = "'" },
                 };
                 var hit: ?[]const u8 = null;
@@ -1623,7 +1655,6 @@ fn resolveHome(alloc: std.mem.Allocator, p: []const u8) ![]const u8 {
     }
     return p;
 }
-
 
 /// Opciones que consumen el argumento siguiente, por herramienta (`-r` y
 /// `-E` no llevan argumento en grep; en rg `-r` sí).

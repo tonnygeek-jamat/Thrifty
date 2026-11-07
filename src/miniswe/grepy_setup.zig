@@ -188,7 +188,7 @@ pub fn ensureExcludesAt(alloc: Allocator, path: []const u8) void {
         else => return,
     };
     var add: std.ArrayList(u8) = .empty;
-    for ([_][]const u8{ ".codegraph/", ".codegraph.corrupt-*", ".codegraph-shadow/", ".codegraph.old-*", ".zvec-grep/" }) |pat| {
+    for ([_][]const u8{ ".codegraph/", ".codegraph.corrupt-*", ".codegraph-shadow/", ".codegraph.old-*", ".zvec-grep/", ".sembleignore" }) |pat| {
         var it = std.mem.splitScalar(u8, cur, '\n');
         const present = while (it.next()) |l| {
             if (std.mem.eql(u8, std.mem.trim(u8, l, " \r"), pat)) break true;
@@ -200,6 +200,92 @@ pub fn ensureExcludesAt(alloc: Allocator, path: []const u8) void {
     const sep: []const u8 = if (cur.len > 0 and cur[cur.len - 1] != '\n') "\n" else "";
     const text = std.fmt.allocPrint(alloc, "{s}{s}# Grepy (Thrifty)\n{s}", .{ cur, sep, add.items }) catch return;
     fsutil.writeFile(alloc, path, text) catch {};
+}
+
+// ---------------------------------------------------------------------------
+// `.sembleignore` (PLAN_CONCEPT_SEMBLE 1.1). semble honra `.gitignore` y
+// `.sembleignore`, no `.git/info/exclude` ni el excludesFile global: en este
+// checkout el harness pone los worktrees en `.claude/worktrees/` (excluidos
+// solo en info/exclude) y semble indexaba 539 copias de 1 097 archivos; 15
+// de 30 hits eran gemelos. El archivo lleva lo que git excluye localmente
+// más los índices de Grepy, y solo se escribe si cambia (y solo si es
+// nuestro: uno hecho a mano no se toca).
+// ---------------------------------------------------------------------------
+
+pub const semble_ignore_header = "# Grepy (Thrifty): local git excludes and Grepy's own indexes, for semble.";
+
+/// Patrones fijos: copias del árbol e índices (los mismos que
+/// `grepy_shape.noise_dirs` descarta de los resultados).
+pub const semble_ignore_fixed = [_][]const u8{
+    ".claude/worktrees/", ".worktrees/", ".codegraph/", ".codegraph-shadow/", ".codegraph.corrupt-*/",
+    ".codegraph.old-*/",  ".zvec-grep/", ".dsh-tmp/",   ".sembleignore",
+};
+
+/// Contenido del `.sembleignore`: cabecera, los fijos y los patrones de
+/// `info/exclude` y del excludesFile global (sin comentarios ni repetidos).
+pub fn sembleIgnoreContent(alloc: Allocator, info_exclude: []const u8, global_excludes: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(alloc, semble_ignore_header);
+    try out.appendSlice(alloc, "\n# semble reads .gitignore and this file; it does not read .git/info/exclude.\n");
+    var seen: std.ArrayList([]const u8) = .empty;
+    for (semble_ignore_fixed) |p| {
+        try seen.append(alloc, p);
+        try out.print(alloc, "{s}\n", .{p});
+    }
+    for ([_][]const u8{ info_exclude, global_excludes }) |src| {
+        var it = std.mem.splitScalar(u8, src, '\n');
+        while (it.next()) |l0| {
+            const l = std.mem.trim(u8, l0, " \t\r");
+            if (l.len == 0 or l[0] == '#') continue;
+            // Un patrón que niega (`!x`) podría volver a meter ruido: se copia
+            // igual, es lo que el usuario quiso para git.
+            const dup = for (seen.items) |s| {
+                if (std.mem.eql(u8, s, l)) break true;
+            } else false;
+            if (dup) continue;
+            try seen.append(alloc, l);
+            try out.print(alloc, "{s}\n", .{l});
+        }
+    }
+    return out.items;
+}
+
+/// ¿Este `.sembleignore` lo escribió Grepy (o no existe)? Uno del usuario
+/// no se pisa.
+pub fn sembleIgnoreOurs(existing: ?[]const u8) bool {
+    const cur = existing orelse return true;
+    return std.mem.startsWith(u8, cur, semble_ignore_header);
+}
+
+/// Escribe `<root>/.sembleignore` si falta o cambió (y es nuestro).
+pub fn ensureSembleIgnore(alloc: Allocator, root: []const u8) void {
+    const envp = grepy_indexer.childEnv(alloc) catch return;
+    const ex = run(alloc, envp, root, "git rev-parse --git-path info/exclude 2>/dev/null", 10);
+    var info_text: []const u8 = "";
+    if (ex.returncode == 0) {
+        var p = std.mem.trim(u8, ex.output, " \r\n");
+        if (p.len > 0) {
+            if (p[0] != '/') p = std.fmt.allocPrint(alloc, "{s}/{s}", .{ root, p }) catch return;
+            info_text = fsutil.readFileAlloc(alloc, p) catch "";
+        }
+    }
+    var global_text: []const u8 = "";
+    const gx = run(alloc, envp, root, "f=$(git config --get core.excludesFile 2>/dev/null); [ -n \"$f\" ] || f=\"${XDG_CONFIG_HOME:-$HOME/.config}/git/ignore\"; case \"$f\" in \"~\"*) f=\"$HOME${f#\\~}\";; esac; [ -f \"$f\" ] && cat \"$f\"; true", 10);
+    if (gx.returncode == 0) global_text = gx.output;
+    const want = sembleIgnoreContent(alloc, info_text, global_text) catch return;
+    const path = std.fmt.allocPrint(alloc, "{s}/.sembleignore", .{root}) catch return;
+    const existing: ?[]const u8 = fsutil.readFileAlloc(alloc, path) catch null;
+    if (!sembleIgnoreOurs(existing)) return;
+    if (existing) |cur| if (std.mem.eql(u8, cur, want)) return;
+    fsutil.writeFile(alloc, path, want) catch {};
+}
+
+/// #44: el marcador que dice que el modelo de semble quedó completo en la
+/// cache (se escribe tras un warm que terminó bien). Antes bastaba con que
+/// existiera `hf/hub`, que huggingface_hub crea al EMPEZAR la descarga: una
+/// primera descarga cortada dejaba HF_HUB_OFFLINE=1 para siempre.
+pub fn sembleModelOkPath(alloc: Allocator, hf_home: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(alloc, "{s}/.thrifty-model-ok", .{hf_home});
 }
 
 /// Raíz de los índices: el primer ancestro con un índice, sin pasar del
@@ -252,7 +338,7 @@ fn daemonAlive(alloc: Allocator, root: []const u8) bool {
         if (p != .integer) return false;
         break :blk @intCast(p.integer);
     };
-    return std.c.kill(pid, @enumFromInt(0)) == 0;
+    return std.c.kill(pid, @fromBackingInt(@intCast(0))) == 0;
 }
 
 pub const Started = struct {
@@ -358,6 +444,7 @@ pub fn start(alloc: Allocator, opts: StartOptions) !Started {
     if (home_or_root) std.debug.print("Grepy: not indexing your home directory; open a project folder for concept and graph searches (exact and filename work).\n", .{});
     const rt = try gpa.create(grepy_runtime.Runtime);
     rt.* = try grepy_runtime.Runtime.init(gpa, root, relFrom(root, cwd_real));
+    rt.dominant_ext = counts.dominant_ext;
     rt.zg_index = fsutil.fileExists(alloc, try std.fmt.allocPrint(alloc, "{s}/.zvec-grep/index.zvec", .{root}));
 
     // concept.
@@ -377,8 +464,12 @@ pub fn start(alloc: Allocator, opts: StartOptions) !Started {
         setup.use_semble = true;
         setup.semble = rt.semble;
         setup.semble_index_dir = try grepy_state.sembleIndexDir(gpa, sc, root);
-        const model_dir = try std.fmt.allocPrint(alloc, "{s}/hub", .{hf});
-        if (fsutil.fileExists(alloc, model_dir)) rt.semble_offline.store(true, .release);
+        // Sin red solo cuando un warm anterior terminó bien (#44); un
+        // `hf/hub` a medias ya no basta.
+        if (fsutil.fileExists(alloc, try sembleModelOkPath(alloc, hf))) rt.semble_offline.store(true, .release);
+        // Lo que git excluye localmente no es una respuesta de concept (1.1).
+        ensureGitExcludes(alloc, root);
+        ensureSembleIgnore(alloc, root);
         if (fsutil.fileExists(alloc, try std.fmt.allocPrint(alloc, "{s}/metadata.json", .{setup.semble_index_dir}))) {
             rt.setReady(.semble, true);
             const stamp = grepy_indexer.readStamp(alloc, setup.semble_stamp_path);

@@ -226,13 +226,44 @@ test "fase 8a: concept con semble usa su cache propio, la raíz y post-filtra" {
     const opts: grepy.BuildOptions = .{ .root = "/repo", .concept = .semble, .semble = .{ .bin = "/t/bin/semble", .cache_dir = "/c/semble", .hf_home = "/c/hf", .offline = true } };
     const cmd = try grepy.buildCommandWith(a, .{ .query = "where retries back off", .mode = .concept }, opts);
     try testing.expectEqualStrings(
-        "SEMBLE_CACHE_LOCATION='/c/semble' HF_HOME='/c/hf' HF_HUB_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1 TOKENIZERS_PARALLELISM=false '/t/bin/semble' search -k 30 --format json --max-snippet-lines 0 -- 'where retries back off' '/repo'",
+        "SEMBLE_CACHE_LOCATION='/c/semble' HF_HOME='/c/hf' HF_HUB_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1 TOKENIZERS_PARALLELISM=false '/t/bin/semble' search -k 30 --format json --max-snippet-lines 10 -- 'where retries back off' '/repo'",
         cmd,
     );
     // Con path nunca se pasa una sub-ruta (crearía otro índice): más k.
     const scoped = try grepy.buildCommandWith(a, .{ .query = "retries", .mode = .concept, .path = "src/net" }, opts);
     try expectHas(scoped, "-k 100");
     try expectLacks(scoped, "src/net");
+}
+
+test "PLAN_CONCEPT 1.3/3.4: semble recibe palabras (no `|` ni `\\(`) con los nombres partidos; md pide docs; -k se cambia" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const opts: grepy.BuildOptions = .{ .root = "/repo", .concept = .semble, .semble = .{ .bin = "/t/bin/semble" } };
+    // Un regex de nombres (la forma dominante del exact real, mandada a concept).
+    const alt = try grepy.buildCommandWith(a, .{ .query = "payDebtTotal\\|payTotalDebt\\|debt charge order", .mode = .concept }, opts);
+    try expectHas(alt, "-- 'payDebtTotal payTotalDebt debt charge order pay total' '/repo'");
+    try expectLacks(alt, "|");
+    const re = try grepy.buildCommandWith(a, .{ .query = "chargeDebt\\(\\s*linkId", .mode = .concept }, opts);
+    try expectHas(re, "-- 'chargeDebt linkId charge debt link' '/repo'");
+    // Documentación a propósito: `--content docs` (el default `code` es lo que
+    // dejó fuera el ruido .md/.html de la era zg).
+    const docs = try grepy.buildCommandWith(a, .{ .query = "architecture decision about indexes", .mode = .concept, .file_type = "md" }, opts);
+    try expectHas(docs, " --max-snippet-lines 10 --content docs -- ");
+    try expectHas(docs, "-k 100");
+    const code = try grepy.buildCommandWith(a, .{ .query = "retries", .mode = .concept, .file_type = "ts" }, opts);
+    try expectLacks(code, "--content");
+    try testing.expect(grepy.sembleContentDocs(.{ .query = "x", .file_type = ".md" }));
+    try testing.expect(!grepy.sembleContentDocs(.{ .query = "x", .file_type = "rust" }));
+    // El reintento con más resultados cambia solo el -k.
+    const base = try grepy.buildCommandWith(a, .{ .query = "where retries back off", .mode = .concept }, opts);
+    const more = try grepy.withSembleK(a, base, 60);
+    try expectHas(more, " search -k 60 --format json");
+    try expectLacks(more, "-k 30");
+    try testing.expectEqualStrings("rg -n x", try grepy.withSembleK(a, "rg -n x", 60));
+    // El respaldo sin motor también parte los nombres para contar palabras.
+    const fb = try grepy.buildCommandWith(a, .{ .query = "payDebtTotal|debtPayment", .mode = .concept }, .{ .concept_unavailable = true });
+    try expectHas(fb, "-e 'paydebttotal' -e 'debtpayment' -e 'debt' -e 'total' -e 'payment'");
 }
 
 test "fase 8b: el motor de grafo se elige por la ruta y el primario" {
@@ -411,7 +442,7 @@ test "fase 4: schema v6d — mode obligatorio, multiline y la descripción medid
     try testing.expect(params.get("properties").?.object.get("multiline") != null);
     const desc = helpers.str(fnv.get("description").?);
     try testing.expectEqualStrings(actions_toolcall.grepy_description, desc);
-    for ([_][]const u8{ "Always set mode", "Type::method", "multiline: true", "Write the query in English", "git log -S", "0 callers" }) |frag| {
+    for ([_][]const u8{ "Always set mode", "Type::method", "multiline: true", "Query in English", "git log -S", "0 callers" }) |frag| {
         try expectHas(desc, frag);
     }
     // La frase de truncado dice lo que el arnés hace de verdad.
@@ -473,11 +504,11 @@ test "auditoría A: el veto no se cuela por el patrón ni por flags, y exime lo 
 
 test "auditoría A: auto no manda frases a exact ni código a concept" {
     const concept = [_][]const u8{
-        "use of unsafe blocks",              "let users reset password",
-        "async task cancellation handling",  "struct layout for packets",
-        "where is the [WIP] banner shown",   "how does it handle timeouts, retries, etc.?",
-        "Note: retry logic",                 "who uses @deprecated annotations",
-        "public API, rate limits",           "module loading, caching",
+        "use of unsafe blocks",             "let users reset password",
+        "async task cancellation handling", "struct layout for packets",
+        "where is the [WIP] banner shown",  "how does it handle timeouts, retries, etc.?",
+        "Note: retry logic",                "who uses @deprecated annotations",
+        "public API, rate limits",          "module loading, caching",
     };
     for (concept) |q| {
         if (grepy.resolveMode(.{ .query = q }) != .concept) {

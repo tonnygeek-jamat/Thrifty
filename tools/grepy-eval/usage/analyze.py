@@ -112,6 +112,53 @@ def analyze(usage, con):
         for k in (u.get("kinds") or ["plain"]):
             read_kinds[k] += 1
     maps_requested = sum(1 for u in usage if u.get("mode") == "graph" and u.get("op") == "map")
+    # PLAN_CONCEPT_SEMBLE 0.2/0.4 (2026-11-06): the shape and language of each
+    # query (never its text), the hints and the concept-after-miss fallback,
+    # and the exact misses, so the success criteria of §4 can be read here.
+    # Orientation rows (PLAN_CONCEPT 2.4) are harness-run, not model calls:
+    # they are counted apart.
+    orientation = [u for u in usage if u.get("mode") == "concept" and u.get("op") == "orientation"]
+    searches = [u for u in usage if u.get("mode") in ("exact", "concept", "graph", "filename") and u.get("op") != "orientation"]
+    shapes = collections.Counter((u.get("mode"), u.get("shape") or "-") for u in searches)
+    langs = collections.Counter((u.get("mode"), u.get("lang") or "-") for u in searches)
+    n_search = len(searches)
+    n_concept = sum(1 for u in searches if u.get("mode") == "concept")
+    exact_rows = [u for u in searches if u.get("mode") == "exact"]
+    misses = [u for u in exact_rows if u.get("rc") != 0 or u.get("chars_out", 0) == 0]
+    miss_with_concept = sum(1 for u in exact_rows if "concept_after_miss" in (u.get("kinds") or []))
+    hints = collections.Counter(k for u in exact_rows for k in (u.get("kinds") or []) if k.startswith("hint_"))
+    hint_sessions = {u["session"] for u in exact_rows if any(k.startswith("hint_") for k in (u.get("kinds") or []))}
+    # PLAN_CONCEPT 2.3-2.6: concept run by the harness, without a model
+    # decision, and how many search steps the model saw concept output in.
+    harness_kinds = ("concept_after_miss", "concept_after_chain", "concept_after_flood")
+    harness = collections.Counter(k for u in exact_rows for k in (u.get("kinds") or []) if k in harness_kinds)
+    for u in orientation:
+        ks = u.get("kinds") or []
+        harness["orientation_" + ("block" if "block" in ks else "note" if "note" in ks else "none")] += 1
+    exact_with_concept = sum(1 for u in exact_rows if any(k in harness_kinds for k in (u.get("kinds") or [])))
+    touched = n_concept + exact_with_concept
+    guessing = sum(1 for u in exact_rows if u.get("shape") in ("ident_alternation", "word_guess"))
+    hint_next = after.get("hint_concept_names", {})
+    hint_total = sum(hint_next.values())
+    pct = lambda a, b: round(100.0 * a / b, 1) if b else None
+    concept_plan = {
+        "searches": n_search,
+        "concept_share_pct": pct(n_concept, n_search),
+        "concept_by_model": n_concept,
+        "concept_by_harness": dict(harness),
+        "search_steps_with_concept_output_pct": pct(touched, n_search),
+        "orientation_turns": len(orientation),
+        "orientation_turns_with_files": harness.get("orientation_block", 0),
+        "exact_guessing_names": guessing,
+        "hint_to_concept_next_step_pct": pct(hint_next.get("grepy:concept", 0), hint_total),
+        "exact_misses": len(misses),
+        "exact_misses_answered_by_concept": miss_with_concept,
+        "hints": dict(hints),
+        "sessions_with_a_hint": len(hint_sessions),
+        "query_shapes": {m + "/" + s: n for (m, s), n in sorted(shapes.items())},
+        "query_langs": {m + "/" + l: n for (m, l), n in sorted(langs.items())},
+        "concept_spanish": sum(1 for u in searches if u.get("mode") == "concept" and u.get("lang") == "es"),
+    }
     return {
         "reads": dict(reads),
         "read_ops": dict(read_ops),
@@ -125,6 +172,7 @@ def analyze(usage, con):
         "postprocess_kinds": dict(kind_counts),
         "next_action_after_kind": {k: dict(v) for k, v in after.items()},
         "concept_ranges": dict(concept),
+        "concept_plan": concept_plan,
         "edit_radius": dict(radius),
     }
 
@@ -148,9 +196,23 @@ def selftest():
     for i, (role, body) in enumerate(msgs):
         con.execute("insert into messages values ('s1', ?, ?, ?)", (i, role, json.dumps(body)))
     usage = [{"session": "s1", "call_id": "c1", "mode": "exact", "op": "", "engine": "rg", "rc": 0,
-              "chars_raw": 8, "chars_out": 8, "kinds": ["cut"]}]
+              "chars_raw": 8, "chars_out": 8, "kinds": ["cut"], "shape": "identifier", "lang": "?"}]
     usage.append({"session": "s1", "call_id": "c2", "mode": "read", "op": "sed", "engine": "", "rc": 0,
                   "chars_raw": 900, "chars_out": 120, "kinds": ["dedupe"]})
+    # Rows without a matching transcript call still count for the concept plan.
+    usage.append({"session": "s1", "call_id": "zz", "mode": "exact", "op": "", "engine": "rg", "rc": 1,
+                  "chars_raw": 0, "chars_out": 300, "kinds": ["concept_after_miss", "hint_concept_names"],
+                  "shape": "ident_alternation", "lang": "?"})
+    usage.append({"session": "s1", "call_id": "zy", "mode": "concept", "op": "", "engine": "semble", "rc": 0,
+                  "chars_raw": 2000, "chars_out": 500, "kinds": [], "shape": "phrase", "lang": "es"})
+    # Harness-run concept (2.4-2.6): an orientation with files, one without,
+    # and an exact flood answered by concept.
+    usage.append({"session": "s1", "call_id": "orientation", "mode": "concept", "op": "orientation", "engine": "semble", "rc": 0,
+                  "chars_raw": 0, "chars_out": 700, "kinds": ["concept_orientation", "block"]})
+    usage.append({"session": "s1", "call_id": "orientation", "mode": "concept", "op": "orientation", "engine": "semble", "rc": 1,
+                  "chars_raw": 0, "chars_out": 0, "kinds": ["concept_orientation", "none"]})
+    usage.append({"session": "s1", "call_id": "zx", "mode": "exact", "op": "", "engine": "rg", "rc": 0,
+                  "chars_raw": 90000, "chars_out": 9800, "kinds": ["cut", "concept_after_flood"], "shape": "phrase", "lang": "en"})
     r = analyze(usage, con)
     assert r["reads"] == {"rows": 1, "chars_raw": 900, "chars_out": 120}, r
     assert r["read_kinds"] == {"dedupe": 1}, r
@@ -158,6 +220,17 @@ def selftest():
     assert r["grepy_calls_by_mode"] == {"grepy:exact": 1}, r
     assert r["engines"] == {"exact/rg": 1}, r
     assert r["next_action_after_kind"]["cut"] == {"bash:read": 1}, r
+    cp = r["concept_plan"]
+    assert cp["searches"] == 4 and cp["concept_share_pct"] == 25.0, cp
+    assert cp["concept_by_model"] == 1, cp
+    assert cp["concept_by_harness"] == {"concept_after_miss": 1, "concept_after_flood": 1, "orientation_block": 1, "orientation_none": 1}, cp
+    assert cp["search_steps_with_concept_output_pct"] == 75.0, cp
+    assert cp["orientation_turns"] == 2 and cp["orientation_turns_with_files"] == 1, cp
+    assert cp["exact_guessing_names"] == 1, cp
+    assert cp["exact_misses"] == 1 and cp["exact_misses_answered_by_concept"] == 1, cp
+    assert cp["hints"] == {"hint_concept_names": 1} and cp["sessions_with_a_hint"] == 1, cp
+    assert cp["query_shapes"] == {"concept/phrase": 1, "exact/ident_alternation": 1, "exact/identifier": 1, "exact/phrase": 1}, cp
+    assert cp["concept_spanish"] == 1, cp
     print(json.dumps({"selftest": "ok"}))
 
 

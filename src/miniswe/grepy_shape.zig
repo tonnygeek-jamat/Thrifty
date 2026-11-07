@@ -16,6 +16,7 @@
 //! - graph: detectar "no encontró nada" para contrastarlo con exact.
 const std = @import("std");
 const grepy = @import("grepy.zig");
+const grepy_query = @import("grepy_query.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -33,6 +34,21 @@ pub const concept_fallback_marker = "[Grepy: the semantic index for concept is s
 
 pub fn isConceptFallback(text: []const u8) bool {
     return std.mem.startsWith(u8, std.mem.trimStart(u8, text, " \t\r\n"), concept_fallback_marker);
+}
+
+/// #46: en una sesión en subcarpeta, un `path` que no existe desde el cwd
+/// pero sí desde la raíz se resuelve desde la raíz y se avisa.
+pub const path_from_root_marker = "[Grepy: path resolved from the project root";
+
+pub fn pathFromRootNote(alloc: Allocator, path: []const u8, used: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(alloc, "{s}: '{s}' does not exist in the current directory; searched '{s}'. Paths here are relative to the current directory.]", .{ path_from_root_marker, path, used });
+}
+
+/// rg con una ruta inexistente: rc 2 y `rg: <path>: No such file or
+/// directory (os error 2)` (rg 15). Con `--sort=path`, el mismo texto.
+pub fn rgPathMissing(rc: i64, text: []const u8) bool {
+    if (rc != 2) return false;
+    return std.mem.indexOf(u8, text, "No such file or directory") != null or std.mem.indexOf(u8, text, "IO error for operation on") != null;
 }
 
 // ---------------------------------------------------------------------------
@@ -53,6 +69,12 @@ pub const PostInput = struct {
     /// count/files de exact.
     listing: bool = false,
     has_path: bool = false,
+    /// El query del modelo (para decidir el respaldo de concept tras un
+    /// exact sin resultados).
+    query: []const u8 = "",
+    /// concept tiene a semble listo (no construyendo, no el respaldo de
+    /// texto): solo entonces vale correrlo tras un exact vacío.
+    concept_ready: bool = false,
 };
 
 pub const Shape = enum {
@@ -97,7 +119,29 @@ pub const PostPlan = struct {
     budget_graph: bool = false,
     /// Nota de frescura con lo sucio (grafo o zg; semble se refresca solo).
     freshness: Freshness = .none,
+    /// exact sin resultados con una pregunta de varias palabras o una
+    /// alternancia de nombres: concept (semble) busca lo mismo por
+    /// significado y sus mejores archivos viajan en la misma observación
+    /// (PLAN_CONCEPT 2.3; 47 de 372 exact reales volvieron vacíos y nada
+    /// pasaba después salvo otra adivinanza).
+    concept_after_miss: bool = false,
 };
+
+/// ¿Un exact vacío con este query merece el respaldo de concept? Dos o más
+/// palabras (una idea, no un nombre exacto) o una alternancia de nombres
+/// (el modelo adivina la grafía). Un identificador solo o un regex de un
+/// token, no: ahí concept tendría poco que decir.
+pub fn conceptWorthMiss(q0: []const u8) bool {
+    const q = std.mem.trim(u8, q0, " \t\r\n");
+    if (q.len < 3) return false;
+    if (grepy_query.guessingIdentifiers(q)) return true;
+    const shape = grepy_query.shapeOf(q);
+    if (shape == .ident_alternation or shape == .word_guess) return true;
+    var words: usize = 0;
+    var it = std.mem.tokenizeAny(u8, q, " \t");
+    while (it.next()) |_| words += 1;
+    return words >= 2 and shape != .regex;
+}
 
 fn eq(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
@@ -163,6 +207,9 @@ pub fn postPlan(in: PostInput) PostPlan {
     if (graph and !eq(in.engine, "none")) {
         p.freshness = .graph;
     } else if (concept and eq(in.engine, "zg")) p.freshness = .zg;
+    // Un exact que no encontró nada (rc 1 de rg; rc 2 es un error) y
+    // concept listo: el respaldo por significado va en la misma observación.
+    p.concept_after_miss = eq(in.mode, "exact") and in.rc == 1 and in.concept_ready and conceptWorthMiss(in.query);
     return p;
 }
 
@@ -471,7 +518,55 @@ pub const BrgFilter = struct {
     include: ?[]const u8 = null,
     /// Archivos que se muestran (limit del modelo; por defecto 10).
     max_files: usize = 10,
+    /// Carpetas cuyos hits se descartan (PLAN_CONCEPT 1.1): semble honra
+    /// `.gitignore` y `.sembleignore` pero no `.git/info/exclude`, donde
+    /// viven los worktrees del harness; en este checkout 15 de 30 hits eran
+    /// gemelos de `.claude/worktrees/`.
+    drop_dirs: []const []const u8 = &noise_dirs,
+    /// Raíces del query (PLAN_CONCEPT 1.4): el orden de semble se funde
+    /// (RRF, k = 60) con el léxico —cuántas raíces aparecen en la ruta y el
+    /// snippet de cada archivo—. Vacío = sin re-rank. Medido offline sobre
+    /// las 42 preguntas de Thrifty: fileR@10 0,57 → 0,76, fileR@5 0,48 → 0,64,
+    /// fileR@1 0,12 → 0,31.
+    stems: []const []const u8 = &.{},
+    /// Extensión dominante del proyecto (`.zig`): sus archivos van primero,
+    /// los demás detrás en su orden. null o "" = sin partición.
+    dominant_ext: ?[]const u8 = null,
 };
+
+/// Fusión rank + léxico: puntuación = 1/(k + rank_semble) + w · (raíces
+/// presentes / raíces) / k. Con w = 2 un archivo con todas las raíces vale
+/// como subir ~60 puestos; medido mejor que RRF puro en las 42 preguntas.
+pub const rrf_k: f64 = 60.0;
+pub const lex_weight: f64 = 2.0;
+
+/// Carpetas que nunca son una respuesta de concept: copias del árbol
+/// (worktrees) e índices de Grepy. Las mismas van al `.sembleignore`.
+pub const noise_dirs = [_][]const u8{
+    ".claude/worktrees/", ".worktrees/", ".codegraph/", ".codegraph-shadow/", ".codegraph.corrupt-",
+    ".codegraph.old-",    ".zvec-grep/", ".dsh-tmp/",   "node_modules/",      ".git/",
+};
+
+/// ¿La ruta cae en una carpeta de ruido (en la raíz o anidada)?
+pub fn inNoiseDir(file: []const u8, dirs: []const []const u8) bool {
+    const f = if (std.mem.startsWith(u8, file, "./")) file[2..] else file;
+    for (dirs) |d| {
+        if (std.mem.startsWith(u8, f, d)) return true;
+        // Anidada: `pkg/.claude/worktrees/x` también.
+        var pos: usize = 0;
+        while (std.mem.indexOfPos(u8, f, pos, "/")) |k| {
+            if (std.mem.startsWith(u8, f[k + 1 ..], d)) return true;
+            pos = k + 1;
+        }
+    }
+    return false;
+}
+
+/// Más de un tercio de los hits cayó en ruido: vale pedir más (`-k 60`).
+pub fn sembleRetryK(hits: SembleHits) ?u32 {
+    if (hits.total_before_filter == 0 or hits.dropped_noise * 3 <= hits.total_before_filter) return null;
+    return 60;
+}
 
 fn extOfType(t: []const u8) ?[]const []const u8 {
     const map = [_]struct { t: []const u8, exts: []const []const u8 }{
@@ -608,6 +703,8 @@ pub const SembleHits = struct {
     files: []Chunk,
     /// Hits que había antes de los filtros (para avisar si quedaron pocos).
     total_before_filter: usize,
+    /// Hits descartados por caer en una carpeta de ruido (worktrees, índices).
+    dropped_noise: usize = 0,
 };
 
 /// Lee `semble search --format json`: por archivo (en orden de rank) el
@@ -621,29 +718,131 @@ pub fn parseSemble(alloc: Allocator, text: []const u8, f: BrgFilter) !?SembleHit
     if (results != .array) return null;
     var files: std.ArrayList(Chunk) = .empty;
     var header_only: std.ArrayList(bool) = .empty;
+    // Raíces del query presentes en la ruta o el snippet (1.4).
+    var lex: std.ArrayList(u32) = .empty;
+    var dropped: usize = 0;
     for (results.array.items) |r| {
         if (r != .object) continue;
         const fp = r.object.get("file_path") orelse continue;
         if (fp != .string) continue;
         const s: u32 = intOf(r.object.get("start_line"));
         const e: u32 = intOf(r.object.get("end_line"));
+        if (inNoiseDir(fp.string, f.drop_dirs)) {
+            dropped += 1;
+            continue;
+        }
         if (!passesFilter(fp.string, f)) continue;
+        const content: []const u8 = if (r.object.get("content")) |c| (if (c == .string) c.string else "") else "";
         const idx = for (files.items, 0..) |c, k| {
             if (std.mem.eql(u8, c.file, fp.string)) break k;
         } else null;
         if (idx) |k| {
-            // Ya está: solo se cambia una cabecera por un chunk real.
+            // Ya está: solo se cambia una cabecera por un chunk real; las
+            // raíces de este chunk también cuentan para el archivo.
             if (header_only.items[k] and s > 1) {
                 files.items[k] = .{ .file = fp.string, .start = s, .end = e };
                 header_only.items[k] = false;
             }
+            lex.items[k] |= try stemHits(alloc, f.stems, "", content);
             continue;
         }
-        if (files.items.len >= f.max_files) continue;
         try files.append(alloc, .{ .file = fp.string, .start = s, .end = e });
         try header_only.append(alloc, s <= 1);
+        try lex.append(alloc, try stemHits(alloc, f.stems, fp.string, content));
     }
-    return .{ .files = files.items, .total_before_filter = results.array.items.len };
+    const ranked = try rerankFiles(alloc, files.items, lex.items, f);
+    return .{ .files = ranked[0..@min(ranked.len, f.max_files)], .total_before_filter = results.array.items.len, .dropped_noise = dropped };
+}
+
+/// Máscara de las raíces (hasta 32) que aparecen en `path` o `content`
+/// (minúsculas). Una máscara, no un contador: la misma raíz en dos chunks
+/// del mismo archivo cuenta una vez.
+fn stemHits(alloc: Allocator, stems: []const []const u8, path: []const u8, content: []const u8) !u32 {
+    if (stems.len == 0) return 0;
+    var mask: u32 = 0;
+    const lp = try std.ascii.allocLowerString(alloc, path);
+    const lc = try std.ascii.allocLowerString(alloc, content);
+    for (stems[0..@min(stems.len, 32)], 0..) |st, i| {
+        if (st.len == 0) continue;
+        if (std.mem.indexOf(u8, lp, st) != null or std.mem.indexOf(u8, lc, st) != null) mask |= @as(u32, 1) << @intCast(i);
+    }
+    return mask;
+}
+
+/// Orden final de los archivos de concept (PLAN_CONCEPT 1.4):
+/// 1. Rank de semble fundido con el léxico (fracción de las raíces del
+///    query presentes en ruta + snippet; empate = orden de semble), si hay
+///    raíces.
+/// 2. Los archivos de la extensión dominante del proyecto delante, el resto
+///    detrás en su orden, si se conoce.
+/// Sin raíces ni extensión devuelve el orden de semble intacto.
+pub fn rerankFiles(alloc: Allocator, files: []const Chunk, lex_masks: []const u32, f: BrgFilter) ![]Chunk {
+    const n = files.len;
+    const order = try alloc.alloc(usize, n);
+    for (order, 0..) |*o, i| o.* = i;
+    if (f.stems.len > 0 and n > 1) {
+        const total: f64 = @floatFromInt(@min(f.stems.len, 32));
+        const score = try alloc.alloc(f64, n);
+        for (score, 0..) |*s, i| {
+            const frac = @as(f64, @floatFromInt(@popCount(lex_masks[i]))) / total;
+            s.* = 1.0 / (rrf_k + @as(f64, @floatFromInt(i + 1))) + lex_weight * frac / rrf_k;
+        }
+        const S = struct {
+            score: []const f64,
+            fn less(ctx: @This(), x: usize, y: usize) bool {
+                if (ctx.score[x] != ctx.score[y]) return ctx.score[x] > ctx.score[y];
+                return x < y;
+            }
+        };
+        std.mem.sort(usize, order, S{ .score = score }, S.less);
+    }
+    var out: std.ArrayList(Chunk) = .empty;
+    if (f.dominant_ext) |ext| if (ext.len > 0) {
+        for (order) |i| if (std.mem.endsWith(u8, files[i].file, ext)) try out.append(alloc, files[i]);
+        for (order) |i| if (!std.mem.endsWith(u8, files[i].file, ext)) try out.append(alloc, files[i]);
+        return out.items;
+    };
+    for (order) |i| try out.append(alloc, files[i]);
+    return out.items;
+}
+
+/// `git check-ignore` de los archivos que quedaron (la red de seguridad
+/// detrás de `drop_dirs`: lo que el git del usuario excluye por
+/// `info/exclude` o su excludesFile tampoco es una respuesta). Imprime una
+/// ruta por línea; rc 1 = ninguna ignorada.
+pub fn checkIgnoreCommand(alloc: Allocator, hits: SembleHits, root: []const u8) !?[]const u8 {
+    if (hits.files.len == 0) return null;
+    var out: std.ArrayList(u8) = .empty;
+    if (root.len > 0) try out.print(alloc, "cd {s} && ", .{try shq(alloc, root)});
+    // Una raíz que un git de afuera ignora entera (un proyecto dentro de una
+    // carpeta ignorada) haría "ignorado" a todo: ahí no se filtra (rc 3).
+    try out.appendSlice(alloc, "if git check-ignore -q . 2>/dev/null; then exit 3; fi; printf '%s\\n'");
+    for (hits.files) |c| {
+        try out.append(alloc, ' ');
+        try out.appendSlice(alloc, try shq(alloc, c.file));
+    }
+    try out.appendSlice(alloc, " | git check-ignore --stdin 2>/dev/null");
+    return out.items;
+}
+
+/// Quita de los hits las rutas que `git check-ignore` imprimió.
+pub fn dropIgnored(alloc: Allocator, hits: SembleHits, check_out: []const u8) !SembleHits {
+    if (std.mem.trim(u8, check_out, " \r\n").len == 0) return hits;
+    var kept: std.ArrayList(Chunk) = .empty;
+    var dropped: usize = hits.dropped_noise;
+    for (hits.files) |c| {
+        var it = std.mem.splitScalar(u8, check_out, '\n');
+        const ignored = while (it.next()) |l| {
+            const t = std.mem.trim(u8, l, " \r\t");
+            if (t.len > 0 and (std.mem.eql(u8, t, c.file) or (std.mem.startsWith(u8, t, "./") and std.mem.eql(u8, t[2..], c.file)))) break true;
+        } else false;
+        if (ignored) {
+            dropped += 1;
+            continue;
+        }
+        try kept.append(alloc, c);
+    }
+    return .{ .files = kept.items, .total_before_filter = hits.total_before_filter, .dropped_noise = dropped };
 }
 
 fn intOf(v: ?std.json.Value) u32 {
@@ -689,9 +888,22 @@ fn shq(alloc: Allocator, s: []const u8) ![]const u8 {
 
 pub const window_lines: u32 = 15;
 
-/// Por archivo, la ventana de 15 líneas que cubre más raíces distintas.
-fn bestWindow(alloc: Allocator, file: []const u8, rg_out: []const u8, stems: []const []const u8) !?[2]u32 {
-    const Hit = struct { line: u32, mask: u32 };
+/// La línea de evidencia por archivo se recorta a esto (code points): cinco
+/// líneas caben en los ≤ 600 caracteres extra del plan (PLAN_CONCEPT 1.2).
+pub const evidence_max_cp: usize = 110;
+
+pub const Window = struct {
+    start: u32,
+    end: u32,
+    /// La línea de la ventana con más raíces distintas y su texto.
+    best_line: u32,
+    best_text: []const u8,
+};
+
+/// Por archivo, la ventana de 15 líneas que cubre más raíces distintas, y
+/// dentro de ella la línea con más raíces (la evidencia que ve el modelo).
+fn bestWindow(alloc: Allocator, file: []const u8, rg_out: []const u8, stems: []const []const u8) !?Window {
+    const Hit = struct { line: u32, mask: u32, text: []const u8 };
     var hits: std.ArrayList(Hit) = .empty;
     var it = std.mem.splitScalar(u8, rg_out, '\n');
     while (it.next()) |l| {
@@ -704,10 +916,10 @@ fn bestWindow(alloc: Allocator, file: []const u8, rg_out: []const u8, stems: []c
             if (k >= 32) break;
             if (std.mem.indexOf(u8, lower, st) != null) mask |= @as(u32, 1) << @intCast(k);
         }
-        if (mask != 0) try hits.append(alloc, .{ .line = n, .mask = mask });
+        if (mask != 0) try hits.append(alloc, .{ .line = n, .mask = mask, .text = pl.text });
     }
     if (hits.items.len == 0) return null;
-    var best_start: u32 = 0;
+    var best_i: usize = 0;
     var best_count: u32 = 0;
     var best_hits: usize = 0;
     for (hits.items, 0..) |h, i| {
@@ -722,14 +934,39 @@ fn bestWindow(alloc: Allocator, file: []const u8, rg_out: []const u8, stems: []c
         if (count > best_count or (count == best_count and n_hits > best_hits)) {
             best_count = count;
             best_hits = n_hits;
-            best_start = h.line;
+            best_i = i;
         }
     }
-    return .{ best_start, best_start + window_lines - 1 };
+    const start = hits.items[best_i].line;
+    // Dentro de la ventana, la línea con más raíces (la primera si empatan).
+    var best_line = hits.items[best_i];
+    for (hits.items[best_i..]) |h| {
+        if (h.line >= start + window_lines) break;
+        if (@popCount(h.mask) > @popCount(best_line.mask)) best_line = h;
+    }
+    return .{ .start = start, .end = start + window_lines - 1, .best_line = best_line.line, .best_text = best_line.text };
+}
+
+/// La línea de evidencia como la ve el modelo: sin sangría, recortada a
+/// `evidence_max_cp` code points con `…`.
+pub fn evidenceText(alloc: Allocator, text: []const u8) ![]const u8 {
+    const t = std.mem.trim(u8, text, " \t\r");
+    if (codepoints(t) <= evidence_max_cp) return t;
+    var cut: usize = 0;
+    var cps: usize = 0;
+    while (cut < t.len and cps < evidence_max_cp - 1) {
+        const n = std.unicode.utf8ByteSequenceLength(t[cut]) catch 1;
+        cut += n;
+        cps += 1;
+    }
+    return std.fmt.allocPrint(alloc, "{s}\u{2026}", .{t[0..@min(cut, t.len)]});
 }
 
 /// Salida final de concept: `path:WS-WE (chunk CS-CE)` por archivo, en
-/// orden de rank. `rg_out` es la salida de `brgCommand` (o "").
+/// orden de rank, y bajo cada uno de los 5 mejores la línea donde más
+/// palabras del query se juntan (exact muestra sus líneas; concept no
+/// mostraba ninguna y costaba una segunda llamada). `rg_out` es la salida
+/// de `brgCommand` (o "").
 pub fn formatBrg(alloc: Allocator, hits: SembleHits, rg_out: []const u8, stems: []const []const u8, f: BrgFilter) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     if (hits.files.len == 0) {
@@ -742,9 +979,10 @@ pub fn formatBrg(alloc: Allocator, hits: SembleHits, rg_out: []const u8, stems: 
     }
     try out.appendSlice(alloc, "concept matches, best first (line ranges; the first is where the query's words meet):\n");
     for (hits.files, 0..) |c, k| {
-        const win: ?[2]u32 = if (k < 5) try bestWindow(alloc, c.file, rg_out, stems) else null;
+        const win: ?Window = if (k < 5) try bestWindow(alloc, c.file, rg_out, stems) else null;
         if (win) |w| {
-            try out.print(alloc, "{s}:{d}-{d} (chunk {d}-{d})\n", .{ c.file, w[0], w[1], c.start, c.end });
+            try out.print(alloc, "{s}:{d}-{d} (chunk {d}-{d})\n", .{ c.file, w.start, w.end, c.start, c.end });
+            try out.print(alloc, "    {d}: {s}\n", .{ w.best_line, try evidenceText(alloc, w.best_text) });
         } else {
             try out.print(alloc, "{s}:{d}-{d}\n", .{ c.file, c.start, c.end });
         }
@@ -753,6 +991,91 @@ pub fn formatBrg(alloc: Allocator, hits: SembleHits, rg_out: []const u8, stems: 
         try out.print(alloc, "[Grepy: only {d} match{s} inside the filter.]\n", .{ hits.files.len, if (hits.files.len == 1) "" else "es" });
     }
     return std.mem.trimEnd(u8, out.items, "\n");
+}
+
+/// Tope del respaldo de concept tras un exact vacío (code points).
+pub const after_miss_budget_cp: usize = 600;
+
+/// El bloque que se añade a un exact vacío: la cabecera del respaldo, con la
+/// nota del motor la primera vez en la sesión, y el cuerpo de `formatBrg`
+/// sin su propia cabecera, en líneas enteras bajo `after_miss_budget_cp`.
+/// null si brg no trajo archivos.
+pub fn formatAfterMiss(alloc: Allocator, brg_text: []const u8, first_in_session: bool) !?[]const u8 {
+    return formatConceptBlock(alloc, brg_text, grepy_query.after_miss_header, first_in_session, after_miss_budget_cp);
+}
+
+/// El mismo bloque con otra cabecera (cadena de adivinanzas, desborde,
+/// orientación del turno) y su propio presupuesto.
+pub fn formatConceptBlock(alloc: Allocator, brg_text: []const u8, header: []const u8, first_in_session: bool, budget: usize) !?[]const u8 {
+    const nl = std.mem.indexOfScalar(u8, brg_text, '\n') orelse return null;
+    if (!std.mem.startsWith(u8, brg_text, "concept matches")) return null;
+    const body = brg_text[nl + 1 ..];
+    if (std.mem.trim(u8, body, " \n").len == 0) return null;
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(alloc, header);
+    if (first_in_session) {
+        // La nota va dentro del corchete de la cabecera.
+        out.items.len -= 1;
+        try out.appendSlice(alloc, grepy_query.after_miss_engine_note);
+        try out.append(alloc, ']');
+    }
+    var used = codepoints(out.items);
+    var it = std.mem.splitScalar(u8, body, '\n');
+    while (it.next()) |l| {
+        if (l.len == 0) continue;
+        // El aviso del filtro no aplica al respaldo.
+        if (std.mem.startsWith(u8, l, "[Grepy: only ")) continue;
+        const cp = codepoints(l) + 1;
+        if (used + cp > budget) break;
+        try out.append(alloc, '\n');
+        try out.appendSlice(alloc, l);
+        used += cp;
+    }
+    return out.items;
+}
+
+/// Tope de la orientación del turno (2.4): algo más que el respaldo, es lo
+/// único que el modelo tiene antes de su primer paso.
+pub const orientation_budget_cp: usize = 900;
+
+/// ¿La salida de exact quedó recortada por el presupuesto (2.6)?
+pub fn wasCut(final_text: []const u8) bool {
+    return std.mem.indexOf(u8, final_text, "[Grepy: showing ") != null;
+}
+
+/// Rutas de concept relativas al cwd de la sesión cuando corre en una
+/// subcarpeta de la raíz (#46 de la auditoría: semble da rutas desde la
+/// raíz y el `sed -n` del modelo fallaba). Solo las líneas que empiezan con
+/// una ruta (`a/b.ts:12-30 …`); la evidencia sangrada y las notas no cambian.
+pub fn relativizeToCwd(alloc: Allocator, text: []const u8, cwd_rel: []const u8) ![]const u8 {
+    if (cwd_rel.len == 0) return text;
+    var depth: usize = 0;
+    var itd = std.mem.tokenizeScalar(u8, cwd_rel, '/');
+    while (itd.next()) |_| depth += 1;
+    var out: std.ArrayList(u8) = .empty;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    var first = true;
+    while (it.next()) |l| {
+        if (!first) try out.append(alloc, '\n');
+        first = false;
+        const is_path_line = l.len > 0 and l[0] != ' ' and l[0] != '[' and l[0] != '\t' and
+            !std.mem.startsWith(u8, l, "concept matches") and !std.mem.startsWith(u8, l, "No concept") and
+            std.mem.indexOfScalar(u8, l, ':') != null;
+        if (!is_path_line) {
+            try out.appendSlice(alloc, l);
+            continue;
+        }
+        const colon = std.mem.indexOfScalar(u8, l, ':').?;
+        const p = l[0..colon];
+        if (std.mem.startsWith(u8, p, cwd_rel) and p.len > cwd_rel.len and p[cwd_rel.len] == '/') {
+            try out.appendSlice(alloc, l[cwd_rel.len + 1 ..]);
+        } else {
+            var k: usize = 0;
+            while (k < depth) : (k += 1) try out.appendSlice(alloc, "../");
+            try out.appendSlice(alloc, l);
+        }
+    }
+    return out.items;
 }
 
 // ---------------------------------------------------------------------------
@@ -877,10 +1200,11 @@ pub fn crossCheckNoteMinus(alloc: Allocator, q: []const u8, rg_count_out: []cons
     const capped = lines_seen > 40;
     const files_txt = if (capped) "40+" else try std.fmt.allocPrint(alloc, "{d}", .{files});
     return try std.fmt.allocPrint(alloc, "[Grepy: the code graph found nothing, but exact finds '{s}' {s}{d} time{s} in {s} file{s}: {s}{s}. Calls through macros, trait objects, interfaces or auto-imports are invisible to the graph: check them with exact.]", .{
-        name,                                     if (capped) "at least " else "",
-        total,                                    if (total == 1) "" else "s",
-        files_txt,                                if (files == 1 and !capped) "" else "s",
-        list.items,                               if (files > 6) ", …" else "",
+        name,       if (capped) "at least " else "",
+        total,      if (total == 1) "" else "s",
+        files_txt,  if (files == 1 and !capped) "" else "s",
+        list.items,
+        if (files > 6) ", …" else "",
     });
 }
 
@@ -955,6 +1279,10 @@ pub const UsageRecord = struct {
     /// Lo que hizo el post-proceso (ver `noteKinds`).
     kinds: []const []const u8 = &.{},
     waited_s: f64 = 0,
+    /// Forma del query (`grepy_query.Shape`) e idioma (`en`/`es`/`?`):
+    /// nunca el texto (PLAN_CONCEPT 0.2).
+    shape: []const u8 = "",
+    lang: []const u8 = "",
 };
 
 /// Tipos de nota/recorte presentes en la salida final, en orden fijo.
@@ -976,9 +1304,27 @@ pub fn noteKinds(alloc: std.mem.Allocator, final_text: []const u8) ![]const []co
         .{ "there is no code graph for this project", "no_graph" },
         .{ "Affected test files", "affected_tests" },
         .{ "definitions are named", "ambiguous" },
+        // PLAN_CONCEPT 0.1: lo que hacen las pistas y los respaldos de concept.
+        .{ "[Grepy: guessing the code's words", "hint_concept" },
+        .{ "[Grepy: to read a definition you know by name", "hint_definition" },
+        .{ grepy_query.hint_names_prefix, "hint_concept_names" },
+        .{ grepy_query.after_miss_header[0 .. grepy_query.after_miss_header.len - 1], "concept_after_miss" },
+        .{ grepy_query.after_chain_header[0 .. grepy_query.after_chain_header.len - 1], "concept_after_chain" },
+        .{ grepy_query.after_flood_header[0 .. grepy_query.after_flood_header.len - 1], "concept_after_flood" },
+        .{ grepy_query.orientation_header[0 .. grepy_query.orientation_header.len - 1], "concept_orientation" },
+        .{ "[Grepy: the concept index (search by meaning) is ready", "concept_orientation_note" },
+        .{ "[Grepy: concept works in English", "concept_spanish" },
+        .{ "[Grepy: only ", "filter_few" },
+        .{ path_from_root_marker, "path_from_root" },
+        .{ "[Grepy: graph paths are relative to the project root", "graph_root_paths" },
     };
     for (table) |row| {
-        if (std.mem.indexOf(u8, final_text, row[0]) == null) continue;
+        // El marcador del respaldo solo cuenta al principio de la salida:
+        // una línea de evidencia que cita el código del propio marcador no
+        // es un respaldo (pasó al evaluar Thrifty con Thrifty).
+        if (row[0].ptr == concept_fallback_marker.ptr) {
+            if (!isConceptFallback(final_text)) continue;
+        } else if (std.mem.indexOf(u8, final_text, row[0]) == null) continue;
         const seen = for (out.items) |k| {
             if (std.mem.eql(u8, k, row[1])) break true;
         } else false;

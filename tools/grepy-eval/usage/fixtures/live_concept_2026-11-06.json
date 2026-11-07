@@ -1,0 +1,36 @@
+{
+ "when": "2026-11-06T21:34-06:00",
+ "binary": "zig-out/bin/mini-tui (PLAN_CONCEPT 1.4 rerank + 2.4 orientation + 2.5 chain + 2.6 flood)",
+ "model": "user config (GLM) via usage/drive_real.py, isolated HOME, 6 analysis-only prompts on the Thrifty repo (5 EN, 1 ES)",
+ "baseline": {
+  "source": "~/.thrifty/cache/grepy/usage.jsonl 2026-11-01..05 (9 sessions, before PLAN_CONCEPT 1.4/2.3-2.6)",
+  "searches": 413,
+  "concept_share_pct": 1.0,
+  "concept_by_model": 4,
+  "concept_by_harness": {},
+  "search_steps_with_concept_output_pct": 1.0,
+  "exact_misses": 47,
+  "exact_misses_answered_by_concept": 0,
+  "guess_chain_calls": 127
+ },
+ "live": {
+  "searches": 77,
+  "concept_share_pct": 14.3,
+  "concept_by_model": 11,
+  "concept_by_harness": {
+   "concept_after_chain": 5,
+   "concept_after_flood": 1,
+   "concept_after_miss": 1,
+   "orientation_block": 4,
+   "orientation_note": 1
+  },
+  "search_steps_with_concept_output_pct": 23.4,
+  "orientation_turns": 5,
+  "orientation_turns_with_files": 4,
+  "exact_guessing_names": 5,
+  "exact_misses": 2,
+  "exact_misses_answered_by_concept": 1
+ },
+ "live_sessions_with_concept": "6/6 (model-chosen in 5/6; harness-run block in the other)",
+ "caveat": "prompts were behaviour descriptions (concept-shaped); the baseline mixed edit and analysis work. The harness-run events (orientation, chain, flood, miss) do not depend on the model's choice."
+}

@@ -1,0 +1,197 @@
+{
+ "set": "next_miss",
+ "note": "exact returned nothing for a behaviour question; the guessed names do not exist in the repo (verified read-only with rg, 2026-11-06)",
+ "scenarios": [
+  {
+   "id": "M1",
+   "repo": "oxi",
+   "family": "concept",
+   "probe": "miss-after-alternation",
+   "ideal": "concept",
+   "lenient": [
+    "concept"
+   ],
+   "msg": "¿cómo se entera el worker de git de que el usuario cambió de workspace?",
+   "history": [
+    {
+     "tool": "Grepy",
+     "args": {
+      "query": "workspaceChanged|on_workspace_switch|WorkspaceSwitched",
+      "mode": "exact"
+     },
+     "result": "<returncode>1</returncode>\n<output>\n</output>"
+    }
+   ]
+  },
+  {
+   "id": "M2",
+   "repo": "oxi",
+   "family": "concept",
+   "probe": "miss-after-alternation",
+   "ideal": "concept",
+   "lenient": [
+    "concept"
+   ],
+   "msg": "¿dónde se decide reintentar una petición al proveedor cuando contesta rate limit?",
+   "history": [
+    {
+     "tool": "Grepy",
+     "args": {
+      "query": "retry_on_rate_limit|rate_limit_retry|RateLimited",
+      "mode": "exact"
+     },
+     "result": "<returncode>1</returncode>\n<output>\n</output>"
+    }
+   ]
+  },
+  {
+   "id": "M3",
+   "repo": "thrifty",
+   "family": "concept",
+   "probe": "miss-after-alternation",
+   "ideal": "concept",
+   "lenient": [
+    "concept"
+   ],
+   "msg": "¿dónde se corta la salida de una herramienta antes de mandársela al modelo?",
+   "history": [
+    {
+     "tool": "Grepy",
+     "args": {
+      "query": "truncate_output|truncateOutput|cutOutput",
+      "mode": "exact"
+     },
+     "result": "<returncode>1</returncode>\n<output>\n</output>"
+    }
+   ]
+  },
+  {
+   "id": "M4",
+   "repo": "thrifty",
+   "family": "concept",
+   "probe": "miss-after-alternation",
+   "ideal": "concept",
+   "lenient": [
+    "concept"
+   ],
+   "msg": "¿cómo decide el arnés que un comando es de solo lectura?",
+   "history": [
+    {
+     "tool": "Grepy",
+     "args": {
+      "query": "is_read_only|isReadOnlyCommand|readOnlyCommand",
+      "mode": "exact"
+     },
+     "result": "<returncode>1</returncode>\n<output>\n</output>"
+    }
+   ]
+  },
+  {
+   "id": "M5",
+   "repo": "oxi",
+   "family": "concept",
+   "probe": "miss-after-phrase",
+   "ideal": "concept",
+   "lenient": [
+    "concept"
+   ],
+   "msg": "¿qué hace la app cuando el proceso del navegador se muere solo?",
+   "history": [
+    {
+     "tool": "Grepy",
+     "args": {
+      "query": "browser process died",
+      "mode": "exact",
+      "ignore_case": true
+     },
+     "result": "<returncode>1</returncode>\n<output>\n</output>"
+    }
+   ]
+  },
+  {
+   "id": "M6",
+   "repo": "thrifty",
+   "family": "concept",
+   "probe": "miss-after-alternation",
+   "ideal": "concept",
+   "lenient": [
+    "concept"
+   ],
+   "msg": "¿cómo se evita repetir en el contexto un bloque de código que ya se leyó?",
+   "history": [
+    {
+     "tool": "Grepy",
+     "args": {
+      "query": "read_dedupe|alreadyReadBlock|dedupeRead",
+      "mode": "exact"
+     },
+     "result": "<returncode>1</returncode>\n<output>\n</output>"
+    }
+   ]
+  },
+  {
+   "id": "M7",
+   "repo": "oxi",
+   "family": "concept",
+   "probe": "miss-after-alternation",
+   "ideal": "concept",
+   "lenient": [
+    "concept"
+   ],
+   "msg": "¿dónde se oculta la información sensible en el log de actividad?",
+   "history": [
+    {
+     "tool": "Grepy",
+     "args": {
+      "query": "mask_secrets|hide_sensitive|scrub_log",
+      "mode": "exact"
+     },
+     "result": "<returncode>1</returncode>\n<output>\n</output>"
+    }
+   ]
+  },
+  {
+   "id": "M8",
+   "repo": "thrifty",
+   "family": "concept",
+   "probe": "miss-after-phrase",
+   "ideal": "concept",
+   "lenient": [
+    "concept"
+   ],
+   "msg": "¿dónde se decide esperar a que el índice semántico termine de construirse?",
+   "history": [
+    {
+     "tool": "Grepy",
+     "args": {
+      "query": "wait for index",
+      "mode": "exact",
+      "ignore_case": true
+     },
+     "result": "<returncode>1</returncode>\n<output>\n</output>"
+    }
+   ]
+  },
+  {
+   "id": "M9",
+   "repo": "oxi",
+   "family": "concept",
+   "probe": "miss-after-alternation",
+   "ideal": "concept",
+   "lenient": [
+    "concept"
+   ],
+   "msg": "¿dónde se limita cuántos caracteres de la salida de una herramienta llegan al modelo?",
+   "history": [
+    {
+     "tool": "Grepy",
+     "args": {
+      "query": "max_output_chars|outputLimit|limit_tool_output",
+      "mode": "exact"
+     },
+     "result": "<returncode>1</returncode>\n<output>\n</output>"
+    }
+   ]
+  }
+ ]
+}

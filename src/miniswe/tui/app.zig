@@ -38,6 +38,21 @@ const command_repaint_ms: u64 = 90;
 /// Tick de repintado mientras el modelo piensa (reloj, vista previa del
 /// razonamiento, teclado). La espera se corta en cuanto llega la respuesta.
 const query_repaint_ms: u64 = 120;
+/// Lo que espera un ESC desnudo en reposo antes de leerse como Esc (fx
+/// escape timeout): el commit del frame lo resuelve.
+const idle_escape_timeout_ms: i64 = 25;
+/// Tope de la espera de la sonda del resize aunque nadie haya leído la
+/// entrada (ver ThriftyApp.input_checked_at_ms): el frame no se retiene más.
+const resize_probe_cap_ms: i64 = 300;
+/// Espera entre frames de un turno con la sonda del resize en vuelo.
+const turn_probe_wait_ms: i64 = 10;
+/// Hasta cuánto después de cambiar su grilla avisa tmux el tamaño (junta
+/// los resizes de un panel): un frame escrito en ese hueco pudo caer sobre
+/// la grilla nueva.
+const resize_frame_race_ms: i64 = 300;
+/// Lo más que la salida espera a que un resize pendiente se asiente y se
+/// mida (ver ThriftyApp.settleResizeBeforeExit).
+const exit_resize_wait_ms: i64 = 700;
 
 /// Duerme hasta que `word` deje de valer `seen` o pasen `ms`: el hilo que
 /// termina un comando incrementa la palabra y despierta a quien espera.
@@ -112,6 +127,7 @@ const grepy_shape = @import("../grepy_shape.zig");
 const grepy_runtime = @import("../grepy_runtime.zig");
 const grepy_cbm = @import("../grepy_cbm.zig");
 const grepy_read = @import("../grepy_read.zig");
+const grepy_query = @import("../grepy_query.zig");
 const aider = @import("../aider.zig");
 const utf8safe = @import("../utf8safe.zig");
 const serialize_mod = @import("../serialize.zig");
@@ -128,6 +144,8 @@ const clipboard_image = @import("images/clipboard_image.zig");
 const model_capabilities = @import("config/model_capabilities.zig");
 const build_options = @import("build_options.zig");
 const exit_guard = @import("terminal/exit_guard.zig");
+const resize_model = @import("terminal/resize_model.zig");
+const cursor_probe = @import("terminal/cursor_probe.zig");
 const root = @import("../../miniswe.zig");
 
 /// Señal al indexador de Grepy ("algo cambió en el workspace").
@@ -204,6 +222,34 @@ pub const Options = struct {
     /// el probe CPR (dónde está el prompt del shell, como fx main.zig); 0 =
     /// sembrar al fondo. Los contratos la fijan explícita.
     start_row: u16 = 0,
+    /// La sesión corre dentro de tmux (el binario lo sabe por $TMUX). Al
+    /// encoger la ventana tmux borra primero las filas BAJO el cursor
+    /// (barra de estado incluida) y recién después sube filas al historial;
+    /// el reconcile lo tiene en cuenta para no borrar filas del documento
+    /// que quedaron en pantalla.
+    tmux: bool = false,
+    /// Terminal que hospeda la sesión fuera de tmux (el binario lo deduce de
+    /// TERM_PROGRAM): cada uno cambia la pantalla a su manera en un resize.
+    /// `.unknown` usa el modelo más conservador.
+    terminal: resize_model.Kind = .unknown,
+    /// Ronda 4: tras un resize, preguntar al terminal dónde quedó el cursor
+    /// (la sonda CPR etiquetada del arranque, como fx) y repintar con eso:
+    /// el terminal lleva el cursor con su línea, así que las filas del
+    /// documento que siguen a la vista se cuentan en vez de suponerse. El
+    /// binario la enciende; sin ella (los contratos de antes) el reconcile
+    /// usa el modelo del terminal al instante.
+    resize_measure: bool = false,
+    /// Ronda 4: ms sin cambios de tamaño antes de repintar (fx espera 100).
+    /// Mientras se arrastra la ventana no se pinta nada: cada frame supone
+    /// una geometría y tmux lo aplicaba sobre la del resize siguiente.
+    /// 0 = al instante.
+    resize_settle_ms: u16 = 0,
+    /// Filas que el arranque subió al historial (launchPushCount). Sin la
+    /// medida, el empuje del reconcile nunca sube al historial más filas
+    /// del shell que esas: en una pestaña nueva el historial está casi
+    /// vacío y el terminal baja menos de lo que el modelo supone. null = sin
+    /// tope.
+    launch_history_rows: ?u32 = null,
     /// Ventana de contexto REAL del modelo (tokens de entrada). `null` cuando
     /// no se conoce: el statusline y el badge publican sólo lo usado, sin un
     /// denominador inventado (CONTRATO_CACHE_TOKENS §ventana).
@@ -321,6 +367,10 @@ pub const ModelFactory = struct {
 pub const SizeProbe = struct {
     ctx: *anyopaque,
     read: *const fn (ctx: *anyopaque) ?types.Layout,
+    /// Llegó un SIGWINCH desde la última vez (y se consume). Una ráfaga que
+    /// vuelve al tamaño de antes entre dos lecturas de TIOCGWINSZ no se ve
+    /// de otro modo, y el terminal igual movió la pantalla (ronda 4).
+    signaled: ?*const fn (ctx: *anyopaque) bool = null,
 };
 
 /// Re-export para que el binario pueda tipar el probe sin reachear shared/.
@@ -373,6 +423,365 @@ fn docVisualRows(bytes: []const u8, cols: u16) u32 {
     }
     if (start < bytes.len) total += transcript_blocks.visualRowsForLine(bytes[start..], cols);
     return total;
+}
+
+/// Filas que ocupa al ancho `cols` una fila pintada con `text` desde la
+/// columna 1 (CUP + EL 2 + texto, sin autowrap) en un terminal de
+/// `old_cols` columnas: el alcance de lo escrito, contando los saltos de
+/// columna (CHA, CUF) con los que la barra de estado alinea a la derecha su
+/// segunda mitad, recortado al ancho viejo (sin autowrap el terminal nunca
+/// guardó más). Es lo que tmux e iTerm2 parten al angostar.
+fn paintedRowRows(text: []const u8, old_cols: u16, cols: u16) u32 {
+    const extent = paintedExtent(text);
+    if (extent == 0 or cols == 0) return 1;
+    const cells = if (old_cols > 0) @min(extent, old_cols) else extent;
+    return (cells + cols - 1) / cols;
+}
+
+/// Última columna escrita por una fila pintada (0 = solo borrado).
+fn paintedExtent(text: []const u8) u32 {
+    var col: u32 = 0;
+    var extent: u32 = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        if (text[i] == 0x1b) {
+            const end = @max(display_width.ansiSequenceEnd(text, i), i + 1);
+            const seq = text[i..@min(end, text.len)];
+            if (seq.len >= 3 and seq[1] == '[') {
+                const n = std.fmt.parseInt(u32, seq[2 .. seq.len - 1], 10) catch 1;
+                switch (seq[seq.len - 1]) {
+                    'G' => col = n -| 1,
+                    'C' => col += @max(n, 1),
+                    else => {},
+                }
+            }
+            i = end;
+            continue;
+        }
+        if (text[i] == '\r') {
+            col = 0;
+            i += 1;
+            continue;
+        }
+        const unit = display_width.displayUnitAt(text, i);
+        col += @intCast(unit.cell_width);
+        extent = @max(extent, col);
+        i += @max(unit.byte_len, 1);
+    }
+    return extent;
+}
+
+/// Unidades de texto de un tramo de la respuesta: caracteres visibles que
+/// no son espacio, dibujo de cajas, bloques ni «…». Son las mismas a
+/// cualquier ancho (el reflow solo mueve los cortes, el margen, los bordes
+/// de las cajas y lo que una celda de tabla recorta), así que ubican una
+/// fila de la respuesta vieja en la nueva.
+fn answerTextUnits(text: []const u8) usize {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        if (text[i] == 0x1b) {
+            i = @max(display_width.ansiSequenceEnd(text, i), i + 1);
+            continue;
+        }
+        const len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+        const end = @min(i + len, text.len);
+        const cp = std.unicode.utf8Decode(text[i..end]) catch 0;
+        i = end;
+        if (cp <= ' ' or cp == 0x7f) continue;
+        if (cp >= 0x2500 and cp <= 0x259f) continue;
+        if (cp == 0x2026) continue;
+        n += 1;
+    }
+    return n;
+}
+
+/// Una fila con dibujo de cajas (borde o interior de una tabla o de un
+/// marco de código).
+fn answerBoxRow(line: []const u8) bool {
+    var i: usize = 0;
+    while (i < line.len) {
+        if (line[i] == 0x1b) {
+            i = @max(display_width.ansiSequenceEnd(line, i), i + 1);
+            continue;
+        }
+        const len = std.unicode.utf8ByteSequenceLength(line[i]) catch 1;
+        const end = @min(i + len, line.len);
+        const cp = std.unicode.utf8Decode(line[i..end]) catch 0;
+        i = end;
+        if (cp >= 0x2500 and cp <= 0x257f) return true;
+    }
+    return false;
+}
+
+/// Desplazamiento en `now` (la respuesta re-envuelta) de la fila que
+/// muestra lo que mostraba la fila de `painted` (la respuesta como el
+/// terminal la tiene pintada) que empieza en `off`.
+///
+/// La respuesta se parte en tramos: prosa (filas sin dibujo de cajas) y
+/// cajas (tablas y marcos de código, filas seguidas con dibujo). En la
+/// prosa las unidades de texto son las mismas a cualquier ancho (el reflow
+/// solo mueve los cortes), así que dentro de su tramo se ubica la fila que
+/// contiene la primera unidad desde `off`, más las filas en blanco que la
+/// preceden en ambas. Una caja NO: una tabla angosta pasa a fichas y repite
+/// las claves en cada ficha (más unidades), y contadas desde el principio
+/// de la respuesta corrían todo lo de después (al ensanchar se borraban
+/// párrafos: F7). Dentro de una caja se vuelve a su primera fila (repetir
+/// antes que perder). Si los tramos no se corresponden (una tabla que no
+/// cupo ni en fichas), el principio de la respuesta.
+fn mapAnswerOffset(painted: []const u8, off: usize, now: []const u8) usize {
+    if (off == 0) return 0;
+    if (off >= painted.len) return now.len;
+    var p_runs: [answer_max_runs]AnswerRun = undefined;
+    var n_runs: [answer_max_runs]AnswerRun = undefined;
+    const pr = answerRuns(painted, &p_runs) orelse return 0;
+    const nr = answerRuns(now, &n_runs) orelse return 0;
+    if (pr.len != nr.len) return 0;
+    for (pr, nr) |a, b| if (a.box != b.box) return 0;
+    var k: usize = 0;
+    while (k + 1 < pr.len and pr[k + 1].start <= off) k += 1;
+    const run_p = pr[k];
+    const run_n = nr[k];
+    if (run_p.box) return run_n.start;
+    const target = answerTextUnits(painted[run_p.start..off]);
+    // Filas en blanco desde `off` en la pintada.
+    var blank_painted: usize = 0;
+    var from = off;
+    while (from < run_p.end) {
+        const line = lineFrom(painted, from);
+        if (answerTextUnits(line) != 0) break;
+        blank_painted += 1;
+        from += line.len + 1;
+    }
+    var cum: usize = 0;
+    var line_start: usize = run_n.start;
+    var found: ?usize = null;
+    while (line_start < run_n.end) {
+        const line = lineFrom(now, line_start);
+        const units = answerTextUnits(line);
+        if (cum + units > target) {
+            found = line_start;
+            break;
+        }
+        cum += units;
+        line_start += line.len + 1;
+    }
+    // Solo blancos desde `off` hasta el final del tramo: el final del tramo.
+    var at = found orelse run_n.end;
+    var blanks: usize = 0;
+    while (blanks < blank_painted) : (blanks += 1) {
+        const prev = prevLineStart(now, at) orelse break;
+        if (prev < run_n.start) break;
+        if (answerTextUnits(lineFrom(now, prev)) != 0) break;
+        at = prev;
+    }
+    return at;
+}
+
+/// Ver ThriftyApp.late_xtversion.
+const LateXtversion = struct {
+    state: enum { none, saw_esc_p, saw_gt, in_reply, in_reply_esc } = .none,
+    name: [64]u8 = undefined,
+    name_len: usize = 0,
+    held: usize = 0,
+};
+
+/// Respuesta a `resize_grid_query`: `CSI R ; 1 R` y `CSI R ; C R` seguidas
+/// (la misma fila R: la última de la grilla; C: su última columna). Lo que
+/// no encaja sigue a la entrada normal.
+const GridReply = struct {
+    active: bool = false,
+    deadline_ms: i64 = 0,
+    /// Pasó el plazo: la respuesta que llegue se traga, ya no mide.
+    late: bool = false,
+    buf: [40]u8 = undefined,
+    len: usize = 0,
+
+    const Size = struct { rows: u16, cols: u16 };
+    const Result = union(enum) {
+        pending,
+        done: Size,
+        /// Bytes que no eran la respuesta (memoria de `out`).
+        forward: []const u8,
+    };
+
+    fn feed(self: *GridReply, byte: u8, out: []u8) Result {
+        if (self.len == self.buf.len) return self.flush(out, byte);
+        self.buf[self.len] = byte;
+        self.len += 1;
+        return switch (classifyGridReply(self.buf[0..self.len])) {
+            .prefix => .pending,
+            .complete => |size| blk: {
+                self.active = false;
+                self.len = 0;
+                break :blk .{ .done = size };
+            },
+            .invalid => self.forwardInvalid(out),
+        };
+    }
+
+    /// Lo retenido no era la respuesta: sale, salvo el sufijo más largo que
+    /// todavía puede empezarla (ronda 5). Un Esc del usuario seguido de la
+    /// respuesta llega como «ESC ESC [ …»: soltar los dos ESC partía la
+    /// respuesta y el decoder leía el Esc y la respuesta como UNA tecla
+    /// (el Esc se perdía y el caret nunca se medía).
+    fn forwardInvalid(self: *GridReply, out: []u8) Result {
+        var keep_from: usize = self.len;
+        var k: usize = 1;
+        while (k < self.len) : (k += 1) {
+            if (classifyGridReply(self.buf[k..self.len]) == .prefix) {
+                keep_from = k;
+                break;
+            }
+        }
+        const n = @min(keep_from, out.len);
+        @memcpy(out[0..n], self.buf[0..n]);
+        const rest = self.len - keep_from;
+        std.mem.copyForwards(u8, self.buf[0..rest], self.buf[keep_from..self.len]);
+        self.len = rest;
+        return .{ .forward = out[0..n] };
+    }
+
+    /// Solo ESC retenidos (uno, a lo más dos): ver ThriftyApp.takeHeldEscapes.
+    fn holdsOnlyEscapes(self: *const GridReply) bool {
+        if (self.len == 0) return false;
+        for (self.buf[0..self.len]) |b| if (b != 0x1b) return false;
+        return true;
+    }
+
+    /// Suelta lo retenido (y `extra`) como entrada; sigue esperando.
+    fn flush(self: *GridReply, out: []u8, extra: ?u8) Result {
+        var n: usize = @min(self.len, out.len);
+        @memcpy(out[0..n], self.buf[0..n]);
+        if (extra) |b| {
+            if (n < out.len) {
+                out[n] = b;
+                n += 1;
+            }
+        }
+        self.len = 0;
+        return .{ .forward = out[0..n] };
+    }
+
+    /// Vence sin respuesta: devuelve lo retenido (el que llama decide: un
+    /// ESC solo es del usuario, un trozo de CPR es de la respuesta).
+    fn expire(self: *GridReply, out: []u8) []const u8 {
+        self.active = false;
+        return switch (self.flush(out, null)) {
+            .forward => |f| f,
+            else => &.{},
+        };
+    }
+};
+
+const GridClass = union(enum) { prefix, complete: GridReply.Size, invalid };
+
+/// `bytes` es (el principio de) `ESC [ R ; 1 R ESC [ R ; C R`.
+fn classifyGridReply(bytes: []const u8) GridClass {
+    var i: usize = 0;
+    var first_row: ?u32 = null;
+    var reply: usize = 0;
+    while (reply < 2) : (reply += 1) {
+        if (i == bytes.len) return .prefix;
+        if (bytes[i] != 0x1b) return .invalid;
+        i += 1;
+        if (i == bytes.len) return .prefix;
+        if (bytes[i] != '[') return .invalid;
+        i += 1;
+        const row_start = i;
+        while (i < bytes.len and std.ascii.isDigit(bytes[i])) i += 1;
+        if (i == bytes.len) return .prefix;
+        if (i == row_start or bytes[i] != ';') return .invalid;
+        const row = std.fmt.parseUnsigned(u32, bytes[row_start..i], 10) catch return .invalid;
+        i += 1;
+        const col_start = i;
+        while (i < bytes.len and std.ascii.isDigit(bytes[i])) i += 1;
+        if (i == bytes.len) return .prefix;
+        if (i == col_start or bytes[i] != 'R') return .invalid;
+        const col = std.fmt.parseUnsigned(u32, bytes[col_start..i], 10) catch return .invalid;
+        i += 1;
+        if (reply == 0) {
+            if (col != 1 or row == 0) return .invalid;
+            first_row = row;
+        } else {
+            if (row != first_row.? or col == 0 or row > std.math.maxInt(u16) or col > std.math.maxInt(u16)) return .invalid;
+            if (i != bytes.len) return .invalid;
+            return .{ .complete = .{ .rows = @intCast(row), .cols = @intCast(col) } };
+        }
+    }
+    return .invalid;
+}
+
+const answer_max_runs = 256;
+
+/// Un tramo de la respuesta: [start, end) en bytes (end = inicio de la
+/// fila que sigue al tramo, o el largo del texto).
+const AnswerRun = struct {
+    start: usize,
+    end: usize,
+    box: bool,
+};
+
+/// Los tramos de prosa y de cajas, en orden (null si son demasiados).
+fn answerRuns(text: []const u8, out: *[answer_max_runs]AnswerRun) ?[]const AnswerRun {
+    var n: usize = 0;
+    var line_start: usize = 0;
+    while (line_start < text.len) {
+        const line = lineFrom(text, line_start);
+        const box = answerBoxRow(line);
+        const next = @min(line_start + line.len + 1, text.len);
+        if (n > 0 and out[n - 1].box == box) {
+            out[n - 1].end = next;
+        } else {
+            if (n == out.len) return null;
+            out[n] = .{ .start = line_start, .end = next, .box = box };
+            n += 1;
+        }
+        line_start = next;
+    }
+    return out[0..n];
+}
+
+/// La línea de `text` que empieza en `from` (sin su '\n').
+fn lineFrom(text: []const u8, from: usize) []const u8 {
+    const nl = std.mem.indexOfScalarPos(u8, text, from, '\n') orelse text.len;
+    return text[from..nl];
+}
+
+/// Una línea sin nada visible (solo espacios y secuencias de estilo).
+fn blankLine(line: []const u8) bool {
+    var i: usize = 0;
+    while (i < line.len) {
+        if (line[i] == 0x1b) {
+            i = @max(display_width.ansiSequenceEnd(line, i), i + 1);
+            continue;
+        }
+        if (line[i] != ' ' and line[i] != '\t' and line[i] != '\r') return false;
+        i += 1;
+    }
+    return true;
+}
+
+/// Inicio de la línea anterior a la que empieza en `at` (null en la primera).
+fn prevLineStart(text: []const u8, at: usize) ?usize {
+    if (at == 0) return null;
+    return if (std.mem.lastIndexOfScalar(u8, text[0 .. at - 1], '\n')) |p| p + 1 else 0;
+}
+
+/// Recorre hacia atrás las líneas de `doc` (líneas cerradas) sumando sus
+/// filas al ancho `cols` hasta juntar `want`: el inicio de la primera línea
+/// contada y las filas juntadas (si la última línea queda cortada por el
+/// borde de arriba se cuenta entera; si el documento se acaba, menos).
+fn walkBackRows(doc: []const u8, want: u32, cols: u16) struct { start: usize, rows: u32 } {
+    var acc: u32 = 0;
+    var i = doc.len;
+    while (i > 0 and acc < want) {
+        const line_end = i - 1;
+        const line_start = if (std.mem.lastIndexOfScalar(u8, doc[0..line_end], '\n')) |p| p + 1 else 0;
+        acc += transcript_blocks.visualRowsForLine(doc[line_start..line_end], cols);
+        i = line_start;
+    }
+    return .{ .start = i, .rows = acc };
 }
 
 /// Fila inferior que ocuparía la franja propia (parcial + banda) partiendo
@@ -1221,11 +1630,21 @@ pub const ThriftyApp = struct {
     /// ---------- modelo inline de fx (FIX POST-ENTREGA 25) ----------
     /// El documento (transcript) se imprime al buffer PRIMARIO del terminal:
     /// cada línea que no cabe scrollea al scrollback nativo (buscable,
-    /// copiable, tmux). La TUI solo POSEE la franja [inline_owned_top..rows]
+    /// copiable, tmux). La TUI solo POSEE la franja [inline_doc_edge..rows]
     /// (cola parcial + thinking + footer): la banda sigue el borde vivo como
     /// el prompt de un shell y al desbordar se ancla al fondo con newlines de
     /// asiento (fx: adopción/release de filas propias).
+    ///
+    /// `inline_owned_top` es el tope de la banda contigua (anclada al fondo
+    /// una vez asentada); el documento escribe en `inline_doc_edge`.
     inline_owned_top: u16 = 0,
+    /// Borde vivo del documento: la fila donde cae la próxima línea liberada.
+    /// Cuando la banda asentada encoge queda ARRIBA de `inline_owned_top`:
+    /// las filas [inline_doc_edge, inline_owned_top) son filas libres en
+    /// blanco que el documento llena antes de cualquier scroll, así que nunca
+    /// llegan al scrollback como huecos. La cola parcial, el aire y la fila de
+    /// actividad se pintan desde aquí; el footer sigue anclado al fondo.
+    inline_doc_edge: u16 = 0,
     inline_doc_emitted: usize = 0,
     /// Ancla de `inline_doc_emitted`: los últimos bytes liberados y el largo
     /// del documento que vio el último frame. Prueban que el offset sigue
@@ -1235,6 +1654,104 @@ pub const ThriftyApp = struct {
     inline_doc_len_seen: usize = 0,
     inline_partial_len: usize = 0,
     inline_prev_band_bottom: u32 = 0,
+    /// Geometría del último frame inline pintado (filas del terminal, fondo
+    /// de la banda y fila del cursor): el reconcile de un resize deduce qué
+    /// filas del documento siguen en pantalla.
+    inline_painted_rows: u16 = 0,
+    inline_painted_cols: u16 = 0,
+    inline_painted_band_bottom: u16 = 0,
+    inline_painted_cursor_row: u16 = 0,
+    /// Fin del documento liberado que el terminal tiene pintado (offset en
+    /// `shell.transcript`; lo que llegó después todavía no está en pantalla).
+    /// El reconcile mide desde ahí.
+    inline_painted_release: usize = 0,
+    /// La respuesta tal como el terminal la tiene pintada, si un cambio de
+    /// ancho la re-envolvió en el caché desde el último frame inline: dónde
+    /// está ahora y cuánto mide ahora. El reconcile cuenta las filas que el
+    /// terminal muestra con las VIEJAS (el terminal re-envuelve las suyas) y
+    /// repinta con las nuevas.
+    inline_painted_answer: ?[]u8 = null,
+    inline_painted_answer_at: usize = 0,
+    inline_painted_answer_now_len: usize = 0,
+    /// Columna del cursor del último frame inline (la del caret).
+    inline_painted_cursor_col: u16 = 0,
+    /// ---------- resize asentado y medido (ronda 4) ----------
+    /// Cambios de tamaño vistos desde el último reconcile (ráfagas; con un
+    /// SIGWINCH sin cambio visible cuentan dos: la ráfaga volvió al tamaño
+    /// de antes entre dos lecturas).
+    resize_seen: u16 = 0,
+    /// Ancho más angosto visto desde el último reconcile.
+    resize_min_cols: u16 = 0,
+    /// Alto más bajo visto desde el último reconcile.
+    resize_min_rows: u16 = 0,
+    /// La pantalla pasó por 4 filas o menos desde el último reconcile.
+    resize_too_small_seen: bool = false,
+    /// Hubo un resize con el visor de detalle abierto (el cursor estaba en
+    /// la pantalla alterna: no se mide).
+    resize_during_overlay: bool = false,
+    /// Desde cuándo (ms) el tamaño se da por asentado (0 = nada que esperar).
+    resize_settle_at_ms: i64 = 0,
+    /// Sonda CPR del resize: el parser etiquetado de fx (respuestas en las
+    /// columnas 1 y 2, distinguibles de cualquier tecla).
+    resize_probe: cursor_probe.Parser = .{},
+    resize_probe_state: ResizeProbeState = .idle,
+    /// La sonda en vuelo es de un tamaño viejo (otro resize llegó después):
+    /// su respuesta se descarta.
+    resize_probe_stale: bool = false,
+    /// Tamaño al que se mandó la sonda.
+    resize_probe_rows: u16 = 0,
+    resize_probe_cols: u16 = 0,
+    /// La sonda va en dos tiempos: primero el tamaño de la grilla del
+    /// terminal (un CPR en la esquina 999;999, que el terminal recorta a su
+    /// última fila y columna) y después el caret. tmux junta los resizes de
+    /// un panel y avisa el tamaño (TIOCSWINSZ) hasta 250 ms después de
+    /// cambiar su grilla: medido en ese hueco, el caret es de otra grilla
+    /// que la que Thrifty cree y el frame se pintaba para otro tamaño (F1).
+    /// Si el tamaño no coincide, se espera a que el aviso llegue.
+    resize_grid: GridReply = .{},
+    resize_grid_rows: u16 = 0,
+    resize_grid_cols: u16 = 0,
+    /// Veces seguidas que la grilla no coincidió (tope: sin medida).
+    resize_grid_mismatches: u8 = 0,
+    /// Lo medido para el tamaño actual (lo consume el reconcile).
+    resize_measured: ?resize_model.Measured = null,
+    /// Cuándo escribió el último frame (ronda 5).
+    last_frame_out_ms: i64 = 0,
+    /// Un frame salió poco antes de ver el resize: tmux avisa el tamaño
+    /// hasta 250 ms después de cambiar su grilla y, a mitad de turno, el
+    /// frame de ese hueco se pinta (con CUP absolutos) sobre la grilla
+    /// nueva y deja el cursor donde él lo puso, no donde el terminal llevó
+    /// su línea. Una medida igual a esa fila no prueba nada (ver
+    /// planInlineReconcile).
+    resize_frames_unsure: bool = false,
+    /// El aviso de «Terminal too small» ya se pintó en este episodio.
+    too_small_shown: bool = false,
+    /// /clear vació el historial: el tope del empuje queda en cero.
+    history_cleared: bool = false,
+    /// Respuesta de XTVERSION que llega tarde (la sonda del arranque venció:
+    /// ssh lento, la máquina cargada): `ESC P > | nombre ST`, que ninguna
+    /// tecla produce. Se traga en vez de escribirse en el composer (antes
+    /// aparecía «>|tmux 3.7c» en el prompt) y, si el terminal seguía sin
+    /// nombre, lo nombra.
+    late_xtversion: LateXtversion = .{},
+    /// ---------- teclas alrededor de la sonda (ronda 5) ----------
+    /// ESC del usuario que las sondas soltaron al vencer: vuelven a la
+    /// entrada (en orden, antes que lo nuevo) sin pasar otra vez por ellas.
+    probe_released: [8]u8 = undefined,
+    probe_released_len: u8 = 0,
+    /// El byte que acaba de devolver `nextCollectedByte` es uno de esos.
+    probe_released_in_flight: bool = false,
+    /// Cuándo entró el último byte a las sondas (un ESC retenido solo, sin
+    /// nada detrás en el tiempo de un Esc, es del usuario).
+    probe_byte_at_ms: i64 = 0,
+    /// Cuándo salió la sonda.
+    probe_begun_ms: i64 = 0,
+    /// Cuándo miró la entrada por última vez quien la lee (el event loop en
+    /// reposo, pollCancelled en el turno). La sonda vence solo si el lector
+    /// miró DESPUÉS del plazo: a mitad de turno se lee cada 90-120 ms y la
+    /// respuesta, que llega en 1 ms, quedaba sin leer y la sonda vencía
+    /// igual (R2: los resizes a mitad de turno nunca se medían).
+    input_checked_at_ms: i64 = 0,
     inline_seated: bool = false,
     inline_ever_painted: bool = false,
     inline_pending_reconcile: bool = false,
@@ -1251,6 +1768,9 @@ pub const ThriftyApp = struct {
     last_answer_writes: usize = 0,
     /// Respuesta final viva para volver a envolver al ancho vigente.
     answer_reflow_state: answer_reflow.State = .{},
+    /// El pacer está escribiendo la respuesta viva (el reflow espera a que
+    /// termine).
+    answer_writing: bool = false,
     inline_clear_scrollback: bool = false,
     last_cursor_row: u16 = 0,
     last_cursor_col: u16 = 0,
@@ -1328,6 +1848,19 @@ pub const ThriftyApp = struct {
     /// Pistas de exact ya dadas en esta sesión (una de cada tipo).
     read_hint_definition: bool = false,
     read_hint_concept: bool = false,
+    /// PLAN_CONCEPT 2.2: pista de nombres adivinados, hasta 3 por sesión y
+    /// una por cadena; los dos últimos queries exact (copias propias) para
+    /// ver la cadena de re-adivinanzas (3 exact seguidos que comparten
+    /// palabras).
+    hint_names_given: u8 = 0,
+    exact_chain: [2]?[]u8 = .{ null, null },
+    /// 2.3/2.4: el respaldo de concept tras un exact vacío ya corrió en este
+    /// lote (≤ 1 por grupo) y ya se dijo una vez qué motor es.
+    after_miss_in_batch: bool = false,
+    after_miss_engine_told: bool = false,
+    /// #46: en una sesión en subcarpeta, una vez se dice que graph da rutas
+    /// desde la raíz.
+    graph_root_paths_told: bool = false,
     /// AIDER F1+F5: notas de edit_check ya dadas (archivo + contenido) y
     /// cuántas lleva el turno del usuario en curso.
     aider_checks: aider.edit_check.Ledger = .{},
@@ -1563,6 +2096,7 @@ pub const ThriftyApp = struct {
         // El worker referencia el store y el snapshot: se drena ANTES de
         // soltar cualquier memoria de la app.
         self.drainPersistJob();
+        self.dropPaintedAnswer();
         self.messages.deinit(self.alloc);
         self.aux_calls.deinit(self.alloc);
         if (self.learned_window_model.len > 0) self.alloc.free(self.learned_window_model);
@@ -1613,6 +2147,7 @@ pub const ThriftyApp = struct {
         self.read_ledger.deinit(self.alloc);
         for (self.read_step_calls.items) |c| self.alloc.free(c);
         self.read_step_calls.deinit(self.alloc);
+        self.resetExactChain();
         self.aiderResetConversation();
         self.aider_pending_errors.deinit(self.alloc);
         self.aider_map_hashes.deinit(self.alloc);
@@ -1765,7 +2300,40 @@ pub const ThriftyApp = struct {
             .handle_byte = handleByte,
             .settle_delivery_epoch = settleEpoch,
             .commit_frame = commitFrame,
+            .poll_timeout_ms = pollTimeout,
         };
+    }
+
+    /// Con un resize asentándose o la sonda en vuelo, el event loop despierta
+    /// a tiempo para repintar (sin esto esperaba hasta 100 ms de más).
+    /// Espera entre dos frames de un turno (comando, modelo, grupo): con un
+    /// resize asentándose o la sonda en vuelo, corta (R2). La respuesta de
+    /// la sonda llega en 1 ms y se lee en el pase siguiente: con 90-120 ms
+    /// de espera vencía antes de leerse y el resize se repintaba con el
+    /// modelo, no con la medida.
+    fn turnRepaintMs(self: *const ThriftyApp, default_ms: u64) u64 {
+        const in_flight = self.resize_probe_state == .awaiting or self.resize_grid.active;
+        // Con el visor abierto o la pantalla de 4 filas el resize espera (no
+        // se mide ni se repinta): el tick de siempre.
+        const waits = self.detail.open or self.terminal_too_small or self.shell.layout.rows <= 4;
+        if (!in_flight and (self.resize_seen == 0 or waits)) return default_ms;
+        const now = io_mod.milliTimestamp();
+        var t: i64 = @intCast(default_ms);
+        if (self.resize_settle_at_ms > now) {
+            t = @min(t, self.resize_settle_at_ms - now + 1);
+        } else {
+            t = @min(t, turn_probe_wait_ms);
+        }
+        return @intCast(@max(t, 1));
+    }
+
+    fn pollTimeout(ctx: *anyopaque, default_ms: i32) i32 {
+        const self: *ThriftyApp = @ptrCast(@alignCast(ctx));
+        var t: i64 = default_ms;
+        const now = io_mod.milliTimestamp();
+        if (self.resize_seen > 0 and self.resize_settle_at_ms > now) t = @min(t, self.resize_settle_at_ms - now + 1);
+        if (self.resize_probe.interceptsInput() or self.resize_grid.active) t = @min(t, 20);
+        return @intCast(@max(@min(t, @as(i64, default_ms)), 1));
     }
 
     fn handleByte(ctx: *anyopaque, byte: u8) anyerror!void {
@@ -1781,13 +2349,196 @@ pub const ThriftyApp = struct {
     // ---------- entrada: decoder verbatim → composer real ----------
 
     pub fn ingestByte(self: *ThriftyApp, byte: u8) anyerror!void {
+        // Lo que una sonda vencida soltó (ver nextCollectedByte) ya pasó
+        // por ella: va directo al decoder.
+        if (self.probe_released_in_flight) {
+            self.probe_released_in_flight = false;
+            return self.ingestDecoded(byte);
+        }
+        // Con la sonda del resize en vuelo, sus respuestas (el tamaño de la
+        // grilla y el caret) no son teclas: se quedan; lo demás sigue igual.
+        try self.routeProbeByte(byte, self, ingestDecodedThunk);
+    }
+
+    fn ingestDecodedThunk(self: *ThriftyApp, byte: u8) anyerror!void {
+        return self.ingestDecoded(byte);
+    }
+
+    /// Un byte de entrada: una respuesta de XTVERSION tardía se traga (ver
+    /// late_xtversion); el resto sigue a las sondas del resize.
+    fn routeProbeByte(self: *ThriftyApp, byte: u8, ctx: anytype, comptime emit: fn (@TypeOf(ctx), u8) anyerror!void) anyerror!void {
+        const lx = &self.late_xtversion;
+        switch (lx.state) {
+            .none => {
+                // El decoder ya tiene el ESC (etapa 1): «ESC P» le llega
+                // entero (lo ignora) y se mira lo que sigue.
+                if (byte == 'P' and self.decoder.stage == 1 and !self.resize_grid.active and !self.resize_probe.interceptsInput()) {
+                    lx.state = .saw_esc_p;
+                }
+            },
+            .saw_esc_p => {
+                if (byte == '>') {
+                    lx.state = .saw_gt;
+                    return;
+                }
+                lx.state = .none;
+            },
+            .saw_gt => {
+                if (byte == '|') {
+                    lx.state = .in_reply;
+                    lx.name_len = 0;
+                    lx.held = 0;
+                    return;
+                }
+                lx.state = .none;
+                try self.routeProbeLayers('>', ctx, emit);
+            },
+            .in_reply, .in_reply_esc => {
+                lx.held += 1;
+                const done = byte == 0x07 or (lx.state == .in_reply_esc and byte == '\\');
+                if (done or lx.held > 96) {
+                    lx.state = .none;
+                    if (done) self.noteLateXtversion(lx.name[0..lx.name_len]);
+                    return;
+                }
+                if (byte == 0x1b) {
+                    lx.state = .in_reply_esc;
+                    return;
+                }
+                lx.state = .in_reply;
+                if (lx.name_len < lx.name.len) {
+                    lx.name[lx.name_len] = byte;
+                    lx.name_len += 1;
+                }
+                return;
+            },
+        }
+        try self.routeProbeLayers(byte, ctx, emit);
+    }
+
+    /// Un nombre de XTVERSION que llegó tarde: si el terminal seguía sin
+    /// modelo, ahora lo tiene (lo mismo que habría decidido el arranque).
+    fn noteLateXtversion(self: *ThriftyApp, name: []const u8) void {
+        if (self.opts.tmux or self.opts.terminal != .unknown) return;
+        if (resize_model.kindFromXtversion(name)) |kind| self.opts.terminal = kind;
+    }
+
+    /// Las sondas del resize en vuelo: lo que es respuesta del terminal se
+    /// queda (primero la del tamaño de la grilla, después la del caret: el
+    /// terminal contesta en orden); el resto sale por `emit`.
+    fn routeProbeLayers(self: *ThriftyApp, byte: u8, ctx: anytype, comptime emit: fn (@TypeOf(ctx), u8) anyerror!void) anyerror!void {
+        if (self.resize_grid.active or self.resize_probe.interceptsInput()) self.probe_byte_at_ms = io_mod.milliTimestamp();
+        if (self.resize_grid.active) {
+            var tmp: [48]u8 = undefined;
+            switch (self.resize_grid.feed(byte, &tmp)) {
+                .pending => return,
+                .done => |size| {
+                    self.resize_grid_rows = size.rows;
+                    self.resize_grid_cols = size.cols;
+                    return;
+                },
+                .forward => |f| {
+                    for (f) |fb| try self.routeCaretProbeByte(fb, ctx, emit);
+                    return;
+                },
+            }
+        }
+        try self.routeCaretProbeByte(byte, ctx, emit);
+    }
+
+    fn routeCaretProbeByte(self: *ThriftyApp, byte: u8, ctx: anytype, comptime emit: fn (@TypeOf(ctx), u8) anyerror!void) anyerror!void {
+        if (self.resize_probe.interceptsInput()) {
+            switch (self.resize_probe.feed(byte)) {
+                .pending, .late_response => {},
+                .position => |p| self.noteResizeMeasurement(p),
+                .forward => |f| for (f.slice()) |fb| try emit(ctx, fb),
+            }
+            return;
+        }
+        try emit(ctx, byte);
+    }
+
+    /// Los ESC que las sondas retienen SOLOS (sin '[' detrás) como posible
+    /// principio de su respuesta, en orden: el terminal escribe cada
+    /// respuesta entera de una vez (su ESC llega con el '[' en la misma
+    /// lectura), así que al final de una lectura, o pasado el tiempo de un
+    /// Esc, son teclas del usuario y vuelven a la entrada. Antes quedaban
+    /// retenidos hasta la respuesta (y se perdían con ella) o, si la sonda
+    /// vencía, se tiraban; un Esc seguido de una tecla al rato se leía
+    /// como Alt+tecla. Primero lo del caret (bytes más viejos: la grilla se
+    /// los pasó) y después lo de la grilla, si el caret no retiene nada.
+    fn takeHeldEscapes(self: *ThriftyApp, out: *[4]u8) []const u8 {
+        var n: usize = 0;
+        const caret = &self.resize_probe;
+        if (caret.pending_response_len == 0 and caret.candidate_len > 0 and caret.candidate_len <= 2) {
+            var only_esc = true;
+            for (caret.candidate[0..caret.candidate_len]) |b| {
+                if (b != 0x1b) only_esc = false;
+            }
+            if (only_esc) {
+                for (caret.candidate[0..caret.candidate_len]) |b| {
+                    out[n] = b;
+                    n += 1;
+                }
+                caret.candidate_len = 0;
+            }
+        }
+        const caret_empty = caret.pending_response_len == 0 and caret.candidate_len == 0;
+        if (caret_empty and self.resize_grid.holdsOnlyEscapes() and self.resize_grid.len + n <= out.len) {
+            for (self.resize_grid.buf[0..self.resize_grid.len]) |b| {
+                out[n] = b;
+                n += 1;
+            }
+            self.resize_grid.len = 0;
+        }
+        return out[0..n];
+    }
+
+    /// Lo que las sondas soltaron al vencer, de a un byte y en orden: lo
+    /// que retenía el caret (fx) y después los ESC solos de la grilla.
+    fn takeProbeReleasedByte(self: *ThriftyApp) ?u8 {
+        if (self.resize_probe.takeDeferredByte()) |b| {
+            _ = self.resize_probe.consumeDeferredInputDispatch();
+            return b;
+        }
+        if (self.probe_released_len == 0) return null;
+        const b = self.probe_released[0];
+        std.mem.copyForwards(u8, self.probe_released[0 .. self.probe_released_len - 1], self.probe_released[1..self.probe_released_len]);
+        self.probe_released_len -= 1;
+        return b;
+    }
+
+    fn queueProbeReleased(self: *ThriftyApp, bytes: []const u8) void {
+        for (bytes) |b| {
+            if (self.probe_released_len == self.probe_released.len) return;
+            self.probe_released[self.probe_released_len] = b;
+            self.probe_released_len += 1;
+        }
+    }
+
+    /// La respuesta del tamaño de la grilla no llegó: lo retenido son
+    /// trozos de ella y se tiran, salvo un ESC solo (del usuario), que
+    /// vuelve a la entrada.
+    fn expireGridReply(self: *ThriftyApp) void {
+        const only_esc = self.resize_grid.holdsOnlyEscapes();
+        var tmp: [48]u8 = undefined;
+        const held = self.resize_grid.expire(&tmp);
+        if (only_esc) self.queueProbeReleased(held);
+    }
+
+    /// Hay bytes que las sondas soltaron y nadie leyó todavía.
+    fn hasProbeReleased(self: *const ThriftyApp) bool {
+        return self.probe_released_len > 0 or self.resize_probe.deferred_start < self.resize_probe.deferred_len;
+    }
+
+    fn ingestDecoded(self: *ThriftyApp, byte: u8) anyerror!void {
         const ingress = self.decoder.feed(byte, .{
             .now_ms = io_mod.milliTimestamp(),
             .paste_active = self.paste.active(),
             .cancel_pending = false,
         });
         if (ingress.event) |event| try self.routeEvent(event);
-        if (ingress.replay_byte_after_routing) |replay| try self.ingestByte(replay);
+        if (ingress.replay_byte_after_routing) |replay| try self.ingestDecoded(replay);
     }
 
     fn routeEvent(self: *ThriftyApp, event: input_action.TerminalInputEvent) anyerror!void {
@@ -2634,7 +3385,17 @@ pub const ThriftyApp = struct {
             else
                 try self.alloc.dupe(u8, aider_turn.note.items);
             defer if (aider_note) |note| self.alloc.free(note);
-            const turn_note: ?[]const u8 = if (aider_note) |note| note else harness_note;
+            // PLAN_CONCEPT 2.4: si el mensaje describe un comportamiento y
+            // concept está listo, concept ya buscó antes del primer paso.
+            const orientation: ?[]u8 = self.grepyOrientationNote(text) catch |err| blk: {
+                if (err == error.OutOfMemory) return err;
+                break :blk null;
+            };
+            defer if (orientation) |note| self.alloc.free(note);
+            const base_note: ?[]const u8 = if (aider_note) |note| note else harness_note;
+            const joined_note: ?[]u8 = if (orientation) |o| (if (base_note) |b| try std.fmt.allocPrint(self.alloc, "{s}\n\n{s}", .{ b, o }) else null) else null;
+            defer if (joined_note) |note| self.alloc.free(note);
+            const turn_note: ?[]const u8 = if (joined_note) |n| n else if (orientation) |o| o else base_note;
             const model_text = if (turn_note) |note|
                 try std.fmt.allocPrint(self.alloc, "<harness_note>\n{s}\n</harness_note>\n\n{s}", .{ note, text })
             else
@@ -2865,6 +3626,12 @@ pub const ThriftyApp = struct {
         self.turn_tokens_out = @intCast(cum.completion);
         self.turn_msg_start = self.messages.items.len;
         self.turn_aux_start = self.aux_calls.items.len;
+        // La cola del tap es del query anterior: sin esto el primer frame del
+        // turno pintaba hasta 4 filas de razonamiento viejo que fetchReply
+        // borraba enseguida (la banda crecía y encogía de golpe). Ningún hilo
+        // de query vive aquí: el turno anterior ya terminó.
+        self.ib.reasoning.reset();
+        self.thinking_preview_peak = 0;
         self.thinking = true;
         try self.paintFrame();
         if (self.model) |m| {
@@ -3240,6 +4007,8 @@ pub const ThriftyApp = struct {
         // Grepy en la lectura: las llamadas del paso anterior ya están (o
         // no) en el historial; el ledger las valida desde ahí.
         self.clearStepCalls();
+        // PLAN_CONCEPT 2.3: a lo sumo un respaldo de concept por paso.
+        self.after_miss_in_batch = false;
         // AIDER: las notas cortas del paso anterior ya viajaron.
         self.aiderClearStubs();
         // El contenido intermedio del assistant (el que acompaña a un tool
@@ -3326,11 +4095,15 @@ pub const ThriftyApp = struct {
             const n = @min(paths.len, changes.len);
             for (changes[0..n], 0..) |c, i| paths[i] = c.path;
             rt.markDirty(paths[0..n]);
-        } else if (!parallel_execution.isReadOnlyAction(action)) {
-            // Escribió algo que edit_watch no ve (git pull, un formatter):
-            // la huella git del próximo turno dirá cuánto.
-            rt.markDirtyUnnamed(0);
+        } else if (parallel_execution.isReadOnlyAction(action)) {
+            // #19: una lectura (cat, sed -n, ls) no cambia nada: ni marca ni
+            // despierta al indexador (antes cada una costaba un `git status`
+            // y, marcada como sucia, un refresco completo con semble ~1 GB).
+            return;
         }
+        // Sin cambios vistos por edit_watch (git pull, un formatter, un
+        // build): no se marca a ciegas; el kick hace que el indexador compare
+        // la huella y marque solo si el árbol cambió de verdad.
         if (self.opts.grepy_kick) |kick| kick.call(kick.ctx);
     }
 
@@ -3382,6 +4155,9 @@ pub const ThriftyApp = struct {
         //    Hasta ~20 s en total (1+2+3+4+5+5), como prometía el plan
         //    (antes eran 2 × 3 s); Esc corta la espera.
         //    Las decisiones salen de `grepy_shape.postPlan` (pura).
+        // concept listo para el respaldo tras un exact vacío (2.3): semble
+        // con índice, no construyéndose, y a lo sumo uno por paso.
+        const concept_ready_semble = if (rt) |r| (r.concept_semble and r.isReady(.semble) and !r.conceptUnavailable() and !r.conceptBuilding()) else false;
         const plan_in: grepy_shape.PostInput = .{
             .mode = mode,
             .engine = engine,
@@ -3389,6 +4165,8 @@ pub const ThriftyApp = struct {
             .cmd = cmd,
             .listing = metaBool(meta, "listing"),
             .has_path = metaStr(meta, "path") != null,
+            .query = query,
+            .concept_ready = concept_ready_semble and !self.after_miss_in_batch,
         };
         var tries: usize = 0;
         while (tries < grepy_shape.lock_retry_delays_s.len and !self.cancel_requested) : (tries += 1) {
@@ -3461,16 +4239,27 @@ pub const ThriftyApp = struct {
                     path_rel = if (joined.len <= 1) null else joined[1..];
                 }
             }
+            // Las raíces salen del query limpio (1.3): `a|b` y camelCase
+            // partidos, para que la ventana de brg los encuentre; también
+            // re-ordenan los archivos (1.4), salvo en español (raíces
+            // inglesas en código inglés: ahí el re-rank no ayuda).
+            const stems = try grepy_mod.queryStems(a, try grepy_query.conceptQueryText(a, query));
             const filter: grepy_shape.BrgFilter = .{
                 .path = path_rel,
                 .file_type = metaStr(meta, "file_type"),
                 .include = metaStr(meta, "include"),
                 .max_files = if (limit) |n| @min(n, 30) else 10,
+                .stems = if (grepy_query.langOf(query) == .es) &.{} else stems,
+                .dominant_ext = if (rt) |r| r.dominant_ext else null,
             };
-            if (try grepy_shape.parseSemble(a, text, filter)) |hits| {
-                const stems = try grepy_mod.queryStems(a, query);
+            if (try self.sembleHitsClean(a, text, cmd, filter, root_dir)) |hits| {
                 const rg_out = if (try grepy_shape.brgCommand(a, hits, stems, root_dir)) |c| try self.grepyFollowup(c) else "";
                 text = try grepy_shape.formatBrg(a, hits, rg_out, stems, filter);
+                // #46: rutas desde el cwd de la sesión, como exact y sed.
+                if (rt) |r| text = try grepy_shape.relativizeToCwd(a, text, r.cwd_rel);
+                // 1.3: un query en español corre igual, con la nota (semble
+                // colapsa con el español; 3.1 mide el modelo multilingüe).
+                if (grepy_query.langOf(query) == .es) try notes.append(a, grepy_query.spanish_note);
             }
         } else if (plan.shape == .cbm_calls or plan.shape == .cbm_affected or plan.shape == .cbm_node) {
             if (plan.shape == .cbm_calls) {
@@ -3528,6 +4317,92 @@ pub const ThriftyApp = struct {
                 }
                 text = try grepy_cbm.relativizePaths(a, text, r.root);
             }
+        }
+
+        // 2d. #46: exact con un `path` que no existe desde el cwd pero sí
+        //     desde la raíz (sesión en subcarpeta: el modelo copió una ruta de
+        //     concept o graph): se busca desde la raíz y se avisa.
+        if (std.mem.eql(u8, mode, "exact") and grepy_shape.rgPathMissing(rc, text) and !self.cancel_requested) {
+            if (rt) |r| if (r.cwd_rel.len > 0) if (metaStr(meta, "path")) |p| {
+                if (p.len > 0 and p[0] != '/' and !std.mem.startsWith(u8, p, "..")) {
+                    const abs_from_root = try std.fmt.allocPrint(a, "{s}/{s}", .{ r.root, p });
+                    if (fsutil.fileExists(a, abs_from_root)) {
+                        // La misma búsqueda con la ruta desde el cwd (`../`×n + p).
+                        var depth: usize = 0;
+                        var itd = std.mem.tokenizeScalar(u8, r.cwd_rel, '/');
+                        while (itd.next()) |_| depth += 1;
+                        var rel: std.ArrayList(u8) = .empty;
+                        var k: usize = 0;
+                        while (k < depth) : (k += 1) try rel.appendSlice(a, "../");
+                        try rel.appendSlice(a, p);
+                        const quoted_old = try std.fmt.allocPrint(a, "'{s}'", .{p});
+                        const quoted_new = try std.fmt.allocPrint(a, "'{s}'", .{rel.items});
+                        if (std.mem.indexOf(u8, cmd, quoted_old) != null) {
+                            const again = try self.grepyFollowupFull(try std.mem.replaceOwned(u8, a, cmd, quoted_old, quoted_new));
+                            if (!self.cancel_requested and again.rc != 2) {
+                                text = if (again.rc == 0) try grepy_shape.budgetLines(a, again.text, grepy_shape.budget_cp) else again.text;
+                                rc = again.rc;
+                                try notes.append(a, try grepy_shape.pathFromRootNote(a, p, rel.items));
+                            }
+                        }
+                    }
+                }
+            };
+        }
+
+        // 2e. PLAN_CONCEPT 2.3 / 2.5 / 2.6: concept (semble) corre sin
+        //     decisión del modelo y sus mejores archivos, con su línea de
+        //     evidencia, viajan en la misma observación:
+        //     - 2.3: exact sin resultados con una idea de varias palabras o
+        //       una alternancia de nombres;
+        //     - 2.5: cadena de adivinanzas (alternancia de grafías, o el
+        //       tercer exact seguido que comparte palabras con los dos
+        //       anteriores), con resultados o sin ellos: 127 de 372 exact
+        //       reales eran eso y la pista sola no los cortaba;
+        //     - 2.6: exact desbordado (recortado) con una pregunta de varias
+        //       palabras: concept ordena los archivos por significado.
+        //     A lo sumo uno por paso; nunca durante el primer build; nunca
+        //     con Esc.
+        var concept_block_ran = false;
+        const concept_block_header: ?[]const u8 = blk: {
+            if (plan.concept_after_miss) break :blk grepy_query.after_miss_header;
+            if (!std.mem.eql(u8, mode, "exact") or !concept_ready_semble or self.after_miss_in_batch) break :blk null;
+            if (grepy_query.guessingIdentifiers(query) or self.exactChainContinues(query)) break :blk grepy_query.after_chain_header;
+            if (rc == 0 and grepy_shape.wasCut(text) and grepy_shape.conceptWorthMiss(query)) break :blk grepy_query.after_flood_header;
+            break :blk null;
+        };
+        if (concept_block_header) |header| if (!self.cancel_requested) {
+            if (rt) |r| {
+                const outside = if (metaStr(meta, "path")) |p| grepy_mod.pathOutsideRoot(p, r.root, r.cwd_rel) else false;
+                if (!outside) {
+                    self.after_miss_in_batch = true;
+                    // En una cadena de grafías el query de concept son las
+                    // palabras de esas grafías (2.2), no el regex.
+                    const c_query: []const u8 = if (std.mem.eql(u8, header, grepy_query.after_chain_header)) blk2: {
+                        const suggested = try grepy_query.suggestConceptQuery(a, query);
+                        break :blk2 if (suggested.len >= 3) suggested else query;
+                    } else query;
+                    if (try self.conceptBlockFor(a, r, c_query, .{
+                        .path = metaStr(meta, "path"),
+                        .file_type = metaStr(meta, "file_type"),
+                        .include = metaStr(meta, "include"),
+                    }, header, 5, grepy_shape.after_miss_budget_cp, root_dir)) |block| {
+                        concept_block_ran = true;
+                        const head = std.mem.trimEnd(u8, text, "\n");
+                        text = if (head.len > 0) try std.fmt.allocPrint(a, "{s}\n{s}", .{ head, block }) else block;
+                    }
+                }
+            }
+        };
+
+
+        // 2f. #46: graph da rutas desde la raíz del proyecto; en una sesión
+        //     en subcarpeta se dice una vez (exact y sed trabajan desde el cwd).
+        if (std.mem.eql(u8, mode, "graph") and !self.graph_root_paths_told and plan.shape != .file_map) {
+            if (rt) |r| if (r.cwd_rel.len > 0 and !std.mem.eql(u8, engine, "none")) {
+                try notes.append(a, try std.fmt.allocPrint(a, "[Grepy: graph paths are relative to the project root ({s}); this session runs in {s}/.]", .{ r.root, r.cwd_rel }));
+                self.graph_root_paths_told = true;
+            };
         }
 
         // 2a. El mapa de un archivo (graph node con una ruta, grepy_read): el
@@ -3668,6 +4543,29 @@ pub const ThriftyApp = struct {
                 }
             }
         }
+        // 5b. PLAN_CONCEPT 2.2 (con Grepy, sin depender de las lecturas):
+        //     nombres adivinados (`payDebt|debtPayment`, la forma dominante
+        //     del exact real) o el tercer exact seguido que comparte palabras
+        //     con los dos anteriores. Propone el query de concept hecho de
+        //     las palabras de esas grafías. Una por cadena, hasta 3 por
+        //     sesión, no si el respaldo de concept ya corrió en esta misma
+        //     observación, nunca con concept en construcción.
+        if (std.mem.eql(u8, mode, "exact")) {
+            if (rt) |r| {
+                if (!r.conceptUnavailable() and self.hint_names_given < 3 and !concept_block_ran) {
+                    const chain = self.exactChainContinues(query);
+                    if (grepy_query.guessingIdentifiers(query) or chain) {
+                        const suggested = try grepy_query.suggestConceptQuery(a, query);
+                        if (suggested.len >= 3) {
+                            try notes.append(a, try grepy_query.hintNames(a, suggested));
+                            self.hint_names_given += 1;
+                            self.resetExactChain();
+                        }
+                    }
+                }
+                self.pushExactChain(query);
+            }
+        }
 
         const head_note = metaStr(meta, "note");
         if (notes.items.len == 0 and head_note == null and std.mem.eql(u8, text, original) and rc == outputReturnCodeOf(out)) {
@@ -3687,11 +4585,161 @@ pub const ThriftyApp = struct {
         return .{ .object = obj };
     }
 
+    const ConceptScope = struct { path: ?[]const u8 = null, file_type: ?[]const u8 = null, include: ?[]const u8 = null };
+
+    /// Corre concept (semble) con `query` y devuelve el bloque formateado
+    /// (cabecera + los `max_files` mejores archivos con su línea de
+    /// evidencia, bajo `budget`), o null si no hubo archivos, falló o se
+    /// canceló. Es lo que comparten el respaldo tras un exact vacío (2.3),
+    /// la cadena de adivinanzas (2.5), el desborde (2.6) y la orientación
+    /// del turno (2.4).
+    fn conceptBlockFor(self: *ThriftyApp, a: std.mem.Allocator, r: *grepy_runtime.Runtime, query: []const u8, scope: ConceptScope, header: []const u8, max_files: usize, budget: usize, root_dir: []const u8) !?[]const u8 {
+        const opts = r.buildOptions();
+        const args: grepy_mod.Args = .{
+            .query = query,
+            .mode = .concept,
+            .path = scope.path,
+            .file_type = scope.file_type,
+            .include = scope.include,
+        };
+        const c_cmd = try grepy_mod.buildCommandWith(a, args, opts);
+        const res = try self.grepyFollowupFull(c_cmd);
+        if (self.cancel_requested or res.rc != 0) return null;
+        var path_rel: ?[]const u8 = scope.path;
+        if (path_rel) |p| {
+            if (p.len > 0 and p[0] == '/') {
+                path_rel = try grepy_mod.rootRelative(a, p, .{ .root = root_dir });
+            } else {
+                const joined = try std.fs.path.resolvePosix(a, &.{ "/", r.cwd_rel, p });
+                path_rel = if (joined.len <= 1) null else joined[1..];
+            }
+        }
+        const stems = try grepy_mod.queryStems(a, try grepy_query.conceptQueryText(a, query));
+        const filter: grepy_shape.BrgFilter = .{
+            .path = path_rel,
+            .file_type = scope.file_type,
+            .include = scope.include,
+            .max_files = max_files,
+            .stems = if (grepy_query.langOf(query) == .es) &.{} else stems,
+            .dominant_ext = r.dominant_ext,
+        };
+        const hits = (try self.sembleHitsClean(a, res.text, c_cmd, filter, root_dir)) orelse return null;
+        if (hits.files.len == 0) return null;
+        const rg_out = if (try grepy_shape.brgCommand(a, hits, stems, root_dir)) |c| try self.grepyFollowup(c) else "";
+        var brg = try grepy_shape.formatBrg(a, hits, rg_out, stems, filter);
+        brg = try grepy_shape.relativizeToCwd(a, brg, r.cwd_rel);
+        const block = (try grepy_shape.formatConceptBlock(a, brg, header, !self.after_miss_engine_told, budget)) orelse return null;
+        self.after_miss_engine_told = true;
+        return block;
+    }
+
+    /// PLAN_CONCEPT 2.4: la orientación del turno. Si el mensaje del usuario
+    /// describe un comportamiento y concept está listo, concept ya buscó
+    /// cuando el modelo da su primer paso: los mejores archivos viajan en la
+    /// nota del turno. En español (recall 0,26) solo se le recuerda al modelo
+    /// que concept está listo. null si nada aplica. Se registra en el log de
+    /// uso como una llamada de concept con op "orientation".
+    fn grepyOrientationNote(self: *ThriftyApp, text: []const u8) !?[]u8 {
+        if (!grepy_query.orientationWorth(text)) return null;
+        const r = grepy_runtime.current orelse return null;
+        if (!(r.concept_semble and r.isReady(.semble) and !r.conceptUnavailable() and !r.conceptBuilding())) return null;
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const t0 = fsutil.nowF64();
+        if (grepy_query.langOf(text) == .es) {
+            self.logConceptOrientation(a, "note", 0, 0, grepy_query.orientation_spanish_note.len, t0);
+            return try self.alloc.dupe(u8, grepy_query.orientation_spanish_note);
+        }
+        const query = try grepy_query.orientationQuery(a, text);
+        if (query.len < 12) return null;
+        const block = (try self.conceptBlockFor(a, r, query, .{}, grepy_query.orientation_header, 5, grepy_shape.orientation_budget_cp, r.root)) orelse {
+            self.logConceptOrientation(a, "none", 1, query.len, 0, t0);
+            return null;
+        };
+        const note = try std.fmt.allocPrint(self.alloc, "{s}\n{s}", .{ block, grepy_query.orientation_footer });
+        self.logConceptOrientation(a, "block", 0, query.len, note.len, t0);
+        return note;
+    }
+
+    /// Línea del log de uso para la orientación (misma forma que las
+    /// llamadas de Grepy; call_id "orientation-<n>").
+    fn logConceptOrientation(self: *ThriftyApp, a: std.mem.Allocator, kind: []const u8, rc: i64, query_chars: usize, out_chars: usize, t0: f64) void {
+        if (self.opts.grepy_usage_path.len == 0) return;
+        const kinds = [_][]const u8{ "concept_orientation", kind };
+        const line = grepy_shape.usageLine(a, .{
+            .ts = fsutil.nowF64(),
+            .session = self.session_id,
+            .call_id = "orientation",
+            .mode = "concept",
+            .op = "orientation",
+            .engine = "semble",
+            .rc = rc,
+            .chars_raw = 0,
+            .chars_out = out_chars,
+            .query_chars = query_chars,
+            .has_path = false,
+            .multiline = false,
+            .kinds = &kinds,
+            .waited_s = fsutil.nowF64() - t0,
+            .shape = "",
+            .lang = "",
+        }) catch return;
+        fsutil.appendFile(a, self.opts.grepy_usage_path, line, grepy_usage_max_bytes) catch {};
+    }
+
+    /// Hits de semble sin ruido (PLAN_CONCEPT 1.1): se descartan las
+    /// carpetas de copias e índices (`noise_dirs`), lo que `git
+    /// check-ignore` marque de lo que quedó, y si el ruido se comió más de
+    /// un tercio de la lista se vuelve a pedir una vez con `-k 60`.
+    fn sembleHitsClean(self: *ThriftyApp, a: std.mem.Allocator, text: []const u8, cmd: []const u8, filter: grepy_shape.BrgFilter, root_dir: []const u8) !?grepy_shape.SembleHits {
+        var hits = (try grepy_shape.parseSemble(a, text, filter)) orelse return null;
+        if (grepy_shape.sembleRetryK(hits)) |k| if (!self.cancel_requested) {
+            const again = try self.grepyFollowupFull(try grepy_mod.withSembleK(a, cmd, k));
+            if (again.rc == 0) {
+                if (try grepy_shape.parseSemble(a, again.text, filter)) |more| {
+                    if (more.files.len >= hits.files.len) hits = more;
+                }
+            }
+        };
+        if (root_dir.len > 0 and !self.cancel_requested) {
+            if (try grepy_shape.checkIgnoreCommand(a, hits, root_dir)) |c| {
+                const res = try self.grepyFollowupFull(c);
+                // rc 0 = alguna ignorada (las imprime); rc 1 = ninguna; otro
+                // rc (sin git) no cambia nada.
+                if (res.rc == 0) hits = try grepy_shape.dropIgnored(a, hits, res.text);
+            }
+        }
+        return hits;
+    }
+
+    /// Cadena de re-adivinanzas (2.2): ¿este exact comparte palabras con los
+    /// dos anteriores?
+    fn exactChainContinues(self: *ThriftyApp, query: []const u8) bool {
+        const p0 = self.exact_chain[0] orelse return false;
+        const p1 = self.exact_chain[1] orelse return false;
+        return grepy_query.sharesTokens(query, p0) and grepy_query.sharesTokens(query, p1);
+    }
+
+    fn pushExactChain(self: *ThriftyApp, query: []const u8) void {
+        if (self.exact_chain[0]) |old| self.alloc.free(old);
+        self.exact_chain[0] = self.exact_chain[1];
+        self.exact_chain[1] = self.alloc.dupe(u8, query) catch null;
+    }
+
+    fn resetExactChain(self: *ThriftyApp) void {
+        for (&self.exact_chain) |*slot| {
+            if (slot.*) |old| self.alloc.free(old);
+            slot.* = null;
+        }
+    }
+
     /// Una línea por llamada en el registro local de uso (si está activo).
     /// Un error al escribir nunca afecta a la sesión.
     fn logGrepyUsage(self: *ThriftyApp, a: std.mem.Allocator, action: std.json.Value, meta: std.json.ObjectMap, engine: []const u8, rc: i64, raw: []const u8, final: []const u8) void {
         if (self.opts.grepy_usage_path.len == 0) return;
         const kinds = grepy_shape.noteKinds(a, final) catch return;
+        const q = metaStr(meta, "query") orelse "";
         const call_id: []const u8 = if (action == .object) if (action.object.get("tool_call_id")) |v| (if (v == .string) v.string else "") else "" else "";
         const waited: f64 = blk: {
             const i = std.mem.indexOf(u8, final, "[Grepy: waited ") orelse break :blk 0;
@@ -3709,11 +4757,14 @@ pub const ThriftyApp = struct {
             .rc = rc,
             .chars_raw = raw.len,
             .chars_out = final.len,
-            .query_chars = if (metaStr(meta, "query")) |q| q.len else 0,
+            .query_chars = q.len,
             .has_path = metaStr(meta, "path") != null,
             .multiline = metaBool(meta, "multiline"),
             .kinds = kinds,
             .waited_s = waited,
+            // PLAN_CONCEPT 0.2: la forma y el idioma, nunca el texto.
+            .shape = grepy_query.shapeName(grepy_query.shapeOf(q)),
+            .lang = grepy_query.langName(grepy_query.langOf(q)),
         }) catch return;
         fsutil.appendFile(a, self.opts.grepy_usage_path, line, grepy_usage_max_bytes) catch {};
     }
@@ -4089,7 +5140,7 @@ pub const ThriftyApp = struct {
             // revisor termina, como un comando.
             while (batch.finished.load(.acquire) == 0) {
                 _ = self.pollCancelled();
-                waitWord(&batch.finished, 0, command_repaint_ms);
+                waitWord(&batch.finished, 0, self.turnRepaintMs(command_repaint_ms));
                 if (batch.finished.load(.acquire) != 0) break;
                 self.paintFrame() catch {};
             }
@@ -4628,7 +5679,7 @@ pub const ThriftyApp = struct {
             else
                 std.fmt.bufPrint(&activity, "Running {d} commands in parallel ({d}/{d} done)", .{ batch.len, settled, batch.len }) catch "");
             try self.paintFrame();
-            group.wait(parallel_repaint_ms);
+            group.wait(self.turnRepaintMs(parallel_repaint_ms));
         }
         group.join();
         self.clearCurrentActivity();
@@ -4848,7 +5899,7 @@ pub const ThriftyApp = struct {
         // en cuanto el hilo termina, sin esperar el tick.
         while (self.command_pending.load(.acquire)) {
             _ = self.pollCancelled();
-            waitWord(&self.command_done, seen, command_repaint_ms);
+            waitWord(&self.command_done, seen, self.turnRepaintMs(command_repaint_ms));
             if (!self.command_pending.load(.acquire)) break;
             try self.paintFrame();
         }
@@ -4902,6 +5953,9 @@ pub const ThriftyApp = struct {
                 approved = false;
                 break;
             }
+            // Un resize con el aviso en pantalla se repinta en el momento
+            // (antes nada se repintaba hasta contestar: F4).
+            self.pumpResize();
             var fds = [_]std.posix.pollfd{.{ .fd = 0, .events = std.posix.POLL.IN, .revents = 0 }};
             const n = std.posix.poll(&fds, 50) catch break;
             if (n == 0) continue;
@@ -4909,7 +5963,11 @@ pub const ThriftyApp = struct {
             var buf: [64]u8 = undefined;
             const got = std.posix.read(0, &buf) catch break;
             if (got == 0) break;
-            const slice = buf[0..got];
+            // La respuesta del terminal a la sonda del resize no es una
+            // tecla (su ESC rechazaba el comando).
+            var keys_buf: [256]u8 = undefined;
+            const slice = self.filterTerminalReplies(buf[0..got], &keys_buf);
+            if (slice.len == 0) continue;
 
             if (std.mem.indexOf(u8, slice, "\x1b[27u") != null or
                 std.mem.indexOf(u8, slice, "\x1b[99;5u") != null or
@@ -5210,7 +6268,7 @@ pub const ThriftyApp = struct {
                 steer_cut = true;
                 self.ib.abort.store(true, .release);
             }
-            waitWord(&self.query_done, seen, query_repaint_ms);
+            waitWord(&self.query_done, seen, self.turnRepaintMs(query_repaint_ms));
             if (!self.query_pending.load(.acquire)) break;
             try self.paintFrame();
         }
@@ -6731,16 +7789,16 @@ pub const ThriftyApp = struct {
                 if (!session_history.isUserTurn(msg)) continue;
                 const text = try replayUserText(arena, msg);
                 if (text.len == 0) continue;
-                    const restored_images = try restoredImagesFromContent(arena, msg.object.get("content") orelse .null);
-                    for (restored_images) |*image| {
-                        image.id = image_attachments.allocateImageId(&self.image_counter);
-                    }
+                const restored_images = try restoredImagesFromContent(arena, msg.object.get("content") orelse .null);
+                for (restored_images) |*image| {
+                    image.id = image_attachments.allocateImageId(&self.image_counter);
+                }
                 const owned = try self.alloc.dupe(u8, text);
                 try self.ensureBlankLineBefore();
                 self.last_user_entry = self.shell.writeUserPromptCard(
                     self.alloc,
                     &self.metrics,
-                        .{ .text = owned, .images = restored_images },
+                    .{ .text = owned, .images = restored_images },
                     i > 0,
                     &.{},
                 ) catch |err| {
@@ -7676,11 +8734,26 @@ pub const ThriftyApp = struct {
     /// al composer (el usuario los ve en vivo como fx), 0x03 cancela el
     /// turno y el enter queda diferido para ejecutarse al terminar.
     pub fn handleTurnInput(self: *ThriftyApp, bytes: []const u8) void {
+        // Lo que una sonda vencida soltó llegó antes que esto (ronda 5).
+        while (self.takeProbeReleasedByte()) |released| self.feedTurnDecoded(released);
         for (bytes) |byte| self.feedTurnByte(byte);
+        // Fin de la lectura (pollCancelled ya esperó 30 ms por el resto de
+        // una secuencia): un ESC solo retenido por la sonda es un Esc.
+        var held: [4]u8 = undefined;
+        for (self.takeHeldEscapes(&held)) |b| self.feedTurnDecoded(b);
         self.resolveTurnBareEscape();
     }
 
     fn feedTurnByte(self: *ThriftyApp, byte: u8) void {
+        // La respuesta de la sonda del resize no es una tecla (ver ingestByte).
+        self.routeProbeByte(byte, self, feedTurnDecodedThunk) catch {};
+    }
+
+    fn feedTurnDecodedThunk(self: *ThriftyApp, byte: u8) anyerror!void {
+        self.feedTurnDecoded(byte);
+    }
+
+    fn feedTurnDecoded(self: *ThriftyApp, byte: u8) void {
         const ingress = self.decoder.feed(byte, .{
             .now_ms = io_mod.milliTimestamp(),
             .paste_active = self.paste.active(),
@@ -7688,7 +8761,7 @@ pub const ThriftyApp = struct {
         });
         if (ingress.interrupts_pending_text) self.text_scalar_state = .{};
         if (ingress.event) |event| self.routeTurnEvent(event) catch {};
-        if (ingress.replay_byte_after_routing) |replay| self.feedTurnByte(replay);
+        if (ingress.replay_byte_after_routing) |replay| self.feedTurnDecoded(replay);
     }
 
     fn routeTurnEvent(self: *ThriftyApp, event: input_action.TerminalInputEvent) anyerror!void {
@@ -7845,6 +8918,15 @@ pub const ThriftyApp = struct {
     /// consulta; si no, sondea fd 0 sin bloquear (poll timeout 0) y el
     /// input capturado alimenta handleTurnInput (nada se descarta).
     fn pollCancelled(self: *ThriftyApp) bool {
+        if (self.cancel_requested) return true;
+        // El lector mira la entrada ahora: una respuesta de la sonda que ya
+        // llegó se lee en este pase (la sonda no vence antes; ver
+        // input_checked_at_ms).
+        self.input_checked_at_ms = io_mod.milliTimestamp();
+        // Lo que la sonda del resize retuvo y soltó al vencer (un Esc que
+        // empezaba como su respuesta) vuelve a la entrada del turno y se
+        // resuelve ya.
+        if (self.hasProbeReleased()) self.handleTurnInput("");
         if (self.cancel_requested) return true;
         if (self.opts.cancel_hook) |h| {
             if (self.opts.cancel_ctx) |ctx| {
@@ -8863,15 +9945,15 @@ pub const ThriftyApp = struct {
             if (worker.result) |reply| {
                 self.registerSummaryCall(reply);
                 if (reply == .object) {
-                        // Una respuesta con acción NO es un resumen: su texto
-                        // suele ser preámbulo ("voy a revisar...") y guardarlo
-                        // como compactación perdía la conversación real.
-                        if (root.models.litellm.actionsOf(reply).len == 0) {
-                            if (reply.object.get("content")) |content| {
-                                if (content == .string and content.string.len > 0) {
-                                    return .{ .text = try alloc.dupe(u8, content.string), .ledger = ledger };
-                                }
+                    // Una respuesta con acción NO es un resumen: su texto
+                    // suele ser preámbulo ("voy a revisar...") y guardarlo
+                    // como compactación perdía la conversación real.
+                    if (root.models.litellm.actionsOf(reply).len == 0) {
+                        if (reply.object.get("content")) |content| {
+                            if (content == .string and content.string.len > 0) {
+                                return .{ .text = try alloc.dupe(u8, content.string), .ledger = ledger };
                             }
+                        }
                     }
                 }
                 if (conversationalAnswerOf(reply)) |answer| {
@@ -9162,13 +10244,6 @@ pub const ThriftyApp = struct {
         // Defensa contra mojibake del proveedor (doble codificación UTF-8).
         const body = try repairMojibake(self.alloc, terminal_safe);
         defer if (body.ptr != terminal_safe.ptr) self.alloc.free(body);
-        try self.answer_reflow_state.begin(
-            self.alloc,
-            body,
-            self.shell.transcript.items,
-            self.shell.layout.cols,
-            self.opts.tool_rows == .detailed,
-        );
         const body_rows = try answer_reflow.renderAnswerRows(
             self.alloc,
             body,
@@ -9176,11 +10251,28 @@ pub const ThriftyApp = struct {
             self.opts.tool_rows == .detailed,
         );
         defer self.alloc.free(body_rows);
-        if (body_rows.len == 0) return;
+        if (body_rows.len == 0) {
+            // Nada que re-envolver: la respuesta anterior tampoco es ya la viva.
+            self.answer_reflow_state.clear(self.alloc);
+            return;
+        }
         // fx separa la respuesta del bloque anterior con una línea en blanco.
         try self.ensureBlankLineBefore();
-        self.refreshAnswerSpan();
+        // El ancla es el principio de la respuesta (sus filas, tal como van al
+        // caché), no el del documento: el reflow solo cambia la respuesta.
+        try self.answer_reflow_state.begin(
+            self.alloc,
+            body,
+            body_rows,
+            self.shell.layout.cols,
+            self.opts.tool_rows == .detailed,
+        );
         self.last_answer_writes = 0;
+        // Un resize entre dos bloques del pacer no re-envuelve a medias: el
+        // reflow pondría la respuesta ENTERA y el pacer seguiría escribiendo
+        // el resto al ancho viejo (filas repetidas). Se hace al terminar.
+        self.answer_writing = true;
+        defer self.answer_writing = false;
         // Pacer de fx: la respuesta se ve llegar, pero SIEMPRE por líneas
         // completas ya envueltas (nunca se parte una secuencia SGR ni una
         // fila visual a medias).
@@ -9230,6 +10322,10 @@ pub const ThriftyApp = struct {
             self.last_answer_writes += 1;
         }
         self.refreshAnswerSpan();
+        // La respuesta ya está entera: si el ancho cambió mientras llegaba,
+        // ahora sí se re-envuelve (el reconcile la repinta al ancho nuevo).
+        self.answer_writing = false;
+        try self.reflowAnswer();
     }
 
     fn refreshAnswerSpan(self: *ThriftyApp) void {
@@ -9241,7 +10337,7 @@ pub const ThriftyApp = struct {
     /// el mismo markdown envuelto al ancho nuevo. El scrollback ya refloweado
     /// pertenece al terminal; esto arregla la cola que Thrifty repinta.
     fn reflowAnswer(self: *ThriftyApp) !void {
-        if (!self.answer_reflow_state.active() or
+        if (self.answer_writing or !self.answer_reflow_state.active() or
             self.answer_reflow_state.cols == self.shell.layout.cols) return;
         const raw = self.answer_reflow_state.raw orelse return;
         const doc = self.shell.transcript.items;
@@ -9250,8 +10346,6 @@ pub const ThriftyApp = struct {
             return;
         };
         const old_end = @min(start + self.answer_reflow_state.span_len, doc.len);
-        const suffix = try self.alloc.dupe(u8, doc[old_end..]);
-        defer self.alloc.free(suffix);
         const replacement = try answer_reflow.renderAnswerRows(
             self.alloc,
             raw,
@@ -9259,14 +10353,49 @@ pub const ThriftyApp = struct {
             self.answer_reflow_state.detailed,
         );
         defer self.alloc.free(replacement);
+        if (replacement.len == 0) {
+            self.answer_reflow_state.clear(self.alloc);
+            return;
+        }
+        // La respuesta escrita cerraba su última línea (renderAssistantMarkdown
+        // agrega el '\n' si las filas no lo traen): la nueva también, o el
+        // resumen del turno quedaría pegado a su último renglón.
+        const old_span = doc[start..old_end];
+        const close_line = replacement[replacement.len - 1] != '\n' and
+            old_span.len > 0 and old_span[old_span.len - 1] == '\n';
+        // El terminal sigue mostrando la respuesta vieja (la re-envuelve a su
+        // manera): la primera vez desde el último frame inline se guarda tal
+        // como está pintada, para que el reconcile cuente con ella qué filas
+        // siguen a la vista.
+        const painted_end = self.inline_painted_release;
+        if (self.inline_painted_answer == null and painted_end > start) {
+            self.inline_painted_answer = try self.alloc.dupe(u8, doc[start..@min(painted_end, old_end)]);
+            self.inline_painted_answer_at = start;
+        }
+        const suffix = try self.alloc.dupe(u8, doc[old_end..]);
+        defer self.alloc.free(suffix);
 
+        // Solo cambia el tramo de la respuesta: lo de antes (welcome, turnos
+        // previos, pasos) y lo de después (resumen, turnos siguientes) quedan.
         self.shell.transcript.shrinkRetainingCapacity(start);
         try self.shell.transcript.appendSlice(self.alloc, replacement);
+        if (close_line) try self.shell.transcript.append(self.alloc, '\n');
         try self.shell.transcript.appendSlice(self.alloc, suffix);
         self.shell.replaceable_last_line = false;
         self.shell.transcript_cache_origin_untrimmed = false;
         self.answer_reflow_state.cols = self.shell.layout.cols;
-        self.refreshAnswerSpan();
+        // El tramo vuelve a ser el de la respuesta sola (antes se medía hasta
+        // el final del documento y el resize siguiente se comía el sufijo).
+        try self.answer_reflow_state.anchorOn(self.alloc, replacement);
+        self.answer_reflow_state.span_len = replacement.len + @intFromBool(close_line);
+        // El fin pintado sigue al tramo nuevo (lo de después se corrió).
+        const new_len = self.answer_reflow_state.span_len;
+        if (painted_end >= old_end) {
+            self.inline_painted_release = painted_end - (old_end - start) + new_len;
+        } else if (painted_end > start) {
+            self.inline_painted_release = start + new_len;
+        }
+        if (self.inline_painted_answer != null) self.inline_painted_answer_now_len = new_len;
 
         if (self.inline_doc_emitted > start) {
             self.markDocEmitted(@min(start, self.shell.transcript.items.len));
@@ -9588,10 +10717,12 @@ pub const ThriftyApp = struct {
     /// scrollea por el frame — y el cursor del composer queda en su fila.
     fn paintFrame(self: *ThriftyApp) !void {
         self.probeAndApplyTerminalSize();
+        if (self.resizeHold()) return;
         if (self.terminal_too_small or self.shell.layout.rows <= 4) {
-            try self.emitRawBoth("\x1b[H\x1b[2JTerminal too small (min 5 rows)");
+            try self.paintTooSmall();
             return;
         }
+        self.too_small_shown = false;
         // El label del turno lee tokens del turno en cada frame: sin esto el
         // reloj avanza pero "(up ... down ...)" se queda en cero.
         self.syncStreamProgress();
@@ -9614,10 +10745,17 @@ pub const ThriftyApp = struct {
         }
         const layout = self.shell.layout;
         if (self.inline_owned_top == 0) {
-            self.inline_owned_top = if (self.opts.start_row > 0)
+            const seed: u16 = if (self.opts.start_row > 0)
                 @min(self.opts.start_row, layout.rows)
             else
                 layout.rows;
+            self.inline_owned_top = seed;
+            self.inline_doc_edge = seed;
+        }
+        // Invariante de cada frame: el borde vivo nunca queda bajo el tope de
+        // la banda (las filas libres están entre ambos, nunca al revés).
+        if (self.inline_doc_edge == 0 or self.inline_doc_edge > self.inline_owned_top) {
+            self.inline_doc_edge = self.inline_owned_top;
         }
         var footer = try self.renderFooter();
         defer footer.deinit(self.alloc);
@@ -9670,11 +10808,18 @@ pub const ThriftyApp = struct {
             band_h = @intCast(@as(u32, layout.rows) - partial_rows);
         }
 
+        // Geometría a la que va la franja, medida desde el borde vivo del
+        // documento: con filas libres (una banda asentada que encogió) el
+        // tope de la banda sigue abajo y un tick en reposo no escribe nada.
+        const want_now = inlineBandWant(self.inline_doc_edge, partial_rows, band_h);
+        const target_bottom: u32 = if (self.inline_seated or want_now > layout.rows) layout.rows else want_now;
+        const target_top: u32 = target_bottom + 1 - partial_rows - @as(u32, band_h);
         const doc_tick = !overlay and (self.inline_pending_reconcile or
             !self.inline_ever_painted or
             self.inline_doc_emitted < release_up_to or
             self.inline_partial_len != partial.len or
-            self.inline_prev_band_bottom != inlineBandWant(self.inline_owned_top, partial_rows, band_h));
+            self.inline_prev_band_bottom != target_bottom or
+            self.inline_owned_top != target_top);
 
         var band_bottom: u32 = undefined;
         var band_top: u32 = undefined;
@@ -9689,58 +10834,66 @@ pub const ThriftyApp = struct {
                 try self.emitInlineAppend(release_up_to);
             }
 
-            // Asiento: la franja sigue el borde vivo; al desbordar, los
-            // newlines scrollean el tope del documento hacia el scrollback y
-            // la banda queda anclada al borde inferior (fx: release).
-            const want = inlineBandWant(self.inline_owned_top, partial_rows, band_h);
+            // Asiento: la franja sigue el borde vivo del documento; al
+            // desbordar, los newlines scrollean el tope del documento hacia
+            // el scrollback y la banda queda anclada al borde inferior (fx:
+            // release). Se mide desde el borde vivo: las filas libres que dejó
+            // una encogida se ocupan antes de scrollear nada.
+            const old_top = self.inline_owned_top;
+            const want = inlineBandWant(self.inline_doc_edge, partial_rows, band_h);
             if (want > layout.rows) {
                 try self.seatOwnedBand(want - layout.rows);
                 self.inline_seated = true;
             }
             band_bottom = if (self.inline_seated) layout.rows else want;
             if (band_bottom > layout.rows) band_bottom = layout.rows;
-            band_top = band_bottom - partial_rows - @as(u32, band_h) + 1;
-            if (self.inline_seated) {
-                // Al encoger la banda, las filas que quedaron libres no pueden
-                // soltarse al scrollback como líneas vacías: se borran con DL
-                // (la pantalla de abajo sube) antes de repintar el footer.
-                if (band_top > self.inline_owned_top) {
+            band_top = band_bottom + 1 - partial_rows - @as(u32, band_h);
+            if (self.inline_seated and band_top > old_top) {
+                // La banda asentada encoge: las filas que suelta quedan LIBRES
+                // entre la fila de actividad y el footer y el documento las
+                // llena antes de scrollear (antes la siguiente línea se
+                // escribía bajo ellas y quedaban en blanco para siempre). El
+                // ED 0J del append ya las dejó en blanco, así que este DL no
+                // mueve nada visible: es el borrado que fija tui-retoques y
+                // nunca toca filas del documento (arranca en el borde vivo).
+                const from: u32 = @max(old_top, self.inline_doc_edge);
+                if (band_top > from) {
                     var delete_head: [24]u8 = undefined;
-                    const cup_delete = std.fmt.bufPrint(
-                        &delete_head,
-                        "\x1b[{d};1H",
-                        .{self.inline_owned_top},
-                    ) catch "";
+                    const cup_delete = std.fmt.bufPrint(&delete_head, "\x1b[{d};1H", .{from}) catch "";
                     if (cup_delete.len > 0) {
                         try self.emitRawBoth(cup_delete);
                         var released: u32 = 0;
-                        const released_rows = band_top - self.inline_owned_top;
-                        while (released < released_rows) : (released += 1) {
+                        while (released < band_top - from) : (released += 1) {
                             try self.emitRawBoth("\x1b[M");
                         }
                     }
                 }
-                self.inline_owned_top = @intCast(band_top);
             }
+            self.inline_owned_top = @intCast(band_top);
         }
+
+        // Lo que sigue al documento (cola parcial, aire, actividad y vista
+        // previa) arranca en su borde vivo; el footer, en el fondo de la
+        // banda. Entre ambos quedan las filas libres de una encogida.
+        const flow_top: u32 = if (overlay) band_top else self.inline_doc_edge;
 
         // Cola parcial del streaming: fila propia con wrap nativo (fx
         // transcriptRowBytes is_partial_tail) — se repinta entera hasta que
         // su '\n' la libera al documento.
         if (partial.len > 0 and !overlay) {
             var phead: [24]u8 = undefined;
-            const pcup = try std.fmt.bufPrint(&phead, "\x1b[{d};1H", .{band_top});
+            const pcup = try std.fmt.bufPrint(&phead, "\x1b[{d};1H", .{flow_top});
             try self.emitRawBoth(pcup);
             try self.emitRawBoth("\x1b[?7h");
             try self.emitRawBoth(partial);
             try self.emitRawBoth("\x1b[?7l");
         }
         if (thinking_on and !overlay) {
-            if (thinking_gap > 0) try self.emitFrameRow(@intCast(band_top + partial_rows), "");
+            if (thinking_gap > 0) try self.emitFrameRow(@intCast(flow_top + partial_rows), "");
             var trow: std.ArrayList(u8) = .empty;
             defer trow.deinit(self.alloc);
             try self.thinkingRowText(&trow);
-            const thinking_row = band_top + partial_rows + thinking_gap;
+            const thinking_row = flow_top + partial_rows + thinking_gap;
             try self.emitFrameRow(@intCast(thinking_row), trow.items);
             for (preview_rows, 0..) |text, k| {
                 try self.emitFrameRow(@intCast(thinking_row + 1 + k), text);
@@ -9787,16 +10940,43 @@ pub const ThriftyApp = struct {
         if (!overlay) {
             self.inline_pending_reconcile = false;
             self.inline_clear_scrollback = false;
+            self.inline_painted_rows = layout.rows;
+            self.inline_painted_cols = layout.cols;
+            self.inline_painted_band_bottom = @intCast(band_bottom);
+            self.inline_painted_cursor_row = cursor_row_abs;
+            self.inline_painted_cursor_col = footer.cursor.col;
+            self.inline_painted_release = release_up_to;
+            self.dropPaintedAnswer();
         }
 
         // Borde de la franja para el handler de señales fatales: una muerte
-        // externa la borra como prepareInlineExit.
-        exit_guard.noteBandTop(self.inline_owned_top);
+        // externa la borra como prepareInlineExit (desde el borde vivo: la
+        // fila de actividad puede estar sobre el tope de la banda).
+        exit_guard.noteBandTop(self.inline_doc_edge);
         if (self.frame.items.len > frame_log_cap) {
             const excess = self.frame.items.len - frame_log_cap;
             std.mem.copyForwards(u8, self.frame.items[0..frame_log_cap], self.frame.items[excess..]);
             self.frame.shrinkAndFree(self.alloc, frame_log_cap);
         }
+        if (self.frame_delta.items.len > 0) self.last_frame_out_ms = io_mod.milliTimestamp();
+        if (self.opts.frame_sink) |sink| sink.write(sink.ctx, self.frame_delta.items);
+    }
+
+    /// Pantalla de 4 filas o menos: el aviso, una sola vez por episodio, en
+    /// la fila del cursor (la del caret, que el terminal lleva consigo al
+    /// encoger) con CR + EL 2: ni CUP ni ED, así que nada del documento se
+    /// borra para pintarlo. Antes era un ED 2 que ni siquiera llegaba al
+    /// terminal (quedaba en el delta sin enviarse) y que en tmux e iTerm2
+    /// habría subido la pantalla al historial (F5).
+    fn paintTooSmall(self: *ThriftyApp) !void {
+        if (self.too_small_shown) return;
+        self.too_small_shown = true;
+        self.frame_delta.clearRetainingCapacity();
+        const msg = "Terminal too small (min 5 rows)";
+        const cols: usize = self.shell.layout.cols;
+        try self.emitRawBoth("\r\x1b[2K");
+        try self.emitRawBoth(msg[0..@min(msg.len, cols)]);
+        self.inline_painted_cursor_col = @intCast(@min(msg.len + 1, @max(cols, 1)));
         if (self.opts.frame_sink) |sink| sink.write(sink.ctx, self.frame_delta.items);
     }
 
@@ -9926,15 +11106,16 @@ pub const ThriftyApp = struct {
     }
 
     /// Append del documento (fx: el transcript se imprime al buffer
-    /// PRIMARIO). Borra la franja propia previa (CUP + ED 0J), escribe las
-    /// líneas completas nuevas al borde vivo — el terminal scrollea lo que
-    /// no cabe hacia el scrollback nativo — y deja el cursor en la fila
-    /// siguiente del documento. La cola parcial vieja se borra con la
-    /// franja y la línea completa se re-emite una sola vez (sin duplicar).
+    /// PRIMARIO). Borra la franja propia previa desde el borde vivo del
+    /// documento (CUP + ED 0J: filas libres incluidas), escribe ahí las
+    /// líneas completas nuevas — el terminal scrollea lo que no cabe hacia el
+    /// scrollback nativo — y deja el cursor en la fila siguiente del
+    /// documento. La cola parcial vieja se borra con la franja y la línea
+    /// completa se re-emite una sola vez (sin duplicar).
     fn emitInlineAppend(self: *ThriftyApp, release_up_to: usize) !void {
         if (self.inline_ever_painted) {
             var head: [24]u8 = undefined;
-            const erase = try std.fmt.bufPrint(&head, "\x1b[{d};1H\x1b[0J", .{self.inline_owned_top});
+            const erase = try std.fmt.bufPrint(&head, "\x1b[{d};1H\x1b[0J", .{self.inline_doc_edge});
             try self.emitRawBoth(erase);
         } else {
             // Primer frame: el cursor puede estar en cualquier columna del
@@ -9951,8 +11132,8 @@ pub const ThriftyApp = struct {
             try self.emitRawBoth(released);
             try self.emitRawBoth("\x1b[?7l");
             const advanced = docVisualRows(released, self.shell.layout.cols);
-            const next: u32 = @as(u32, self.inline_owned_top) + advanced;
-            self.inline_owned_top = @intCast(@min(next, self.shell.layout.rows));
+            const next: u32 = @as(u32, self.inline_doc_edge) + advanced;
+            self.inline_doc_edge = @intCast(@min(next, self.shell.layout.rows));
         }
         self.markDocEmitted(release_up_to);
     }
@@ -10000,6 +11181,7 @@ pub const ThriftyApp = struct {
         const keep = @max(cap / 4, doc.len - at + 1);
         if (keep >= doc.len) return;
         self.shell.transcript_cache_origin_untrimmed = false;
+        const before_len = doc.len;
         _ = try transcript_store.appendCappedWithinCapacity(
             &self.shell.transcript,
             self.alloc,
@@ -10008,14 +11190,72 @@ pub const ThriftyApp = struct {
             &self.shell.replaceable_last_line,
             &self.shell.replaceable_start,
         );
-        self.markDocEmitted(at - (doc.len - self.shell.transcript.items.len));
+        const trimmed = before_len - self.shell.transcript.items.len;
+        self.markDocEmitted(at - trimmed);
+        // Lo pintado se corre con el recorte (si la respuesta pintada se
+        // recortó, ya no se puede medir con ella).
+        self.inline_painted_release -|= trimmed;
+        if (self.inline_painted_answer != null) {
+            if (self.inline_painted_answer_at >= trimmed) {
+                self.inline_painted_answer_at -= trimmed;
+            } else {
+                self.dropPaintedAnswer();
+            }
+        }
     }
 
-    /// Reconstrucción completa (resize, cierre de ctrl+o y /clear): limpia
-    /// la pantalla visible, re-emite la cola del documento que cabe sobre
-    /// la franja propia (el resto ya vive en el scrollback, refloweado por
-    /// el terminal) y repinta desde arriba.
+    fn dropPaintedAnswer(self: *ThriftyApp) void {
+        if (self.inline_painted_answer) |old| self.alloc.free(old);
+        self.inline_painted_answer = null;
+        self.inline_painted_answer_at = 0;
+        self.inline_painted_answer_now_len = 0;
+    }
+
+    /// Reconstrucción completa (resize, cierre de ctrl+o, ctrl+l, fg y
+    /// /clear): limpia la pantalla visible y repinta el documento que el
+    /// terminal todavía muestra (lo de más arriba ya vive en su scrollback,
+    /// refloweado por el terminal).
+    ///
+    /// Qué repintar se decide por POSICIÓN en el documento: el modelo del
+    /// terminal (resize_model) dice cuántas filas quedan sobre la banda y a
+    /// qué ancho las muestra, y se cuentan sobre el documento tal como está
+    /// pintado (la respuesta vieja si un cambio de ancho la re-envolvió)
+    /// hasta encontrar la primera línea a la vista. Se repinta desde esa
+    /// línea con el documento de ahora; si quedó cortada por el borde de
+    /// arriba se repinta entera (repetir unas filas antes que perderlas).
+    /// Lo que hay sobre el documento (el shell de antes de la sesión que el
+    /// terminal bajó del historial) o lo que no cabe sobre la franja nueva
+    /// sube al historial con saltos de línea ANTES de borrar.
+    ///
+    /// Con la banda asentada y documento por encima de lo repintado, la
+    /// banda sigue asentada al fondo: las filas que el documento no llena
+    /// quedan libres entre ambos (antes el footer flotaba hasta el siguiente
+    /// prompt).
     fn emitInlineReconcile(self: *ThriftyApp, release_up_to: usize, partial_rows: u32, band_h: u16) !void {
+        const layout = self.shell.layout;
+        const capacity: u32 = @as(u32, layout.rows) - partial_rows - @as(u32, band_h);
+        const doc = self.shell.transcript.items[0..release_up_to];
+        var from: usize = 0;
+        var push: u32 = 0;
+        if (self.inline_clear_scrollback) {
+            const tail = try self.docTailForCapacity(doc, capacity);
+            from = doc.len - tail.bytes.len;
+            // ED 3 vacía el historial: no queda nada del shell que el
+            // terminal pueda bajar.
+            self.history_cleared = true;
+        } else {
+            const plan = try self.planInlineReconcile(release_up_to, capacity);
+            from = plan.from;
+            push = plan.push;
+        }
+        if (push > 0) {
+            // Desde home, salto a salto hasta la última fila y de ahí al
+            // historial: las filas de arriba suben en orden. No se pinta
+            // nada en el camino (ni el fondo de la pantalla).
+            try self.emitRawBoth("\x1b[H");
+            var i: u32 = 0;
+            while (i < @as(u32, layout.rows) - 1 + push) : (i += 1) try self.emitRawBoth("\n");
+        }
         if (self.inline_clear_scrollback) {
             // /clear: pantalla Y scrollback. ED 2 empuja al historial y ED 3
             // lo vacía entero, empujado incluido.
@@ -10026,37 +11266,294 @@ pub const ThriftyApp = struct {
             // así que cada resize dejaba la cola duplicada y las filas vacías
             // de la ventana en el historial. ED 0 borra sin empujar
             // (verificado leyendo el history de Terminal.app).
-            try self.emitRawBoth("\x1b[H\x1b[J");
+            //
+            // tmux (scroll-on-clear, encendido por defecto) trata un ED 0 con
+            // el cursor en (1,1) como «borrar la pantalla» y empuja al
+            // historial todas sus filas usadas: filas libres, separador,
+            // composer, barra de estado y una segunda copia de la cola. Por
+            // eso la pantalla se vacía antes SIN pasar por (1,1) — ED 0 desde
+            // la fila 2 y EL 2 en la 1 — y el ED 0 desde home llega con la
+            // pantalla ya vacía: tmux no encuentra fila usada que empujar
+            // (verificado con capture-pane en tmux 3.7c) y en los demás
+            // terminales no cambia nada. SGR 0 antes: nada se borra con fondo.
+            try self.emitRawBoth("\x1b[0m\x1b[2;1H\x1b[J\x1b[H\x1b[2K\x1b[H\x1b[J");
         }
         self.invalidateFrameRowsCache();
-        const capacity: u32 = @as(u32, self.shell.layout.rows) - partial_rows - @as(u32, band_h);
-        const max_replay: u32 = if (!self.inline_clear_scrollback and self.inline_seated)
-            (if (self.inline_owned_top > 1) @as(u32, self.inline_owned_top) - 1 else 0)
-        else
-            capacity;
-        const effective_cap = @min(capacity, max_replay);
-        const doc = self.shell.transcript.items[0..release_up_to];
-        const tail = try self.docTailForCapacity(doc, effective_cap);
-        if (tail.bytes.len > 0) {
+        const replay = doc[from..];
+        if (replay.len > 0) {
             try self.emitRawBoth("\x1b[?7h");
-            try self.emitRawBoth(tail.bytes);
+            try self.emitRawBoth(replay);
             try self.emitRawBoth("\x1b[?7l");
         }
+        const tail_rows = docVisualRows(replay, layout.cols);
         self.markDocEmitted(release_up_to);
-        self.inline_owned_top = @intCast(1 + tail.rows);
-        self.inline_seated = false;
+        self.dropPaintedAnswer();
+        const edge: u32 = @min(1 + tail_rows, @as(u32, layout.rows));
+        self.inline_doc_edge = @intCast(edge);
+        // Asentada con filas libres solo si no son más que las del documento
+        // sobre ellas: al encoger, todos los terminales suben al historial
+        // las filas de ARRIBA (tmux tras comerse dos bajo el cursor), así que
+        // con un hueco mayor que el documento a la vista un encogido subiría
+        // filas libres en blanco (un hueco en el historial). Con la banda
+        // pegada al documento el blanco queda DEBAJO, donde todos lo quitan
+        // primero (p. ej. Ghostty al crecer agrega filas en blanco abajo).
+        const free = capacity -| tail_rows;
+        const keep_seated = self.inline_seated and from > 0 and !self.inline_clear_scrollback and free <= tail_rows;
+        if (tail_rows <= capacity and (tail_rows == capacity or keep_seated)) {
+            // La banda al fondo; entre el documento y ella, las filas libres
+            // que el documento llena antes de scrollear.
+            self.inline_seated = true;
+            self.inline_owned_top = @intCast(@as(u32, layout.rows) + 1 - partial_rows - @as(u32, band_h));
+        } else {
+            // Documento corto (la banda lo sigue) o más largo que la franja
+            // (el asiento del frame lo scrollea al historial).
+            self.inline_seated = false;
+            self.inline_owned_top = @intCast(edge);
+        }
+        // Lo que movió el terminal ya está repintado.
+        self.resetResizeBookkeeping();
+    }
+
+    /// Consulta del tamaño de la grilla del terminal (ver resize_grid): CPR
+    /// en la columna 1 de la última fila y en la esquina (999;999, que el
+    /// terminal recorta): dos respuestas de la misma fila, la primera en la
+    /// columna 1, que ninguna tecla produce.
+    const resize_grid_query = "\x1b7\x1b[999;1H\x1b[6n\x1b[999;999H\x1b[6n\x1b8";
+
+    const ResizeProbeState = enum {
+        /// Nada en vuelo ni medido.
+        idle,
+        /// La consulta salió y se espera la respuesta.
+        awaiting,
+        /// Hay medida para el tamaño actual.
+        measured,
+        /// La sonda venció sin respuesta: el reconcile usa el modelo.
+        unavailable,
+    };
+
+    const ReconcilePlan = struct {
+        /// Offset (en el documento de ahora) de la primera línea a repintar.
+        from: usize,
+        /// Filas a subir al historial antes de borrar.
+        push: u32,
+    };
+
+    /// Terminal para el modelo del resize.
+    fn resizeKind(self: *const ThriftyApp) resize_model.Kind {
+        return if (self.opts.tmux) .tmux else self.opts.terminal;
+    }
+
+    /// Qué repintar en el reconcile (ver emitInlineReconcile). Con dos
+    /// candidatos (terminal desconocido) toma lo más conservador de ambos:
+    /// la primera línea más arriba y el empuje más grande.
+    fn planInlineReconcile(self: *ThriftyApp, release_up_to: usize, capacity: u32) !ReconcilePlan {
+        const doc = self.shell.transcript.items;
+        const painted_end = @min(self.inline_painted_release, release_up_to);
+        // El documento liberado tal como el terminal lo tiene pintado.
+        var painted: std.ArrayList(u8) = .empty;
+        defer painted.deinit(self.alloc);
+        var answer: ?struct { at: usize, old: []const u8, now_len: usize } = null;
+        if (self.inline_painted_answer) |old| {
+            const at = self.inline_painted_answer_at;
+            const now_len = self.inline_painted_answer_now_len;
+            if (at + now_len <= doc.len and at <= painted_end) answer = .{ .at = at, .old = old, .now_len = now_len };
+        }
+        if (answer) |a| {
+            try painted.appendSlice(self.alloc, doc[0..a.at]);
+            try painted.appendSlice(self.alloc, a.old);
+            if (painted_end > a.at + a.now_len) try painted.appendSlice(self.alloc, doc[a.at + a.now_len .. painted_end]);
+        } else {
+            try painted.appendSlice(self.alloc, doc[0..painted_end]);
+        }
+
+        const layout = self.shell.layout;
+        const painted_partial = doc[@min(painted_end, doc.len)..@min(painted_end + self.inline_partial_len, doc.len)];
+        const under_ctx: UnderCtx = .{ .app = self, .partial = painted_partial };
+        const change: resize_model.Change = .{
+            .old_rows = if (self.inline_painted_rows > 0) self.inline_painted_rows else layout.rows,
+            .old_cols = if (self.inline_painted_cols > 0) self.inline_painted_cols else layout.cols,
+            .new_rows = layout.rows,
+            .new_cols = layout.cols,
+            .edge = self.inline_doc_edge,
+            .cursor_row = self.inline_painted_cursor_row,
+            .cursor_col = if (self.inline_painted_cursor_col > 0) self.inline_painted_cursor_col else 1,
+            .last_text_row = self.lastPaintedTextRow(),
+        };
+        const under: resize_model.Under = .{ .ctx = &under_ctx, .call = UnderCtx.call };
+        // Con el cursor medido (ronda 4) las filas sobre la banda se cuentan.
+        // Sin medida (el terminal no contestó, o no cuadra con lo pintado),
+        // el binario suma al modelo del terminal nombrado el par
+        // conservador (re-envolvió o no, comió bajo el caret o no) y toma lo
+        // más conservador de todos (ronda 5, R2): el nombre puede no ser el
+        // de quien mueve la grilla (un multiplexor que no contesta XTVERSION
+        // dentro de iTerm2) y un modelo exacto equivocado borra filas; de
+        // más, solo se repiten. El del terminal se queda porque cubre lo que
+        // el par no (iTerm2 baja filas del historial al ENCOGER una sesión
+        // corta). Los contratos de la ronda 3 (sin sonda) siguen con el
+        // modelo de su terminal solo.
+        var measured = false;
+        var cands: [4]?resize_model.Candidate = .{ null, null, null, null };
+        // La medida no vale si es justo la fila donde el último frame del
+        // turno dejó el cursor y ese frame pudo caer sobre la grilla ya
+        // cambiada (resize_frames_unsure): no se sabe si el cursor lo movió
+        // el terminal con su línea o lo puso el frame (Za del arnés: tmux
+        // bajó 6 filas del historial al crecer, el frame siguiente devolvió
+        // el cursor a su fila de antes y el reconcile «medido» se las comía;
+        // al encoger, el frame lo deja en la última fila). Sin medida, el
+        // modelo conservador: repetir, nunca perder. Si la medida difiere, el
+        // terminal movió el cursor después del último frame y vale.
+        const frame_landed = blk: {
+            if (!self.resize_frames_unsure) break :blk false;
+            const m = self.resize_measured orelse break :blk false;
+            break :blk m.row == @min(self.inline_painted_cursor_row, layout.rows);
+        };
+        if (self.resize_probe_state == .measured and !frame_landed) {
+            if (self.resize_measured) |m| {
+                const mc = resize_model.measuredCandidates(self.resizeKind(), change, m, under);
+                if (mc[0] != null or mc[1] != null) {
+                    cands[0] = mc[0];
+                    cands[1] = mc[1];
+                    measured = true;
+                }
+            }
+        }
+        if (!measured) {
+            const own = resize_model.candidates(self.resizeKind(), change, under);
+            cands[0] = own[0];
+            cands[1] = own[1];
+            if (self.opts.resize_measure and self.resizeKind() != .unknown) {
+                const pair = resize_model.candidates(.unknown, change, under);
+                cands[2] = pair[0];
+                cands[3] = pair[1];
+            }
+        }
+        // Sin medida, una ráfaga (más de un tamaño desde el último frame, o
+        // uno que volvió al de antes), la pantalla de 4 filas o un resize
+        // con el visor abierto dejan la geometría incierta: el terminal pudo
+        // comerse las filas bajo el caret y bajar otras tantas del historial
+        // en el medio. Se cuenta con esas filas de más (repetir antes que
+        // perder): lo que no cabe sobre la banda nueva sube al historial
+        // antes de borrar (si sobraban, quedan dos veces; si faltaban, el
+        // borrado se las comía).
+        // Solo donde encoger se come filas bajo el caret (tmux, y lo
+        // desconocido por las dudas): iTerm2 y Ghostty no las borran (un ida
+        // y vuelta en iTerm2 deja la pantalla igual; Ghostty las sube al
+        // historial y contarlas de más subiría la banda).
+        const eats_below = switch (self.resizeKind()) {
+            .tmux, .unknown, .apple_terminal => true,
+            .iterm2, .ghostty => false,
+        };
+        const uncertain = eats_below and !measured and (self.resize_seen > 1 or self.resize_too_small_seen or self.resize_during_overlay);
+        const extra: u32 = if (uncertain) blk: {
+            const narrow = if (self.resize_min_cols > 0) @min(self.resize_min_cols, layout.cols) else layout.cols;
+            const caret = self.inline_painted_cursor_row;
+            const bottom = change.old_rows;
+            break :blk if (bottom > caret) under.call(under.ctx, bottom, narrow) -| under.call(under.ctx, caret, narrow) else 0;
+        } else 0;
+        var plan: ?ReconcilePlan = null;
+        for (cands) |maybe| {
+            const cand = maybe orelse continue;
+            const above = cand.above + extra;
+            const walk = walkBackRows(painted.items, @min(above, capacity), cand.view_cols);
+            var push = above -| walk.rows;
+            // Sin medida, lo que hay sobre el documento (el shell que el
+            // terminal bajó al crecer una sesión corta) no pasa de lo que el
+            // arranque subió al historial: con el historial casi vacío el
+            // terminal baja menos de lo que el modelo supone y el empuje
+            // subía la banda, blancos y una copia de la conversación (F6).
+            if (!measured and walk.start == 0) {
+                if (self.opts.launch_history_rows) |cap| push = @min(push, if (self.history_cleared) 0 else cap);
+            }
+            const from = if (answer) |a| blk: {
+                if (walk.start <= a.at) break :blk walk.start;
+                if (walk.start >= a.at + a.old.len) break :blk walk.start - a.old.len + a.now_len;
+                break :blk a.at + mapAnswerOffset(a.old, walk.start - a.at, doc[a.at .. a.at + a.now_len]);
+            } else walk.start;
+            if (plan) |*p| {
+                p.from = @min(p.from, from);
+                p.push = @max(p.push, push);
+            } else plan = .{ .from = from, .push = push };
+        }
+        const out = plan orelse ReconcilePlan{ .from = release_up_to, .push = 0 };
+        var from = @min(out.from, release_up_to);
+        // Sin medida el replay puede empezar antes de la primera fila a la
+        // vista (repite unas filas que ya están en el historial). Si empieza
+        // en una línea en blanco, la junta con el historial puede quedar
+        // «blanco, blanco» (un hueco en el historial: Zdm del arnés, un
+        // arrastre mientras llega la respuesta): una fila más atrás, el
+        // replay empieza con texto. Repetir una fila más antes que el hueco.
+        // Solo tras un resize del binario (con sonda): en un ctrl+l, o sin
+        // sonda, la geometría es la pintada y el replay es exacto (contrato
+        // tui-resize-terminales: ctrl+l con filas libres no repite filas).
+        if (!measured and self.opts.resize_measure and self.resize_seen > 0 and
+            from > 0 and from < doc.len and blankLine(lineFrom(doc, from)))
+        {
+            if (prevLineStart(doc, from)) |prev| from = prev;
+        }
+        return .{ .from = from, .push = out.push };
+    }
+
+    /// `resize_model.Under` de la app: las filas pintadas desde el borde
+    /// vivo hasta la fila `n` del último frame inline, al ancho `cols`.
+    const UnderCtx = struct {
+        app: *const ThriftyApp,
+        partial: []const u8,
+
+        fn call(ctx: *const anyopaque, n: u32, cols: u16) u32 {
+            const self: *const UnderCtx = @ptrCast(@alignCast(ctx));
+            return self.app.rowsFromEdge(self.partial, n, cols);
+        }
+    };
+
+    /// Filas que ocupan al ancho `cols` las filas pintadas desde el borde
+    /// vivo hasta la fila `n` (cola parcial, actividad, filas libres y
+    /// footer; una fila en blanco cuenta 1): lo que el terminal re-envuelve
+    /// bajo el documento.
+    fn rowsFromEdge(self: *const ThriftyApp, partial: []const u8, n: u32, cols: u16) u32 {
+        const edge: u32 = self.inline_doc_edge;
+        if (edge == 0) return 0;
+        const old_cols = self.inline_painted_cols;
+        var under: u32 = 0;
+        const partial_rows_old: u32 = docVisualRows(partial, old_cols);
+        if (partial_rows_old > 0) under += docVisualRows(partial, cols);
+        var r: u32 = edge + partial_rows_old;
+        while (r <= n) : (r += 1) {
+            under += paintedRowRows(self.cachedFrameRow(@intCast(r)), old_cols, cols);
+        }
+        return under;
+    }
+
+    /// Última fila del último frame con algo escrito (0 = ninguna): la barra
+    /// de estado al fondo de la banda, normalmente.
+    fn lastPaintedTextRow(self: *const ThriftyApp) u16 {
+        var last: u16 = 0;
+        for (self.frame_rows_cache.items) |c| {
+            if (c.row > last and paintedExtent(c.text) > 0) last = c.row;
+        }
+        return last;
+    }
+
+    /// Texto que el último frame pintó en `row` ("" si ninguno).
+    fn cachedFrameRow(self: *const ThriftyApp, row: u16) []const u8 {
+        for (self.frame_rows_cache.items) |c| {
+            if (c.row == row) return c.text;
+        }
+        return "";
     }
 
     /// Newlines de asiento (fx: release de filas propias): scrollean k filas
     /// del documento hacia arriba para que la franja propia caiga en el
     /// borde inferior de la pantalla; las filas que salen quedan en el
-    /// scrollback nativo.
+    /// scrollback nativo. `k` se mide desde el borde vivo, así que solo salen
+    /// filas del documento (nunca filas libres en blanco).
     fn seatOwnedBand(self: *ThriftyApp, k: u32) !void {
         var head: [16]u8 = undefined;
         const cup = try std.fmt.bufPrint(&head, "\x1b[{d};1H", .{self.shell.layout.rows});
         try self.emitRawBoth(cup);
         var i: u32 = 0;
         while (i < k) : (i += 1) try self.emitRawBoth("\n");
+        const edge: u32 = self.inline_doc_edge;
+        self.inline_doc_edge = if (edge > k) @intCast(edge - k) else 1;
     }
 
     const DocTail = struct { bytes: []const u8, rows: u32 };
@@ -10099,6 +11596,7 @@ pub const ThriftyApp = struct {
     /// resize_runtime): layout nuevo + reconcile completo (el terminal
     /// refloweó su scrollback; la ventana visible se reconstruye).
     pub fn applyTerminalSize(self: *ThriftyApp, rows: u16, cols: u16) !void {
+        self.noteResizeObserved(rows, cols);
         if (rows <= 4) {
             self.terminal_too_small = true;
             self.shell.layout.rows = rows;
@@ -10118,11 +11616,206 @@ pub const ThriftyApp = struct {
 
     pub fn probeAndApplyTerminalSize(self: *ThriftyApp) void {
         if (self.opts.size_probe) |probe| {
+            const signaled = if (probe.signaled) |f| f(probe.ctx) else false;
             if (probe.read(probe.ctx)) |next| {
                 if (next.rows != self.shell.layout.rows or next.cols != self.shell.layout.cols or (self.terminal_too_small and next.rows > 4)) {
                     self.applyTerminalSize(next.rows, next.cols) catch {};
+                } else if (signaled) {
+                    self.noteResizeSignal();
                 }
             }
+        }
+    }
+
+    /// Llegó un SIGWINCH y el tamaño es el de antes: una ráfaga que volvió
+    /// al tamaño de antes entre dos lecturas. tmux igual se comió las filas
+    /// bajo el caret al encoger y bajó otras del historial al crecer: se
+    /// mide como cualquier resize (y sin medida, la geometría es incierta).
+    pub fn noteResizeSignal(self: *ThriftyApp) void {
+        if (!self.inline_ever_painted or !self.resizeSettles()) return;
+        self.noteResizeObserved(self.shell.layout.rows, self.shell.layout.cols);
+        self.resize_seen +|= 1;
+        self.inline_pending_reconcile = true;
+    }
+
+    /// El resize espera a asentarse o se mide (el binario; los contratos de
+    /// antes reconcilian al instante).
+    fn resizeSettles(self: *const ThriftyApp) bool {
+        return self.opts.resize_settle_ms > 0 or self.opts.resize_measure;
+    }
+
+    /// Un tamaño visto: cuenta para la ráfaga, reinicia la espera y deja sin
+    /// valor la medida de antes (era de otro tamaño).
+    fn noteResizeObserved(self: *ThriftyApp, rows: u16, cols: u16) void {
+        self.resize_seen +|= 1;
+        // Solo a mitad de turno se pinta sin que nada cambie en pantalla por
+        // el usuario (reloj, vista previa, salida de un comando).
+        if (self.turn_in_flight and io_mod.milliTimestamp() - self.last_frame_out_ms < resize_frame_race_ms) self.resize_frames_unsure = true;
+        self.resize_min_cols = if (self.resize_min_cols == 0) cols else @min(self.resize_min_cols, cols);
+        self.resize_min_rows = if (self.resize_min_rows == 0) rows else @min(self.resize_min_rows, rows);
+        if (rows <= 4) self.resize_too_small_seen = true;
+        if (self.detail.open) self.resize_during_overlay = true;
+        if (self.opts.resize_settle_ms > 0) {
+            self.resize_settle_at_ms = io_mod.milliTimestamp() + @as(i64, self.opts.resize_settle_ms);
+        }
+        switch (self.resize_probe_state) {
+            .awaiting => self.resize_probe_stale = true,
+            .measured, .unavailable => {
+                self.resize_probe_state = .idle;
+                self.resize_measured = null;
+            },
+            .idle => {},
+        }
+    }
+
+    /// Mientras el tamaño no se asienta y, con la sonda, hasta tener la
+    /// medida (o vencer), no se pinta nada: cada frame supone una geometría
+    /// y, escrito a medio arrastre, el terminal lo aplicaba sobre otra
+    /// (F1). Devuelve true si este frame no se pinta.
+    fn resizeHold(self: *ThriftyApp) bool {
+        if (!self.resizeSettles()) return false;
+        const now = io_mod.milliTimestamp();
+        // El plazo de la sonda corre con lo que el lector alcanzó a mirar:
+        // una respuesta que llegó y nadie leyó todavía no la vence (R2). Con
+        // un tope, por si nadie lee.
+        const probe_now = if (now - self.probe_begun_ms >= resize_probe_cap_ms) now else @min(now, self.input_checked_at_ms);
+        // La respuesta del tamaño de la grilla que no llegó a tiempo: se
+        // sigue esperando lo que dura la ventana tardía del caret (así una
+        // respuesta tardía se traga entera); después lo retenido son trozos
+        // de ella, salvo un ESC solo, que es del usuario.
+        if (self.resize_grid.active and probe_now >= self.resize_grid.deadline_ms) {
+            if (!self.resize_grid.late) {
+                self.resize_grid.late = true;
+                self.resize_grid.deadline_ms = probe_now + cursor_probe.response_idle_timeout_ms;
+            } else self.expireGridReply();
+        }
+        switch (self.resize_probe.poll(probe_now)) {
+            .probe_timed_out => {
+                if (self.resize_probe_state == .awaiting) {
+                    self.resize_probe_state = if (self.resize_probe_stale) .idle else .unavailable;
+                    self.resize_probe_stale = false;
+                }
+            },
+            .none, .late_window_expired => {},
+        }
+        if (self.resize_seen == 0) return false;
+        if (self.resize_settle_at_ms > 0 and now < self.resize_settle_at_ms) return true;
+        if (!self.opts.resize_measure) return false;
+        // A 4 filas no se mide (el aviso no necesita geometría) y con el
+        // visor abierto el cursor está en la pantalla alterna.
+        if (self.terminal_too_small or self.shell.layout.rows <= 4 or self.detail.open or self.resize_during_overlay) return false;
+        switch (self.resize_probe_state) {
+            .idle => {
+                if (!self.resize_probe.canBegin() or self.shell.layout.cols < cursor_probe.confirmation_tag_column) {
+                    self.resize_probe_state = .unavailable;
+                    return false;
+                }
+                self.resize_probe.begin(.ansi_tagged, now + cursor_probe.response_idle_timeout_ms) catch {
+                    self.resize_probe_state = .unavailable;
+                    return false;
+                };
+                self.resize_probe_state = .awaiting;
+                self.probe_begun_ms = now;
+                self.resize_grid = .{ .active = true, .deadline_ms = now + cursor_probe.response_idle_timeout_ms };
+                self.resize_grid_rows = 0;
+                self.resize_grid_cols = 0;
+                self.resize_probe_stale = false;
+                self.resize_probe_rows = self.shell.layout.rows;
+                self.resize_probe_cols = self.shell.layout.cols;
+                // Solo las consultas (nada visible cambia): el tamaño de la
+                // grilla (columna 1 de la última fila y la esquina 999;999,
+                // que el terminal recorta a su última fila y columna) y el
+                // caret (columnas 1 y 2 de SU fila); cada una guarda el
+                // cursor y lo devuelve.
+                if (self.opts.frame_sink) |sink| {
+                    sink.write(sink.ctx, resize_grid_query);
+                    sink.write(sink.ctx, cursor_probe.queryBytes(.ansi_tagged));
+                }
+                return true;
+            },
+            .awaiting => return true,
+            .measured, .unavailable => return false,
+        }
+    }
+
+    /// La respuesta de la sonda: vale solo para el tamaño al que se mandó y
+    /// si la grilla del terminal mide lo que dice el tamaño.
+    fn noteResizeMeasurement(self: *ThriftyApp, pos: cursor_probe.Position) void {
+        if (self.resize_probe_state != .awaiting) return;
+        if (self.resize_probe_stale or self.shell.layout.rows != self.resize_probe_rows or
+            self.shell.layout.cols != self.resize_probe_cols)
+        {
+            self.resize_probe_state = .idle;
+            self.resize_probe_stale = false;
+            return;
+        }
+        if (self.resize_grid_rows != self.shell.layout.rows or self.resize_grid_cols != self.shell.layout.cols) {
+            // tmux todavía no avisó el tamaño de su grilla: se espera al
+            // aviso (o a que el tamaño quede así un rato) y se vuelve a medir.
+            self.resize_grid_mismatches +|= 1;
+            self.resize_probe_state = if (self.resize_grid_mismatches >= 8) .unavailable else .idle;
+            const wait: i64 = if (self.opts.resize_settle_ms > 0) self.opts.resize_settle_ms else 0;
+            self.resize_settle_at_ms = io_mod.milliTimestamp() + wait;
+            return;
+        }
+        self.resize_grid_mismatches = 0;
+        self.resize_measured = .{ .row = pos.row, .col = pos.col, .min_rows = self.resize_min_rows };
+        self.resize_probe_state = .measured;
+    }
+
+    /// Lo que pasó desde el último reconcile ya está repintado.
+    fn resetResizeBookkeeping(self: *ThriftyApp) void {
+        self.resize_seen = 0;
+        self.resize_min_cols = 0;
+        self.resize_min_rows = 0;
+        self.resize_too_small_seen = false;
+        self.resize_during_overlay = false;
+        self.resize_settle_at_ms = 0;
+        self.resize_measured = null;
+        self.resize_grid_mismatches = 0;
+        self.resize_frames_unsure = false;
+        if (self.resize_probe_state != .awaiting) self.resize_probe_state = .idle;
+    }
+
+    /// Bytes de entrada que llegan con la sonda del resize en vuelo: la
+    /// respuesta del terminal se queda aquí (es protocolo, no teclas) y el
+    /// resto sigue. Devuelve lo que sigue en `out` (lo que la sonda retuvo
+    /// y soltó al vencer va primero).
+    fn filterTerminalReplies(self: *ThriftyApp, bytes: []const u8, out: []u8) []const u8 {
+        var n: usize = 0;
+        while (self.takeProbeReleasedByte()) |b| {
+            if (n < out.len) {
+                out[n] = b;
+                n += 1;
+            }
+        }
+        var sink: ByteSink = .{ .out = out, .n = n };
+        for (bytes) |byte| self.routeProbeByte(byte, &sink, ByteSink.push) catch {};
+        // Fin de la lectura: un ESC solo retenido por la sonda es un Esc.
+        var held: [4]u8 = undefined;
+        for (self.takeHeldEscapes(&held)) |b| sink.push(b) catch {};
+        return out[0..sink.n];
+    }
+
+    const ByteSink = struct {
+        out: []u8,
+        n: usize,
+
+        fn push(self: *ByteSink, byte: u8) anyerror!void {
+            if (self.n < self.out.len) {
+                self.out[self.n] = byte;
+                self.n += 1;
+            }
+        }
+    };
+
+    /// Fuera del event loop (el aviso de aprobación): si el tamaño cambió o
+    /// hay un resize esperando, el frame lo atiende (asentar, medir y
+    /// repintar). Antes nada se repintaba hasta contestar (F4).
+    fn pumpResize(self: *ThriftyApp) void {
+        self.probeAndApplyTerminalSize();
+        if (self.resize_seen > 0 or self.inline_pending_reconcile or self.resize_probe.interceptsInput() or self.resize_grid.active) {
+            self.paintFrame() catch {};
         }
     }
 
@@ -10179,10 +11872,16 @@ pub const ThriftyApp = struct {
     }
 
     /// Salida inline (fx finishLeavingInteractiveMode + eraseCurrentFrame):
-    /// borra la franja propia (CUP al borde superior + ED 0J) y deja el
-    /// cursor en una fila fresca bajo el contenido — el shell retoma ABAJO
-    /// de la conversación, que permanece en el scrollback nativo. El binario
-    /// escribe después inline_exit_restore_sequence (sin ?1049l).
+    /// borra la franja propia (ED 0J desde el borde vivo del documento) y
+    /// deja el cursor en la columna 1 de ese borde — el shell (o el aviso de
+    /// la sesión) retoma pegado a la conversación, que permanece en el
+    /// scrollback nativo, sin filas en blanco de más.
+    ///
+    /// El binario escribe la restauración de modos ANTES de llamar aquí: su
+    /// `?6l` (DECOM) lleva el cursor a home en tmux, xterm y Ghostty, y
+    /// escrita después dejaba el aviso y el prompt del shell encima del
+    /// transcript visible. El salto CR LF se da desde la última fila del
+    /// documento: no borra ni scrollea nada y deja el cursor en el borde.
     pub fn prepareInlineExit(self: *ThriftyApp) void {
         self.frame_delta.clearRetainingCapacity();
         // Si el visor de detalle está abierto, primero se sale de la
@@ -10193,20 +11892,97 @@ pub const ThriftyApp = struct {
             self.frame.appendSlice(self.alloc, "\x1b[?1049l") catch {};
             exit_guard.noteAltScreen(false);
         }
-        var head: [24]u8 = undefined;
-        if (self.inline_owned_top > 0) {
-            const erase = std.fmt.bufPrint(&head, "\x1b[{d};1H\x1b[0J", .{self.inline_owned_top}) catch return;
-            self.frame_delta.appendSlice(self.alloc, erase) catch return;
-            self.frame.appendSlice(self.alloc, erase) catch {};
-        }
-        self.frame_delta.appendSlice(self.alloc, "\r\n") catch return;
-        self.frame.appendSlice(self.alloc, "\r\n") catch {};
+        var head: [40]u8 = undefined;
+        // Desde el borde vivo del documento: la fila de actividad y las filas
+        // libres de una encogida también son de la franja.
+        const top = if (self.inline_doc_edge > 0) self.inline_doc_edge else self.inline_owned_top;
+        const bytes: []const u8 = if (top > 1)
+            std.fmt.bufPrint(&head, "\x1b[{d};1H\r\n\x1b[0J", .{top - 1}) catch return
+        else if (top == 1)
+            "\x1b[1;1H\x1b[0J"
+        else
+            "\r\n";
+        self.frame_delta.appendSlice(self.alloc, bytes) catch return;
+        self.frame.appendSlice(self.alloc, bytes) catch {};
         if (self.opts.frame_sink) |sink| sink.write(sink.ctx, self.frame_delta.items);
+    }
+
+    /// Antes de salir (ronda 5, R3): un resize que todavía no se repintó se
+    /// asienta, se mide y se repinta, y recién entonces `prepareInlineExit`
+    /// borra la banda desde el borde del documento. /quit apretado ~20 ms
+    /// después de agrandar borraba desde el borde VIEJO (el terminal ya había
+    /// bajado filas del historial: se perdían las últimas de la
+    /// conversación) y al achicar dejaba filas de la banda en el historial.
+    /// El binario lo llama antes de la restauración de modos; lo que se lee
+    /// mientras tanto son las respuestas de la sonda (las teclas se tiran:
+    /// la sesión ya termina). Con el visor abierto no se mide.
+    pub fn settleResizeBeforeExit(self: *ThriftyApp) void {
+        if (!self.inline_ever_painted or !self.resizeSettles() or self.detail.open) return;
+        const started = io_mod.milliTimestamp();
+        while (io_mod.milliTimestamp() - started < exit_resize_wait_ms) {
+            self.probeAndApplyTerminalSize();
+            if (!self.resizePending()) return;
+            self.paintFrame() catch return;
+            if (!self.resizePending()) return;
+            self.readProbeRepliesForExit();
+        }
+    }
+
+    /// Un resize visto y todavía sin repintar (asentándose o midiéndose). A
+    /// 4 filas no hay nada que repintar (solo el aviso).
+    fn resizePending(self: *const ThriftyApp) bool {
+        if (self.terminal_too_small or self.shell.layout.rows <= 4) return false;
+        return self.resize_seen > 0 or self.resize_probe_state == .awaiting;
+    }
+
+    /// Lo que llegó por la entrada durante la espera de la salida: solo
+    /// cuentan las respuestas de la sonda. Los contratos leen con su hook.
+    fn readProbeRepliesForExit(self: *ThriftyApp) void {
+        self.input_checked_at_ms = io_mod.milliTimestamp();
+        if (self.opts.cancel_hook) |h| {
+            if (self.opts.cancel_ctx) |ctx| _ = h(ctx);
+            sleepMs(5);
+            return;
+        }
+        var fds = [_]std.posix.pollfd{.{ .fd = 0, .events = std.posix.POLL.IN, .revents = 0 }};
+        const n = std.posix.poll(&fds, 10) catch return;
+        if (n == 0) return;
+        var buf: [256]u8 = undefined;
+        const got = std.posix.read(0, &buf) catch return;
+        var keys_buf: [512]u8 = undefined;
+        _ = self.filterTerminalReplies(buf[0..got], &keys_buf);
+    }
+
+    /// Fila donde `prepareInlineExit` deja el cursor (el borde vivo del
+    /// documento; 0 antes del primer frame).
+    pub fn inlineExitRow(self: *const ThriftyApp) u16 {
+        return if (self.inline_doc_edge > 0) self.inline_doc_edge else self.inline_owned_top;
+    }
+
+    /// La sonda del resize vence ya (un terminal que no contesta), como si
+    /// hubiera pasado su plazo (contratos tui-resize-medido).
+    pub fn expireResizeProbeForTesting(self: *ThriftyApp) void {
+        if (self.resize_probe_state != .awaiting) return;
+        if (self.resize_grid.active) self.expireGridReply();
+        _ = self.resize_probe.expire(io_mod.milliTimestamp());
+        self.resize_probe_state = if (self.resize_probe_stale) .idle else .unavailable;
+        self.resize_probe_stale = false;
+    }
+
+    /// La consulta de la sonda salió y se espera la respuesta.
+    pub fn resizeProbePendingForTesting(self: *const ThriftyApp) bool {
+        return self.resize_probe_state == .awaiting;
     }
 
     /// Fila superior de la franja propia (contratos del modelo inline).
     pub fn inlineOwnedTopForTesting(self: *const ThriftyApp) u16 {
         return self.inline_owned_top;
+    }
+
+    /// Borde vivo del documento: fila de la próxima línea liberada
+    /// (contratos de tui-banda-borde-vivo).
+    pub fn inlineDocEdgeForTesting(self: *const ThriftyApp) u16 {
+        return self.inline_doc_edge;
     }
 
     /// Bytes del documento ya liberados al terminal (contratos inline).
@@ -10225,11 +12001,30 @@ pub const ThriftyApp = struct {
 
     fn commitFrame(ctx: *anyopaque) anyerror!void {
         const self: *ThriftyApp = @ptrCast(@alignCast(ctx));
+        // El event loop acaba de leer todo lo que había (ver
+        // input_checked_at_ms).
+        const now_ms = io_mod.milliTimestamp();
+        self.input_checked_at_ms = now_ms;
+        // Un ESC que la sonda del resize retiene solo, sin nada detrás en el
+        // tiempo de un Esc, es del usuario (ronda 5): al decoder, ya
+        // resuelto (esperó lo mismo que el decoder habría esperado).
+        if (now_ms - self.probe_byte_at_ms >= idle_escape_timeout_ms) {
+            var held: [4]u8 = undefined;
+            const escapes = self.takeHeldEscapes(&held);
+            if (escapes.len > 0) {
+                for (escapes) |b| try self.ingestDecoded(b);
+                if (!self.paste.active()) {
+                    const ingress = self.decoder.flush(now_ms, 0, false);
+                    if (ingress.event) |event| try self.routeEvent(event);
+                    if (ingress.replay_byte_after_routing) |replay| try self.ingestByte(replay);
+                }
+            }
+        }
         // ESC desnudo: el decoder aguarda un timeout para distinguirlo de una
         // secuencia CSI/SS3 (fx escape timeout). El tick del frame lo resuelve
         // — sin esto, "esc close" del menú slash nunca llegaría.
         if (self.decoder.stage != 0) {
-            const ingress = self.decoder.flush(io_mod.milliTimestamp(), 25, self.paste.active());
+            const ingress = self.decoder.flush(io_mod.milliTimestamp(), idle_escape_timeout_ms, self.paste.active());
             if (ingress.event) |event| try self.routeEvent(event);
             if (ingress.replay_byte_after_routing) |replay| try self.ingestByte(replay);
         }
@@ -10249,9 +12044,14 @@ pub const ThriftyApp = struct {
         _ = ctx;
     }
 
+    /// Lo que la sonda del resize retuvo y soltó al vencer vuelve a la
+    /// entrada antes que lo nuevo.
     fn nextCollectedByte(ctx: *anyopaque) ?u8 {
-        _ = ctx;
-        return null;
+        const self: *ThriftyApp = @ptrCast(@alignCast(ctx));
+        const byte = self.takeProbeReleasedByte() orelse return null;
+        // Ya pasó por la sonda: ingestByte lo manda directo al decoder.
+        self.probe_released_in_flight = true;
+        return byte;
     }
 
     fn settleEpoch(ctx: *anyopaque) anyerror!void {

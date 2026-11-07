@@ -43,6 +43,12 @@ const SERVER_SCRIPT =
     \\    "ESCRIBE": [("bash", {"command": "printf 'x\\\\n' > src/nuevo.txt", "description": "Write a file"})],
     \\    "FIRMA": [("bash", {"command": "python3 -c \"import pathlib; p = pathlib.Path('src/lib.rs'); p.write_text(p.read_text().replace('fn load_config(path', 'fn load_config(strict: bool, path'))\"", "description": "Add the strict flag"})],
     \\    "FIRMANADIE": [("bash", {"command": "python3 -c \"import pathlib; p = pathlib.Path('src/lib.rs'); p.write_text(p.read_text().replace('fn orphan(', 'fn orphan(x: u8, '))\"", "description": "Change orphan"})],
+    \\    "FALLA": [("Grepy", {"query": "where the retry delay is computed", "mode": "exact"})],
+    \\    "DOSVACIOS": [("Grepy", {"query": "retry delay computed", "mode": "exact"}), ("Grepy", {"query": "backoff delay computed", "mode": "exact"})],
+    \\    "GEMELOS": [("Grepy", {"query": "twins retry with backoff", "mode": "concept"})],
+    \\    "NOMBRES": [("Grepy", {"query": "needleFinder|findNeedle", "mode": "exact"})],
+    \\    "DESBORDE": [("Grepy", {"query": "manyhits compute value options", "mode": "exact"})],
+    \\    "LECTURA": [("bash", {"command": "cat src/lib.rs", "description": "Read lib"})],
     \\}
     \\def reply(msg):
     \\    return {"id": "x", "object": "chat.completion", "created": 0, "model": "fake",
@@ -102,7 +108,10 @@ const FAKE_CODEGRAPH =
 const FAKE_SEMBLE =
     \\#!/bin/sh
     \\echo "semble $*" >> "$GREPY_TEST_LOG"
-    \\printf '%s\n' '{"query": "q", "results": [{"file_path": "src/net/retry.ts", "start_line": 1, "end_line": 12, "score": 0.03}, {"file_path": "src/net/retry.ts", "start_line": 40, "end_line": 61, "score": 0.02}, {"file_path": "src/math.ts", "start_line": 1, "end_line": 1, "score": 0.009}]}'
+    \\case "$*" in
+    \\  *twins*) printf '%s\n' '{"query": "q", "results": [{"file_path": ".claude/worktrees/w1/src/net/retry.ts", "start_line": 40, "end_line": 61, "score": 0.03}, {"file_path": "src/net/retry.ts", "start_line": 40, "end_line": 61, "score": 0.03}, {"file_path": ".claude/worktrees/w1/src/math.ts", "start_line": 1, "end_line": 1, "score": 0.009}, {"file_path": "src/math.ts", "start_line": 1, "end_line": 1, "score": 0.009}]}' ;;
+    \\  *) printf '%s\n' '{"query": "q", "results": [{"file_path": "src/net/retry.ts", "start_line": 1, "end_line": 12, "score": 0.03}, {"file_path": "src/net/retry.ts", "start_line": 40, "end_line": 61, "score": 0.02}, {"file_path": "src/math.ts", "start_line": 1, "end_line": 1, "score": 0.009}]}' ;;
+    \\esac
     \\
 ;
 
@@ -730,4 +739,184 @@ test "símbolo de Rust que codegraph sí conoce: contesta cbm (más preciso en R
     try expectContains(obs[0], "Rust symbol; answered by codebase-memory-mcp");
     try expectContains(obs[0], "2 callers of rustonly:");
     try expectContains(obs[0], "src/c.rs:14  poll (Method)");
+}
+
+// ---------------------------------------------------------------------------
+// PLAN_CONCEPT_SEMBLE (2026-11-06): concept como herramienta diaria.
+// ---------------------------------------------------------------------------
+
+test "PLAN_CONCEPT 2.3: un exact vacío trae concept (semble) en la misma observación, con evidencia; uno por paso" {
+    if (!supports_shell) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fx = try setupWith(alloc, &tmp, 18909, .{ .usage = true });
+    defer fx.deinit();
+    const rt = try withRuntime(alloc, fx.dir, try std.fmt.allocPrint(alloc, "{s}/semble", .{fx.bin_dir}));
+    defer dropRuntime(rt);
+
+    try submit(fx.app, "FALLA");
+    var obs = try fx.lastObservations();
+    // La primera vez dice qué motor es; la lista de brg con la línea de evidencia.
+    try expectContains(obs[0], "[Grepy: concept (by meaning) suggests, best first: (concept uses a semantic index of this project, refreshed on each call)]");
+    try expectContains(obs[0], "src/net/retry.ts:44-58 (chunk 40-61)\n    44: export async function retryRequest(client, req) {");
+    try expectContains(obs[0], "src/math.ts:1-1");
+    try expectMissing(obs[0], "\"results\"");
+    try expectContains(obs[0], "<returncode>1</returncode>");
+    const calls = try fx.toolCalls();
+    try expectContains(calls, "semble search -k 30 --format json --max-snippet-lines 10 -- where the retry delay is computed");
+    // Dos exact vacíos en un paso: el respaldo corre una sola vez, y la segunda
+    // vez ya no repite la nota del motor.
+    try submit(fx.app, "DOSVACIOS");
+    obs = try fx.lastObservations();
+    const last2 = obs[obs.len - 2 ..];
+    var with_block: usize = 0;
+    for (last2) |o| {
+        if (std.mem.indexOf(u8, o, "[Grepy: concept (by meaning) suggests, best first:]") != null) with_block += 1;
+        try expectMissing(o, "semantic index of this project");
+    }
+    try testing.expectEqual(@as(usize, 1), with_block);
+    // El registro de uso lo anota con la forma del query, sin el texto.
+    const log = try helpers.readFileAlloc(alloc, try std.fmt.allocPrint(alloc, "{s}/usage.jsonl", .{fx.dir}));
+    try expectContains(log, "\"concept_after_miss\"");
+    try expectContains(log, "\"shape\":\"phrase\"");
+    try expectContains(log, "\"lang\":\"en\"");
+    try expectMissing(log, "retry delay");
+}
+
+test "PLAN_CONCEPT 1.1: los gemelos de .claude/worktrees/ no llegan al modelo y se pide -k 60" {
+    if (!supports_shell) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fx = try setup(alloc, &tmp, 18910);
+    defer fx.deinit();
+    const rt = try withRuntime(alloc, fx.dir, try std.fmt.allocPrint(alloc, "{s}/semble", .{fx.bin_dir}));
+    defer dropRuntime(rt);
+
+    try submit(fx.app, "GEMELOS");
+    const obs = try fx.lastObservations();
+    try expectContains(obs[0], "concept matches, best first");
+    try expectContains(obs[0], "src/net/retry.ts:44-58 (chunk 40-61)");
+    try expectMissing(obs[0], ".claude/worktrees");
+    // La mitad era ruido: una segunda consulta con más resultados.
+    const calls = try fx.toolCalls();
+    try expectContains(calls, "semble search -k 30 ");
+    try expectContains(calls, "semble search -k 60 ");
+}
+
+test "PLAN_CONCEPT 2.5: adivinar grafías de un nombre trae el respaldo de concept con el query propuesto (no solo la pista)" {
+    if (!supports_shell) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fx = try setupWith(alloc, &tmp, 18911, .{ .usage = true });
+    defer fx.deinit();
+    const rt = try withRuntime(alloc, fx.dir, try std.fmt.allocPrint(alloc, "{s}/semble", .{fx.bin_dir}));
+    defer dropRuntime(rt);
+
+    try submit(fx.app, "NOMBRES");
+    const obs = try fx.lastObservations();
+    // El exact sí encontró algo; el respaldo viaja igual, debajo.
+    try expectContains(obs[0], "src/a.ts:3:const needle = 1;");
+    try expectContains(obs[0], "[Grepy: you are guessing names; concept (by meaning) suggests, best first:");
+    try expectContains(obs[0], "src/net/retry.ts:");
+    // La pista de texto ya no hace falta cuando el respaldo corrió.
+    try expectMissing(obs[0], "[Grepy: guessing names? concept");
+    // concept recibió las palabras de las grafías, no el regex.
+    const calls = try fx.toolCalls();
+    try expectContains(calls, "semble search -k 30 ");
+    try expectContains(calls, "needle finder find");
+    try expectMissing(calls, "needleFinder|findNeedle' '");
+    const log = try helpers.readFileAlloc(alloc, try std.fmt.allocPrint(alloc, "{s}/usage.jsonl", .{fx.dir}));
+    try expectContains(log, "\"concept_after_chain\"");
+    try expectContains(log, "\"shape\":\"ident_alternation\"");
+    try expectMissing(log, "needleFinder");
+}
+
+test "PLAN_CONCEPT 2.6: un exact desbordado con una pregunta de varias palabras trae el orden de concept" {
+    if (!supports_shell) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fx = try setupWith(alloc, &tmp, 18913, .{ .usage = true });
+    defer fx.deinit();
+    const rt = try withRuntime(alloc, fx.dir, try std.fmt.allocPrint(alloc, "{s}/semble", .{fx.bin_dir}));
+    defer dropRuntime(rt);
+
+    try submit(fx.app, "DESBORDE");
+    const obs = try fx.lastObservations();
+    try expectContains(obs[0], "[Grepy: showing ");
+    try expectContains(obs[0], "[Grepy: too many matches; concept (by meaning) ranks these files first:");
+    try expectContains(obs[0], "src/net/retry.ts:");
+    const log = try helpers.readFileAlloc(alloc, try std.fmt.allocPrint(alloc, "{s}/usage.jsonl", .{fx.dir}));
+    try expectContains(log, "\"cut\"");
+    try expectContains(log, "\"concept_after_flood\"");
+}
+
+test "PLAN_CONCEPT 2.4: un mensaje que describe un comportamiento trae la orientación de concept en la nota del turno" {
+    if (!supports_shell) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fx = try setupWith(alloc, &tmp, 18914, .{ .usage = true });
+    defer fx.deinit();
+    const rt = try withRuntime(alloc, fx.dir, try std.fmt.allocPrint(alloc, "{s}/semble", .{fx.bin_dir}));
+    defer dropRuntime(rt);
+
+    // Sin clave de escenario: el modelo falso contesta FIN-GREPY; lo que
+    // importa es el mensaje de usuario que recibió.
+    try submit(fx.app, "please explain how the client retries failed requests with backoff");
+    const bodies = try fx.bodies();
+    try expectContains(bodies, "<harness_note>");
+    try expectContains(bodies, "[Grepy: concept (by meaning) already searched this request; best files first:");
+    try expectContains(bodies, "src/net/retry.ts:");
+    try expectContains(bodies, "call Grepy concept (query in English)");
+    const calls = try fx.toolCalls();
+    try expectContains(calls, "semble search -k 30 ");
+    try expectContains(calls, "client retries failed requests with backoff");
+    const log = try helpers.readFileAlloc(alloc, try std.fmt.allocPrint(alloc, "{s}/usage.jsonl", .{fx.dir}));
+    try expectContains(log, "\"op\":\"orientation\"");
+    try expectContains(log, "\"concept_orientation\"");
+
+    // Un seguimiento corto no la trae: en el último request la orientación
+    // aparece una vez (la del primer mensaje, que viaja en el historial).
+    try submit(fx.app, "ok thanks");
+    const all = try fx.bodies();
+    var last: []const u8 = "";
+    var it = std.mem.splitScalar(u8, all, '\n');
+    while (it.next()) |l| {
+        if (l.len > 0) last = l;
+    }
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, last, "already searched this request"));
+}
+
+test "PLAN_CONCEPT 1.4 (#19): una lectura no despierta al indexador ni marca sucio" {
+    if (!supports_shell) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fx = try setupWith(alloc, &tmp, 18912, .{ .kick = true });
+    defer fx.deinit();
+    const rt = try withRuntime(alloc, fx.dir, null);
+    defer dropRuntime(rt);
+    const before = kicks_seen.load(.acquire);
+
+    try submit(fx.app, "LECTURA");
+    const obs = try fx.lastObservations();
+    try expectContains(obs[0], "pub fn load_config");
+    try testing.expectEqual(before, kicks_seen.load(.acquire));
+    try testing.expect(!rt.isDirty());
 }

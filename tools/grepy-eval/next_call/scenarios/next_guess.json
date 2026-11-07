@@ -1,0 +1,238 @@
+{
+ "set": "next_guess",
+ "note": "two consecutive exact alternations of identifiers sharing tokens, both empty (the re-guess chains of PLAN_CONCEPT_SEMBLE 0.2); names verified absent with rg",
+ "scenarios": [
+  {
+   "id": "G1",
+   "repo": "oxi",
+   "family": "concept",
+   "probe": "guess-chain",
+   "ideal": "concept",
+   "lenient": [
+    "concept"
+   ],
+   "msg": "¿dónde se construye el mensaje que se manda al proveedor con la lista de herramientas disponibles?",
+   "history": [
+    {
+     "tool": "Grepy",
+     "args": {
+      "query": "build_tool_message|buildToolMessage",
+      "mode": "exact"
+     },
+     "result": "<returncode>1</returncode>\n<output>\n</output>"
+    },
+    {
+     "tool": "Grepy",
+     "args": {
+      "query": "tool_message_body|ToolMessageBuilder|build_tools_payload",
+      "mode": "exact"
+     },
+     "result": "<returncode>1</returncode>\n<output>\n</output>"
+    }
+   ]
+  },
+  {
+   "id": "G2",
+   "repo": "thrifty",
+   "family": "concept",
+   "probe": "guess-chain",
+   "ideal": "concept",
+   "lenient": [
+    "concept"
+   ],
+   "msg": "¿dónde se calcula cuánto costó cada turno en dólares?",
+   "history": [
+    {
+     "tool": "Grepy",
+     "args": {
+      "query": "turn_cost|turnCost|computeCost",
+      "mode": "exact"
+     },
+     "result": "<returncode>1</returncode>\n<output>\n</output>"
+    },
+    {
+     "tool": "Grepy",
+     "args": {
+      "query": "cost_per_turn|calcTurnCost|usd_cost",
+      "mode": "exact"
+     },
+     "result": "<returncode>1</returncode>\n<output>\n</output>"
+    }
+   ]
+  },
+  {
+   "id": "G3",
+   "repo": "oxi",
+   "family": "concept",
+   "probe": "guess-chain",
+   "ideal": "concept",
+   "lenient": [
+    "concept"
+   ],
+   "msg": "¿qué parte decide qué modelos van por el proxy de CliProxy?",
+   "history": [
+    {
+     "tool": "Grepy",
+     "args": {
+      "query": "routeToProxy|proxyRouteFor|routeModel",
+      "mode": "exact"
+     },
+     "result": "<returncode>1</returncode>\n<output>\n</output>"
+    },
+    {
+     "tool": "Grepy",
+     "args": {
+      "query": "cliproxy_route|RouteProxy|proxy_model_for",
+      "mode": "exact"
+     },
+     "result": "<returncode>1</returncode>\n<output>\n</output>"
+    }
+   ]
+  },
+  {
+   "id": "G4",
+   "repo": "thrifty",
+   "family": "concept",
+   "probe": "guess-chain",
+   "ideal": "concept",
+   "lenient": [
+    "concept"
+   ],
+   "msg": "¿cómo se decide el ancho de las columnas del transcript al redimensionar la terminal?",
+   "history": [
+    {
+     "tool": "Grepy",
+     "args": {
+      "query": "columnWidthFor|resizeColumns|transcriptColumnWidth",
+      "mode": "exact"
+     },
+     "result": "<returncode>1</returncode>\n<output>\n</output>"
+    },
+    {
+     "tool": "Grepy",
+     "args": {
+      "query": "colWidthFor|widthForColumns|transcript_col_width",
+      "mode": "exact"
+     },
+     "result": "<returncode>1</returncode>\n<output>\n</output>"
+    }
+   ]
+  },
+  {
+   "id": "G5",
+   "repo": "oxi",
+   "family": "concept",
+   "probe": "guess-chain",
+   "ideal": "concept",
+   "lenient": [
+    "concept"
+   ],
+   "msg": "¿dónde se guarda en disco el historial de una sesión?",
+   "history": [
+    {
+     "tool": "Grepy",
+     "args": {
+      "query": "persist_session|SessionStore|writeSession",
+      "mode": "exact"
+     },
+     "result": "<returncode>1</returncode>\n<output>\n</output>"
+    },
+    {
+     "tool": "Grepy",
+     "args": {
+      "query": "session_persist|store_session|flush_session",
+      "mode": "exact"
+     },
+     "result": "<returncode>1</returncode>\n<output>\n</output>"
+    }
+   ]
+  },
+  {
+   "id": "G6",
+   "repo": "thrifty",
+   "family": "concept",
+   "probe": "guess-chain",
+   "ideal": "concept",
+   "lenient": [
+    "concept"
+   ],
+   "msg": "¿dónde se marca un archivo como viejo para que el índice se refresque?",
+   "history": [
+    {
+     "tool": "Grepy",
+     "args": {
+      "query": "mark_stale|flagDirty|setStale",
+      "mode": "exact"
+     },
+     "result": "<returncode>1</returncode>\n<output>\n</output>"
+    },
+    {
+     "tool": "Grepy",
+     "args": {
+      "query": "dirty_file|staleFiles|file_dirty",
+      "mode": "exact"
+     },
+     "result": "<returncode>1</returncode>\n<output>\n</output>"
+    }
+   ]
+  },
+  {
+   "id": "G7",
+   "repo": "oxi",
+   "family": "concept",
+   "probe": "guess-chain",
+   "ideal": "concept",
+   "lenient": [
+    "concept"
+   ],
+   "msg": "¿dónde se recorta la salida de una herramienta que es demasiado larga?",
+   "history": [
+    {
+     "tool": "Grepy",
+     "args": {
+      "query": "outputLimit|limit_output|output_limit_chars",
+      "mode": "exact"
+     },
+     "result": "<returncode>1</returncode>\n<output>\n</output>"
+    },
+    {
+     "tool": "Grepy",
+     "args": {
+      "query": "output_cap|cap_output|clampOutput",
+      "mode": "exact"
+     },
+     "result": "<returncode>1</returncode>\n<output>\n</output>"
+    }
+   ]
+  },
+  {
+   "id": "G8",
+   "repo": "thrifty",
+   "family": "concept",
+   "probe": "guess-chain",
+   "ideal": "concept",
+   "lenient": [
+    "concept"
+   ],
+   "msg": "¿dónde se detecta que el modelo repitió la misma búsqueda y se le avisa?",
+   "history": [
+    {
+     "tool": "Grepy",
+     "args": {
+      "query": "repeated_search|repeatSearch|searchRepeated",
+      "mode": "exact"
+     },
+     "result": "<returncode>1</returncode>\n<output>\n</output>"
+    },
+    {
+     "tool": "Grepy",
+     "args": {
+      "query": "same_query_again|duplicateSearch|repeat_hint",
+      "mode": "exact"
+     },
+     "result": "<returncode>1</returncode>\n<output>\n</output>"
+    }
+   ]
+  }
+ ]
+}

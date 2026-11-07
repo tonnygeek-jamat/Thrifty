@@ -59,7 +59,10 @@ pub fn grepyTool(alloc: std.mem.Allocator) !Value {
         .{ .k = "query", .v = "\"type\":\"string\",\"description\":\"Regex or string for exact, filename substring for filename, plain-language question for concept, symbol name for graph (Type::method for a method; file path for affected).\"" },
         .{ .k = "mode", .v = "\"type\":\"string\",\"enum\":[\"exact\",\"filename\",\"concept\",\"graph\",\"auto\"],\"description\":\"exact | filename | concept | graph (see the tool description). auto only if unsure: one word or a regex goes to exact, any phrase to concept.\"" },
         .{ .k = "graph_op", .v = "\"type\":\"string\",\"enum\":[\"callers\",\"callees\",\"impact\",\"node\",\"affected\"],\"description\":\"For graph (default impact): node, impact, callers, callees, affected (see the tool description).\"" },
-        .{ .k = "path", .v = "\"type\":\"string\",\"description\":\"Optional scope from the project root: a file or directory (exact, filename), a directory (concept), or the file that defines the symbol (graph, when several share its name; not for affected).\"" },
+        // #46 (auditoría 2026-11-03): toda ruta se interpreta desde el cwd de
+        // la sesión (exact y filename corren ahí; concept y graph la
+        // resuelven contra la raíz); antes decía «from the project root».
+        .{ .k = "path", .v = "\"type\":\"string\",\"description\":\"Optional scope, relative to the current directory: a file or directory (exact, filename), a directory (concept), or the file that defines the symbol (graph, when several share its name; not for affected).\"" },
         .{ .k = "include", .v = "\"type\":\"string\",\"description\":\"One positive glob filter, e.g. *.zig\"" },
         .{ .k = "ignore_case", .v = "\"type\":\"boolean\"" },
         .{ .k = "word", .v = "\"type\":\"boolean\"" },
@@ -94,10 +97,14 @@ pub fn grepyTool(alloc: std.mem.Allocator) !Value {
     return .{ .object = tool };
 }
 
-/// Descripción vigente de Grepy (v6d). Es lo único de Grepy que llega en
-/// todo request: el orden de decisión pone graph primero para símbolos con
-/// nombre, y cada modo dice cuándo gana. `Grepy.md` la copia literal (un
-/// test compara las dos).
+/// Descripción vigente de Grepy (v8a, 2026-11-06; antes V6R). Es lo único
+/// de Grepy que llega en todo request: el orden de decisión pone graph
+/// primero para símbolos con nombre, y las reglas 2 y 3 se parten por la
+/// pregunta que el modelo sí puede contestar: ¿sabes el texto exacto? Si
+/// no sabe el nombre (adivinaría grafías), concept. Medido con GLM
+/// (first_call + next_call, 6 muestras): familia concept 0,72 → 0,84
+/// (p = 0,021), graph/literal/control dentro de |z| ≤ 1, +40 tokens.
+/// `Grepy.md` la copia literal (un test compara las dos).
 pub const grepy_description = "Search and map the code: the ONLY way to search files or code (never rg, grep, ag or find -name in bash). Always set mode. Decide in this order:\n" ++
     "1. The user names a function, method, class or type by its identifier (as written in code): graph. One call returns its code and relations; don't look for a definition with exact or filename. graph_op:\n" ++
     "   - node: read or explain it (source, callers, callees).\n" ++
@@ -105,9 +112,9 @@ pub const grepy_description = "Search and map the code: the ONLY way to search f
     "   - callers: who calls it. callees: what it calls, to follow a flow.\n" ++
     "   - affected: test files that cover a changed file (query = its path).\n" ++
     "   Methods as Type::method or Type.method; if several symbols share the name, path = the file that defines yours. 0 callers for an exported or pub symbol: confirm with exact (macros, trait objects, interfaces and auto-imports are invisible to graph).\n" ++
-    "2. Literal text (an error or UI message as the whole phrase, a config/env key, a regex, every occurrence): exact; fixed: true for text with ( ) . [ ] ?. Code a formatter may wrap over several lines: multiline: true and \\s* between tokens. Put the whole condition in the regex (e.g. foo\\(\\s*[^,()]+,\\s*\" for calls whose 2nd argument is a string) so the matches are the answer: exact output is cut to about 9,000 characters of whole lines plus a per-file count of the rest. With multiline: true each match prints as one line (path:line: the matched text) and context is ignored.\n" ++
-    "3. Part of a file or directory name: filename.\n" ++
-    "4. A behaviour described in words, even with technical terms: concept (top matches only). Write the query in English, in the code's words, whatever the user's language.\n" ++
+    "2. You know the exact text (an error or UI message as the whole phrase, a config/env key, an identifier you have seen, a regex, every occurrence): exact; fixed: true for text with ( ) . [ ] ?. Code a formatter may wrap over several lines: multiline: true and \\s* between tokens. Put the whole condition in the regex (e.g. foo\\(\\s*[^,()]+,\\s*\" for calls whose 2nd argument is a string) so the matches are the answer: exact output is cut to about 9,000 characters of whole lines plus a per-file count of the rest. With multiline: true each match prints as one line (path:line: the matched text) and context is ignored.\n" ++
+    "3. You do NOT know the name or its spelling (you would guess variants like payDebt|debtPayment, or the user described a behaviour in words): concept, one call, by meaning; then graph or exact with the names it reveals. Query in English, in the code's words, whatever the user's language.\n" ++
+    "4. Part of a file or directory name: filename.\n" ++
     "History (when or why something changed): git log -S / -L in bash.\n" ++
     "Before reading a file over ~200 lines with sed or cat, get its map: mode graph, query = the file path, no graph_op (its symbols with their line numbers, about 5% of the file); then read only the lines you need.\n" ++
     "After a signature edit the harness appends graph impact to that command's output.";

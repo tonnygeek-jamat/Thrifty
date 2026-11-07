@@ -96,6 +96,7 @@ const contracts = [_]Contract{
     .{ .name = "grepy-commands", .path = "tests/unit/grepy_commands_test.zig", .kind = .unit },
     .{ .name = "grepy-shape", .path = "tests/unit/grepy_shape_test.zig", .kind = .unit },
     .{ .name = "grepy-read", .path = "tests/unit/grepy_read_test.zig", .kind = .unit },
+    .{ .name = "grepy-query", .path = "tests/unit/grepy_query_test.zig", .kind = .unit },
     // AIDER (MSWEA_AIDER): ideas de aider adaptadas, bajo una bandera
     .{ .name = "aider-edit-check", .path = "tests/unit/aider_edit_check_test.zig", .kind = .unit },
     .{ .name = "aider-mentions", .path = "tests/unit/aider_mentions_test.zig", .kind = .unit },
@@ -117,6 +118,20 @@ const contracts = [_]Contract{
     // --yolo / /yolo: full access, ningún comando pide confirmación
     .{ .name = "tui-yolo", .path = "tests/unit/tui_yolo_test.zig", .kind = .unit },
     .{ .name = "tui-thinking", .path = "tests/unit/tui_thinking_test.zig", .kind = .unit },
+    // banda asentada que encoge: el documento llena las filas libres, sin huecos
+    .{ .name = "tui-banda-borde-vivo", .path = "tests/unit/tui_banda_borde_vivo_test.zig", .kind = .unit },
+    // el reconcile y el resize no ensucian ni recortan el historial (tmux incluido)
+    .{ .name = "tui-historial-limpio", .path = "tests/unit/tui_historial_limpio_test.zig", .kind = .unit },
+    // al salir, el aviso y el shell retoman pegados a la conversación
+    .{ .name = "tui-salida-borde", .path = "tests/unit/tui_salida_borde_test.zig", .kind = .unit },
+    // cada terminal (tmux, iTerm2, Ghostty, desconocido) en el reconcile de un resize
+    .{ .name = "tui-resize-terminales", .path = "tests/unit/tui_resize_terminales_test.zig", .kind = .unit },
+    // ronda 4: el reconcile mide el cursor tras el resize (ráfagas, historial corto, 4 filas, tablas)
+    .{ .name = "tui-resize-medido", .path = "tests/unit/tui_resize_medido_test.zig", .kind = .unit },
+    // ronda 5: las teclas con ESC llegan igual con la sonda del resize en vuelo (Esc cancela el turno)
+    .{ .name = "tui-resize-teclas", .path = "tests/unit/tui_resize_teclas_test.zig", .kind = .unit },
+    // ronda 5: un frame que cae sobre la grilla de tmux antes del aviso del tamaño no engaña a la medida
+    .{ .name = "tui-resize-aviso-tarde", .path = "tests/unit/tui_resize_aviso_tarde_test.zig", .kind = .unit },
     .{ .name = "tui-multitask", .path = "tests/unit/tui_multitask_test.zig", .kind = .unit },
     // sin esperas fijas entre la respuesta del modelo y el resto del turno
     .{ .name = "tui-latency", .path = "tests/unit/tui_latency_test.zig", .kind = .unit },
@@ -186,6 +201,14 @@ const contracts = [_]Contract{
     .{ .name = "tui-retoques", .path = "tests/integration/tui_retoques_test.zig", .kind = .integration },
     .{ .name = "tui-yolo", .path = "tests/integration/tui_yolo_test.zig", .kind = .integration },
     .{ .name = "tui-thinking", .path = "tests/integration/tui_thinking_test.zig", .kind = .integration },
+    // la conversación llega al scrollback sin huecos de la banda (VT con scrollback)
+    .{ .name = "tui-banda-sin-huecos", .path = "tests/integration/tui_banda_sin_huecos_test.zig", .kind = .integration },
+    // turnos reales: reconcile, resizes, salida y Ctrl-Z con el historial de tmux limpio
+    .{ .name = "tui-historial-limpio", .path = "tests/integration/tui_historial_limpio_test.zig", .kind = .integration },
+    // turnos reales en tmux, iTerm2, Ghostty y un terminal desconocido: reconciles y resizes
+    .{ .name = "tui-resize-terminales", .path = "tests/integration/tui_resize_terminales_test.zig", .kind = .integration },
+    // ronda 4: turnos reales medidos: historial corto, ráfagas, tabla y 4 filas
+    .{ .name = "tui-resize-medido", .path = "tests/integration/tui_resize_medido_test.zig", .kind = .integration },
     .{ .name = "tui-multitask", .path = "tests/integration/tui_multitask_test.zig", .kind = .integration },
     .{ .name = "tui-latency", .path = "tests/integration/tui_latency_test.zig", .kind = .integration },
     .{ .name = "answer-render", .path = "tests/integration/answer_render_test.zig", .kind = .integration },
@@ -234,6 +257,24 @@ const contracts = [_]Contract{
     .{ .name = "tui-retoques", .path = "tests/e2e/tui_retoques_test.zig", .kind = .e2e },
     .{ .name = "tui-yolo", .path = "tests/e2e/tui_yolo_test.zig", .kind = .e2e },
     .{ .name = "tui-thinking", .path = "tests/e2e/tui_thinking_test.zig", .kind = .e2e },
+    // el binario no deja filas en blanco cuando la banda asentada encoge
+    .{ .name = "tui-banda-sin-huecos", .path = "tests/e2e/tui_banda_sin_huecos_test.zig", .kind = .e2e },
+    // el binario dentro de un tmux real: historial limpio tras reconcile/resize y salida pegada
+    .{ .name = "tui-historial-tmux", .path = "tests/e2e/tui_historial_tmux_test.zig", .kind = .e2e },
+    // /quit y Ctrl+C: el aviso de la sesión cae pegado a la conversación (VT con ?6l)
+    .{ .name = "tui-salida-borde", .path = "tests/e2e/tui_salida_borde_test.zig", .kind = .e2e },
+    // TERM_PROGRAM elige el modelo de resize (iTerm2, Ghostty, desconocido) en el binario
+    .{ .name = "tui-resize-terminales", .path = "tests/e2e/tui_resize_terminales_test.zig", .kind = .e2e },
+    // ronda 4: el binario mide cada resize y se identifica por XTVERSION (ráfagas, 4 filas, aprobación)
+    .{ .name = "tui-resize-medido", .path = "tests/e2e/tui_resize_medido_test.zig", .kind = .e2e },
+    // ronda 4: ráfagas de resize-window en un tmux de verdad, con y sin TMUX
+    .{ .name = "tui-resize-rafaga-tmux", .path = "tests/e2e/tui_resize_rafaga_tmux_test.zig", .kind = .e2e },
+    // ronda 5: Esc 0/50/100 ms tras un resize a mitad de turno cancela (y rechaza en la aprobación)
+    .{ .name = "tui-resize-esc", .path = "tests/e2e/tui_resize_esc_test.zig", .kind = .e2e },
+    // ronda 5: resizes a mitad de turno medidos (el terminal nombrado no es el que mueve la grilla) y /quit tras un resize
+    .{ .name = "tui-resize-turno", .path = "tests/e2e/tui_resize_turno_test.zig", .kind = .e2e },
+    // ronda 5: visor de ctrl+o, tabla y arrastre en un tmux de verdad: repetir, nunca perder
+    .{ .name = "tui-resize-repite-tmux", .path = "tests/e2e/tui_resize_repite_tmux_test.zig", .kind = .e2e },
     .{ .name = "tui-multitask", .path = "tests/e2e/tui_multitask_test.zig", .kind = .e2e },
     .{ .name = "tui-latency", .path = "tests/e2e/tui_latency_test.zig", .kind = .e2e },
     .{ .name = "answer-render", .path = "tests/e2e/answer_render_test.zig", .kind = .e2e },
@@ -298,6 +339,14 @@ pub fn build(b: *std.Build) void {
     });
     helpers_mod.link_libc = true;
 
+    // VT con scrollback de los contratos de la banda inline: lo que el
+    // terminal mostraría, scrollback incluido (el Grid de fx no lo modela).
+    const vt_mod = b.createModule(.{
+        .root_source_file = b.path("tests/vt_scrollback.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     // Binarios del clon. No existen todavía -> `zig build` truena hasta que
     // la implementación los provea.
     var artifacts: [exes.len]*std.Build.Step.Compile = undefined;
@@ -354,6 +403,7 @@ pub fn build(b: *std.Build) void {
         });
         t_mod.addImport("miniswe", miniswe_mod);
         t_mod.addImport("test_helpers", helpers_mod);
+        t_mod.addImport("test_vt", vt_mod);
         t_mod.link_libc = true;
         t_mod.linkSystemLibrary("sqlite3", .{});
 

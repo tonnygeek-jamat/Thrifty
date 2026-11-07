@@ -12,6 +12,10 @@ pub const terminal = @import("terminal/terminal.zig");
 pub const exit_guard = @import("terminal/exit_guard.zig");
 /// Sonda CPR del arranque inline (fila viva y teclas a reinyectar).
 pub const startup_probe = @import("terminal/startup_probe.zig");
+/// Modelos de resize por terminal (tmux, iTerm2, Ghostty, desconocido).
+pub const resize_model = @import("terminal/resize_model.zig");
+/// SIGWINCH: marca de resize para la sonda de tamaño del binario (ronda 4).
+pub const resize_signal = @import("terminal/resize_signal.zig");
 pub const vt = @import("terminal/engine.zig");
 pub const input_action = @import("input/input_action.zig");
 pub const escape_parser = @import("input/escape_parser.zig");

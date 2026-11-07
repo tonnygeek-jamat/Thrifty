@@ -243,16 +243,45 @@ pub const LangCounts = struct {
     cg_code: u64 = 0,
     /// Todos los archivos versionados (para el aviso del primer build).
     total: u64 = 0,
+    /// Extensión de código dominante ("" si ninguna pasa de 60 % de los
+    /// archivos): concept pone sus archivos primero (PLAN_CONCEPT 1.4; en
+    /// Thrifty 87 de 420 hits de semble eran `.py` de los evaluadores con
+    /// todos los objetivos en `.zig`).
+    dominant_ext: []const u8 = "",
 };
+
+/// Extensiones de código que concept sabe priorizar.
+pub const code_exts = [_][]const u8{
+    ".zig", ".rs",  ".ts",  ".tsx", ".js",    ".jsx",   ".mjs", ".cjs",  ".vue",  ".mts", ".cts",
+    ".py",  ".go",  ".java", ".kt", ".cs",    ".php",   ".rb",  ".swift", ".c",   ".h",   ".cc",
+    ".cpp", ".hpp", ".scala", ".dart", ".lua", ".svelte", ".ex",  ".exs",  ".clj",  ".hs",  ".ml",
+};
+
+/// La extensión con ≥ 60 % de los archivos versionados, o "".
+pub fn dominantExt(per_ext: []const u64, total: u64) []const u8 {
+    if (total == 0) return "";
+    var best: usize = 0;
+    for (per_ext, 0..) |n, i| if (n > per_ext[best]) {
+        best = i;
+    };
+    return if (per_ext[best] * 10 >= total * 6) code_exts[best] else "";
+}
 
 /// Cuenta por extensión una lista de rutas (`git ls-files` o `rg --files`).
 pub fn countLangs(list: []const u8) LangCounts {
     var c: LangCounts = .{};
+    var per_ext: [code_exts.len]u64 = @splat(0);
     var it = std.mem.splitScalar(u8, list, '\n');
     while (it.next()) |l0| {
         const l = std.mem.trimEnd(u8, l0, "\r");
         if (l.len == 0) continue;
         c.total += 1;
+        for (code_exts, 0..) |e, i| {
+            if (std.mem.endsWith(u8, l, e)) {
+                per_ext[i] += 1;
+                break;
+            }
+        }
         if (std.mem.endsWith(u8, l, ".zig") or std.mem.endsWith(u8, l, ".rs")) c.cbm += 1;
         for ([_][]const u8{ ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".mts", ".cts" }) |e| {
             if (std.mem.endsWith(u8, l, e)) {
@@ -267,6 +296,7 @@ pub fn countLangs(list: []const u8) LangCounts {
             }
         }
     }
+    c.dominant_ext = dominantExt(&per_ext, c.total);
     return c;
 }
 

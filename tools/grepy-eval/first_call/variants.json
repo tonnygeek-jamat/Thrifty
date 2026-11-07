@@ -52,7 +52,7 @@
   },
   "param_descriptions": {
    "mode": "exact | filename | concept | graph (see the tool description). auto only if unsure: one word or a regex goes to exact, any phrase to concept.",
-   "path": "Optional scope from the project root: a file or directory (exact, filename), a directory (concept), or the file that defines the symbol (graph, when several share its name; not for affected).",
+   "path": "Optional scope, relative to the current directory: a file or directory (exact, filename), a directory (concept), or the file that defines the symbol (graph, when several share its name; not for affected).",
    "graph_op": "For graph (default impact): node, impact, callers, callees, affected (see the tool description).",
    "query": "Regex or string for exact, filename substring for filename, plain-language question for concept, symbol name for graph (Type::method for a method; file path for affected)."
   },
@@ -89,7 +89,7 @@
   },
   "param_descriptions": {
    "mode": "exact | filename | concept | graph (see the tool description). auto only if unsure: one word or a regex goes to exact, any phrase to concept.",
-   "path": "Optional scope from the project root: a file or directory (exact, filename), a directory (concept), or the file that defines the symbol (graph, when several share its name; not for affected).",
+   "path": "Optional scope, relative to the current directory: a file or directory (exact, filename), a directory (concept), or the file that defines the symbol (graph, when several share its name; not for affected).",
    "graph_op": "For graph (default impact): node, impact, callers, callees, affected (see the tool description).",
    "query": "Regex or string for exact, filename substring for filename, plain-language question for concept, symbol name for graph (Type::method for a method; file path for affected)."
   },
@@ -127,7 +127,7 @@
   },
   "param_descriptions": {
    "mode": "exact | filename | concept | graph (see the tool description). auto only if unsure: one word or a regex goes to exact, any phrase to concept.",
-   "path": "Optional scope from the project root: a file or directory (exact, filename), a directory (concept), or the file that defines the symbol (graph, when several share its name; not for affected).",
+   "path": "Optional scope, relative to the current directory: a file or directory (exact, filename), a directory (concept), or the file that defines the symbol (graph, when several share its name; not for affected).",
    "graph_op": "For graph (default impact): node, impact, callers, callees, affected (see the tool description).",
    "query": "Regex or string for exact, filename substring for filename, plain-language question for concept, symbol name for graph (Type::method for a method; file path for affected)."
   },
@@ -202,7 +202,7 @@
   },
   "param_descriptions": {
    "mode": "exact | filename | concept | graph (see the tool description). auto only if unsure: one word or a regex goes to exact, any phrase to concept.",
-   "path": "Optional scope from the project root: a file or directory (exact, filename), a directory (concept), or the file that defines the symbol (graph, when several share its name; not for affected).",
+   "path": "Optional scope, relative to the current directory: a file or directory (exact, filename), a directory (concept), or the file that defines the symbol (graph, when several share its name; not for affected).",
    "graph_op": "For graph (default impact): node, impact, callers, callees, affected (see the tool description).",
    "query": "Regex or string for exact, filename substring for filename, plain-language question for concept, symbol name for graph (Type::method for a method; file path for affected)."
   },
@@ -239,7 +239,7 @@
   },
   "param_descriptions": {
    "mode": "exact | filename | concept | graph (see the tool description). auto only if unsure: one word or a regex goes to exact, any phrase to concept.",
-   "path": "Optional scope from the project root: a file or directory (exact, filename), a directory (concept), or the file that defines the symbol (graph, when several share its name; not for affected).",
+   "path": "Optional scope, relative to the current directory: a file or directory (exact, filename), a directory (concept), or the file that defines the symbol (graph, when several share its name; not for affected).",
    "graph_op": "For graph (default impact): node, impact, callers, callees, affected (see the tool description).",
    "query": "Regex or string for exact, filename substring for filename, plain-language question for concept, symbol name for graph (Type::method for a method; file path for affected)."
   },
@@ -276,7 +276,7 @@
   },
   "param_descriptions": {
    "mode": "exact | filename | concept | graph (see the tool description). auto only if unsure: one word or a regex goes to exact, any phrase to concept.",
-   "path": "Optional scope from the project root: a file or directory (exact, filename), a directory (concept), or the file that defines the symbol (graph, when several share its name; not for affected).",
+   "path": "Optional scope, relative to the current directory: a file or directory (exact, filename), a directory (concept), or the file that defines the symbol (graph, when several share its name; not for affected).",
    "graph_op": "For graph (default impact): node, impact, callers, callees, affected (see the tool description).",
    "query": "Regex or string for exact, filename substring for filename, plain-language question for concept, symbol name for graph (Type::method for a method; file path for affected)."
   },
@@ -298,5 +298,116 @@
    "history": true
   },
   "note": "first file-map wording (graph_op node): GLM node->impact interference, 2026-11-01"
+ },
+ "v8a": {
+  "description": "Search and map the code: the ONLY way to search files or code (never rg, grep, ag or find -name in bash). Always set mode. Decide in this order:\n1. The user names a function, method, class or type by its identifier (as written in code): graph. One call returns its code and relations; don't look for a definition with exact or filename. graph_op:\n   - node: read or explain it (source, callers, callees).\n   - impact: what breaks; also before renaming, deleting or changing its signature or return type (add node if you need the code too).\n   - callers: who calls it. callees: what it calls, to follow a flow.\n   - affected: test files that cover a changed file (query = its path).\n   Methods as Type::method or Type.method; if several symbols share the name, path = the file that defines yours. 0 callers for an exported or pub symbol: confirm with exact (macros, trait objects, interfaces and auto-imports are invisible to graph).\n2. You know the exact text (an error or UI message as the whole phrase, a config/env key, an identifier you have seen, a regex, every occurrence): exact; fixed: true for text with ( ) . [ ] ?. Code a formatter may wrap over several lines: multiline: true and \\s* between tokens. Put the whole condition in the regex (e.g. foo\\(\\s*[^,()]+,\\s*\" for calls whose 2nd argument is a string) so the matches are the answer: exact output is cut to about 9,000 characters of whole lines plus a per-file count of the rest. With multiline: true each match prints as one line (path:line: the matched text) and context is ignored.\n3. You do NOT know the name or its spelling (you would guess variants like payDebt|debtPayment, or the user described a behaviour in words): concept, one call, by meaning; then graph or exact with the names it reveals. Query in English, in the code's words, whatever the user's language.\n4. Part of a file or directory name: filename.\nHistory (when or why something changed): git log -S / -L in bash.\nBefore reading a file over ~200 lines with sed or cat, get its map: mode graph, query = the file path, no graph_op (its symbols with their line numbers, about 5% of the file); then read only the lines you need.\nAfter a signature edit the harness appends graph impact to that command's output.",
+  "require_mode": true,
+  "param_enums": {
+   "graph_op": [
+    "callers",
+    "callees",
+    "impact",
+    "node",
+    "affected"
+   ]
+  },
+  "param_descriptions": {
+   "mode": "exact | filename | concept | graph (see the tool description). auto only if unsure: one word or a regex goes to exact, any phrase to concept.",
+   "path": "Optional scope, relative to the current directory: a file or directory (exact, filename), a directory (concept), or the file that defines the symbol (graph, when several share its name; not for affected).",
+   "graph_op": "For graph (default impact): node, impact, callers, callees, affected (see the tool description).",
+   "query": "Regex or string for exact, filename substring for filename, plain-language question for concept, symbol name for graph (Type::method for a method; file path for affected)."
+  },
+  "param_add": [
+   {
+    "name": "multiline",
+    "after": "fixed",
+    "schema": {
+     "type": "boolean",
+     "description": "exact only: the regex may span lines."
+    }
+   }
+  ],
+  "flags": {
+   "multiline": true,
+   "file_type": false,
+   "disambig": true,
+   "zero_callers": true,
+   "history": true
+  },
+  "note": "PLAN_CONCEPT_SEMBLE 2.1: rules 2/3 split on 'do you know the exact string?'; concept keyed to not knowing the name (identifier guessing), graph still first"
+ },
+ "v8b": {
+  "description": "Search and map the code: the ONLY way to search files or code (never rg, grep, ag or find -name in bash). Always set mode. Decide in this order:\n1. The user names a function, method, class or type by its identifier (as written in code): graph. One call returns its code and relations; don't look for a definition with exact or filename. graph_op:\n   - node: read or explain it (source, callers, callees).\n   - impact: what breaks; also before renaming, deleting or changing its signature or return type (add node if you need the code too).\n   - callers: who calls it. callees: what it calls, to follow a flow.\n   - affected: test files that cover a changed file (query = its path).\n   Methods as Type::method or Type.method; if several symbols share the name, path = the file that defines yours. 0 callers for an exported or pub symbol: confirm with exact (macros, trait objects, interfaces and auto-imports are invisible to graph).\n2. You know the exact text (an error or UI message as the whole phrase, a config/env key, an identifier you have seen, a regex, every occurrence): exact; fixed: true for text with ( ) . [ ] ?. Code a formatter may wrap over several lines: multiline: true and \\s* between tokens. Put the whole condition in the regex (e.g. foo\\(\\s*[^,()]+,\\s*\" for calls whose 2nd argument is a string) so the matches are the answer: exact output is cut to about 9,000 characters of whole lines plus a per-file count of the rest. With multiline: true each match prints as one line (path:line: the matched text) and context is ignored.\n3. You do NOT know the name or its spelling (you would guess variants like payDebt|debtPayment, or the user described a behaviour in words): concept, one call, by meaning; then graph or exact with the names it reveals. Query in English, in the code's words, whatever the user's language.\n4. Part of a file or directory name: filename.\nIf exact returns nothing, don't retry spellings: concept finds it by meaning (the harness already appends concept's best files to an empty exact).\nHistory (when or why something changed): git log -S / -L in bash.\nBefore reading a file over ~200 lines with sed or cat, get its map: mode graph, query = the file path, no graph_op (its symbols with their line numbers, about 5% of the file); then read only the lines you need.\nAfter a signature edit the harness appends graph impact to that command's output.",
+  "require_mode": true,
+  "param_enums": {
+   "graph_op": [
+    "callers",
+    "callees",
+    "impact",
+    "node",
+    "affected"
+   ]
+  },
+  "param_descriptions": {
+   "mode": "exact | filename | concept | graph (see the tool description). auto only if unsure: one word or a regex goes to exact, any phrase to concept.",
+   "path": "Optional scope, relative to the current directory: a file or directory (exact, filename), a directory (concept), or the file that defines the symbol (graph, when several share its name; not for affected).",
+   "graph_op": "For graph (default impact): node, impact, callers, callees, affected (see the tool description).",
+   "query": "Regex or string for exact, filename substring for filename, plain-language question for concept, symbol name for graph (Type::method for a method; file path for affected)."
+  },
+  "param_add": [
+   {
+    "name": "multiline",
+    "after": "fixed",
+    "schema": {
+     "type": "boolean",
+     "description": "exact only: the regex may span lines."
+    }
+   }
+  ],
+  "flags": {
+   "multiline": true,
+   "file_type": false,
+   "disambig": true,
+   "zero_callers": true,
+   "history": true
+  },
+  "note": "v8a + after an exact with no matches, don't retry spellings (the harness appends concept to an empty exact)"
+ },
+ "v8c": {
+  "description": "Search and map the code: the ONLY way to search files or code (never rg, grep, ag or find -name in bash). Always set mode. Decide in this order:\n1. The user names a function, method, class or type by its identifier (as written in code): graph. One call returns its code and relations; don't look for a definition with exact or filename. graph_op:\n   - node: read or explain it (source, callers, callees).\n   - impact: what breaks; also before renaming, deleting or changing its signature or return type (add node if you need the code too).\n   - callers: who calls it. callees: what it calls, to follow a flow.\n   - affected: test files that cover a changed file (query = its path).\n   Methods as Type::method or Type.method; if several symbols share the name, path = the file that defines yours. 0 callers for an exported or pub symbol: confirm with exact (macros, trait objects, interfaces and auto-imports are invisible to graph).\n2. You do NOT know the name or its spelling (you would guess variants like payDebt|debtPayment, or the user described a behaviour in words): concept, one call, by meaning; then graph or exact with the names it reveals. Query in English, in the code's words, whatever the user's language.\n3. You know the exact text (an error or UI message as the whole phrase, a config/env key, an identifier you have seen, a regex, every occurrence): exact; fixed: true for text with ( ) . [ ] ?. Code a formatter may wrap over several lines: multiline: true and \\s* between tokens. Put the whole condition in the regex (e.g. foo\\(\\s*[^,()]+,\\s*\" for calls whose 2nd argument is a string) so the matches are the answer: exact output is cut to about 9,000 characters of whole lines plus a per-file count of the rest. With multiline: true each match prints as one line (path:line: the matched text) and context is ignored.\n4. Part of a file or directory name: filename.\nHistory (when or why something changed): git log -S / -L in bash.\nBefore reading a file over ~200 lines with sed or cat, get its map: mode graph, query = the file path, no graph_op (its symbols with their line numbers, about 5% of the file); then read only the lines you need.\nAfter a signature edit the harness appends graph impact to that command's output.",
+  "require_mode": true,
+  "param_enums": {
+   "graph_op": [
+    "callers",
+    "callees",
+    "impact",
+    "node",
+    "affected"
+   ]
+  },
+  "param_descriptions": {
+   "mode": "exact | filename | concept | graph (see the tool description). auto only if unsure: one word or a regex goes to exact, any phrase to concept.",
+   "path": "Optional scope, relative to the current directory: a file or directory (exact, filename), a directory (concept), or the file that defines the symbol (graph, when several share its name; not for affected).",
+   "graph_op": "For graph (default impact): node, impact, callers, callees, affected (see the tool description).",
+   "query": "Regex or string for exact, filename substring for filename, plain-language question for concept, symbol name for graph (Type::method for a method; file path for affected)."
+  },
+  "param_add": [
+   {
+    "name": "multiline",
+    "after": "fixed",
+    "schema": {
+     "type": "boolean",
+     "description": "exact only: the regex may span lines."
+    }
+   }
+  ],
+  "flags": {
+   "multiline": true,
+   "file_type": false,
+   "disambig": true,
+   "zero_callers": true,
+   "history": true
+  },
+  "note": "v8a with the 'name unknown → concept' rule before exact"
  }
 }
