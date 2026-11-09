@@ -36,12 +36,13 @@ pub const LocalEnvironment = struct {
         const eff_cwd = if (cwd.len > 0) cwd else self.opts.cwd;
         const envp = try buildEnvp(alloc, self.opts.env, extra_env);
         const shell_bin = if (fsutil.fileExists(alloc, "/bin/bash")) "/bin/bash" else "/bin/sh";
+        const timeout = timeoutOf(command_msg) orelse self.opts.timeout;
         const res = try procrun.runSessionAbortable(
             alloc,
             &[_][]const u8{ shell_bin, "-c", command },
             eff_cwd,
             envp,
-            self.opts.timeout,
+            timeout,
             true,
             &ib.abort,
         );
@@ -50,7 +51,7 @@ pub const LocalEnvironment = struct {
             return try procrun.abortedDict(alloc, res.output);
         }
         if (res.timed_out) {
-            return try procrun.timeoutDict(alloc, command, self.opts.timeout, res.output);
+            return try procrun.timeoutDict(alloc, command, timeout, res.output);
         }
         // decode("utf-8", errors="replace") de local.py: la salida que va al
         // modelo (y la entrega de COMPLETE_TASK) es siempre UTF-8 válido.
@@ -118,6 +119,16 @@ fn dupeZ(alloc: std.mem.Allocator, s: []const u8) std.mem.Allocator.Error![:0]u8
     const z = try alloc.allocSentinel(u8, s.len, 0);
     @memcpy(z, s);
     return z;
+}
+
+/// Tope de ESTA llamada (`execute(..., timeout=)` de local.py): clave
+/// `timeout` del dict del comando, entero > 0, que sustituye al del entorno.
+/// La pone el arnés (no el modelo) para sus propios comandos.
+fn timeoutOf(command: Value) ?u32 {
+    if (command != .object) return null;
+    const t = command.object.get("timeout") orelse return null;
+    if (t != .integer or t.integer <= 0) return null;
+    return @intCast(@min(t.integer, std.math.maxInt(u32)));
 }
 
 fn strOf(command: Value) []const u8 {

@@ -7,6 +7,11 @@
 //! - sin-timeout-http: con THRIFTY_HTTP_TIMEOUT=2 un servidor que acepta y no
 //!   responde termina en «TimeoutError» tras un reintento (no un «Thinking»
 //!   eterno); el proceso sigue vivo y el siguiente mensaje recibe respuesta.
+//!   Cambio autorizado (2026-11-09, plan «reintentos persistentes»,
+//!   aprobado por TonnyDev): el binario ahora reintenta el paso solo
+//!   (THRIFTY_AUTO_RETRY_WINDOW, 8 h por defecto); este test lo apaga con
+//!   THRIFTY_AUTO_RETRY_WINDOW=0 y sigue fijando el cierre del turno. La
+//!   recuperación automática la fija e2e:tui-sin-limites.
 //! - errores-proveedor-mal-atribuidos: un 401 de la ruta z.ai muestra
 //!   GLM_API_KEY y el mensaje del proveedor, sin «gateway local»; tras
 //!   `/model openai/fake`, un 400 enseña su mensaje («Unsupported value»).
@@ -318,6 +323,7 @@ test "e2e sin-timeout-http: un proveedor colgado termina en TimeoutError y el pr
     try s.start(alloc, &threaded, &tmp, 20085, "hang", "openai/fake", &.{
         .{ "THRIFTY_HTTP_TIMEOUT", "2" },
         .{ "MSWEA_MODEL_RETRY_STOP_AFTER_ATTEMPT", "3" },
+        .{ "THRIFTY_AUTO_RETRY_WINDOW", "0" },
     });
     defer s.stop();
 

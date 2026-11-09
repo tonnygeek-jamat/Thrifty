@@ -34,8 +34,10 @@ pub const LitellmResponseModel = struct {
     cost_error: litellm.CostErrorSlot = .{},
     auth_error: litellm.ProviderErrorSlot = .{},
     provider_error: litellm.ProviderErrorSlot = .{},
-    /// Plazo de cada request (litellm.resolveHttpTimeout, fijado en init).
+    /// Plazo de inactividad de cada request (litellm.resolveHttpTimeout, fijado en init).
     timeout_s: u32 = litellm.default_http_timeout_s,
+    /// Tope total de cada request (litellm.resolveHttpTotalTimeout, fijado en init).
+    total_timeout_s: u32 = litellm.default_http_total_timeout_s,
 
     pub fn init(alloc: std.mem.Allocator, opts: Options, env: ?*const EnvMap, runtime: litellm.Runtime) !*LitellmResponseModel {
         const self = try alloc.create(LitellmResponseModel);
@@ -57,6 +59,7 @@ pub const LitellmResponseModel = struct {
             .runtime = runtime,
         };
         self.timeout_s = litellm.resolveHttpTimeout(self.opts.model_kwargs, &self.env);
+        self.total_timeout_s = litellm.resolveHttpTotalTimeout(&self.env);
         return self;
     }
 
@@ -160,7 +163,7 @@ pub const LitellmResponseModel = struct {
         const base = litellm.providerBaseUrl(self.opts.model_name, &self.env);
         const url = try std.fmt.allocPrint(alloc, "{s}/responses", .{base});
         const auth = try litellm.authHeaders(alloc, self.opts.model_name, &self.env);
-        const req = litellm.Request{ .url = url, .headers = auth, .body = body_str, .cancel = &ib.abort, .timeout_s = self.timeout_s, .retry = @constCast(&ib.retry), .keep_alive = litellm.keepAliveFrom(&self.env) };
+        const req = litellm.Request{ .url = url, .headers = auth, .body = body_str, .cancel = &ib.abort, .timeout_s = self.timeout_s, .total_timeout_s = self.total_timeout_s, .retry = @constCast(&ib.retry), .keep_alive = litellm.keepAliveFrom(&self.env) };
 
         defer if (req.retry) |r| r.clear();
         var state = retry_mod.RetryState{ .policy = retry_mod.policyFromEnv(&self.env) };
@@ -215,9 +218,9 @@ pub const LitellmResponseModel = struct {
                 if (err == error.Aborted) return error.Aborted;
                 if (req.cancel) |c| if (c.load(.acquire)) return error.Aborted;
                 // Plazo vencido: un reintento como mucho (si no, 10 × 600 s).
-                if (err == error.HttpTimeout) {
+                if (litellm.isTransportTimeout(err)) {
                     timeouts += 1;
-                    self.provider_error.print(litellm.timeout_error_fmt, .{req.timeout_s});
+                    litellm.printTimeoutText(&self.provider_error, err, req);
                     if (timeouts >= litellm.max_timeouts_per_query) return error.TimeoutError;
                     const d = state.recordError(error.TimeoutError, struct {
                         fn f(_: anyerror) bool {

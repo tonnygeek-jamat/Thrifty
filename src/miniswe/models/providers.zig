@@ -216,8 +216,10 @@ pub const ProviderModel = struct {
     cost_error: litellm.CostErrorSlot = .{},
     auth_error: litellm.ProviderErrorSlot = .{},
     provider_error: litellm.ProviderErrorSlot = .{},
-    /// Plazo de cada request (litellm.resolveHttpTimeout, fijado en init).
+    /// Plazo de inactividad de cada request (litellm.resolveHttpTimeout, fijado en init).
     timeout_s: u32 = litellm.default_http_timeout_s,
+    /// Tope total de cada request (litellm.resolveHttpTotalTimeout, fijado en init).
+    total_timeout_s: u32 = litellm.default_http_total_timeout_s,
 
     pub fn init(alloc: std.mem.Allocator, opts: Options, env: ?*const EnvMap, runtime: litellm.Runtime) !*ProviderModel {
         const spec = try specFor(opts.spec_name);
@@ -259,6 +261,7 @@ pub const ProviderModel = struct {
             .runtime = runtime,
         };
         self.timeout_s = litellm.resolveHttpTimeout(self.opts.model_kwargs, &self.env);
+        self.total_timeout_s = litellm.resolveHttpTotalTimeout(&self.env);
         return self;
     }
 
@@ -468,9 +471,9 @@ pub const ProviderModel = struct {
                 if (err == error.Aborted) return error.Aborted;
                 if (req.cancel) |c| if (c.load(.acquire)) return error.Aborted;
                 // Plazo vencido: un reintento como mucho (si no, 10 × 600 s).
-                if (err == error.HttpTimeout) {
+                if (litellm.isTransportTimeout(err)) {
                     timeouts += 1;
-                    self.provider_error.print(litellm.timeout_error_fmt, .{req.timeout_s});
+                    litellm.printTimeoutText(&self.provider_error, err, req);
                     if (timeouts >= litellm.max_timeouts_per_query) return error.TimeoutError;
                     const d = state.recordError(error.TimeoutError, struct {
                         fn f(_: anyerror) bool {
@@ -546,7 +549,7 @@ pub const ProviderModel = struct {
             try headers.append(alloc, .{ .name = "authorization", .value = val });
         }
         for (self.spec.extra_headers) |h| try headers.append(alloc, h);
-        const req = litellm.Request{ .url = self.spec.base_url, .headers = headers.items, .body = body_str, .cancel = &ib.abort, .timeout_s = self.timeout_s, .keep_alive = litellm.keepAliveFrom(&self.env) };
+        const req = litellm.Request{ .url = self.spec.base_url, .headers = headers.items, .body = body_str, .cancel = &ib.abort, .timeout_s = self.timeout_s, .total_timeout_s = self.total_timeout_s, .keep_alive = litellm.keepAliveFrom(&self.env) };
 
         const response = try self.runTransport(alloc, req);
         // Un 200 cuyo JSON no es objeto es un error del proveedor, no un panic.

@@ -175,6 +175,20 @@ fn envOf(v: ?Value) Value {
     return .{ .object = std.json.ObjectMap.empty };
 }
 
+/// Tope de los comandos del modelo en la TUI: `environment.tui_timeout`
+/// (segundos, entero >= 0; 0 = sin límite). Sin la clave, sin límite: el
+/// `environment.timeout` de 30 s es del agente batch (paridad con
+/// mini-swe-agent) y en la TUI mataba un `sleep` o un build largo.
+pub fn tuiTimeoutFromValue(v: Value) u32 {
+    if (v != .object) return 0;
+    const t = v.object.get("tui_timeout") orelse return 0;
+    return switch (t) {
+        .integer => |i| if (i > 0) @intCast(@min(i, std.math.maxInt(u32))) else 0,
+        .float => |x| if (x > 0) @intFromFloat(@min(@ceil(x), @as(f64, std.math.maxInt(u32)))) else 0,
+        else => 0,
+    };
+}
+
 pub fn localOptsFromValue(alloc: std.mem.Allocator, v: Value) std.mem.Allocator.Error!local.Options {
     if (v != .object) return .{};
     const o = v.object;

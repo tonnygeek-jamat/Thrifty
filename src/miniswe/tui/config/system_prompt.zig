@@ -37,6 +37,9 @@ pub const default_template =
     \\
 ;
 
+/// Frase de la nota de entorno cuando los comandos no tienen límite.
+pub const no_time_limit_note = "Commands have no time limit: long builds, test suites and waits are fine (to wait, run sleep N and continue when it returns); start servers and watchers in the background (nohup cmd > file.log 2>&1 &) so they don't block the turn.";
+
 /// Nota de entorno del PRIMER turno del usuario (`<harness_note>`): cwd,
 /// sistema, locale y timeout del shell. Vive FUERA del system prompt porque
 /// dependen del proyecto/máquina: dentro del prefijo rompían el cache de
@@ -69,6 +72,9 @@ pub fn environmentNote(alloc: std.mem.Allocator, vars: std.json.Value) ![]const 
     try note.appendSlice(alloc, "Each command runs in a fresh shell in that directory (cd doesn't persist)");
     if (timeout > 0) try note.print(alloc, " and is killed after {d} s", .{timeout});
     try note.appendSlice(alloc, ". Read files by line range and keep output small.");
+    // Sin límite, se dice: con la nota vieja («killed after 30 s») el modelo
+    // se negaba a esperar (`sleep` de 2 h pedido por el usuario).
+    if (timeout <= 0) try note.appendSlice(alloc, " " ++ no_time_limit_note);
     if (std.mem.eql(u8, system, "Darwin")) {
         try note.appendSlice(alloc, " On macOS use sed -i ''.");
     }

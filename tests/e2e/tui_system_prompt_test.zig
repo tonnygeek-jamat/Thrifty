@@ -5,6 +5,13 @@
 //! (que reemplaza al builtin completo y no trae tui_system_template, como el
 //! del usuario) viaja el prompt de la TUI rendido con el entorno real, no el
 //! system_template batch; y que `agent.tui_system_template` lo reemplaza.
+//!
+//! Cambio autorizado (2026-11-09, plan «reintentos persistentes y comandos
+//! sin límite de 30 s», aprobado por TonnyDev): la TUI ya no mata los
+//! comandos del modelo a los 30 s (`environment.tui_timeout`, 0 por
+//! defecto), así que la nota dice «Commands have no time limit» en vez de
+//! «killed after 30 s.» y `{{timeout}}` rinde 0. Antes el modelo se negaba
+//! a un `sleep` de 2 h que el usuario pidió (sesión b1fb3hkh).
 const std = @import("std");
 const builtin = @import("builtin");
 const helpers = @import("test_helpers");
@@ -213,7 +220,8 @@ test "e2e: con un mini.yaml propio viaja el prompt de la TUI rendido con el ento
     // El entorno real viaja como nota de harness del primer turno.
     try expectContains(sent.user, try std.fmt.allocPrint(alloc, "Working directory: {s} (system: ", .{sent.dir}));
     try expectContains(sent.user, "user locale es_MX");
-    try expectContains(sent.user, "killed after 30 s.");
+    try expectContains(sent.user, "Commands have no time limit");
+    try std.testing.expect(std.mem.indexOf(u8, sent.user, "killed after") == null);
     try expectContains(sent.system, "A reply without tool calls ends your turn");
     try std.testing.expect(std.mem.indexOf(u8, sent.system, "helpful assistant") == null);
 }
@@ -229,6 +237,6 @@ test "e2e: agent.tui_system_template del mini.yaml reemplaza el de fábrica" {
     defer tmp.cleanup();
 
     const sent = try runGreeting(alloc, &threaded, &tmp, 18796, OVERRIDE_CONFIG);
-    const expected = try std.fmt.allocPrint(alloc, "PROMPT-PROPIO en {s} con timeout 30", .{sent.dir});
+    const expected = try std.fmt.allocPrint(alloc, "PROMPT-PROPIO en {s} con timeout 0", .{sent.dir});
     try std.testing.expectEqualStrings(expected, sent.system);
 }

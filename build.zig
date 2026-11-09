@@ -157,6 +157,9 @@ const contracts = [_]Contract{
     .{ .name = "fix-terminal-salida", .path = "tests/unit/fix_terminal_salida_test.zig", .kind = .unit },
     // auditoría modelos-http: 200 que no es objeto, plazo HTTP, errores por ruta
     .{ .name = "fix-modelos-http", .path = "tests/unit/fix_modelos_http_test.zig", .kind = .unit },
+    // reintentos persistentes: plazo HTTP por inactividad + reintento automático del paso
+    .{ .name = "http-idle-timeout", .path = "tests/unit/http_idle_timeout_test.zig", .kind = .unit },
+    .{ .name = "tui-auto-retry", .path = "tests/unit/tui_auto_retry_test.zig", .kind = .unit },
     // tests in-file del arnés TUI portado (raíz src/miniswe/tui/, PLAN_TUI §4)
     .{ .name = "tui-harness", .path = "src/miniswe/tui/harness_tests.zig", .kind = .unit },
     // suite del TranscriptRuntime en módulo propio (límites de tiempo realistas)
@@ -220,6 +223,7 @@ const contracts = [_]Contract{
     .{ .name = "fix-modelos-http", .path = "tests/integration/fix_modelos_http_test.zig", .kind = .integration },
     .{ .name = "stream-abort", .path = "tests/integration/stream_abort_test.zig", .kind = .integration },
     .{ .name = "cache-meter", .path = "tests/integration/cache_meter_test.zig", .kind = .integration },
+    .{ .name = "tui-auto-retry", .path = "tests/integration/tui_auto_retry_test.zig", .kind = .integration },
     // ---- e2e ----
     .{ .name = "mini-cli", .path = "tests/e2e/mini_cli_test.zig", .kind = .e2e },
     .{ .name = "exit-statuses", .path = "tests/e2e/exit_statuses_test.zig", .kind = .e2e },
@@ -286,6 +290,7 @@ const contracts = [_]Contract{
     .{ .name = "fix-modelos-http", .path = "tests/e2e/fix_modelos_http_test.zig", .kind = .e2e },
     .{ .name = "stream-abort", .path = "tests/e2e/stream_abort_test.zig", .kind = .e2e },
     .{ .name = "cache-meter", .path = "tests/e2e/cache_meter_test.zig", .kind = .e2e },
+    .{ .name = "tui-sin-limites", .path = "tests/e2e/tui_sin_limites_test.zig", .kind = .e2e },
 };
 
 const ExeSpec = struct {

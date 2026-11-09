@@ -394,13 +394,29 @@ fn sanitizeControl(line: []u8) void {
 /// - error de transporte: «API: {err} (ConnectionRefused)».
 /// La cola sugiere reintentar solo si el fallo es transitorio.
 pub fn apiErrorLineFor(alloc: std.mem.Allocator, err_name: []const u8, provider_text: []const u8, ctx: ErrorContext) ![]const u8 {
+    const tail: []const u8 = if (isTransientFailure(err_name, provider_text, ctx)) "el turno se cerró; reintenta" else "el turno se cerró";
+    return apiErrorLineWithTail(alloc, err_name, provider_text, ctx, tail);
+}
+
+/// ¿El fallo es transitorio, de los que se arreglan volviendo a mandar el
+/// mismo request? Es la regla de la cola «; reintenta» y la del reintento
+/// automático de la TUI: un motivo definitivo (cuota agotada, id no
+/// servido, credencial) no se arregla reintentando aunque llegue como 429,
+/// y una URL inválida falla igual en cada intento.
+pub fn isTransientFailure(err_name: []const u8, provider_text: []const u8, ctx: ErrorContext) bool {
+    if (std.mem.startsWith(u8, provider_text, "URL inválida")) return false;
+    const ex = explainProviderErrorFor(provider_text, ctx);
+    const status: u16 = if (ex) |e| e.status else parseStatus(provider_text);
+    const definitive = if (ex) |e| e.health == .quota or e.health == .not_served or e.health == .credential else false;
+    return !definitive and isRetryable(err_name, status);
+}
+
+/// Línea del notice de error de API (formato de apiErrorLineFor) con la
+/// cola que pida el llamador (p. ej. «reintento automático 2 en 30s»).
+pub fn apiErrorLineWithTail(alloc: std.mem.Allocator, err_name: []const u8, provider_text: []const u8, ctx: ErrorContext, tail: []const u8) ![]const u8 {
     const ex = explainProviderErrorFor(provider_text, ctx);
     const status: u16 = if (ex) |e| e.status else parseStatus(provider_text);
     const message: []const u8 = if (ex) |e| e.message else bodyMessage(provider_text);
-    // Un motivo definitivo (cuota agotada, id no servido, credencial) no se
-    // arregla reintentando aunque llegue como 429.
-    const definitive = if (ex) |e| e.health == .quota or e.health == .not_served or e.health == .credential else false;
-    const tail: []const u8 = if (!definitive and isRetryable(err_name, status)) "el turno se cerró; reintenta" else "el turno se cerró";
 
     var reason_buf: std.ArrayList(u8) = .empty;
     defer reason_buf.deinit(alloc);

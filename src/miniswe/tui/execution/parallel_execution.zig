@@ -758,6 +758,9 @@ const SlotState = enum { pending, started, cancelled, spawn_failed };
 const Slot = struct {
     arena: std.heap.ArenaAllocator,
     cmd: []const u8,
+    /// Tope de este comando en segundos (0 = el del entorno). El dueño lo
+    /// fija antes de `pump`: las llamadas a Grepy llevan el del arnés.
+    timeout_s: u32 = 0,
     thread: ?std.Thread = null,
     /// Solo lo escribe el dueño.
     state: SlotState = .pending,
@@ -927,6 +930,12 @@ fn workerMain(group: *Group, slot: *Slot) void {
         slot.err = error.OutOfMemory;
         return;
     };
+    if (slot.timeout_s > 0) {
+        command_obj.put(alloc, "timeout", .{ .integer = slot.timeout_s }) catch {
+            slot.err = error.OutOfMemory;
+            return;
+        };
+    }
     slot.result = group.env.execute(alloc, .{ .object = command_obj }, group.cwd, null, &slot.ib) catch |err| {
         slot.err = err;
         slot.aborted_at_error = slot.ib.aborted();

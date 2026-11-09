@@ -117,6 +117,12 @@ pub const Options = struct {
     /// llamada devuelve error.HttpTimeout (std.http no trae timeout propio:
     /// corre como tercer competidor de la carrera, igual que el abort).
     timeout_seconds: u32 = 0,
+    /// Plazo de INACTIVIDAD en segundos; 0 = sin plazo. Cuenta desde el
+    /// arranque y se reinicia con cada avance (cuerpo enviado, cabecera
+    /// recibida, cada pedazo del cuerpo leído): un streaming que sigue
+    /// mandando bytes nunca vence, una conexión muda sí. Vencido, la llamada
+    /// devuelve error.HttpIdleTimeout.
+    idle_timeout_seconds: u32 = 0,
     /// Bandera de abort (Esc del usuario). Con ella el request corre como
     /// tarea cancelable: al levantarse, el syscall bloqueado recibe la
     /// cancelación de Io y la llamada devuelve error.Aborted en ~50 ms.
@@ -131,7 +137,41 @@ pub const Options = struct {
 
 const FetchResult = anyerror!Response;
 const WatchResult = std.Io.Cancelable!void;
-const Race = union(enum) { fetch: FetchResult, abort: WatchResult, timeout: WatchResult };
+const Race = union(enum) { fetch: FetchResult, abort: WatchResult, timeout: WatchResult, idle: WatchResult };
+
+/// Último avance del request (ms del reloj `awake`): lo escribe el fetch y
+/// lo lee el vigía de inactividad.
+const Activity = struct {
+    io: std.Io,
+    last_ms: std.atomic.Value(i64),
+
+    fn init(io: std.Io) Activity {
+        return .{ .io = io, .last_ms = std.atomic.Value(i64).init(awakeMs(io)) };
+    }
+
+    fn touch(self: *Activity) void {
+        self.last_ms.store(awakeMs(self.io), .release);
+    }
+};
+
+fn awakeMs(io: std.Io) i64 {
+    return std.Io.Clock.awake.now(io).toMilliseconds();
+}
+
+fn touchActivity(activity: ?*Activity) void {
+    if (activity) |a| a.touch();
+}
+
+/// Vigía de inactividad: duerme en rebanadas de hasta 1 s (cada sleep es
+/// punto de cancelación) y termina cuando pasan `seconds` sin avance.
+fn watchIdle(io: std.Io, activity: *Activity, seconds: u32) WatchResult {
+    const window_ms: i64 = @as(i64, seconds) * std.time.ms_per_s;
+    while (true) {
+        const left = activity.last_ms.load(.acquire) + window_ms - awakeMs(io);
+        if (left <= 0) return;
+        try std.Io.sleep(io, std.Io.Duration.fromMilliseconds(@min(left, 1000)), .awake);
+    }
+}
 
 /// Vigía del abort: duerme en rebanadas cortas (cada sleep es punto de
 /// cancelación) y termina en cuanto la bandera se levanta.
@@ -178,28 +218,35 @@ fn race(
     opts: Options,
     progress: ?*std.atomic.Value(Progress),
 ) !Response {
-    const need_race = opts.cancel != null or opts.timeout_seconds > 0;
-    if (!need_race) return fetchOnce(alloc, client, method, url, payload, opts, progress);
+    const need_race = opts.cancel != null or opts.timeout_seconds > 0 or opts.idle_timeout_seconds > 0;
+    if (!need_race) return fetchOnce(alloc, client, method, url, payload, opts, progress, null);
     if (opts.cancel) |flag| if (flag.load(.acquire)) return error.Aborted;
-    // Carrera fetch vs abort vs plazo: la primera que termina gana y las
-    // demás se cancelan (si gana el abort o el plazo, el read/connect
-    // bloqueado vuelve con error.Canceled y se descarta). Si no hay unidad
-    // de concurrencia, se cae al fetch directo como antes: sin abort y sin
-    // plazo.
-    var buf: [3]Race = undefined;
+    // Carrera fetch vs abort vs plazo total vs inactividad: la primera que
+    // termina gana y las demás se cancelan (si gana un vigía, el
+    // read/connect bloqueado vuelve con error.Canceled y se descarta). Si no
+    // hay unidad de concurrencia, se cae al fetch directo como antes: sin
+    // abort y sin plazos.
+    var activity = Activity.init(io);
+    var buf: [4]Race = undefined;
     var sel = std.Io.Select(Race).init(io, &buf);
-    sel.concurrent(.fetch, fetchOnce, .{ alloc, client, method, url, payload, opts, progress }) catch
-        return fetchOnce(alloc, client, method, url, payload, opts, progress);
+    sel.concurrent(.fetch, fetchOnce, .{ alloc, client, method, url, payload, opts, progress, &activity }) catch
+        return fetchOnce(alloc, client, method, url, payload, opts, progress, null);
     if (opts.cancel) |flag| {
         sel.concurrent(.abort, watchAbort, .{ io, flag }) catch {
             sel.cancelDiscard();
-            return fetchOnce(alloc, client, method, url, payload, opts, progress);
+            return fetchOnce(alloc, client, method, url, payload, opts, progress, null);
         };
     }
     if (opts.timeout_seconds > 0) {
         sel.concurrent(.timeout, watchTimeout, .{ io, opts.timeout_seconds }) catch {
             sel.cancelDiscard();
-            return fetchOnce(alloc, client, method, url, payload, opts, progress);
+            return fetchOnce(alloc, client, method, url, payload, opts, progress, null);
+        };
+    }
+    if (opts.idle_timeout_seconds > 0) {
+        sel.concurrent(.idle, watchIdle, .{ io, &activity, opts.idle_timeout_seconds }) catch {
+            sel.cancelDiscard();
+            return fetchOnce(alloc, client, method, url, payload, opts, progress, null);
         };
     }
     const first = sel.await() catch {
@@ -219,6 +266,10 @@ fn race(
             sel.cancelDiscard();
             return error.HttpTimeout;
         },
+        .idle => {
+            sel.cancelDiscard();
+            return error.HttpIdleTimeout;
+        },
     }
 }
 
@@ -230,8 +281,9 @@ fn fetchOnce(
     payload: ?[]const u8,
     opts: Options,
     progress: ?*std.atomic.Value(Progress),
+    activity: ?*Activity,
 ) FetchResult {
-    if (method == .POST) return postOnce(alloc, client, url, payload orelse "", opts, progress);
+    if (method == .POST) return postOnce(alloc, client, url, payload orelse "", opts, progress, activity);
     var aw = std.Io.Writer.Allocating.init(alloc);
     const extra = try alloc.alloc(std.http.Header, opts.headers.len);
     for (opts.headers, 0..) |h, i| extra[i] = .{ .name = h.name, .value = h.value };
@@ -279,6 +331,7 @@ fn postOnce(
     payload: []const u8,
     opts: Options,
     progress: ?*std.atomic.Value(Progress),
+    activity: ?*Activity,
 ) FetchResult {
     const extra = try alloc.alloc(std.http.Header, opts.headers.len);
     for (opts.headers, 0..) |h, i| extra[i] = .{ .name = h.name, .value = h.value };
@@ -310,9 +363,11 @@ fn postOnce(
     try body.end();
     try req.connection.?.flush();
     if (progress) |p| p.store(.sent, .release);
+    touchActivity(activity);
 
     var response = try req.receiveHead(&.{});
     if (progress) |p| p.store(.answered, .release);
+    touchActivity(activity);
     var retry_after_s: ?u32 = null;
     var it = response.head.iterateHeaders();
     while (it.next()) |h| {
@@ -332,24 +387,22 @@ fn postOnce(
     var transfer_buffer: [64]u8 = undefined;
     var decompress: std.http.Decompress = undefined;
     const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
-    if (opts.body_sink) |sink| {
-        // Una lectura por vuelta: el pedazo sale al sink en cuanto llega,
-        // sin esperar al final del cuerpo.
-        while (true) {
-            const before = aw.written().len;
-            _ = reader.stream(&aw.writer, .unlimited) catch |err| switch (err) {
-                error.EndOfStream => break,
-                error.ReadFailed => return readFailure(&response),
-                else => |e| return e,
-            };
-            const written = aw.written();
-            if (written.len > before) sink.write(sink.ctx, written[before..]);
-        }
-    } else {
-        _ = reader.streamRemaining(&aw.writer) catch |err| switch (err) {
+    // Una lectura por vuelta: el pedazo sale al sink (si lo hay) en cuanto
+    // llega, sin esperar al final del cuerpo, y cada pedazo cuenta como
+    // avance para el plazo de inactividad (mismo resultado que
+    // streamRemaining: se lee hasta EndOfStream).
+    while (true) {
+        const before = aw.written().len;
+        _ = reader.stream(&aw.writer, .unlimited) catch |err| switch (err) {
+            error.EndOfStream => break,
             error.ReadFailed => return readFailure(&response),
             else => |e| return e,
         };
+        const written = aw.written();
+        if (written.len > before) {
+            touchActivity(activity);
+            if (opts.body_sink) |sink| sink.write(sink.ctx, written[before..]);
+        }
     }
 
     return .{

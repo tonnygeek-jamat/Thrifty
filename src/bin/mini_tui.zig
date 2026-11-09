@@ -47,7 +47,18 @@ const HELP =
     "    --dry-run          Solo reporta lo que borraría\n" ++
     "\n" ++
     "  Cada sesión se guarda paso a paso en ~/.thrifty/sessions/sessions.db\n" ++
-    "  (THRIFTY_SESSIONS_DIR la cambia de lugar).\n";
+    "  (THRIFTY_SESSIONS_DIR la cambia de lugar).\n" ++
+    "\n" ++
+    "Esperas y reintentos:\n" ++
+    "  Los comandos del modelo no tienen límite de tiempo (sleep, builds y tests\n" ++
+    "  largos terminan normal; Esc los corta). environment.tui_timeout: N en el\n" ++
+    "  mini.yaml les pone un tope de N s.\n" ++
+    "  THRIFTY_HTTP_TIMEOUT          s sin recibir nada del modelo antes de cortar (600)\n" ++
+    "  THRIFTY_HTTP_TOTAL_TIMEOUT    tope total de una respuesta (3600; 0 = sin tope)\n" ++
+    "  THRIFTY_AUTO_RETRY_WINDOW     tras un fallo transitorio (timeout, conexión, 5xx)\n" ++
+    "                                la TUI reintenta el paso sola durante N s (28800 = 8 h;\n" ++
+    "                                0 = apagado). Esc cancela la espera\n" ++
+    "  THRIFTY_AUTO_RETRY_BASE_DELAY espera base entre reintentos: ×1, ×2, ×4, ×8, ×20 (15)\n";
 
 /// Directorio del historial: THRIFTY_SESSIONS_DIR, o ~/.thrifty/sessions.
 /// Sin HOME no hay historial: nunca se escribe en el directorio de trabajo.
@@ -846,9 +857,14 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     if (search_tool == .grepy) {
         for (miniswe.grepy.sessionEnvDefaults()) |kv| try default_env.put(a, kv[0], .{ .string = kv[1] });
     }
+    // Los comandos del modelo no tienen límite de tiempo en la TUI (un
+    // `sleep 7200` o un build largo terminan normal; Esc los corta):
+    // `environment.tui_timeout` les pone uno. `environment.timeout` (30 s)
+    // queda para el agente batch. Los comandos del propio arnés y Grepy
+    // llevan su tope (app.harness_command_timeout_s).
     var env_opts: miniswe.environments.local.Options = .{
         .cwd = cwd,
-        .timeout = 30,
+        .timeout = 0,
         .env = .{ .object = default_env },
     };
     if (config == .object) {
@@ -856,7 +872,7 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
             if (ec == .object) {
                 const parsed_opts = try miniswe.environments.localOptsFromValue(a, ec);
                 if (parsed_opts.cwd.len > 0) env_opts.cwd = parsed_opts.cwd;
-                if (parsed_opts.timeout > 0) env_opts.timeout = parsed_opts.timeout;
+                env_opts.timeout = miniswe.environments.tuiTimeoutFromValue(ec);
                 if (parsed_opts.env == .object) {
                     var merged_env = try parsed_opts.env.object.clone(a);
                     var defaults_it = default_env.iterator();
@@ -1079,6 +1095,7 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         }
     };
 
+    const auto_retry = tui.app.autoRetryOptionsFromEnv(&env);
     var app = try tui.app.ThriftyApp.init(a, .{
         .replies = &.{},
         .cwd = cwd,
@@ -1141,6 +1158,10 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         else
             std.math.maxInt(usize),
         .cost_limit = agent_conf.cost_limit,
+        // Reintento automático del paso tras un fallo transitorio de la API
+        // (THRIFTY_AUTO_RETRY_WINDOW, 8 h por defecto; 0 lo apaga).
+        .auto_retry_window_s = auto_retry.window_s,
+        .auto_retry_base_delay_s = auto_retry.base_delay_s,
         .rows = layout.rows,
         .cols = layout.cols,
         // Tras el empuje el cursor queda en home: la sesión arranca en la

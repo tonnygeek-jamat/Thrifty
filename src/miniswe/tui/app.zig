@@ -62,10 +62,58 @@ fn waitWord(word: *std.atomic.Value(u32), seen: u32, ms: u64) void {
         .clock = .awake,
     } }) catch {};
 }
+
+/// Tope de los comandos del ARNÉS (seguimientos de Grepy, radio de edición,
+/// sync del grafo) y de las llamadas a Grepy del modelo: el límite de 30 s
+/// que antes tenía todo comando. El bash del modelo ya no tiene límite (lo
+/// fija `environment.tui_timeout`, 0 por defecto): un `sleep 7200` o un
+/// build largo terminan normal; un codegraph colgado no bloquea la noche.
+pub const harness_command_timeout_s: u32 = 30;
+
+/// Espera del reintento automático `attempt` (1, 2, …): base × 1, 2, 4, 8 y
+/// luego × 20, recortada a lo que queda de ventana.
+pub fn autoRetryDelayS(base_s: u32, attempt: u32, remaining_s: u64) u64 {
+    const factors = [_]u64{ 1, 2, 4, 8, 20 };
+    const idx: usize = if (attempt == 0) 0 else @min(attempt - 1, factors.len - 1);
+    const want: u64 = @as(u64, base_s) * factors[idx];
+    return @min(want, remaining_s);
+}
+
+/// Ventana del reintento automático por defecto en el binario (8 h).
+pub const default_auto_retry_window_s: u32 = 8 * 60 * 60;
+/// Espera base por defecto del reintento automático.
+pub const default_auto_retry_base_delay_s: u32 = 15;
+
+pub const AutoRetryOptions = struct {
+    window_s: u32 = default_auto_retry_window_s,
+    base_delay_s: u32 = default_auto_retry_base_delay_s,
+};
+
+/// THRIFTY_AUTO_RETRY_WINDOW (s; 0 apaga) y THRIFTY_AUTO_RETRY_BASE_DELAY
+/// (s). Un valor inválido cae al default.
+pub fn autoRetryOptionsFromEnv(env: anytype) AutoRetryOptions {
+    var out: AutoRetryOptions = .{};
+    if (env.get("THRIFTY_AUTO_RETRY_WINDOW")) |v| {
+        if (std.fmt.parseInt(u32, std.mem.trim(u8, v, " \t"), 10)) |n| out.window_s = n else |_| {}
+    }
+    if (env.get("THRIFTY_AUTO_RETRY_BASE_DELAY")) |v| {
+        if (std.fmt.parseInt(u32, std.mem.trim(u8, v, " \t"), 10)) |n| out.base_delay_s = n else |_| {}
+    }
+    return out;
+}
+
+/// «8 h», «20 min», «45 s»: duración corta para los avisos del reintento.
+fn fmtShortDuration(buf: []u8, seconds: u64) []const u8 {
+    if (seconds >= 3600 and seconds % 3600 == 0) return std.fmt.bufPrint(buf, "{d} h", .{seconds / 3600}) catch "";
+    if (seconds >= 3600) return std.fmt.bufPrint(buf, "{d} h {d} min", .{ seconds / 3600, (seconds % 3600) / 60 }) catch "";
+    if (seconds >= 60) return std.fmt.bufPrint(buf, "{d} min", .{seconds / 60}) catch "";
+    return std.fmt.bufPrint(buf, "{d} s", .{seconds}) catch "";
+}
 const event_loop = @import("event_loop.zig");
 const terminal_mod = @import("terminal/terminal.zig");
 const types = @import("shared/types.zig");
 const io_mod = @import("shared/io.zig");
+const local_time = @import("shared/local_time.zig");
 const decoder_mod = @import("input/terminal_action_decoder.zig");
 const input_action = @import("input/input_action.zig");
 const paste_framing = @import("input/paste_framing.zig");
@@ -177,6 +225,16 @@ pub const Options = struct {
     initial_harness_note: []const u8 = "",
     /// Límite de FormatError consecutivos por turno (mini-swe-agent).
     format_error_limit: usize = 3,
+    /// Reintento automático del paso tras un fallo transitorio de la API
+    /// (timeout, conexión, 5xx, 429 sin cuota agotada): segundos que la TUI
+    /// sigue reintentando desde el primer fallo. 0 = apagado (el turno se
+    /// cierra con el aviso, como antes). El binario lo enciende con 8 h
+    /// (THRIFTY_AUTO_RETRY_WINDOW); los contratos que arman la app lo dejan
+    /// apagado salvo que lo pidan.
+    auto_retry_window_s: u32 = 0,
+    /// Espera base del reintento automático: base × 1, 2, 4, 8 y luego × 20
+    /// (15 s → 30 s → 1 min → 2 min → 5 min…). 0 = sin espera (contratos).
+    auto_retry_base_delay_s: u32 = 15,
     /// Límite de costo del turno (default.py cost_limit; 0 = sin límite).
     /// El original corta cuando cost >= limit, con exit LimitsExceeded.
     cost_limit: f64 = 0,
@@ -1591,6 +1649,14 @@ pub const ThriftyApp = struct {
     /// Label del reintento en vuelo (politica-reintentos): «⚠ reintentando
     /// n/max en Ns · motivo». Memoria propia: la mira el hilo de render.
     retry_label_buf: [160]u8 = undefined,
+    /// Reintento automático del paso (Options.auto_retry_window_s): intento
+    /// en curso (0 = ninguno), instante del primer fallo de la racha, fin de
+    /// la espera en curso (ms reales; 0 = sin espera) y causa para el label.
+    auto_retry_attempt: u32 = 0,
+    auto_retry_started_s: f64 = 0,
+    auto_retry_until_ms: i64 = 0,
+    auto_retry_cause_buf: [48]u8 = undefined,
+    auto_retry_cause_len: usize = 0,
     /// Instante en que arrancó el turno (para la línea resumen "Ns (↑a ↓b)").
     turn_started_s: f64 = 0,
     /// BEL pendiente: se emite en el primer frame tras un turno largo.
@@ -3638,6 +3704,7 @@ pub const ThriftyApp = struct {
         self.ib.abort.store(false, .release);
         self.format_errors_in_turn = 0;
         self.empty_submit_retried = false;
+        self.resetAutoRetry();
         const cum = self.cumulativeTokens();
         self.turn_tokens_in = @intCast(cum.prompt);
         self.turn_tokens_out = @intCast(cum.completion);
@@ -5583,7 +5650,12 @@ pub const ThriftyApp = struct {
         // el equivalente es un hilo con su propia arena (el hilo del query
         // del modelo ya usa el mismo patrón): el reloj del label, el blink
         // y el teclado NO se congelan mientras el comando trabaja.
-        const executed = try self.executeCommandLive(cmd);
+        // Grepy es herramienta del arnés: conserva el tope de 30 s; el bash
+        // del modelo corre sin límite.
+        const executed = if (label != null)
+            try self.executeCommandLiveOpts(cmd, .{ .check_confirm = true, .timeout_s = harness_command_timeout_s })
+        else
+            try self.executeCommandLive(cmd);
         self.clearCurrentActivity();
         if (executed.err) |err| {
             try outputs.append(self.alloc, try self.execErrorOutput(err));
@@ -5701,6 +5773,10 @@ pub const ThriftyApp = struct {
         const in_flight: usize = if (semble_calls > 2) 2 else parallel_execution.max_in_flight;
         var group = try parallel_execution.Group.init(self.alloc, env, self.opts.cwd, cmds, in_flight);
         defer group.deinit(self.alloc);
+        // Grepy conserva el tope del arnés; las lecturas bash, sin límite.
+        for (batch, group.slots) |action, *slot| {
+            if (self.grepyLabelOf(action) != null) slot.timeout_s = harness_command_timeout_s;
+        }
         if (self.ib.aborted()) group.abort();
         // Los hooks de los contratos ven el grupo como "comando en curso".
         self.command_pending.store(true, .release);
@@ -5904,15 +5980,30 @@ pub const ThriftyApp = struct {
         err: ?anyerror = null,
     };
 
+    /// Comando bash del modelo: confirma lo destructivo y corre sin más
+    /// tope que el del entorno (`environment.tui_timeout`, 0 = sin límite).
     fn executeCommandLive(self: *ThriftyApp, cmd: []const u8) !CommandOutcome {
-        return self.executeCommandLiveEx(cmd, true);
+        return self.executeCommandLiveOpts(cmd, .{ .check_confirm = true });
     }
 
     pub fn executeCommandLiveForTesting(self: *ThriftyApp, cmd: []const u8) !CommandOutcome {
         return self.executeCommandLive(cmd);
     }
 
+    /// Comando del ARNÉS (seguimientos de Grepy, radio, sync): con el tope
+    /// de harness_command_timeout_s, como el límite de 30 s de siempre.
     fn executeCommandLiveEx(self: *ThriftyApp, cmd: []const u8, check_confirm: bool) !CommandOutcome {
+        return self.executeCommandLiveOpts(cmd, .{ .check_confirm = check_confirm, .timeout_s = harness_command_timeout_s });
+    }
+
+    const CommandRunOptions = struct {
+        check_confirm: bool = true,
+        /// Tope de esta llamada (s); null = el del entorno.
+        timeout_s: ?u32 = null,
+    };
+
+    fn executeCommandLiveOpts(self: *ThriftyApp, cmd: []const u8, run: CommandRunOptions) !CommandOutcome {
+        const check_confirm = run.check_confirm;
         if (check_confirm and self.confirm_mode and !self.full_access and isDestructiveCommand(cmd)) {
             const approved = try self.confirmCommand(cmd);
             if (!approved) {
@@ -5928,7 +6019,7 @@ pub const ThriftyApp = struct {
         const calloc = command_arena.allocator();
         const seen = self.command_done.load(.acquire);
         self.command_pending.store(true, .release);
-        const thread = std.Thread.spawn(.{}, runCommandThread, .{ self, cmd, calloc }) catch |err| {
+        const thread = std.Thread.spawn(.{}, runCommandThread, .{ self, cmd, calloc, run.timeout_s }) catch |err| {
             self.command_pending.store(false, .release);
             return .{ .err = err };
         };
@@ -6181,7 +6272,7 @@ pub const ThriftyApp = struct {
         return notes.toOwnedSlice(self.alloc);
     }
 
-    fn runCommandThread(self: *ThriftyApp, cmd: []const u8, calloc: std.mem.Allocator) void {
+    fn runCommandThread(self: *ThriftyApp, cmd: []const u8, calloc: std.mem.Allocator, timeout_s: ?u32) void {
         defer {
             self.command_pending.store(false, .release);
             _ = self.command_done.fetchAdd(1, .release);
@@ -6192,6 +6283,12 @@ pub const ThriftyApp = struct {
             self.command_err = error.OutOfMemory;
             return;
         };
+        if (timeout_s) |t| {
+            command_obj.put(calloc, "timeout", .{ .integer = t }) catch {
+                self.command_err = error.OutOfMemory;
+                return;
+            };
+        }
         const env = self.opts.env orelse {
             self.command_err = error.NoEnvironment;
             return;
@@ -6278,7 +6375,9 @@ pub const ThriftyApp = struct {
             try self.writeLimitsNotice();
             return .done;
         }
-        self.warnIfCacheLikelyExpired() catch {};
+        // Durante un reintento automático el aviso de cache saldría en cada
+        // intento: basta con el primero.
+        if (self.auto_retry_attempt == 0) self.warnIfCacheLikelyExpired() catch {};
         self.thinking = true;
         self.ib.reasoning.reset();
         self.thinking_preview_peak = 0;
@@ -6368,6 +6467,7 @@ pub const ThriftyApp = struct {
                     // de herramienta y el modelo gastaba 1-2 llamadas extra
                     // (el "parpadeo" de dos pasos en una pregunta simple).
                     if (conversationalAnswerOf(fe)) |answer| {
+                        self.resetAutoRetry();
                         self.steps_used += 1;
                         self.registerMsgCost(fe);
                         self.format_errors_in_turn = 0;
@@ -6453,6 +6553,8 @@ pub const ThriftyApp = struct {
                         return .done;
                     }
                     try self.messages.append(self.alloc, fe);
+                    // El proveedor contestó: la racha de fallos terminó.
+                    self.resetAutoRetry();
                     return .retry;
                 }
             }
@@ -6460,14 +6562,105 @@ pub const ThriftyApp = struct {
             // TUI — se pinta notice (como el blocking status de fx) y el
             // turno cierra limpio; el prompt queda vivo para reintentar.
             if (err == error.OutOfMemory) return err;
-            try self.writeApiErrorNotice(err, m.lastProviderErrorText(), m.errorContext());
+            // Fallo transitorio (timeout, conexión, 5xx, 429 sin cuota): la
+            // TUI vuelve a pedir el MISMO paso sola, con backoff, hasta agotar
+            // la ventana. Antes el turno se cerraba y, con el usuario fuera
+            // (sesión j58y71hh, 2026-11-08), se perdía la noche entera.
+            if (try self.autoRetryAfterFailure(m, err)) return .retry;
             try self.paintFrame();
             return .done;
         };
         self.format_errors_in_turn = 0;
+        self.resetAutoRetry();
         self.steps_used += 1;
         self.registerMsgCost(msg);
         return .{ .msg = msg };
+    }
+
+    fn resetAutoRetry(self: *ThriftyApp) void {
+        self.auto_retry_attempt = 0;
+        self.auto_retry_started_s = 0;
+        self.auto_retry_until_ms = 0;
+        self.auto_retry_cause_len = 0;
+    }
+
+    const AutoRetryWait = enum { elapsed, steering, cancelled };
+
+    /// Tras un query fallido: si el fallo es transitorio y queda ventana,
+    /// avisa, espera (Esc cancela; un mensaje del usuario corta la espera) y
+    /// devuelve true para que el bucle del agente vuelva a pedir el paso. Si
+    /// no, escribe el aviso de cierre y devuelve false.
+    fn autoRetryAfterFailure(self: *ThriftyApp, m: root.Model, err: anyerror) !bool {
+        const reg = root.models.model_registry;
+        const provider_text = m.lastProviderErrorText();
+        const ctx = m.errorContext();
+        const err_name = @errorName(err);
+        const window = self.opts.auto_retry_window_s;
+        if (window == 0 or !reg.isTransientFailure(err_name, provider_text, ctx)) {
+            try self.writeApiErrorNotice(err, provider_text, ctx);
+            return false;
+        }
+        const now_s = fsutil.nowF64();
+        if (self.auto_retry_attempt == 0) self.auto_retry_started_s = now_s;
+        const elapsed_s: u64 = @intFromFloat(@max(0, now_s - self.auto_retry_started_s));
+        if (elapsed_s >= window) {
+            var dur_buf: [32]u8 = undefined;
+            const tail = try std.fmt.allocPrint(self.alloc, "el turno se cerró tras {d} {s} en {s}; reintenta", .{
+                self.auto_retry_attempt,
+                if (self.auto_retry_attempt == 1) "reintento automático" else "reintentos automáticos",
+                fmtShortDuration(&dur_buf, elapsed_s),
+            });
+            defer self.alloc.free(tail);
+            try self.writeApiErrorLineWithTail(err, provider_text, ctx, tail, ui_render.red_style, "");
+            self.resetAutoRetry();
+            return false;
+        }
+        self.auto_retry_attempt += 1;
+        const delay_s = autoRetryDelayS(self.opts.auto_retry_base_delay_s, self.auto_retry_attempt, window - elapsed_s);
+        var clock_buf: [8]u8 = undefined;
+        const clock: []const u8 = if (local_time.local(io_mod.milliTimestamp())) |t|
+            std.fmt.bufPrint(&clock_buf, "{d:0>2}:{d:0>2}", .{ t.hour, t.minute }) catch ""
+        else
+            "";
+        const tail = try std.fmt.allocPrint(self.alloc, "reintento automático {d} en {d}s{s}{s} (Esc cancela)", .{
+            self.auto_retry_attempt,
+            delay_s,
+            if (clock.len > 0) " · " else "",
+            clock,
+        });
+        defer self.alloc.free(tail);
+        try self.writeApiErrorLineWithTail(err, provider_text, ctx, tail, ui_render.warning_style, "⚠ ");
+        const cause_len = @min(err_name.len, self.auto_retry_cause_buf.len);
+        @memcpy(self.auto_retry_cause_buf[0..cause_len], err_name[0..cause_len]);
+        self.auto_retry_cause_len = cause_len;
+        // Lo hecho hasta aquí queda en disco antes de una espera que puede
+        // durar minutos.
+        self.syncSession();
+        switch (try self.waitAutoRetry(delay_s)) {
+            .elapsed, .steering => return true,
+            .cancelled => {
+                try self.writeApiErrorLineWithTail(err, provider_text, ctx, "reintento automático cancelado; el turno se cerró", ui_render.red_style, "");
+                self.resetAutoRetry();
+                return false;
+            },
+        }
+    }
+
+    /// Espera del reintento automático: repinta (el label cuenta atrás),
+    /// mira el Esc y el steering. Sin hilo: no hay request en vuelo.
+    fn waitAutoRetry(self: *ThriftyApp, delay_s: u64) !AutoRetryWait {
+        const now_ms: i64 = @intFromFloat(fsutil.nowF64() * 1000);
+        self.auto_retry_until_ms = now_ms + @as(i64, @intCast(delay_s * 1000));
+        defer self.auto_retry_until_ms = 0;
+        try self.paintFrame();
+        while (true) {
+            if (self.pollCancelled()) return .cancelled;
+            if (self.hasSteeringForModel()) return .steering;
+            const left = self.auto_retry_until_ms - @as(i64, @intFromFloat(fsutil.nowF64() * 1000));
+            if (left <= 0) return .elapsed;
+            sleepMs(@intCast(@min(left, @as(i64, @intCast(self.turnRepaintMs(query_repaint_ms))))));
+            try self.paintFrame();
+        }
     }
 
     /// Registra el costo reportado por el modelo (extra.cost) — una vez
@@ -8587,9 +8780,17 @@ pub const ThriftyApp = struct {
     /// proveedor. `ctx` es la ruta del modelo: en una ruta directa un 401
     /// nombra la clave, no al gateway local. La TUI sigue viva.
     fn writeApiErrorNotice(self: *ThriftyApp, err: anyerror, provider_text: []const u8, ctx: root.models.model_registry.ErrorContext) !void {
+        const reg = root.models.model_registry;
+        const tail: []const u8 = if (reg.isTransientFailure(@errorName(err), provider_text, ctx)) "el turno se cerró; reintenta" else "el turno se cerró";
+        try self.writeApiErrorLineWithTail(err, provider_text, ctx, tail, ui_render.red_style, "");
+    }
+
+    /// Fila del error de API con la cola y el estilo pedidos (el reintento
+    /// automático la pinta en amarillo con «reintento automático N en Ns»).
+    fn writeApiErrorLineWithTail(self: *ThriftyApp, err: anyerror, provider_text: []const u8, ctx: root.models.model_registry.ErrorContext, tail: []const u8, style: []const u8, lead: []const u8) !void {
         try self.ensureBlankLineBefore();
         const reg = root.models.model_registry;
-        const base = try reg.apiErrorLineFor(self.alloc, @errorName(err), provider_text, ctx);
+        const base = try reg.apiErrorLineWithTail(self.alloc, @errorName(err), provider_text, ctx, tail);
         defer self.alloc.free(base);
         // Aclaración del catálogo (p. ej. "por antigravity está como X-high"),
         // solo cuando el fallo es real, explicado y pasó por el gateway.
@@ -8597,8 +8798,9 @@ pub const ThriftyApp = struct {
             if (reg.find(self.current_model_name)) |e| e.note else ""
         else
             "";
-        const row = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}{s}{s}\n", .{
-            ui_render.red_style,
+        const row = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}{s}{s}{s}\n", .{
+            style,
+            lead,
             base,
             if (extra.len > 0) " · " else "",
             extra,
@@ -10621,6 +10823,17 @@ pub const ThriftyApp = struct {
     /// «• Thinking» (politica-reintentos) — un 503 con su espera visible en
     /// vez de un spinner mudo. null si no hay nada que mostrar.
     fn turnActivityLabel(self: *ThriftyApp) ?[]const u8 {
+        // Espera del reintento automático del paso: gana a todo, con su
+        // cuenta atrás.
+        if (self.auto_retry_until_ms > 0) {
+            const now_ms: i64 = @intFromFloat(root.fsutil.nowF64() * 1000);
+            const left_s: u64 = @intCast(@max(0, self.auto_retry_until_ms - now_ms + 999) / 1000);
+            return std.fmt.bufPrint(&self.retry_label_buf, "⚠ reintento automático {d} en {d}s · {s} · Esc cancela", .{
+                self.auto_retry_attempt,
+                left_s,
+                self.auto_retry_cause_buf[0..self.auto_retry_cause_len],
+            }) catch null;
+        }
         const retry = &self.ib.retry;
         const attempt = retry.attempt.load(.acquire);
         if (self.thinking and attempt > 0) {

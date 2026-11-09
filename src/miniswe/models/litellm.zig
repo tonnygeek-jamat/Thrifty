@@ -37,9 +37,15 @@ pub const Request = struct {
     /// Abort del usuario (InterruptBuffer.abort): el transporte real corta
     /// el request en vuelo y runTransport no reintenta.
     cancel: ?*const std.atomic.Value(bool) = null,
-    /// Plazo total del request en segundos (0 = sin plazo). Vencido, el
-    /// transporte real devuelve error.HttpTimeout.
+    /// Plazo de INACTIVIDAD del request en segundos (0 = sin plazo): tanto
+    /// tiempo sin recibir un solo byte. Un streaming que sigue mandando
+    /// razonamiento no vence. Vencido, el transporte real devuelve
+    /// error.HttpTimeout («sin respuesta en Ns»).
     timeout_s: u32 = 0,
+    /// Tope TOTAL del request en segundos (0 = sin tope), por si un stream
+    /// vivo nunca termina. Vencido, el transporte real devuelve
+    /// error.HttpDeadlineExceeded.
+    total_timeout_s: u32 = 0,
     /// Reintento en vuelo (InterruptBuffer.retry): el bucle de reintentos
     /// publica aquí el estado que el footer pinta (politica-reintentos).
     retry: ?*exceptions.RetryStatus = null,
@@ -97,17 +103,46 @@ fn realCall(_: *anyopaque, alloc: std.mem.Allocator, req: Request) anyerror!Resp
         live.assembler = sse_stream.Assembler.init(alloc, .{ .ctx = &live, .push = LiveReasoning.push });
         sink = .{ .ctx = &live, .write = LiveReasoning.write };
     }
-    const res = try httpclient.post(alloc, req.url, req.body, .{ .headers = extra, .cancel = req.cancel, .timeout_seconds = req.timeout_s, .body_sink = sink, .keep_alive = req.keep_alive });
+    const res = httpclient.post(alloc, req.url, req.body, .{
+        .headers = extra,
+        .cancel = req.cancel,
+        .idle_timeout_seconds = req.timeout_s,
+        .timeout_seconds = req.total_timeout_s,
+        .body_sink = sink,
+        .keep_alive = req.keep_alive,
+    }) catch |err| return switch (err) {
+        // Inactividad = «sin respuesta en Ns» (el error de siempre); el
+        // plazo total de httpclient es el tope de seguridad.
+        error.HttpIdleTimeout => error.HttpTimeout,
+        error.HttpTimeout => error.HttpDeadlineExceeded,
+        else => err,
+    };
     return .{ .status = res.status, .body = res.body, .retry_after_s = res.retry_after_s };
 }
 
-/// Plazo por defecto de un request al modelo, como el SDK de OpenAI. No hay
-/// streaming: el plazo es total y un razonamiento largo de GLM tarda minutos
-/// legítimamente, así que 120 s cortaría respuestas válidas.
+/// Plazo de INACTIVIDAD por defecto de un request al modelo: 600 s sin
+/// recibir un solo byte. Antes era un plazo total y cortaba respuestas
+/// válidas en streaming: Opus con esfuerzo max genera 50k tokens de
+/// razonamiento en ~8 min y el siguiente paso pasaba de 600 s (sesión
+/// j58y71hh, 2026-11-08: dos cortes seguidos y el turno muerto toda la
+/// noche).
 pub const default_http_timeout_s: u32 = 600;
 
-/// Plazo del request: `model_kwargs.timeout` (segundos, > 0, semántica de
-/// litellm) > env THRIFTY_HTTP_TIMEOUT (0 = sin plazo) > 600 s.
+/// Tope TOTAL por defecto de un request (1 h): solo para un stream vivo que
+/// nunca termina; una respuesta legítima no se acerca.
+pub const default_http_total_timeout_s: u32 = 3600;
+
+/// Tope total del request: env THRIFTY_HTTP_TOTAL_TIMEOUT (0 = sin tope) >
+/// 3600 s. Un valor inválido cae al default.
+pub fn resolveHttpTotalTimeout(env: *const EnvMap) u32 {
+    if (env.get("THRIFTY_HTTP_TOTAL_TIMEOUT")) |v| {
+        if (std.fmt.parseInt(u32, std.mem.trim(u8, v, " \t"), 10)) |n| return n else |_| {}
+    }
+    return default_http_total_timeout_s;
+}
+
+/// Plazo de inactividad del request: `model_kwargs.timeout` (segundos, > 0)
+/// > env THRIFTY_HTTP_TIMEOUT (0 = sin plazo) > 600 s.
 pub fn resolveHttpTimeout(model_kwargs: Value, env: *const EnvMap) u32 {
     if (model_kwargs == .object) {
         if (model_kwargs.object.get("timeout")) |t| {
@@ -221,6 +256,24 @@ pub fn isZaiQuotaExhausted(body: []const u8) bool {
 
 /// Formato de timeoutErrorText, para escribirlo directo en el Slot del modelo.
 pub const timeout_error_fmt = "Timeout: sin respuesta en {d}s";
+
+/// Texto del tope total vencido (error.HttpDeadlineExceeded).
+pub const deadline_error_fmt = "Timeout: la respuesta superó el plazo total de {d}s";
+
+/// ¿El error del transporte es un plazo vencido (inactividad o tope total)?
+/// Los dos se tratan igual en los bucles de reintento.
+pub fn isTransportTimeout(err: anyerror) bool {
+    return err == error.HttpTimeout or err == error.HttpDeadlineExceeded;
+}
+
+/// Escribe en `slot` el texto del plazo que venció.
+pub fn printTimeoutText(slot: anytype, err: anyerror, req: Request) void {
+    if (err == error.HttpDeadlineExceeded) {
+        slot.print(deadline_error_fmt, .{req.total_timeout_s});
+    } else {
+        slot.print(timeout_error_fmt, .{req.timeout_s});
+    }
+}
 
 /// Capacidades de los textos de error de los modelos HTTP (error_text.Slot):
 /// el cuerpo del proveedor se trunca a lo que quepa.
@@ -758,8 +811,10 @@ pub const LitellmModel = struct {
     cost_error: CostErrorSlot = .{},
     auth_error: ProviderErrorSlot = .{},
     provider_error: ProviderErrorSlot = .{},
-    /// Plazo de cada request (resolveHttpTimeout, fijado en init).
+    /// Plazo de inactividad de cada request (resolveHttpTimeout, fijado en init).
     timeout_s: u32 = default_http_timeout_s,
+    /// Tope total de cada request (resolveHttpTotalTimeout, fijado en init).
+    total_timeout_s: u32 = default_http_total_timeout_s,
     /// El proveedor rechazó el streaming y el mismo request sin él salió
     /// bien: este modelo ya no lo pide (la vista previa queda en «Thinking»).
     stream_unsupported: bool = false,
@@ -800,6 +855,7 @@ pub const LitellmModel = struct {
             .runtime = runtime,
         };
         self.timeout_s = resolveHttpTimeout(self.opts.model_kwargs, &self.env);
+        self.total_timeout_s = resolveHttpTotalTimeout(&self.env);
         // litellm_model.py:61-62: registro de costos en el init
         if (self.opts.litellm_model_registry) |reg| {
             loadRegistryFile(alloc, reg) catch {};
@@ -952,10 +1008,12 @@ pub const LitellmModel = struct {
             } else |err| {
                 if (err == error.Aborted) return error.Aborted;
                 if (req.cancel) |c| if (c.load(.acquire)) return error.Aborted;
-                // Plazo vencido: un reintento como mucho (si no, 10 × 600 s).
-                if (err == error.HttpTimeout) {
+                // Plazo vencido (inactividad o tope total): un reintento como
+                // mucho aquí; la TUI reintenta el paso después con su propio
+                // backoff (reintento automático).
+                if (isTransportTimeout(err)) {
                     timeouts += 1;
-                    self.provider_error.print(timeout_error_fmt, .{req.timeout_s});
+                    printTimeoutText(&self.provider_error, err, req);
                     if (timeouts >= max_timeouts_per_query) return error.TimeoutError;
                     const d = state.recordError(error.TimeoutError, struct {
                         fn f(_: anyerror) bool {
@@ -1082,7 +1140,7 @@ pub const LitellmModel = struct {
             try custom_auth.append(alloc, .{ .name = "authorization", .value = bearer });
             auth = custom_auth.items;
         }
-        const req = Request{ .url = url, .headers = auth, .body = "", .cancel = &ib.abort, .timeout_s = self.timeout_s, .retry = @constCast(&ib.retry), .keep_alive = keepAliveFrom(&self.env) };
+        const req = Request{ .url = url, .headers = auth, .body = "", .cancel = &ib.abort, .timeout_s = self.timeout_s, .total_timeout_s = self.total_timeout_s, .retry = @constCast(&ib.retry), .keep_alive = keepAliveFrom(&self.env) };
         const tap = streamTapFor(ib, self.opts.model_kwargs, self.stream_unsupported);
 
         const response = try self.sendChat(alloc, &body, req, tap);
@@ -1293,7 +1351,7 @@ pub const LitellmTextbasedModel = struct {
         const base = providerBaseUrl(self.inner.opts.model_name, &self.inner.env);
         const url = try chatCompletionsUrl(alloc, base);
         const auth = try authHeaders(alloc, self.inner.opts.model_name, &self.inner.env);
-        const req = Request{ .url = url, .headers = auth, .body = "", .cancel = &ib.abort, .timeout_s = self.inner.timeout_s, .retry = @constCast(&ib.retry), .keep_alive = keepAliveFrom(&self.inner.env) };
+        const req = Request{ .url = url, .headers = auth, .body = "", .cancel = &ib.abort, .timeout_s = self.inner.timeout_s, .total_timeout_s = self.inner.total_timeout_s, .retry = @constCast(&ib.retry), .keep_alive = keepAliveFrom(&self.inner.env) };
         const tap = streamTapFor(ib, self.inner.opts.model_kwargs, self.inner.stream_unsupported);
 
         const response = try self.inner.sendChat(alloc, &body, req, tap);
