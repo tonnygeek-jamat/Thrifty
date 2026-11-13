@@ -33,6 +33,7 @@ pub const bold_style = "\x1b[1m";
 pub const ask_activity_label = "⏺ Asking";
 
 const user_message_card = @import("assistant/user_message_card.zig");
+const legacy_theme = @import("theme.zig");
 
 pub const welcome_message_reserved_rows: u16 = 11;
 
@@ -57,6 +58,11 @@ pub var approval_button_inactive_style: []const u8 = shared_theme.fx_dark.approv
 pub var selected_completion_style: []const u8 = shared_theme.fx_dark.selected_completion_style;
 // Statusbar permissions "auto": a step brighter than the statusline gray.
 pub var permission_auto_style: []const u8 = shared_theme.fx_dark.permission_auto_style;
+pub var user_card_marker_style: []const u8 = shared_theme.fx_dark.user_card_marker_style;
+pub var user_card_accent_style: []const u8 = shared_theme.fx_dark.user_card_accent_style;
+pub var tool_stderr_style: []const u8 = shared_theme.fx_dark.tool_stderr_style;
+pub var link_style: []const u8 = shared_theme.fx_dark.link_style;
+pub var thrifty_theme_active: bool = false;
 var active_terminal_background: ?TerminalRgb = null;
 
 var truecolor_enabled: bool = true;
@@ -102,10 +108,15 @@ pub fn applyTheme(theme: shared_theme.Theme, terminal_bg: ?TerminalRgb) void {
     approval_button_inactive_style = theme.approval_button_inactive_style;
     selected_completion_style = theme.selected_completion_style;
     permission_auto_style = theme.permission_auto_style;
+    user_card_marker_style = theme.user_card_marker_style;
+    user_card_accent_style = theme.user_card_accent_style;
+    tool_stderr_style = theme.tool_stderr_style;
+    link_style = theme.link_style;
+    thrifty_theme_active = std.mem.startsWith(u8, theme.name, "thrifty-");
 
     // Terminal-following defaults keep diff markers monochrome. An explicit
     // light/dark pin or named theme enables its green/red marker colors.
-    const theme_selected = shared_theme.variantPinned() or shared_theme.sourceName() != null;
+    const theme_selected = shared_theme.variantPinned() or shared_theme.sourceName() != null or std.mem.startsWith(u8, theme.name, "thrifty-");
     if (!theme_selected) {
         diff_added_marker_style = "";
         diff_removed_marker_style = "";
@@ -118,6 +129,7 @@ pub fn applyTheme(theme: shared_theme.Theme, terminal_bg: ?TerminalRgb) void {
     }
 
     user_message_card.applyTheme(theme, terminal_bg);
+    legacy_theme.applyPalette(theme);
 }
 
 pub fn themeNeedsUpdate(light: bool, terminal_bg: ?TerminalRgb) bool {
@@ -228,6 +240,7 @@ pub const StatuslineItems = struct {
     /// una sola coma respecto al contrato anterior.
     compaction_count: u32 = 0,
     session_title: ?[]const u8 = null,
+    indexing_label: ?[]const u8 = null,
 };
 
 /// Cell budget for the session title segment. The title is capped at 8 words
@@ -446,6 +459,17 @@ fn appendSessionStatusSegments(
         }
     }
     appendWorkspaceIdentity(out, end, status_limit, statusline);
+    if (statusline.indexing_label) |lbl| {
+        if (lbl.len > 0) {
+            const used_w = display_width.visibleWidthIgnoringAnsi(out[0..end.*]);
+            const lbl_w = display_width.visibleWidth(lbl);
+            if (used_w + 3 + lbl_w <= status_limit) {
+                var ibuf: [96]u8 = undefined;
+                const styled = std.mem.print(&ibuf, "{s}{s}{s}", .{ user_card_accent_style, lbl, statusline_style }) catch lbl;
+                appendStatusSegment(out, end, styled);
+            }
+        }
+    }
 }
 
 pub const subagent_status_width: u16 = 200;

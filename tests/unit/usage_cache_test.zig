@@ -481,3 +481,44 @@ test "/usage con una sola llamada no inventa flecha ni relleno" {
     const text = try app.transcriptTextForTesting(alloc);
     try testing.expect(std.mem.indexOf(u8, text, "cache hit \u{2587} 80%") != null);
 }
+
+test "usageCardText pinta barra visual de cache hit manteniendo contratos" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const msgs = [_]std.json.Value{
+        try billedMessage(alloc, "assistant", 10_000, 200, 8_000),
+    };
+    var app = try appWith(alloc, &msgs);
+    defer app.deinit();
+
+    const card = try app.usageCardText(alloc);
+    try testing.expect(std.mem.indexOf(u8, card, "cached 8k 80% · fresh 2k") != null);
+    try testing.expect(std.mem.indexOf(u8, card, "█") != null);
+    try testing.expect(std.mem.indexOf(u8, card, "░") != null);
+}
+
+test "buildSessionStatusLine muestra indexing_label sólo cuando está presente" {
+    var buf_on: [200]u8 = undefined;
+    const with_idx = ui_render.buildSessionStatusLine(
+        "openai/gpt-5",
+        .auto,
+        false,
+        .{ .indexing_label = "grepy indexing" },
+        100,
+        &buf_on,
+    );
+    try testing.expect(std.mem.indexOf(u8, with_idx, "grepy indexing") != null);
+
+    var buf_off: [200]u8 = undefined;
+    const without_idx = ui_render.buildSessionStatusLine(
+        "openai/gpt-5",
+        .auto,
+        false,
+        .{},
+        100,
+        &buf_off,
+    );
+    try testing.expect(std.mem.indexOf(u8, without_idx, "grepy indexing") == null);
+}

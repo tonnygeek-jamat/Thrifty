@@ -118,7 +118,7 @@ pub inline fn composeModelMenuRow(
     if (width == 0 or row_index >= row_count) return row;
 
     const layout = ModelMenuLayout.build(projection, row_count);
-    if (layout.show_header and row_index == 0) return composeHeaderRow(alloc, projection, width);
+    if (layout.show_header and row_index == 0) return composeHeaderRow(alloc, projection, layout, width);
     if (projection.load_state != .ready or layout.match_count == 0) {
         if (layout.state_row == row_index) return composeStateRow(alloc, projection, width);
         if (layout.status_row == row_index) {
@@ -160,7 +160,7 @@ pub inline fn composeModelMenuRow(
     return row;
 }
 
-fn composeHeaderRow(alloc: Allocator, projection: ModelMenuProjection, width: u16) !std.ArrayList(u8) {
+fn composeHeaderRow(alloc: Allocator, projection: ModelMenuProjection, layout: ModelMenuLayout, width: u16) !std.ArrayList(u8) {
     var row: std.ArrayList(u8) = .empty;
     defer row.deinit(alloc);
     try appendHeaderTitle(alloc, &row, projection.filteredItemCount());
@@ -202,6 +202,22 @@ fn composeHeaderRow(alloc: Allocator, projection: ModelMenuProjection, width: u1
     if (end < tabs.len) {
         try row.appendSlice(alloc, "  ");
         try appendProviderOverflowMarker(alloc, &row);
+    } else if (ui_render.thrifty_theme_active) {
+        const window_start = list_window.updateEdgeStart(
+            projection.window_start,
+            layout.match_count,
+            layout.selected,
+            layout.visible_items,
+        );
+        try row_text.appendHeaderRangeIfFits(
+            alloc,
+            &row,
+            window_start,
+            layout.visible_items,
+            layout.match_count,
+            width,
+            ui_render.tag_style,
+        );
     }
     return cloneClippedRow(alloc, row.items, width);
 }
@@ -230,7 +246,7 @@ const ProviderTabs = struct {
 };
 
 fn appendHeaderTitle(alloc: Allocator, row: *std.ArrayList(u8), count: usize) !void {
-    try row.appendSlice(alloc, ui_render.selected_completion_style);
+    try row.appendSlice(alloc, if (ui_render.thrifty_theme_active) ui_render.subtitle_style else ui_render.selected_completion_style);
     var buf: [48]u8 = undefined;
     const title = std.mem.print(&buf, "Models {d}", .{count}) catch "Models";
     try row.appendSlice(alloc, title);
@@ -868,4 +884,32 @@ test "model menu keeps only compact facts beside the model" {
     try std.testing.expect(std.mem.find(u8, title.items, "Reasoning") == null);
     try std.testing.expect(std.mem.find(u8, title.items, "Vision") == null);
     try std.testing.expect(std.mem.find(u8, title.items, "Tools") == null);
+}
+
+test "model menu header colors title and shows scroll range under thrifty theme" {
+    const alloc = std.testing.allocator;
+    const thrifty_theme = @import("../shared/thrifty_theme.zig");
+    const base_theme = @import("../shared/theme.zig");
+    defer ui_render.applyTheme(base_theme.fx_dark, null);
+    ui_render.applyTheme(thrifty_theme.builtin(false), null);
+
+    const caps = model_capabilities.Capabilities{};
+    const items = [_]model_cache_runtime.ModelMenuItem{
+        .{ .id = @constCast("anthropic/m1"), .provider = "anthropic", .capabilities = caps },
+        .{ .id = @constCast("anthropic/m2"), .provider = "anthropic", .capabilities = caps },
+        .{ .id = @constCast("anthropic/m3"), .provider = "anthropic", .capabilities = caps },
+        .{ .id = @constCast("anthropic/m4"), .provider = "anthropic", .capabilities = caps },
+    };
+    const projection: ModelMenuProjection = .{
+        .active = true,
+        .load_state = .ready,
+        .items = &items,
+    };
+
+    var header = try composeModelMenuRow(alloc, projection, 0, 100, 4);
+    defer header.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, header.items, ui_render.subtitle_style) != null);
+    try std.testing.expect(std.mem.find(u8, header.items, "Models 4") != null);
+    try std.testing.expect(std.mem.find(u8, header.items, ui_render.tag_style) != null);
+    try std.testing.expect(std.mem.find(u8, header.items, "1–2/4") != null);
 }

@@ -1189,3 +1189,30 @@ test "dos búsquedas Grepy de una respuesta corren en grupo y se pintan como Gre
     try expectContains(toolResultText(app, "call_0"), "GREPY-UNO");
     try expectContains(toolResultText(app, "call_1"), "GREPY-DOS");
 }
+
+test "Group.slotVisualStatus expone estados pending, completed y cancelled sin carreras" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const env = try miniswe.environments.local.LocalEnvironment.init(alloc, .{ .timeout = 10 });
+    const single = [_][]const u8{"echo alfa"};
+    var g_ok = try miniswe.tui.parallel_execution.Group.init(alloc, .{ .local = env }, ".", &single, 1);
+    defer g_ok.deinit(alloc);
+
+    try testing.expectEqual(miniswe.tui.parallel_execution.SlotVisualStatus.pending, g_ok.slotVisualStatus(0));
+    try testing.expectEqual(miniswe.tui.parallel_execution.SlotVisualStatus.pending, g_ok.slotVisualStatus(99));
+    g_ok.pump();
+    g_ok.join();
+    try testing.expectEqual(miniswe.tui.parallel_execution.SlotVisualStatus.completed, g_ok.slotVisualStatus(0));
+
+    const pair = [_][]const u8{ "echo uno", "echo dos" };
+    var g_abort = try miniswe.tui.parallel_execution.Group.init(alloc, .{ .local = env }, ".", &pair, 1);
+    defer g_abort.deinit(alloc);
+
+    g_abort.abort();
+    g_abort.pump();
+    g_abort.join();
+    try testing.expectEqual(miniswe.tui.parallel_execution.SlotVisualStatus.cancelled, g_abort.slotVisualStatus(0));
+    try testing.expectEqual(miniswe.tui.parallel_execution.SlotVisualStatus.cancelled, g_abort.slotVisualStatus(1));
+}

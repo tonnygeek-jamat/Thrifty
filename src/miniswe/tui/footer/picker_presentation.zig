@@ -1251,10 +1251,29 @@ pub fn composeSlashMenuHeaderRow(
     else
         content_width;
 
-    try row.appendSlice(alloc, ui_render.dim_style);
-    try row_text.appendSingleLineEllipsized(alloc, &row, left, left_width);
+    if (ui_render.thrifty_theme_active and display_width.visibleWidthIgnoringAnsi(left) <= left_width) {
+        if (std.mem.indexOfScalar(u8, left, ' ')) |space_idx| {
+            if (space_idx > 0 and space_idx + 1 < left.len and std.ascii.isDigit(left[space_idx + 1])) {
+                try row.appendSlice(alloc, ui_render.subtitle_style);
+                try row.appendSlice(alloc, left[0..space_idx]);
+                try row.appendSlice(alloc, ui_render.dim_style);
+                try row.appendSlice(alloc, left[space_idx..]);
+            } else {
+                try row.appendSlice(alloc, ui_render.dim_style);
+                try row.appendSlice(alloc, left);
+            }
+        } else {
+            try row.appendSlice(alloc, ui_render.subtitle_style);
+            try row.appendSlice(alloc, left);
+            try row.appendSlice(alloc, ui_render.dim_style);
+        }
+    } else {
+        try row.appendSlice(alloc, ui_render.dim_style);
+        try row_text.appendSingleLineEllipsized(alloc, &row, left, left_width);
+    }
     if (range_width > 0 and content_width > range_width + 2) {
         try appendSpacesToVisibleWidth(alloc, &row, content_width - range_width);
+        if (ui_render.thrifty_theme_active) try row.appendSlice(alloc, ui_render.tag_style);
         try row.appendSlice(alloc, range);
     }
     try row.appendSlice(alloc, ui_render.reset_style);
@@ -1426,7 +1445,7 @@ fn composeSlashMenuRow(
     }
     if (show_metadata) {
         try appendSpacesToVisibleWidth(alloc, &row, metadata_start);
-        try row.appendSlice(alloc, ui_render.dim_style);
+        try row.appendSlice(alloc, if (ui_render.thrifty_theme_active and selected) ui_render.subtitle_style else ui_render.dim_style);
         try row.appendSlice(alloc, content.metadata);
     }
     try row.appendSlice(alloc, ui_render.reset_style);
@@ -2790,4 +2809,39 @@ test "partially visible auth picker shows a source window without duplicates" {
     var scrolled_selected = try composeAuthPickerRow(alloc, scrolled_view, 3, 4, 80);
     defer scrolled_selected.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, scrolled_selected.items, credentials.sourceLabel(.stored_key)) != null);
+}
+
+test "slash menu colors header noun range and selected metadata under thrifty theme" {
+    const alloc = std.testing.allocator;
+    const thrifty_theme = @import("../shared/thrifty_theme.zig");
+    const base_theme = @import("../shared/theme.zig");
+    defer ui_render.applyTheme(base_theme.fx_dark, null);
+    ui_render.applyTheme(thrifty_theme.builtin(false), null);
+
+    const layout: SlashMenuLayout = .{
+        .row_count = 7,
+        .selectable_rows = 6,
+        .show_header = true,
+        .selected = 0,
+        .command_count = 8,
+        .result_count = 8,
+        .window = pickerWindow(8, 0, 6),
+    };
+    var header = try composeSlashMenuHeaderRow(alloc, "/", layout, 80);
+    defer header.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, header.items, ui_render.subtitle_style) != null);
+    try std.testing.expect(std.mem.find(u8, header.items, "Commands") != null);
+    try std.testing.expect(std.mem.find(u8, header.items, ui_render.tag_style) != null);
+    try std.testing.expect(std.mem.find(u8, header.items, "1–6") != null);
+
+    const content: SlashMenuRowContent = .{
+        .label = "/theme",
+        .description = "Switch color theme",
+        .metadata = "builtin",
+    };
+    var row = try composeSlashMenuRow(alloc, content, true, .{ .label = 12, .metadata = 8 }, 80);
+    defer row.deinit(alloc);
+    try std.testing.expect(std.mem.startsWith(u8, row.items, ui_render.selected_completion_style));
+    try std.testing.expect(std.mem.find(u8, row.items, ui_render.subtitle_style) != null);
+    try std.testing.expect(std.mem.find(u8, row.items, "builtin") != null);
 }

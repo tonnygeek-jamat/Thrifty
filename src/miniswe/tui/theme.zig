@@ -44,10 +44,9 @@ pub var approval_button_inactive_style: []const u8 = palette.fx_dark.approval_bu
 pub var selected_completion_style: []const u8 = palette.fx_dark.selected_completion_style;
 pub var permission_auto_style: []const u8 = palette.fx_dark.permission_auto_style;
 
-/// Activa el tema builtin (fx applyTheme): reasigna TODOS los alias en vivo.
-pub fn applyTheme(light: bool) void {
-    const t = palette.builtin(light);
-    is_light = light;
+/// Sincroniza TODOS los alias en vivo desde una paleta `Theme` dada.
+pub fn applyPalette(t: palette.Theme) void {
+    is_light = t.light;
     divider_style = t.divider_style;
     hint_style = t.hint_style;
     statusline_style = t.statusline_style;
@@ -65,6 +64,11 @@ pub fn applyTheme(light: bool) void {
     approval_button_inactive_style = t.approval_button_inactive_style;
     selected_completion_style = t.selected_completion_style;
     permission_auto_style = t.permission_auto_style;
+}
+
+/// Activa el tema builtin (fx applyTheme): reasigna TODOS los alias en vivo.
+pub fn applyTheme(light: bool) void {
+    applyPalette(palette.builtin(light));
 }
 
 test "theme pins the fx_dark palette bytes" {

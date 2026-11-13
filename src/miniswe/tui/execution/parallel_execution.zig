@@ -755,6 +755,14 @@ pub const Completed = struct {
 
 const SlotState = enum { pending, started, cancelled, spawn_failed };
 
+pub const SlotVisualStatus = enum(u8) {
+    pending = 0,
+    running = 1,
+    completed = 2,
+    failed = 3,
+    cancelled = 4,
+};
+
 const Slot = struct {
     arena: std.heap.ArenaAllocator,
     cmd: []const u8,
@@ -764,6 +772,9 @@ const Slot = struct {
     thread: ?std.Thread = null,
     /// Solo lo escribe el dueño.
     state: SlotState = .pending,
+    /// Estado visual publicado atómicamente por el hilo trabajador (0 = en
+    /// curso/pendiente, 2 = completado, 3 = fallido, 4 = cancelado).
+    done_status: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
     /// Abort de Esc y la interrupción que levante el entorno, por comando:
     /// cada hilo escribe solo en la suya.
     ib: exceptions.InterruptBuffer = .{},
@@ -913,10 +924,34 @@ pub const Group = struct {
         }
         return .{ .completed = .{ .out = out, .interrupt = interrupt } };
     }
+
+    /// Estado visual seguro para leer desde el hilo de la UI entre `pump` y `join`.
+    pub fn slotVisualStatus(self: *const Group, index: usize) SlotVisualStatus {
+        if (index >= self.slots.len) return .pending;
+        const slot = &self.slots[index];
+        return switch (slot.done_status.load(.acquire)) {
+            2 => .completed,
+            3 => .failed,
+            4 => .cancelled,
+            else => switch (slot.state) {
+                .pending => .pending,
+                .started => .running,
+                .cancelled => .cancelled,
+                .spawn_failed => .failed,
+            },
+        };
+    }
 };
 
 fn workerMain(group: *Group, slot: *Slot) void {
     defer {
+        const visual_code: u8 = if (slot.cancelled_before_start or slot.aborted_at_error)
+            @intFromEnum(SlotVisualStatus.cancelled)
+        else if (slot.err != null)
+            @intFromEnum(SlotVisualStatus.failed)
+        else
+            @intFromEnum(SlotVisualStatus.completed);
+        slot.done_status.store(visual_code, .release);
         _ = group.finished.fetchAdd(1, .release);
         std.Io.futexWake(io_mod.getIo(), u32, &group.finished.raw, std.math.maxInt(u32));
     }

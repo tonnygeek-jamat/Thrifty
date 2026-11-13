@@ -175,3 +175,38 @@ test "nota de entorno sin límite: lo dice y explica cómo esperar y lanzar serv
     try testing.expect(std.mem.indexOf(u8, note45, "killed after 45 s.") != null);
     try testing.expect(std.mem.indexOf(u8, note45, "no time limit") == null);
 }
+
+test "auto_retry_until_ms y compactación reflejan estado vivo en Thinking y footer" {
+    const render = miniswe.tui.render;
+    const thrifty = miniswe.tui.thrifty_theme;
+    defer render.applyTheme(miniswe.tui.theme.palette.fx_dark, null);
+    render.applyTheme(thrifty.builtin(false), null);
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const app = try app_mod.ThriftyApp.init(alloc, .{ .rows = 24, .cols = 80 });
+    defer app.deinit();
+
+    var should_exit = false;
+    const cb = app.callbacks(&should_exit);
+
+    const now_ms = app_mod.ThriftyApp.nowMillisForTesting();
+    app.auto_retry_until_ms = now_ms + 5_500;
+    const plan_proj = app.footerPlannerInput().activity_projection;
+    try testing.expect(plan_proj == .turn_thinking);
+    try testing.expect(plan_proj.turn_thinking.tone == .warning);
+    try cb.commit_frame(cb.ctx);
+    const retry_wire = app.frameBytes();
+    try testing.expect(std.mem.indexOf(u8, retry_wire, "reintento automático") != null);
+    try testing.expect(std.mem.indexOf(u8, retry_wire, render.warning_style) != null);
+
+    app.auto_retry_until_ms = 0;
+    const op_id = app.compaction_progress.begin(.manual, null, now_ms);
+    app.compaction_progress.running(op_id, .summary);
+    try cb.commit_frame(cb.ctx);
+    const compact_wire = app.frameBytes();
+    try testing.expect(std.mem.indexOf(u8, compact_wire, "Compacting") != null);
+    try testing.expect(std.mem.indexOf(u8, compact_wire, "summarizing context") != null);
+}

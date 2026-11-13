@@ -1532,3 +1532,92 @@ test "el texto del modelo no puede emitir secuencias de terminal" {
     );
     try testing.expectEqualStrings("a\\x1b]52;c;ssh\\x1b\\b\\x1b[2Jc", safe);
 }
+
+test "confirmCommandCardText genera tarjeta con borde ambar y botones de aprobacion" {
+    const thrifty = tui.thrifty_theme;
+    defer tui.render.applyTheme(tui.theme.palette.fx_dark, null);
+    tui.render.applyTheme(thrifty.builtin(false), null);
+
+    const card = try app_mod.ThriftyApp.confirmCommandCardText(testing.allocator, "rm -rf /tmp/x");
+    defer testing.allocator.free(card);
+    try testing.expect(std.mem.indexOf(u8, card, tui.render.warning_style) != null);
+    try testing.expect(std.mem.indexOf(u8, card, "⚠ Approve command?") != null);
+    try testing.expect(std.mem.indexOf(u8, card, "rm -rf /tmp/x") != null);
+    try testing.expect(std.mem.indexOf(u8, card, tui.render.approval_button_active_style) != null);
+    try testing.expect(std.mem.indexOf(u8, card, "[Enter/y] Yes") != null);
+    try testing.expect(std.mem.indexOf(u8, card, "[Esc/n] No") != null);
+}
+
+test "styleDetailOutput colorea diffs y errores sin romper el prefijo del gutter" {
+    const thrifty = tui.thrifty_theme;
+    defer tui.render.applyTheme(tui.theme.palette.fx_dark, null);
+    tui.render.applyTheme(thrifty.builtin(false), null);
+
+    const raw_diff = try std.fmt.allocPrint(
+        testing.allocator,
+        "{s}│ 5 -old{s}\n{s}│ 6 +new{s}\n{s}│ 7   same{s}\n{s}│   ⋯{s}\n",
+        .{
+            tui.render.dim_style, tui.render.reset_style,
+            tui.render.dim_style, tui.render.reset_style,
+            tui.render.dim_style, tui.render.reset_style,
+            tui.render.dim_style, tui.render.reset_style,
+        },
+    );
+    defer testing.allocator.free(raw_diff);
+
+    const styled_diff = try app_mod.ThriftyApp.styleDetailOutput(testing.allocator, "Update", raw_diff);
+    defer testing.allocator.free(styled_diff);
+    try testing.expect(std.mem.indexOf(u8, styled_diff, "│ 6") != null);
+    try testing.expect(std.mem.indexOf(u8, styled_diff, tui.render.diff_removed_style) != null);
+    try testing.expect(std.mem.indexOf(u8, styled_diff, tui.render.diff_added_style) != null);
+    try testing.expect(std.mem.indexOf(u8, styled_diff, tui.render.tag_style) != null);
+
+    const raw_cmd = try std.fmt.allocPrint(
+        testing.allocator,
+        "{s}│ error: boom{s}\n{s}│ ok{s}\n",
+        .{
+            tui.render.dim_style, tui.render.reset_style,
+            tui.render.dim_style, tui.render.reset_style,
+        },
+    );
+    defer testing.allocator.free(raw_cmd);
+
+    const styled_cmd = try app_mod.ThriftyApp.styleDetailOutput(testing.allocator, "Ran", raw_cmd);
+    defer testing.allocator.free(styled_cmd);
+    try testing.expect(std.mem.indexOf(u8, styled_cmd, tui.render.red_style) != null);
+    try testing.expect(std.mem.indexOf(u8, styled_cmd, "│ ok") != null);
+}
+
+test "formatCompactCommandRow colorea el bullet segun resultado manteniendo texto plano" {
+    const thrifty = tui.thrifty_theme;
+    defer tui.render.applyTheme(tui.theme.palette.fx_dark, null);
+    tui.render.applyTheme(thrifty.builtin(false), null);
+
+    const ok_row = try app_mod.ThriftyApp.formatCompactCommandRow(testing.allocator, "Ran ls", false, 0, false);
+    defer testing.allocator.free(ok_row);
+    try testing.expect(std.mem.startsWith(u8, ok_row, tui.render.green_style));
+    const ok_plain = try stripSgr(testing.allocator, ok_row);
+    defer testing.allocator.free(ok_plain);
+    try testing.expectEqualStrings("● Ran ls\n", ok_plain);
+
+    const fail_row = try app_mod.ThriftyApp.formatCompactCommandRow(testing.allocator, "Ran false", false, 2, false);
+    defer testing.allocator.free(fail_row);
+    try testing.expect(std.mem.startsWith(u8, fail_row, tui.render.red_style));
+    const fail_plain = try stripSgr(testing.allocator, fail_row);
+    defer testing.allocator.free(fail_plain);
+    try testing.expectEqualStrings("● Ran false · exit 2\n", fail_plain);
+
+    const grepy_empty_row = try app_mod.ThriftyApp.formatCompactCommandRow(testing.allocator, "Grepy pat", false, 1, true);
+    defer testing.allocator.free(grepy_empty_row);
+    try testing.expect(std.mem.startsWith(u8, grepy_empty_row, tui.render.green_style));
+    const grepy_plain = try stripSgr(testing.allocator, grepy_empty_row);
+    defer testing.allocator.free(grepy_plain);
+    try testing.expectEqualStrings("● Grepy pat\n", grepy_plain);
+
+    const int_row = try app_mod.ThriftyApp.formatCompactCommandRow(testing.allocator, "Ran sleep", true, -1, false);
+    defer testing.allocator.free(int_row);
+    try testing.expect(std.mem.startsWith(u8, int_row, tui.render.warning_style));
+    const int_plain = try stripSgr(testing.allocator, int_row);
+    defer testing.allocator.free(int_plain);
+    try testing.expectEqualStrings("● Ran sleep · interrupted\n", int_plain);
+}

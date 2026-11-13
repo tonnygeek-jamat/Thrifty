@@ -180,6 +180,29 @@ pub fn appendSpacesToColumn(alloc: Allocator, out: *std.ArrayList(u8), target_co
     try out.appendNTimes(alloc, ' ', target_col - current);
 }
 
+/// Appends a right-aligned `{start+1}–{end}/{total}` scroll range if it fits within `width`.
+pub fn appendHeaderRangeIfFits(
+    alloc: Allocator,
+    row: *std.ArrayList(u8),
+    start: usize,
+    visible: usize,
+    total: usize,
+    width: u16,
+    tag_style: []const u8,
+) !void {
+    if (visible == 0 or total <= visible) return;
+    const end = @min(total, start + visible);
+    var buf: [32]u8 = undefined;
+    const range = std.fmt.bufPrint(&buf, "{d}–{d}/{d}", .{ start + 1, end, total }) catch return;
+    const range_width = display_width.visibleWidthIgnoringAnsi(range);
+    const current_width = display_width.visibleWidthIgnoringAnsi(row.items);
+    if (current_width + 2 + range_width > width) return;
+    try row.appendNTimes(alloc, ' ', @as(usize, width) - range_width - current_width);
+    try row.appendSlice(alloc, tag_style);
+    try row.appendSlice(alloc, range);
+    try row.appendSlice(alloc, ui_render.reset_style);
+}
+
 test "footer tiny widths clip prefixes and suppress content units" {
     const alloc = std.testing.allocator;
     const input = "界\xcc\x81\n[Image #5]";

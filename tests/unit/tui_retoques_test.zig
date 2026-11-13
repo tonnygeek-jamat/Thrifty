@@ -536,3 +536,52 @@ test "una respuesta larga hace menos de 24 escrituras grabadas" {
     const text = try app.transcriptTextForTesting(a);
     try testing.expectEqual(@as(usize, 300), std.mem.count(u8, text, "LINEA-LARGA-"));
 }
+
+test "tema thrifty: spinner Braille en turno vivo y estilos en /help conservando contrato" {
+    const render = tui.render;
+    const thrifty = tui.thrifty_theme;
+    defer render.applyTheme(tui.theme.palette.fx_dark, null);
+    render.applyTheme(thrifty.builtin(false), null);
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const app = try app_mod.ThriftyApp.init(a, .{ .rows = 24, .cols = 80 });
+    defer app.deinit();
+
+    app.stream.active = true;
+    app.stream.turn_started_ms = app_mod.ThriftyApp.nowMillisForTesting() - 250;
+    try commitOnce(app);
+    const live_wire = app.frameBytes();
+    const has_braille = for ([_][]const u8{ "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }) |g| {
+        if (std.mem.indexOf(u8, live_wire, g) != null) break true;
+    } else false;
+    try testing.expect(has_braille);
+    try testing.expect(std.mem.indexOf(u8, live_wire, "Thinking") != null);
+
+    app.stream.active = false;
+    app.stream.turn_started_ms = 0;
+    try typeText(app, "/help");
+    try app.ingestByte('\r');
+    const text = try app.transcriptTextForTesting(a);
+    try testing.expect(std.mem.indexOf(u8, text, render.tag_style) != null);
+    try testing.expect(std.mem.indexOf(u8, text, "Keyboard Shortcuts") != null);
+    try testing.expectEqual(app.slash_registry.commands.len, std.mem.count(u8, text, " — "));
+}
+
+test "extractRecentTailLines respeta sobrescritura con CR y preserva orden cronologico" {
+    const lines = try app_mod.ThriftyApp.extractRecentTailLines(
+        testing.allocator,
+        "primera\n10%\r50%\r100%\ntercera\n   \n",
+        40,
+        2,
+    );
+    defer {
+        for (lines) |line| testing.allocator.free(line);
+        testing.allocator.free(lines);
+    }
+    try testing.expectEqual(@as(usize, 2), lines.len);
+    try testing.expectEqualStrings("100%", lines[0]);
+    try testing.expectEqualStrings("tercera", lines[1]);
+}

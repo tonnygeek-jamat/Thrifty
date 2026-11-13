@@ -881,19 +881,24 @@ fn welcomeArtHeader(alloc: std.mem.Allocator, opts: Options) ![]u8 {
     const place = try fitText(alloc, cwd, text_cols, true);
     defer alloc.free(place);
 
+    const art_style: []const u8 = if (ui_render.thrifty_theme_active)
+        (if (ui_render.is_light) "\x1b[38;5;31m" else "\x1b[38;5;81m")
+    else
+        welcome_art_style;
+
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     for (welcome_art_rows, 0..) |art, i| {
-        try out.print(alloc, "{s}{s}{s}{s}", .{ welcome_art_style, art, ui_render.reset_style, welcome_art_gap });
+        try out.print(alloc, "{s}{s}{s}{s}", .{ art_style, art, ui_render.reset_style, welcome_art_gap });
         switch (i) {
             0 => try out.print(alloc, "{s}𝒕hrifty{s}{s} v{s}{s}", .{
                 ui_render.subtitle_style,
                 ui_render.reset_style,
-                ui_render.dim_style,
+                ui_render.tag_style,
                 build_options.app_version,
                 ui_render.reset_style,
             }),
-            1 => try out.appendSlice(alloc, model),
+            1 => try out.print(alloc, "{s}{s}{s}", .{ ui_render.hint_style, model, ui_render.reset_style }),
             2 => try out.print(alloc, "{s}{s}{s}", .{ ui_render.dim_style, place, ui_render.reset_style }),
             else => try out.print(alloc, "{s}Run /help for commands{s}", .{ ui_render.dim_style, ui_render.reset_style }),
         }
@@ -1908,6 +1913,13 @@ pub const ThriftyApp = struct {
     /// Filas de vista previa ya pintadas en este query: la franja no encoge
     /// mientras el modelo piensa (sin brincos si un reintento vacía el tap).
     thinking_preview_peak: u16 = 0,
+    /// Filas de cola en vivo mostradas para el comando activo (0..2).
+    live_tail_peak: u16 = 0,
+    /// Grupo de ejecución paralela activo mientras `runParallelActionBatch` corre.
+    active_parallel_group: ?*const parallel_execution.Group = null,
+    active_parallel_labels: []const []const u8 = &.{},
+    /// Buffer del indicador de indexado de Grepy en la statusline.
+    indexing_badge_buf: [48]u8 = undefined,
     /// Ejecución multitask en paralelo (MULTITASK).
     multitask: bool = true,
     /// Grepy en la lectura: qué líneas de qué archivos (y qué mapas) ya están
@@ -3552,11 +3564,13 @@ pub const ThriftyApp = struct {
             defer help.deinit(self.alloc);
             try help.print(self.alloc, "{s}Commands{s}\n", .{ ui_render.subtitle_style, ui_render.reset_style });
             for (self.slash_registry.commands) |spec| {
-                try help.print(self.alloc, "  {s}{s}{s} — {s}\n", .{
-                    ui_render.dim_style,
+                try help.print(self.alloc, "  {s}{s}{s} — {s}{s}{s}\n", .{
+                    ui_render.tag_style,
                     spec.help_entry orelse spec.command,
                     ui_render.reset_style,
+                    ui_render.system_notice_text_style,
                     spec.completion_description orelse "",
+                    ui_render.reset_style,
                 });
             }
             try help.print(self.alloc, "\n{s}Keyboard Shortcuts{s}\n", .{ ui_render.subtitle_style, ui_render.reset_style });
@@ -3571,11 +3585,15 @@ pub const ThriftyApp = struct {
                 .{ .key = "Tab", .desc = "Complete slash command or file mention" },
             };
             for (key_shortcuts) |ks| {
-                try help.print(self.alloc, "  {s}{s:<10}{s}: {s}\n", .{
-                    ui_render.dim_style,
+                try help.print(self.alloc, "  {s}{s:<10}{s}{s}:{s} {s}{s}{s}\n", .{
+                    ui_render.tag_style,
                     ks.key,
                     ui_render.reset_style,
+                    ui_render.dim_style,
+                    ui_render.reset_style,
+                    ui_render.system_notice_text_style,
                     ks.desc,
+                    ui_render.reset_style,
                 });
             }
             try help.append(self.alloc, '\n');
@@ -4756,6 +4774,7 @@ pub const ThriftyApp = struct {
         // El pie dice qué pasa mientras semble corre (≈0,6 s en caliente).
         self.setCurrentActivityAs("Grepy", "concept orientation");
         defer self.clearCurrentActivity();
+        self.paintFrame() catch {};
         const block = (try self.conceptBlockFor(a, r, query, .{}, grepy_query.orientation_header, 5, grepy_shape.orientation_budget_cp, r.root)) orelse {
             self.logConceptOrientation(a, "none", 1, query.len, 0, t0);
             return null;
@@ -5239,6 +5258,9 @@ pub const ThriftyApp = struct {
             .opts = .{ .envp = self.opts.aider_checker_env, .abort = &self.ib.abort },
         };
         defer batch.arena.deinit();
+        self.setCurrentActivityAs("Aider", "syntax check");
+        defer self.clearCurrentActivity();
+        self.paintFrame() catch {};
         if (std.Thread.spawn(.{}, runAiderChecksThread, .{batch})) |thread| {
             // Repinta cada ~90 ms (reloj, teclado, Esc) y sale en cuanto el
             // revisor termina, como un comando.
@@ -5773,11 +5795,24 @@ pub const ThriftyApp = struct {
         const in_flight: usize = if (semble_calls > 2) 2 else parallel_execution.max_in_flight;
         var group = try parallel_execution.Group.init(self.alloc, env, self.opts.cwd, cmds, in_flight);
         defer group.deinit(self.alloc);
+        const labels = try self.alloc.alloc([]const u8, batch.len);
+        defer self.alloc.free(labels);
         // Grepy conserva el tope del arnés; las lecturas bash, sin límite.
-        for (batch, group.slots) |action, *slot| {
-            if (self.grepyLabelOf(action) != null) slot.timeout_s = harness_command_timeout_s;
+        for (batch, group.slots, labels) |action, *slot, *label| {
+            if (self.grepyLabelOf(action)) |g| {
+                slot.timeout_s = harness_command_timeout_s;
+                label.* = g;
+            } else {
+                label.* = self.commandOf(action);
+            }
         }
         if (self.ib.aborted()) group.abort();
+        self.active_parallel_group = &group;
+        self.active_parallel_labels = labels;
+        defer {
+            self.active_parallel_group = null;
+            self.active_parallel_labels = &.{};
+        }
         // Los hooks de los contratos ven el grupo como "comando en curso".
         self.command_pending.store(true, .release);
         defer self.command_pending.store(false, .release);
@@ -6041,6 +6076,27 @@ pub const ThriftyApp = struct {
         return outcome;
     }
 
+    /// Builds the interactive approval card bytes for `cmd`.
+    pub fn confirmCommandCardText(alloc: std.mem.Allocator, cmd: []const u8) ![]u8 {
+        return std.fmt.allocPrint(
+            alloc,
+            "{s}⚠ Approve command?{s}\n  {s}│{s} {s}{s}{s}\n  {s} [Enter/y] Yes {s}  {s} [Esc/n] No {s}\n",
+            .{
+                ui_render.warning_style,
+                ui_render.reset_style,
+                ui_render.warning_style,
+                ui_render.reset_style,
+                ui_render.bold_style,
+                cmd,
+                ui_render.reset_style,
+                ui_render.approval_button_active_style,
+                ui_render.reset_style,
+                ui_render.approval_button_inactive_style,
+                ui_render.reset_style,
+            },
+        );
+    }
+
     fn confirmCommand(self: *ThriftyApp, cmd: []const u8) !bool {
         if (self.opts.confirm_hook) |hook| {
             const ctx = self.opts.confirm_ctx orelse @as(*anyopaque, @ptrCast(self));
@@ -6058,19 +6114,7 @@ pub const ThriftyApp = struct {
         if (std.c.isatty(0) == 0) return true;
 
         try self.ensureBlankLineBefore();
-        const prompt_str = try std.fmt.allocPrint(
-            self.alloc,
-            "{s}Approve command?{s} {s}{s}{s}\n{s}[Enter/y] Yes   [Esc/n] No{s}\n",
-            .{
-                ui_render.bold_style,
-                ui_render.reset_style,
-                ui_render.tag_style,
-                cmd,
-                ui_render.reset_style,
-                ui_render.dim_style,
-                ui_render.reset_style,
-            },
-        );
+        const prompt_str = try confirmCommandCardText(self.alloc, cmd);
         defer self.alloc.free(prompt_str);
         try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, prompt_str, true, .welcome);
         try self.paintFrame();
@@ -8401,30 +8445,60 @@ pub const ThriftyApp = struct {
             // queda en una fila limpia. El que cortó Esc dice "interrupted"
             // (fx): su -1 no es un fallo del comando.
             const rc = self.returnCodeOf(result.out);
-            const row = if (wasInterrupted(result.out))
-                try std.fmt.allocPrint(self.alloc, "● {s}{s}{s} · interrupted{s}\n", .{
-                    ui_render.dim_style,
-                    phrase,
-                    ui_render.warning_style,
-                    ui_render.reset_style,
-                })
-            else if (rc != 0)
-                try std.fmt.allocPrint(self.alloc, "● {s}{s}{s} · exit {d}{s}\n", .{
-                    ui_render.dim_style,
-                    phrase,
-                    ui_render.red_style,
-                    rc,
-                    ui_render.reset_style,
-                })
-            else
-                try std.fmt.allocPrint(self.alloc, "● {s}{s}{s}\n", .{
-                    ui_render.dim_style,
-                    phrase,
-                    ui_render.reset_style,
-                });
+            const is_grepy_empty = result.label != null and rc == 1 and std.mem.trim(u8, outputTextOf(result.out), " \t\r\n").len == 0;
+            const row = try formatCompactCommandRow(self.alloc, phrase, wasInterrupted(result.out), rc, is_grepy_empty);
             try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, row, true, .tool_status);
             self.alloc.free(row);
         }
+    }
+
+    /// Formats a compact `/tools` row with semantic bullet coloring under `thrifty_theme`.
+    pub fn formatCompactCommandRow(
+        alloc: std.mem.Allocator,
+        phrase: []const u8,
+        interrupted: bool,
+        rc: i64,
+        is_grepy_empty: bool,
+    ) ![]u8 {
+        const failed = !interrupted and rc != 0 and !is_grepy_empty;
+        const bullet_style = if (!ui_render.thrifty_theme_active)
+            ""
+        else if (interrupted)
+            ui_render.warning_style
+        else if (failed)
+            ui_render.red_style
+        else
+            ui_render.green_style;
+        const bullet_reset = if (ui_render.thrifty_theme_active) ui_render.reset_style else "";
+
+        if (interrupted) {
+            return std.fmt.allocPrint(alloc, "{s}●{s} {s}{s}{s} · interrupted{s}\n", .{
+                bullet_style,
+                bullet_reset,
+                ui_render.dim_style,
+                phrase,
+                ui_render.warning_style,
+                ui_render.reset_style,
+            });
+        }
+        if (failed) {
+            return std.fmt.allocPrint(alloc, "{s}●{s} {s}{s}{s} · exit {d}{s}\n", .{
+                bullet_style,
+                bullet_reset,
+                ui_render.dim_style,
+                phrase,
+                ui_render.red_style,
+                rc,
+                ui_render.reset_style,
+            });
+        }
+        return std.fmt.allocPrint(alloc, "{s}●{s} {s}{s}{s}\n", .{
+            bullet_style,
+            bullet_reset,
+            ui_render.dim_style,
+            phrase,
+            ui_render.reset_style,
+        });
     }
 
     /// Modo detallado: cada comando es un bloque "⏺ <qué hace>" con su
@@ -8700,7 +8774,9 @@ pub const ThriftyApp = struct {
         }
 
         try head.appendSlice(self.alloc, " ");
+        try head.appendSlice(self.alloc, ui_render.bold_style);
         try head.appendSlice(self.alloc, verb);
+        try head.appendSlice(self.alloc, ui_render.reset_style);
         try head.appendSlice(self.alloc, " ");
 
         var extra_note_buf: [32]u8 = undefined;
@@ -8717,19 +8793,31 @@ pub const ThriftyApp = struct {
         const avail_cols = layout.cols -| (prefix_len + suffix_len + 2);
         const clipped_target = display_width.prefixByWidth(target, @max(avail_cols, 10));
 
+        try head.appendSlice(self.alloc, ui_render.tag_style);
         try head.appendSlice(self.alloc, clipped_target);
+        try head.appendSlice(self.alloc, ui_render.reset_style);
         if (extra_note.len > 0) {
             try head.appendSlice(self.alloc, ui_render.dim_style);
             try head.appendSlice(self.alloc, extra_note);
             try head.appendSlice(self.alloc, ui_render.reset_style);
         }
         if (idx_note.len > 0) {
-            try head.appendSlice(self.alloc, ui_render.dim_style);
+            try head.appendSlice(self.alloc, ui_render.subtitle_style);
             try head.appendSlice(self.alloc, idx_note);
             try head.appendSlice(self.alloc, ui_render.reset_style);
         }
 
         try self.emitFrameRow(1, head.items);
+
+        const show_rule = band_top > 5 and layout.cols >= 8;
+        if (show_rule) {
+            var rule: std.ArrayList(u8) = .empty;
+            defer rule.deinit(self.alloc);
+            try rule.appendSlice(self.alloc, ui_render.divider_style);
+            for (0..layout.cols) |_| try rule.appendSlice(self.alloc, "─");
+            try rule.appendSlice(self.alloc, ui_render.reset_style);
+            try self.emitFrameRow(2, rule.items);
+        }
 
         const full: []const u8 = if (self.detail.cached_rendered != null and
             self.detail.cached_block == idx and
@@ -8737,12 +8825,16 @@ pub const ThriftyApp = struct {
             self.detail.cached_rendered.?
         else blk: {
             if (self.detail.cached_rendered) |old| self.alloc.free(old);
-            const rendered = try command_output_runtime.renderFullCommandOutputRecord(
+            const raw_rendered = try command_output_runtime.renderFullCommandOutputRecord(
                 self.alloc,
                 commandOutputStyles(),
                 block.output,
                 layout.cols,
             );
+            const rendered = if (ui_render.thrifty_theme_active) styled: {
+                defer self.alloc.free(raw_rendered);
+                break :styled try styleDetailOutput(self.alloc, verb, raw_rendered);
+            } else raw_rendered;
             self.detail.cached_rendered = rendered;
             self.detail.cached_block = idx;
             self.detail.cached_cols = layout.cols;
@@ -8755,7 +8847,7 @@ pub const ThriftyApp = struct {
         while (it.next()) |line| try rows.append(self.alloc, line);
         if (rows.items.len > 0 and rows.items[rows.items.len - 1].len == 0) _ = rows.pop();
 
-        const first_row: u16 = 2;
+        const first_row: u16 = if (show_rule) 3 else 2;
         const last_row: u16 = band_top - 2;
         if (last_row < first_row) return;
         const avail: usize = @intCast(last_row - first_row + 1);
@@ -8768,9 +8860,21 @@ pub const ThriftyApp = struct {
 
         var hint: std.ArrayList(u8) = .empty;
         defer hint.deinit(self.alloc);
+        const base_hint = "full detail · ctrl+o close · ←/→ block · pgup/pgdn scroll";
         try hint.appendSlice(self.alloc, ui_render.dim_style);
-        try hint.appendSlice(self.alloc, "full detail · ctrl+o close · ←/→ block · pgup/pgdn scroll");
+        try hint.appendSlice(self.alloc, base_hint);
         try hint.appendSlice(self.alloc, ui_render.reset_style);
+        if (rows.items.len > 0) {
+            const first_line_no = self.detail.scroll + 1;
+            const last_line_no = @min(self.detail.scroll + avail, rows.items.len);
+            var pos_buf: [40]u8 = undefined;
+            const pos_txt = std.fmt.bufPrint(&pos_buf, " · lines {d}-{d}/{d}", .{ first_line_no, last_line_no, rows.items.len }) catch "";
+            if (pos_txt.len > 0 and display_width.visibleWidth(base_hint) + pos_txt.len <= layout.cols) {
+                try hint.appendSlice(self.alloc, ui_render.tag_style);
+                try hint.appendSlice(self.alloc, pos_txt);
+                try hint.appendSlice(self.alloc, ui_render.reset_style);
+            }
+        }
         try self.emitFrameRow(band_top - 1, hint.items);
     }
 
@@ -8810,11 +8914,123 @@ pub const ThriftyApp = struct {
     }
 
     /// Exit del arnés al agotar el límite de pasos (default.py query():
+    /// Recolors wrapped `"│ ..."` detail panel rows semantically while keeping `"│ <text>"` unbroken.
+    pub fn styleDetailOutput(alloc: std.mem.Allocator, verb: []const u8, rendered: []const u8) ![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(alloc);
+
+        var in_diff = std.mem.eql(u8, verb, "Update") or
+            std.mem.eql(u8, verb, "Write") or
+            std.mem.eql(u8, verb, "Delete");
+        var it = std.mem.splitScalar(u8, rendered, '\n');
+        var line_idx: usize = 0;
+        while (it.next()) |raw_line| : (line_idx += 1) {
+            if (line_idx > 0) try out.append(alloc, '\n');
+            if (raw_line.len == 0) continue;
+
+            var inner = raw_line;
+            if (ui_render.dim_style.len > 0 and std.mem.startsWith(u8, inner, ui_render.dim_style)) {
+                inner = inner[ui_render.dim_style.len..];
+            }
+            if (ui_render.reset_style.len > 0 and std.mem.endsWith(u8, inner, ui_render.reset_style)) {
+                inner = inner[0 .. inner.len - ui_render.reset_style.len];
+            }
+            if (!std.mem.startsWith(u8, inner, "│ ")) {
+                try out.appendSlice(alloc, raw_line);
+                continue;
+            }
+            const body = inner["│ ".len..];
+            if (std.mem.startsWith(u8, body, "diff --git ") or
+                std.mem.startsWith(u8, body, "--- a/") or
+                std.mem.startsWith(u8, body, "+++ b/") or
+                std.mem.startsWith(u8, body, "@@ "))
+            {
+                in_diff = true;
+            }
+            const line_style = detailLineStyle(verb, body, in_diff);
+            try out.appendSlice(alloc, line_style);
+            try out.appendSlice(alloc, inner);
+            if (line_style.len > 0) try out.appendSlice(alloc, ui_render.reset_style);
+        }
+        return out.toOwnedSlice(alloc);
+    }
+
+    fn detailLineStyle(verb: []const u8, body: []const u8, in_diff: bool) []const u8 {
+        if (std.mem.startsWith(u8, body, "diff ") or
+            std.mem.startsWith(u8, body, "--- ") or
+            std.mem.startsWith(u8, body, "+++ ") or
+            std.mem.startsWith(u8, body, "index ") or
+            std.mem.startsWith(u8, body, "Line endings changed"))
+        {
+            return ui_render.subtitle_style;
+        }
+        if (std.mem.startsWith(u8, body, "@@ ")) return ui_render.tag_style;
+        if (in_diff) {
+            if (std.mem.startsWith(u8, body, "+")) return ui_render.diff_added_style;
+            if (std.mem.startsWith(u8, body, "-")) return ui_render.diff_removed_style;
+            const is_file_diff = std.mem.eql(u8, verb, "Update") or
+                std.mem.eql(u8, verb, "Write") or
+                std.mem.eql(u8, verb, "Delete");
+            if (is_file_diff) {
+                if (numberedDiffMarker(body)) |mark| switch (mark) {
+                    '+' => return ui_render.diff_added_style,
+                    '-' => return ui_render.diff_removed_style,
+                    '.' => return ui_render.tag_style,
+                    else => {},
+                };
+            }
+        }
+        if (std.mem.startsWith(u8, body, "exit code ") or
+            std.mem.startsWith(u8, body, "ERROR") or
+            std.mem.startsWith(u8, body, "Error:") or
+            std.mem.startsWith(u8, body, "error:") or
+            std.mem.indexOf(u8, body, ": error:") != null or
+            std.mem.startsWith(u8, body, "FAILED") or
+            std.mem.startsWith(u8, body, "panic:") or
+            std.mem.startsWith(u8, body, "Traceback "))
+        {
+            return ui_render.red_style;
+        }
+        if (std.mem.startsWith(u8, body, "warning:") or
+            std.mem.startsWith(u8, body, "WARNING") or
+            std.mem.indexOf(u8, body, ": warning:") != null or
+            std.mem.startsWith(u8, body, "⚠"))
+        {
+            return ui_render.warning_style;
+        }
+        if (std.mem.eql(u8, verb, "Grepy") and
+            (std.mem.startsWith(u8, body, "Found ") or std.mem.indexOf(u8, body, ":") != null))
+        {
+            return if (std.mem.startsWith(u8, body, "Found "))
+                ui_render.subtitle_style
+            else
+                ui_render.system_notice_text_style;
+        }
+        return ui_render.dim_style;
+    }
+
+    fn numberedDiffMarker(body: []const u8) ?u8 {
+        // Matches `tool_rows.renderFileChangePlain`: `<spaces><digits> (+|-|⋯)`.
+        var i: usize = 0;
+        while (i < body.len and body[i] == ' ') : (i += 1) {}
+        const digits_start = i;
+        while (i < body.len and std.ascii.isDigit(body[i])) : (i += 1) {}
+        if (i == digits_start) {
+            if (i > 0 and std.mem.startsWith(u8, body[i..], "⋯")) return '.';
+            return null;
+        }
+        if (std.mem.startsWith(u8, body[i..], " +")) return '+';
+        if (std.mem.startsWith(u8, body[i..], " -")) return '-';
+        return null;
+    }
+
     /// LimitsExceeded). Visible, nunca silencio.
     fn writeLimitsNotice(self: *ThriftyApp) !void {
         try self.ensureBlankLineBefore();
-        const row = try std.fmt.allocPrint(self.alloc, "{s}LimitsExceeded — paso máximo alcanzado; el turno se cerró{s}\n", .{
+        const prefix: []const u8 = if (ui_render.thrifty_theme_active) "⚠ " else "";
+        const row = try std.fmt.allocPrint(self.alloc, "{s}{s}LimitsExceeded — paso máximo alcanzado; el turno se cerró{s}\n", .{
             ui_render.warning_style,
+            prefix,
             ui_render.reset_style,
         });
         try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, row, true, .turn_cancellation);
@@ -8822,7 +9038,11 @@ pub const ThriftyApp = struct {
 
     fn writeNotice(self: *ThriftyApp, text: []const u8) !void {
         try self.ensureBlankLineBefore();
-        const row = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}\n", .{ ui_render.red_style, text, ui_render.reset_style });
+        const needs_glyph = ui_render.thrifty_theme_active and
+            !std.mem.startsWith(u8, text, "✖") and
+            !std.mem.startsWith(u8, text, "⚠");
+        const prefix: []const u8 = if (needs_glyph) "✖ " else "";
+        const row = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}{s}\n", .{ ui_render.red_style, prefix, text, ui_render.reset_style });
         try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, row, true, .unknown_raw);
     }
 
@@ -9559,21 +9779,56 @@ pub const ThriftyApp = struct {
                 try std.fmt.allocPrint(a, " · write {s}", .{ui_render.compactTokenCount(cum.cache_write, &write_buf)})
             else
                 "";
-            cache_line = try std.fmt.allocPrint(a, "  cached {s} {s} · fresh {s}{s}\n", .{
+            const total_hit_in = cum.cached + fresh;
+            const hit_pct = if (total_hit_in > 0) (cum.cached *| 100) / total_hit_in else 0;
+            const hit_style: []const u8 = if (hit_pct >= 70)
+                ui_render.green_style
+            else if (hit_pct >= 35)
+                ui_render.warning_style
+            else
+                ui_render.red_style;
+            const filled_blocks: usize = @intCast(@min((hit_pct + 5) / 10, 10));
+            var bar_buf: [64]u8 = undefined;
+            var bar_len: usize = 0;
+            for (0..filled_blocks) |_| {
+                const glyph = "█";
+                @memcpy(bar_buf[bar_len .. bar_len + glyph.len], glyph);
+                bar_len += glyph.len;
+            }
+            const filled_str = bar_buf[0..bar_len];
+            var empty_buf: [64]u8 = undefined;
+            var empty_len: usize = 0;
+            for (0..(10 - filled_blocks)) |_| {
+                const glyph = "░";
+                @memcpy(empty_buf[empty_len .. empty_len + glyph.len], glyph);
+                empty_len += glyph.len;
+            }
+            const empty_str = empty_buf[0..empty_len];
+
+            cache_line = try std.fmt.allocPrint(a, "  {s}cached {s} {s} · fresh {s}{s}{s}  {s}{s}{s}{s}{s}\n", .{
+                hit_style,
                 ui_render.compactTokenCount(cum.cached, &cached_buf),
                 pctText(&pct_buf, cum.hitText(pct_buf[32..], .whole)),
                 ui_render.compactTokenCount(if (cum.cache_write > 0) cum.fresh() else fresh, &fresh_buf),
                 write_seg,
+                ui_render.reset_style,
+                hit_style,
+                filled_str,
+                ui_render.dim_style,
+                empty_str,
+                ui_render.reset_style,
             });
         }
 
         var last_line: []const u8 = "";
         if (self.lastCallTokens()) |last| {
-            last_line = try std.fmt.allocPrint(a, "  last call ↑{s} ↓{s} · cached {s} {s}\n", .{
+            last_line = try std.fmt.allocPrint(a, "  {s}last call ↑{s} ↓{s} · cached {s} {s}{s}\n", .{
+                ui_render.hint_style,
                 ui_render.compactTokenCount(last.prompt, &last_prompt_buf),
                 ui_render.compactTokenCount(last.completion, &last_completion_buf),
                 ui_render.compactTokenCount(last.cached, &last_cached_buf),
                 pctText(&last_pct_buf, last.hitText(last_pct_buf[32..], .whole)),
+                ui_render.reset_style,
             });
         }
 
@@ -9596,9 +9851,9 @@ pub const ThriftyApp = struct {
             const first = pctText(&first_buf, cache_meter.hitPercentText(first_buf[32..], s0.cached, s0.total, .whole));
             const last = pctText(&last_buf, cache_meter.hitPercentText(last_buf[32..], sn.cached, sn.total, .whole));
             series_line = if (std.mem.eql(u8, first, last))
-                try std.fmt.allocPrint(a, "  cache hit {s} {s}\n", .{ spark, first })
+                try std.fmt.allocPrint(a, "  {s}cache hit {s} {s}{s}\n", .{ ui_render.tag_style, spark, first, ui_render.reset_style })
             else
-                try std.fmt.allocPrint(a, "  cache hit {s} {s}→{s}\n", .{ spark, first, last });
+                try std.fmt.allocPrint(a, "  {s}cache hit {s} {s}→{s}{s}\n", .{ ui_render.tag_style, spark, first, last, ui_render.reset_style });
         }
 
         var extra_lines: std.ArrayList(u8) = .empty;
@@ -9607,11 +9862,13 @@ pub const ThriftyApp = struct {
             var sp_buf: [16]u8 = undefined;
             var sc_buf: [16]u8 = undefined;
             var spct_buf: [64]u8 = undefined;
-            try extra_lines.print(a, "  summary ×{d} · ↑{s} · cached {s} {s}\n", .{
+            try extra_lines.print(a, "  {s}summary ×{d} · ↑{s} · cached {s} {s}{s}\n", .{
+                ui_render.user_card_accent_style,
                 summaries.calls,
                 ui_render.compactTokenCount(summaries.totals.prompt, &sp_buf),
                 ui_render.compactTokenCount(summaries.totals.cached, &sc_buf),
                 pctText(&spct_buf, summaries.totals.hitText(spct_buf[32..], .whole)),
+                ui_render.reset_style,
             });
         }
         const measured = blk: {
@@ -9623,12 +9880,26 @@ pub const ThriftyApp = struct {
         };
         if (measured > 0 and cum.inputTotal() > 0) {
             var per_buf: [16]u8 = undefined;
-            try extra_lines.print(a, "  uncached/call {s}\n", .{ui_render.compactTokenCount(cum.uncached() / measured, &per_buf)});
+            try extra_lines.print(a, "  {s}uncached/call {s}{s}\n", .{
+                ui_render.dim_style,
+                ui_render.compactTokenCount(cum.uncached() / measured, &per_buf),
+                ui_render.reset_style,
+            });
         }
         const missing = self.missingUsageCount();
-        if (missing > 0) try extra_lines.print(a, "  {d} {s} sin usage (no entran al hit)\n", .{ missing, if (missing == 1) "llamada" else "llamadas" });
+        if (missing > 0) try extra_lines.print(a, "  {s}{d} {s} sin usage (no entran al hit){s}\n", .{
+            ui_render.warning_style,
+            missing,
+            if (missing == 1) "llamada" else "llamadas",
+            ui_render.reset_style,
+        });
         const aborted = self.abortedCallCount();
-        if (aborted > 0) try extra_lines.print(a, "  {d} {s} (Esc/steering, uso desconocido)\n", .{ aborted, if (aborted == 1) "abortada" else "abortadas" });
+        if (aborted > 0) try extra_lines.print(a, "  {s}{d} {s} (Esc/steering, uso desconocido){s}\n", .{
+            ui_render.red_style,
+            aborted,
+            if (aborted == 1) "abortada" else "abortadas",
+            ui_render.reset_style,
+        });
 
         // Llamadas frías: las que pagaron casi todo su prompt, con el idle
         // previo y el motivo probable. Las 5 más caras, en orden.
@@ -9647,7 +9918,7 @@ pub const ThriftyApp = struct {
                     return x.index < y.index;
                 }
             }.earlier);
-            try extra_lines.print(a, "  cold calls {d}:\n", .{cold.len});
+            try extra_lines.print(a, "  {s}cold calls {d}:{s}\n", .{ ui_render.warning_style, cold.len, ui_render.reset_style });
             for (shown) |c| {
                 var p_buf: [16]u8 = undefined;
                 var m_buf: [16]u8 = undefined;
@@ -9657,8 +9928,10 @@ pub const ThriftyApp = struct {
                     try std.fmt.allocPrint(a, " · idle {s}", .{fmtIdle(&idle_buf, secs)})
                 else
                     "";
-                try extra_lines.print(a, "    #{d}{s} ↑{s} miss {s} · hit {s}{s} · {s}\n", .{
+                try extra_lines.print(a, "    {s}#{d}{s}{s} ↑{s} miss {s} · hit {s}{s} · {s}\n", .{
+                    ui_render.warning_style,
                     c.index + 1,
+                    ui_render.reset_style,
                     if (c.call.summary) " summary" else "",
                     ui_render.compactTokenCount(c.call.prompt, &p_buf),
                     ui_render.compactTokenCount(c.call.missed(), &m_buf),
@@ -9678,17 +9951,25 @@ pub const ThriftyApp = struct {
 
         return std.fmt.allocPrint(
             alloc,
-            "{s}usage{s}\n  {d} calls · {s} · ↑{s} ↓{s}\n{s}  arenas {d}/{d} live\n{s}{s}{s}\n",
+            "{s}usage{s}{s} · session metrics{s}\n  {s}{d} calls · {s}{s} · {s}↑{s} ↓{s}{s}\n{s}  {s}arenas {d}/{d} live{s}\n{s}{s}{s}\n",
             .{
                 ui_render.subtitle_style,
                 ui_render.reset_style,
+                ui_render.dim_style,
+                ui_render.reset_style,
+                ui_render.hint_style,
                 self.usage_turns,
                 cost_str,
+                ui_render.reset_style,
+                ui_render.tag_style,
                 ui_render.compactTokenCount(cum.prompt, &in_buf),
                 ui_render.compactTokenCount(cum.completion, &out_buf),
+                ui_render.reset_style,
                 cache_line,
+                ui_render.dim_style,
                 self.liveQueryArenaCount(),
                 self.query_arenas_count,
+                ui_render.reset_style,
                 last_line,
                 series_line,
                 extra_lines.items,
@@ -9915,8 +10196,12 @@ pub const ThriftyApp = struct {
     }
 
     fn writeCompactionNotice(self: *ThriftyApp, text: []const u8) !void {
-        const row = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}\n", .{
-            ui_render.dim_style,
+        const is_status = std.mem.startsWith(u8, text, "compact");
+        const prefix: []const u8 = if (ui_render.thrifty_theme_active and is_status) "✦ " else "";
+        const style = if (ui_render.thrifty_theme_active and is_status) ui_render.subtitle_style else ui_render.dim_style;
+        const row = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}{s}\n", .{
+            style,
+            prefix,
             text,
             ui_render.reset_style,
         });
@@ -9955,6 +10240,7 @@ pub const ThriftyApp = struct {
             ThriftyApp.nowMillisForTesting(),
         );
         self.compaction_progress.running(op_id, .preparation);
+        self.paintFrame() catch {};
         var outcome: compaction_activity.Outcome = .no_op;
         defer self.compaction_progress.settle(
             op_id,
@@ -10202,6 +10488,7 @@ pub const ThriftyApp = struct {
             return .{ .text = "", .ledger = ledger };
         };
         self.setCurrentActivityAs("Compacting", "summarizing context");
+        self.paintFrame() catch {};
         while (!worker.done.load(.acquire)) {
             if (self.pollCancelled()) break;
             sleepMs(90);
@@ -10783,7 +11070,10 @@ pub const ThriftyApp = struct {
         return .{
             .active_label = self.turnActivityLabel(),
             .activity_projection = if (self.turnActivityLabel()) |label|
-                .{ .turn_thinking = .{ .label = label, .tone = if (self.ib.retry.attempt.load(.acquire) > 0) .warning else .thinking } }
+                .{ .turn_thinking = .{
+                    .label = label,
+                    .tone = if (self.auto_retry_until_ms > 0 or self.ib.retry.attempt.load(.acquire) > 0) .warning else .thinking,
+                } }
             else
                 .none,
             .ctx = self.renderContext(),
@@ -10822,7 +11112,7 @@ pub const ThriftyApp = struct {
     /// Label de actividad del turno (footer): el reintento en vuelo gana al
     /// «• Thinking» (politica-reintentos) — un 503 con su espera visible en
     /// vez de un spinner mudo. null si no hay nada que mostrar.
-    fn turnActivityLabel(self: *ThriftyApp) ?[]const u8 {
+    fn retryActivityLabel(self: *ThriftyApp) ?[]const u8 {
         // Espera del reintento automático del paso: gana a todo, con su
         // cuenta atrás.
         if (self.auto_retry_until_ms > 0) {
@@ -10851,13 +11141,35 @@ pub const ThriftyApp = struct {
             } else 0;
             return std.fmt.bufPrint(&self.retry_label_buf, "⚠ reintentando {d}/{d} en {d}s · {s}", .{ attempt, retry.max.load(.acquire), left_s, cause }) catch null;
         }
+        return null;
+    }
+
+    fn turnActivityLabel(self: *ThriftyApp) ?[]const u8 {
+        if (self.retryActivityLabel()) |label| return label;
         if (self.stream.active) return "• Thinking";
         return null;
+    }
+
+    fn grepyIndexingBadge(self: *ThriftyApp) ?[]const u8 {
+        const r = grepy_runtime.current orelse return null;
+        const mask = r.refreshing.load(.acquire);
+        if (mask == 0) return null;
+        const engine: []const u8 = if (r.isRefreshing(.semble))
+            "semble"
+        else if (r.isRefreshing(.codegraph))
+            "codegraph"
+        else if (r.isRefreshing(.cbm))
+            "cbm"
+        else
+            "grepy";
+        const spin = spinnerGlyph(io_mod.milliTimestamp());
+        return std.fmt.bufPrint(&self.indexing_badge_buf, "{s} indexing {s}", .{ spin, engine }) catch null;
     }
 
     /// RenderContext mínimo del cascarón (la forma del testContext de fx).
     pub fn renderContext(self: *ThriftyApp) render_input.RenderContext {
         const cum = self.cumulativeTokens();
+        const indexing_label = self.grepyIndexingBadge();
         return .{
             .slash_registry = self.slash_registry,
             .stream = self.stream,
@@ -10912,6 +11224,7 @@ pub const ThriftyApp = struct {
                 .cache_write_tokens = cum.cache_write,
                 .output_tokens = cum.completion,
                 .compaction_count = self.compaction_state.generations,
+                .indexing_label = indexing_label,
             },
             .input = &self.composer,
         };
@@ -11023,7 +11336,7 @@ pub const ThriftyApp = struct {
             0;
         // La fila de actividad vive todo el turno, no solo mientras se
         // espera al modelo: durante un comando dice "Running · bash: ...".
-        const thinking_on = (self.stream.active or self.thinking) and layout.rows > 1;
+        const thinking_on = (self.stream.active or self.thinking or self.current_activity != null or self.compactionActive() or self.auto_retry_until_ms > 0) and layout.rows > 1;
         var band_h: u16 = footer_h + @as(u16, if (thinking_on) 1 else 0);
 
         const overlay = self.detail.open;
@@ -11035,12 +11348,17 @@ pub const ThriftyApp = struct {
         const partial = doc[release_up_to..];
         const partial_rows: u32 = if (overlay) 0 else @min(docVisualRows(partial, layout.cols), @as(u32, layout.rows));
 
-        // Vista previa del razonamiento: filas propias bajo «• Thinking»,
-        // solo mientras se espera al modelo y si caben en la pantalla.
+        // Vista previa del razonamiento o actividad en vivo (workers / tail de comando)
+        // debajo de la fila de estado, solo si cabe en la pantalla.
+        if (!self.command_pending.load(.acquire) or self.active_parallel_group != null) {
+            self.live_tail_peak = 0;
+        }
         var preview_arena = std.heap.ArenaAllocator.init(self.alloc);
         defer preview_arena.deinit();
-        const preview_rows: []const []const u8 = if (thinking_on and self.thinking and !overlay)
+        const preview_rows: []const []const u8 = if (thinking_on and self.thinking and !overlay and self.auto_retry_until_ms == 0 and self.ib.retry.attempt.load(.acquire) == 0 and !self.compactionActive())
             try self.thinkingPreviewRows(preview_arena.allocator(), layout, @as(u32, band_h) + partial_rows)
+        else if (thinking_on and !overlay and self.auto_retry_until_ms == 0 and self.ib.retry.attempt.load(.acquire) == 0 and !self.compactionActive() and (self.active_parallel_group != null or self.command_pending.load(.acquire)))
+            try self.liveActivityRows(preview_arena.allocator(), layout, @as(u32, band_h) + partial_rows)
         else
             &.{};
         band_h += @intCast(preview_rows.len);
@@ -11234,6 +11552,168 @@ pub const ThriftyApp = struct {
     /// cursiva): la cola del razonamiento, sin pasar de `maxRows` ni de lo
     /// que queda libre en la pantalla (`used` = franja + cola parcial). No
     /// encoge mientras se piensa: rellena hasta el alto ya pintado.
+    fn liveActivityRows(self: *ThriftyApp, alloc: std.mem.Allocator, layout: types.Layout, used: u32) ![]const []const u8 {
+        const room: usize = @as(usize, layout.rows) -| used;
+        if (room == 0 or layout.cols < 24) return &.{};
+        if (self.active_parallel_group) |group| {
+            return self.parallelWorkerRows(alloc, group, layout.cols, room);
+        }
+        if (self.command_pending.load(.acquire)) {
+            return self.singleCommandTailRows(alloc, layout.cols, room);
+        }
+        return &.{};
+    }
+
+    fn parallelWorkerRows(
+        self: *const ThriftyApp,
+        alloc: std.mem.Allocator,
+        group: *const parallel_execution.Group,
+        cols: u16,
+        room: usize,
+    ) ![]const []const u8 {
+        const total = group.slots.len;
+        if (total == 0) return &.{};
+        const limit = @min(@min(@as(usize, 4), room), total);
+        if (limit == 0) return &.{};
+
+        var order: std.ArrayList(usize) = .empty;
+        const priorities = [_]parallel_execution.SlotVisualStatus{ .running, .failed, .completed, .pending, .cancelled };
+        for (priorities) |want| {
+            for (0..total) |idx| {
+                if (order.items.len >= limit) break;
+                if (group.slotVisualStatus(idx) == want) try order.append(alloc, idx);
+            }
+        }
+        if (order.items.len == 0) return &.{};
+
+        const now_ms = io_mod.milliTimestamp();
+        const spin = spinnerGlyph(now_ms);
+        const accent = self.activityPulseStyle(now_ms);
+        const max_label_cols = @as(usize, cols) -| 6;
+        const out = try alloc.alloc([]const u8, order.items.len);
+        for (order.items, 0..) |idx, k| {
+            const st = group.slotVisualStatus(idx);
+            const raw_cmd = if (idx < self.active_parallel_labels.len) self.active_parallel_labels[idx] else group.slots[idx].cmd;
+            var first = std.mem.trim(u8, raw_cmd, " \t\r\n");
+            if (std.mem.indexOfScalar(u8, first, '\n')) |nl| first = first[0..nl];
+            const clean = tool_rows.sanitizeLine(alloc, first) catch "";
+            const clipped = display_width.prefixByWidth(clean, @max(max_label_cols, 6));
+            const icon_style: []const u8 = switch (st) {
+                .running => accent,
+                .completed => ui_render.green_style,
+                .failed => ui_render.red_style,
+                .pending, .cancelled => ui_render.dim_style,
+            };
+            const icon: []const u8 = switch (st) {
+                .running => spin,
+                .completed => "✔",
+                .failed => "✖",
+                .pending, .cancelled => "◦",
+            };
+            const text_style: []const u8 = switch (st) {
+                .running => ui_render.hint_style,
+                .failed => ui_render.red_style,
+                .completed, .pending, .cancelled => ui_render.dim_style,
+            };
+            out[k] = try std.fmt.allocPrint(alloc, "  {s}{s}{s} {s}{s}{s}", .{
+                icon_style,
+                icon,
+                ui_render.reset_style,
+                text_style,
+                clipped,
+                ui_render.reset_style,
+            });
+        }
+        return out;
+    }
+
+    /// Extracts up to `limit` non-empty sanitized tail lines in chronological order, honoring `\r` overwrites.
+    pub fn extractRecentTailLines(
+        alloc: std.mem.Allocator,
+        chunk: []const u8,
+        max_cols: usize,
+        limit: usize,
+    ) ![]const []const u8 {
+        if (limit == 0 or chunk.len == 0) return &.{};
+        var collected: std.ArrayList([]const u8) = .empty;
+        errdefer {
+            for (collected.items) |row| alloc.free(row);
+            collected.deinit(alloc);
+        }
+        var it = std.mem.splitBackwardsScalar(u8, chunk, '\n');
+        while (it.next()) |raw_line| {
+            if (collected.items.len >= limit) break;
+            // Con '\r' (curl/zig/cargo), mostrar el tramo más reciente de la línea.
+            const tail = if (std.mem.lastIndexOfScalar(u8, raw_line, '\r')) |cr| raw_line[cr + 1 ..] else raw_line;
+            const trimmed = std.mem.trim(u8, tail, " \t");
+            if (trimmed.len == 0) continue;
+            const clean = tool_rows.sanitizeLine(alloc, trimmed) catch continue;
+            const clipped = display_width.prefixByWidth(clean, max_cols);
+            if (clipped.len == 0) {
+                alloc.free(clean);
+                continue;
+            }
+            if (clipped.len == clean.len) {
+                try collected.append(alloc, clean);
+            } else {
+                defer alloc.free(clean);
+                try collected.append(alloc, try alloc.dupe(u8, clipped));
+            }
+        }
+        std.mem.reverse([]const u8, collected.items);
+        return collected.toOwnedSlice(alloc);
+    }
+
+    fn singleCommandTailRows(self: *ThriftyApp, alloc: std.mem.Allocator, cols: u16, room: usize) ![]const []const u8 {
+        const limit = @min(@as(usize, 2), room);
+        if (limit == 0) return &.{};
+
+        var path_buf: [96]u8 = undefined;
+        var lines: []const []const u8 = &.{};
+        if (root.procrun.copyFirstLivePath(&path_buf)) |path| {
+            const io = io_mod.getIo();
+            if (std.Io.Dir.cwd().openFile(io, path, .{})) |file| {
+                defer file.close(io);
+                const size = file.length(io) catch 0;
+                if (size > 0) {
+                    var raw_buf: [1536]u8 = undefined;
+                    const read_len: usize = @intCast(@min(size, raw_buf.len));
+                    const offset: u64 = size - read_len;
+                    const got = file.readPositionalAll(io, raw_buf[0..read_len], offset) catch 0;
+                    if (got > 0) {
+                        const max_cols = @max(@as(usize, cols) -| 5, 8);
+                        lines = try extractRecentTailLines(alloc, raw_buf[0..got], max_cols, limit);
+                    }
+                }
+            } else |_| {}
+        }
+        defer if (lines.len > 0) {
+            for (lines) |l| alloc.free(l);
+            alloc.free(lines);
+        };
+        if (lines.len == 0 and self.live_tail_peak == 0) return &.{};
+        const n = @min(limit, @max(lines.len, self.live_tail_peak));
+        self.live_tail_peak = @intCast(n);
+        if (n == 0) return &.{};
+        const out = try alloc.alloc([]const u8, n);
+        for (out, 0..) |*row, k| {
+            const text = if (k < lines.len) lines[k] else "";
+            row.* = try std.fmt.allocPrint(alloc, "  {s}│{s} {s}{s}{s}", .{
+                ui_render.user_card_accent_style,
+                ui_render.reset_style,
+                ui_render.dim_style,
+                text,
+                ui_render.reset_style,
+            });
+        }
+        return out;
+    }
+
+    fn compactionActive(self: *const ThriftyApp) bool {
+        const op = self.compaction_progress.snapshot.operation orelse return false;
+        return op.active();
+    }
+
     fn thinkingPreviewRows(self: *ThriftyApp, alloc: std.mem.Allocator, layout: types.Layout, used: u32) ![]const []const u8 {
         if (!self.show_thinking) return &.{};
         const room: usize = (@as(usize, layout.rows) -| used);
@@ -11249,7 +11729,7 @@ pub const ThriftyApp = struct {
         for (out, 0..) |*row, k| {
             const text = if (k < text_rows.len) text_rows[k] else "";
             row.* = try std.fmt.allocPrint(alloc, "  {s}│{s} {s}\x1b[3m{s}{s}", .{
-                ui_render.dim_style,
+                ui_render.user_card_accent_style,
                 ui_render.reset_style,
                 ui_render.dim_style,
                 text,
@@ -11259,32 +11739,244 @@ pub const ThriftyApp = struct {
         return out;
     }
 
-    /// Fila de actividad "• Thinking" con el estilo exacto de fx (bullet en
-    /// permission_auto_style; sufijo de tokens en dim).
+    fn spinnerGlyph(now_ms: i64) []const u8 {
+        const frames = [_][]const u8{ "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
+        const step: usize = @intCast(@mod(@divFloor(@max(now_ms, 0), 80), frames.len));
+        return frames[step];
+    }
+
+    fn activityPulseStyle(self: *const ThriftyApp, now_ms: i64) []const u8 {
+        if (!ui_render.thrifty_theme_active) return ui_render.permission_auto_style;
+        const dark_thinking = [_][]const u8{
+            "\x1b[38;5;81m",
+            "\x1b[38;5;117m",
+            "\x1b[38;5;123m",
+            "\x1b[38;5;141m",
+            "\x1b[38;5;147m",
+            "\x1b[38;5;117m",
+        };
+        const light_thinking = [_][]const u8{
+            "\x1b[38;5;31m",
+            "\x1b[38;5;37m",
+            "\x1b[38;5;97m",
+            "\x1b[38;5;31m",
+        };
+        const dark_running = [_][]const u8{
+            "\x1b[38;5;81m",
+            "\x1b[38;5;117m",
+            "\x1b[38;5;159m",
+            "\x1b[38;5;117m",
+        };
+        const dark_generating = [_][]const u8{
+            "\x1b[38;5;78m",
+            "\x1b[38;5;114m",
+            "\x1b[38;5;121m",
+            "\x1b[38;5;114m",
+        };
+        const step_raw: usize = @intCast(@divFloor(@max(now_ms, 0), 160));
+        if (ui_render.is_light) return light_thinking[step_raw % light_thinking.len];
+        return switch (self.stream.phase) {
+            .generating => dark_generating[step_raw % dark_generating.len],
+            .running => dark_running[step_raw % dark_running.len],
+            .thinking, .waiting_for_subagent => dark_thinking[step_raw % dark_thinking.len],
+        };
+    }
+
+    fn elapsedSuffixIndex(label: []const u8) ?usize {
+        if (std.mem.indexOf(u8, label, " (↑")) |tok| return tok;
+        const open = std.mem.lastIndexOf(u8, label, " (") orelse return null;
+        if (!std.mem.endsWith(u8, label, ")") or open + 3 > label.len) return null;
+        if (!std.ascii.isDigit(label[open + 2])) return null;
+        return open;
+    }
+
+    fn appendOrbitalPulse(self: *ThriftyApp, buf: *std.ArrayList(u8), now_ms: i64, accent: []const u8) !void {
+        if (!ui_render.thrifty_theme_active) return;
+        const step: usize = @intCast(@mod(@divFloor(@max(now_ms, 0), 160), 4));
+        try buf.appendSlice(self.alloc, "  ");
+        var i: usize = 0;
+        while (i < 3) : (i += 1) {
+            const active_idx: usize = if (step < 3) step else 1;
+            if (i == active_idx) {
+                try buf.appendSlice(self.alloc, accent);
+                try buf.appendSlice(self.alloc, "•");
+                try buf.appendSlice(self.alloc, ui_render.reset_style);
+            } else {
+                try buf.appendSlice(self.alloc, ui_render.dim_style);
+                try buf.appendSlice(self.alloc, "·");
+                try buf.appendSlice(self.alloc, ui_render.reset_style);
+            }
+        }
+    }
+
+    /// Fila de actividad animada: mantiene el formato compacto de fx ("• Thinking",
+    /// tokens y duración en dim), sincroniza reintentos/compactación y añade
+    /// spinner Braille + pulso visual en los repintados vivos.
     fn thinkingRowText(self: *ThriftyApp, buf: *std.ArrayList(u8)) !void {
+        const now_ms = io_mod.milliTimestamp();
+        const cols: usize = @max(@as(usize, self.shell.layout.cols), 1);
+
+        if (self.retryActivityLabel()) |retry_label| {
+            const spin = spinnerGlyph(now_ms);
+            try buf.appendSlice(self.alloc, ui_render.warning_style);
+            try buf.appendSlice(self.alloc, spin);
+            try buf.appendSlice(self.alloc, " ");
+            const body_budget = cols -| 2;
+            const clipped = display_width.prefixByWidth(retry_label, body_budget);
+            try buf.appendSlice(self.alloc, clipped);
+            try buf.appendSlice(self.alloc, ui_render.reset_style);
+            var used = 2 + display_width.visibleWidth(clipped);
+            if (std.mem.indexOf(u8, retry_label, "Esc cancela") == null and used + 19 <= cols) {
+                try buf.appendSlice(self.alloc, ui_render.dim_style);
+                try buf.appendSlice(self.alloc, " · esc to interrupt");
+                try buf.appendSlice(self.alloc, ui_render.reset_style);
+                used += 19;
+            }
+            if (cols >= 68 and used + 5 <= cols) {
+                try self.appendOrbitalPulse(buf, now_ms, ui_render.warning_style);
+            }
+            return;
+        }
+
+        if (self.compactionActive()) {
+            const op = self.compaction_progress.snapshot.operation.?;
+            const accent = ui_render.user_card_accent_style;
+            try buf.appendSlice(self.alloc, accent);
+            try buf.appendSlice(self.alloc, spinnerGlyph(now_ms));
+            try buf.appendSlice(self.alloc, " Compacting");
+            try buf.appendSlice(self.alloc, ui_render.reset_style);
+            var used: usize = " Compacting".len + 1;
+            const stage_detail: []const u8 = switch (op.phase) {
+                .preparing => "scanning context",
+                .running => |stage| switch (stage) {
+                    .preparation => "selecting history window",
+                    .summary => "summarizing context",
+                    .publication => "saving compacted state",
+                },
+                .stopping => "finishing",
+                .terminal => "",
+            };
+            if (stage_detail.len > 0 and used + 4 <= cols) {
+                const detail = display_width.prefixByWidth(stage_detail, cols -| (used + 3));
+                try buf.appendSlice(self.alloc, ui_render.dim_style);
+                try buf.appendSlice(self.alloc, " · ");
+                try buf.appendSlice(self.alloc, ui_render.hint_style);
+                try buf.appendSlice(self.alloc, detail);
+                try buf.appendSlice(self.alloc, ui_render.reset_style);
+                used += 3 + display_width.visibleWidth(detail);
+            }
+            const elapsed_s = @divTrunc(now_ms -| op.started_at_ms, 1000);
+            if (elapsed_s >= 1) {
+                var ebuf: [24]u8 = undefined;
+                const mins = @divTrunc(elapsed_s, 60);
+                const secs = @mod(elapsed_s, 60);
+                const esuf = if (mins > 0)
+                    std.fmt.bufPrint(&ebuf, " ({d}m{d}s)", .{ mins, secs }) catch ""
+                else
+                    std.fmt.bufPrint(&ebuf, " ({d}s)", .{secs}) catch "";
+                if (esuf.len > 0 and used + esuf.len <= cols) {
+                    try buf.appendSlice(self.alloc, ui_render.dim_style);
+                    try buf.appendSlice(self.alloc, esuf);
+                    try buf.appendSlice(self.alloc, ui_render.reset_style);
+                    used += display_width.visibleWidth(esuf);
+                }
+            }
+            if (cols >= 45 and used + 19 <= cols) {
+                try buf.appendSlice(self.alloc, ui_render.dim_style);
+                try buf.appendSlice(self.alloc, " · esc to interrupt");
+                try buf.appendSlice(self.alloc, ui_render.reset_style);
+                used += 19;
+            }
+            if (cols >= 68 and used + 5 <= cols) {
+                try self.appendOrbitalPulse(buf, now_ms, accent);
+            }
+            return;
+        }
+
         const label = try self.thinkingLabel(self.alloc);
         defer self.alloc.free(label);
-        if (self.thinkingMarkerVisible(io_mod.milliTimestamp())) {
+
+        const is_static_probe = self.stream.turn_started_ms == 0 and self.current_activity == null;
+        if (is_static_probe) {
+            if (self.thinkingMarkerVisible(now_ms)) {
+                try buf.appendSlice(self.alloc, ui_render.permission_auto_style);
+                try buf.appendSlice(self.alloc, "•");
+                try buf.appendSlice(self.alloc, ui_render.reset_style);
+            } else {
+                try buf.appendSlice(self.alloc, " ");
+            }
             try buf.appendSlice(self.alloc, ui_render.permission_auto_style);
-            try buf.appendSlice(self.alloc, "•");
-            try buf.appendSlice(self.alloc, ui_render.reset_style);
-        } else {
-            try buf.appendSlice(self.alloc, " ");
+            if (elapsedSuffixIndex(label)) |tok| {
+                try buf.appendSlice(self.alloc, label[0..tok]);
+                try buf.appendSlice(self.alloc, ui_render.dim_style);
+                try buf.appendSlice(self.alloc, label[tok..]);
+                try buf.appendSlice(self.alloc, ui_render.reset_style);
+            } else {
+                try buf.appendSlice(self.alloc, label);
+                try buf.appendSlice(self.alloc, ui_render.reset_style);
+            }
+            if (cols >= 45) {
+                try buf.appendSlice(self.alloc, ui_render.dim_style);
+                try buf.appendSlice(self.alloc, " · esc to interrupt");
+                try buf.appendSlice(self.alloc, ui_render.reset_style);
+            }
+            return;
         }
-        try buf.appendSlice(self.alloc, ui_render.permission_auto_style);
-        if (std.mem.indexOf(u8, label, " (↑")) |tok| {
-            try buf.appendSlice(self.alloc, label[0..tok]);
+
+        const accent = self.activityPulseStyle(now_ms);
+        const marker = spinnerGlyph(now_ms);
+        try buf.appendSlice(self.alloc, accent);
+        try buf.appendSlice(self.alloc, marker);
+        try buf.appendSlice(self.alloc, ui_render.reset_style);
+
+        const split_idx = elapsedSuffixIndex(label);
+        const head = if (split_idx) |idx| label[0..idx] else label;
+        const meta = if (split_idx) |idx| label[idx..] else "";
+        const meta_w = display_width.visibleWidth(meta);
+        var used: usize = 1;
+
+        if (std.mem.indexOf(u8, head, " · ")) |sep| {
+            const phase_part = head[0..sep];
+            const detail_part = head[sep + " · ".len ..];
+            try buf.appendSlice(self.alloc, accent);
+            try buf.appendSlice(self.alloc, phase_part);
+            try buf.appendSlice(self.alloc, ui_render.reset_style);
+            used += display_width.visibleWidth(phase_part);
+
+            if (used + 3 < cols) {
+                const detail_budget = cols -| (used + 3 + @min(meta_w, cols / 3));
+                const clipped_detail = display_width.prefixByWidth(detail_part, @max(detail_budget, 4));
+                if (clipped_detail.len > 0 and used + 3 + display_width.visibleWidth(clipped_detail) <= cols) {
+                    try buf.appendSlice(self.alloc, ui_render.dim_style);
+                    try buf.appendSlice(self.alloc, " · ");
+                    try buf.appendSlice(self.alloc, ui_render.hint_style);
+                    try buf.appendSlice(self.alloc, clipped_detail);
+                    try buf.appendSlice(self.alloc, ui_render.reset_style);
+                    used += 3 + display_width.visibleWidth(clipped_detail);
+                }
+            }
+        } else {
+            const phase_clipped = display_width.prefixByWidth(head, cols -| used);
+            try buf.appendSlice(self.alloc, accent);
+            try buf.appendSlice(self.alloc, phase_clipped);
+            try buf.appendSlice(self.alloc, ui_render.reset_style);
+            used += display_width.visibleWidth(phase_clipped);
+        }
+
+        if (meta.len > 0 and used + meta_w <= cols) {
             try buf.appendSlice(self.alloc, ui_render.dim_style);
-            try buf.appendSlice(self.alloc, label[tok..]);
+            try buf.appendSlice(self.alloc, meta);
             try buf.appendSlice(self.alloc, ui_render.reset_style);
-        } else {
-            try buf.appendSlice(self.alloc, label);
-            try buf.appendSlice(self.alloc, ui_render.reset_style);
+            used += meta_w;
         }
-        if (self.shell.layout.cols >= 45) {
+        if (cols >= 45 and used + 19 <= cols) {
             try buf.appendSlice(self.alloc, ui_render.dim_style);
             try buf.appendSlice(self.alloc, " · esc to interrupt");
             try buf.appendSlice(self.alloc, ui_render.reset_style);
+            used += 19;
+        }
+        if (cols >= 68 and used + 5 <= cols) {
+            try self.appendOrbitalPulse(buf, now_ms, accent);
         }
     }
 

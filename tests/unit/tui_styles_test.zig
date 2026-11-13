@@ -93,3 +93,48 @@ test "constantes de presentación del footer de fx" {
     try std.testing.expectEqualStrings("⏺ Asking", theme.ask_activity_label);
     try std.testing.expectEqual(@as(u16, 11), theme.welcome_message_reserved_rows);
 }
+
+test "thrifty_theme activa colores semánticos y marcadores de diff sin romper fx" {
+    const render = miniswe.tui.render;
+    const thrifty = miniswe.tui.thrifty_theme;
+    const dark = thrifty.builtin(false);
+    const light = thrifty.builtin(true);
+
+    try std.testing.expectEqualStrings("thrifty-dark", dark.name);
+    try std.testing.expect(!dark.light);
+    try std.testing.expectEqualStrings("thrifty-light", light.name);
+    try std.testing.expect(light.light);
+
+    try std.testing.expect(!std.mem.eql(u8, dark.red_style, fx_dark.red_style));
+    try std.testing.expect(!std.mem.eql(u8, dark.green_style, fx_dark.green_style));
+    try std.testing.expect(!std.mem.eql(u8, dark.warning_style, fx_dark.warning_style));
+    try std.testing.expect(dark.user_card_accent_style.len > 0);
+    try std.testing.expect(dark.approval_button_active_style.len > 0);
+
+    defer render.applyTheme(fx_dark, null);
+    render.applyTheme(dark, null);
+    try std.testing.expect(render.thrifty_theme_active);
+    try std.testing.expect(!std.mem.eql(u8, render.diff_added_marker_style, ""));
+    try std.testing.expect(!std.mem.eql(u8, render.diff_removed_marker_style, ""));
+
+    render.applyTheme(fx_dark, null);
+    try std.testing.expect(!render.thrifty_theme_active);
+    try std.testing.expectEqualStrings("", render.diff_added_marker_style);
+}
+
+test "render.applyTheme sincroniza divider_style heredado para row_text" {
+    const render = miniswe.tui.render;
+    const thrifty = miniswe.tui.thrifty_theme;
+    const dark = thrifty.builtin(false);
+    defer render.applyTheme(fx_dark, null);
+
+    render.applyTheme(dark, null);
+    try std.testing.expectEqualStrings(dark.divider_style, miniswe.tui.theme.divider_style);
+
+    var div = try miniswe.tui.row_text.composeDividerRow(std.testing.allocator, 8);
+    defer div.deinit(std.testing.allocator);
+    try std.testing.expect(std.mem.startsWith(u8, div.items, dark.divider_style));
+
+    render.applyTheme(fx_dark, null);
+    try std.testing.expectEqualStrings(fx_dark.divider_style, miniswe.tui.theme.divider_style);
+}

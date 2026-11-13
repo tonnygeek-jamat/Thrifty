@@ -220,7 +220,7 @@ pub fn composeSessionMenuRow(
 
     const layout = SessionMenuLayout.build(projection, row_budget);
     if (row_index >= layout.row_count) return row;
-    if (layout.show_header and row_index == 0) return composeHeaderRow(alloc, projection, width);
+    if (layout.show_header and row_index == 0) return composeHeaderRow(alloc, projection, layout, width);
     if (layout.feedback_row == row_index) {
         return composeSelectionFailureRow(alloc, projection.selection_failure.?, width);
     }
@@ -274,7 +274,7 @@ fn sessionWindowStart(projection: SessionMenuProjection, layout: SessionMenuLayo
     );
 }
 
-fn composeHeaderRow(alloc: Allocator, projection: SessionMenuProjection, width: u16) !std.ArrayList(u8) {
+fn composeHeaderRow(alloc: Allocator, projection: SessionMenuProjection, layout: SessionMenuLayout, width: u16) !std.ArrayList(u8) {
     var wide: std.ArrayList(u8) = .empty;
     defer wide.deinit(alloc);
     try appendHeaderTitle(alloc, &wide, projection.filteredItemCount());
@@ -284,6 +284,17 @@ fn composeHeaderRow(alloc: Allocator, projection: SessionMenuProjection, width: 
         try appendScopeTab(alloc, &wide, scope, scope == projection.scope);
     }
     if (display_width.visibleWidthIgnoringAnsi(wide.items) <= width) {
+        if (ui_render.thrifty_theme_active) {
+            try row_text.appendHeaderRangeIfFits(
+                alloc,
+                &wide,
+                sessionWindowStart(projection, layout),
+                layout.visible_session_items,
+                layout.session_count,
+                width,
+                ui_render.tag_style,
+            );
+        }
         return cloneClippedRow(alloc, wide.items, width);
     }
 
@@ -296,7 +307,7 @@ fn composeHeaderRow(alloc: Allocator, projection: SessionMenuProjection, width: 
 }
 
 fn appendHeaderTitle(alloc: Allocator, row: *std.ArrayList(u8), count: usize) !void {
-    try row.appendSlice(alloc, ui_render.selected_completion_style);
+    try row.appendSlice(alloc, if (ui_render.thrifty_theme_active) ui_render.subtitle_style else ui_render.selected_completion_style);
     var buf: [48]u8 = undefined;
     const title = std.mem.print(&buf, "Sessions {d}", .{count}) catch "Sessions";
     try row.appendSlice(alloc, title);
@@ -1019,4 +1030,32 @@ test "resume menu keeps the selected paginated action visible in two rows" {
     var selected_load_more = try composeSessionMenuRow(alloc, projection, 1, 80, 2);
     defer selected_load_more.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, selected_load_more.items, "Load more") != null);
+}
+
+test "resume menu header colors title and shows scroll range under thrifty theme" {
+    const alloc = std.testing.allocator;
+    const thrifty_theme = @import("../shared/thrifty_theme.zig");
+    const base_theme = @import("../shared/theme.zig");
+    defer ui_render.applyTheme(base_theme.fx_dark, null);
+    ui_render.applyTheme(thrifty_theme.builtin(false), null);
+
+    const summaries = [_]session_store.SessionSummary{
+        .{ .id = @constCast("s1"), .workspace_root = @constCast("/w"), .title = @constCast("One"), .created_at_ms = 1, .updated_at_ms = 5, .conversation_language = .literal("en"), .history_len = 1 },
+        .{ .id = @constCast("s2"), .workspace_root = @constCast("/w"), .title = @constCast("Two"), .created_at_ms = 1, .updated_at_ms = 4, .conversation_language = .literal("en"), .history_len = 1 },
+        .{ .id = @constCast("s3"), .workspace_root = @constCast("/w"), .title = @constCast("Three"), .created_at_ms = 1, .updated_at_ms = 3, .conversation_language = .literal("en"), .history_len = 1 },
+        .{ .id = @constCast("s4"), .workspace_root = @constCast("/w"), .title = @constCast("Four"), .created_at_ms = 1, .updated_at_ms = 2, .conversation_language = .literal("en"), .history_len = 1 },
+        .{ .id = @constCast("s5"), .workspace_root = @constCast("/w"), .title = @constCast("Five"), .created_at_ms = 1, .updated_at_ms = 1, .conversation_language = .literal("en"), .history_len = 1 },
+    };
+    const projection: SessionMenuProjection = .{
+        .active = true,
+        .load_state = .ready,
+        .summaries = &summaries,
+    };
+
+    var header = try composeSessionMenuRow(alloc, projection, 0, 80, 4);
+    defer header.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, header.items, ui_render.subtitle_style) != null);
+    try std.testing.expect(std.mem.find(u8, header.items, "Sessions 5") != null);
+    try std.testing.expect(std.mem.find(u8, header.items, ui_render.tag_style) != null);
+    try std.testing.expect(std.mem.find(u8, header.items, "1–2/5") != null);
 }

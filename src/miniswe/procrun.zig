@@ -119,6 +119,23 @@ pub fn firstLiveGroupPathForTesting() ?[]const u8 {
     return null;
 }
 
+/// Copia la ruta del archivo temporal de salida de un comando activo de forma
+/// atómica y libre de locks para que la TUI pueda inspeccionar las últimas
+/// líneas mientras el proceso corre. Devuelve null si no hay procesos activos.
+pub fn copyFirstLivePath(out: *[96]u8) ?[]const u8 {
+    for (&live_pids, 0..) |*slot, i| {
+        const pid = slot.load(.acquire);
+        if (pid <= 0) continue;
+        const path = std.mem.sliceTo(&live_paths[i], 0);
+        if (path.len == 0 or path.len >= out.len) continue;
+        @memcpy(out[0..path.len], path);
+        out[path.len] = 0;
+        if (slot.load(.acquire) != pid) continue;
+        return out[0..path.len];
+    }
+    return null;
+}
+
 /// TERM a cada grupo vivo, gracia de abort_grace_ms mientras el hilo de su
 /// comando lo cosecha, KILL al grupo (nietos que ignoraron el TERM) y
 /// borrado de los temporales. Async-signal-safe: kill, poll y unlink. No
