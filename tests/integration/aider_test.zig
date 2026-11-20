@@ -1203,6 +1203,9 @@ test "n. solo análisis por defecto: lo que se escribe fuera del proyecto va apa
 /// Steering a mitad del turno: la primera vez que la app pregunta si hay que
 /// cancelar, "el usuario" escribe `text` (con su Enter) mientras el turno
 /// corre; entra antes del request siguiente.
+/// Teclea `text` a mitad del turno. Desde la cola de mensajes (2026-11-13,
+/// registro #59) un Enter encola y el segundo, con el composer vacío, es
+/// «enviar ya»: el mensaje entra en el siguiente paso como steering.
 const SteerHook = struct {
     app: *tui.app.ThriftyApp = undefined,
     text: []const u8,
@@ -1225,7 +1228,7 @@ test "o. solo análisis por defecto + steering que pide el arreglo: corre y no c
     const alloc = arena.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var hook: SteerHook = .{ .text = "GIRO-ARREGLA ok, ahora arreglalo\r" };
+    var hook: SteerHook = .{ .text = "GIRO-ARREGLA ok, ahora arreglalo\r\r" };
     var fx = try setupWith(alloc, &tmp, 21394, .{ .cancel_hook = SteerHook.poll, .cancel_ctx = &hook });
     defer fx.deinit();
     hook.app = fx.app;
@@ -1254,7 +1257,7 @@ test "p. con el veto, un steering que pide el arreglo lo deja correr" {
     const alloc = arena.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var hook: SteerHook = .{ .text = "GIRO-ARREGLA ok, ahora arreglalo\r" };
+    var hook: SteerHook = .{ .text = "GIRO-ARREGLA ok, ahora arreglalo\r\r" };
     var fx = try setupWith(alloc, &tmp, 21395, .{ .analysis_veto = true, .cancel_hook = SteerHook.poll, .cancel_ctx = &hook });
     defer fx.deinit();
     hook.app = fx.app;
@@ -1283,7 +1286,7 @@ test "q. un steering de solo análisis a mitad de un turno normal pone el modo: 
     const alloc = arena.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var hook: SteerHook = .{ .text = "GIRO-QUIETO solo análisis, no modifiques nada\r" };
+    var hook: SteerHook = .{ .text = "GIRO-QUIETO solo análisis, no modifiques nada\r\r" };
     var fx = try setupWith(alloc, &tmp, 21396, .{ .cancel_hook = SteerHook.poll, .cancel_ctx = &hook });
     defer fx.deinit();
     hook.app = fx.app;

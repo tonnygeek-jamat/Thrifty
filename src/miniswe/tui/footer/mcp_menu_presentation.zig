@@ -620,7 +620,7 @@ fn composeConfigurationIssueRow(
             alloc,
             &row,
             issues[0].message,
-            content_width - summary_width,
+            content_width -| summary_width,
         );
     }
     try row.appendSlice(alloc, ui_render.reset_style);

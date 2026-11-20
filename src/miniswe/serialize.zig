@@ -14,6 +14,28 @@ pub fn isUnset(v: Value) bool {
     return v == .number_string and std.mem.eql(u8, v.number_string, unset_marker);
 }
 
+fn mergeIntoObject(alloc: std.mem.Allocator, dst: *std.json.ObjectMap, src: std.json.ObjectMap) std.mem.Allocator.Error!void {
+    var it = src.iterator();
+    while (it.next()) |e| {
+        const v = e.value_ptr.*;
+        if (isUnset(v)) continue;
+        const key = e.key_ptr.*;
+        if (v == .object) {
+            if (dst.getPtr(key)) |existing| {
+                if (existing.* == .object) {
+                    try mergeIntoObject(alloc, &existing.object, v.object);
+                    continue;
+                }
+            }
+            var child: std.json.ObjectMap = .empty;
+            try mergeIntoObject(alloc, &child, v.object);
+            try dst.put(alloc, try alloc.dupe(u8, key), .{ .object = child });
+        } else {
+            try dst.put(alloc, try alloc.dupe(u8, key), try deepCopy(alloc, v));
+        }
+    }
+}
+
 /// recursive_merge de Python: fusiona dicts de izquierda a derecha; los dicts
 /// se fusionan recursivamente, cualquier otra cosa pisa; None se salta y los
 /// valores UNSET se descartan (la clave no se añade ni se borra).
@@ -22,25 +44,7 @@ pub fn recursiveMerge(alloc: std.mem.Allocator, dicts: []const ?Value) std.mem.A
     for (dicts) |maybe| {
         const d = maybe orelse continue;
         if (d != .object) continue;
-        var it = d.object.iterator();
-        while (it.next()) |e| {
-            const v = e.value_ptr.*;
-            if (isUnset(v)) continue;
-            const key = e.key_ptr.*;
-            if (v == .object) {
-                // Los dicts se copian filtrando UNSET en todos los niveles (caso task=None de mini.py).
-                const filtered = try recursiveMerge(alloc, &[_]?Value{v});
-                if (out.get(key)) |p| {
-                    if (p == .object) {
-                        try out.put(alloc, key, try recursiveMerge(alloc, &[_]?Value{ p, filtered }));
-                        continue;
-                    }
-                }
-                try out.put(alloc, key, filtered);
-            } else {
-                try out.put(alloc, key, try deepCopy(alloc, v));
-            }
-        }
+        try mergeIntoObject(alloc, &out, d.object);
     }
     return .{ .object = out };
 }

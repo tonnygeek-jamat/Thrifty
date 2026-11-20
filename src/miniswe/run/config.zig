@@ -9,17 +9,46 @@ pub const IO = struct {
     write: *const fn (ctx: *anyopaque, bytes: []const u8) void,
 };
 
+fn isValidEnvKey(key: []const u8) bool {
+    if (key.len == 0) return false;
+    if (!(std.ascii.isAlphabetic(key[0]) or key[0] == '_')) return false;
+    for (key[1..]) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '_')) return false;
+    }
+    return true;
+}
+
+fn appendEnvEntry(alloc: std.mem.Allocator, out: *std.ArrayList(u8), key: []const u8, value: []const u8) !void {
+    try out.appendSlice(alloc, key);
+    try out.append(alloc, '=');
+    if (std.mem.indexOfScalar(u8, value, '\'') == null) {
+        try out.append(alloc, '\'');
+        try out.appendSlice(alloc, value);
+        try out.appendSlice(alloc, "'\n");
+        return;
+    }
+    try out.append(alloc, '"');
+    for (value) |ch| {
+        if (ch == '\\' or ch == '"') try out.append(alloc, '\\');
+        try out.append(alloc, ch);
+    }
+    try out.appendSlice(alloc, "\"\n");
+}
+
 pub fn setKey(alloc: std.mem.Allocator, path: []const u8, key: []const u8, value: []const u8) !void {
+    if (!isValidEnvKey(key)) return error.InvalidEnvKey;
+    if (std.mem.indexOfAny(u8, value, "\n\r\x00") != null) return error.InvalidEnvValue;
     const existing = fsutil.readFileAlloc(alloc, path) catch "";
+    defer if (existing.len > 0) alloc.free(existing);
     var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
     var replaced = false;
     var it = std.mem.splitScalar(u8, existing, '\n');
     while (it.next()) |raw| {
         if (raw.len == 0) continue;
         if (std.mem.startsWith(u8, raw, key) and raw.len > key.len and raw[key.len] == '=') {
             if (!replaced) {
-                try out.appendSlice(alloc, try std.fmt.allocPrint(alloc, "{s}='{s}'", .{ key, value }));
-                try out.append(alloc, '\n');
+                try appendEnvEntry(alloc, &out, key, value);
                 replaced = true;
             }
             continue;
@@ -28,15 +57,17 @@ pub fn setKey(alloc: std.mem.Allocator, path: []const u8, key: []const u8, value
         try out.append(alloc, '\n');
     }
     if (!replaced) {
-        try out.appendSlice(alloc, try std.fmt.allocPrint(alloc, "{s}='{s}'", .{ key, value }));
-        try out.append(alloc, '\n');
+        try appendEnvEntry(alloc, &out, key, value);
     }
-    try fsutil.writeFile(alloc, path, out.items);
+    try fsutil.writeFilePrivate(alloc, path, out.items);
 }
 
 pub fn unsetKey(alloc: std.mem.Allocator, path: []const u8, key: []const u8) !void {
+    if (!isValidEnvKey(key)) return error.InvalidEnvKey;
     const existing = fsutil.readFileAlloc(alloc, path) catch return;
+    defer alloc.free(existing);
     var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
     var it = std.mem.splitScalar(u8, existing, '\n');
     while (it.next()) |raw| {
         if (raw.len == 0) continue;
@@ -46,7 +77,7 @@ pub fn unsetKey(alloc: std.mem.Allocator, path: []const u8, key: []const u8) !vo
         try out.appendSlice(alloc, raw);
         try out.append(alloc, '\n');
     }
-    try fsutil.writeFile(alloc, path, out.items);
+    try fsutil.writeFilePrivate(alloc, path, out.items);
 }
 
 const SETUP_HELP =
@@ -106,12 +137,74 @@ pub fn configureIfFirstTime(alloc: std.mem.Allocator, io: IO, env: *EnvMap) !boo
     return true;
 }
 
+fn splitShellWords(alloc: std.mem.Allocator, raw: []const u8) !std.ArrayList([]const u8) {
+    var parts: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (parts.items) |p| alloc.free(p);
+        parts.deinit(alloc);
+    }
+    var cur: std.ArrayList(u8) = .empty;
+    defer cur.deinit(alloc);
+    var in_token = false;
+    var quote: u8 = 0;
+    var i: usize = 0;
+    while (i < raw.len) : (i += 1) {
+        const ch = raw[i];
+        if (quote != 0) {
+            if (ch == quote) {
+                quote = 0;
+                continue;
+            }
+            if (quote == '"' and ch == '\\' and i + 1 < raw.len) {
+                const next = raw[i + 1];
+                if (next == '\\' or next == '"' or next == '$') {
+                    i += 1;
+                    try cur.append(alloc, next);
+                    continue;
+                }
+            }
+            try cur.append(alloc, ch);
+            continue;
+        }
+        if (ch == '\'' or ch == '"') {
+            quote = ch;
+            in_token = true;
+            continue;
+        }
+        if (ch == '\\' and i + 1 < raw.len) {
+            i += 1;
+            try cur.append(alloc, raw[i]);
+            in_token = true;
+            continue;
+        }
+        if (ch == ' ' or ch == '\t' or ch == '\n' or ch == '\r') {
+            if (in_token) {
+                try parts.append(alloc, try cur.toOwnedSlice(alloc));
+                in_token = false;
+            }
+            continue;
+        }
+        try cur.append(alloc, ch);
+        in_token = true;
+    }
+    if (in_token) {
+        try parts.append(alloc, try cur.toOwnedSlice(alloc));
+    }
+    return parts;
+}
+
 pub fn editCommand(alloc: std.mem.Allocator, env: *EnvMap, env_path: []const u8) ![]const []const u8 {
     const editor = env.get("EDITOR") orelse "nano";
-    var argv = try alloc.alloc([]const u8, 2);
-    argv[0] = try alloc.dupe(u8, editor);
-    argv[1] = try alloc.dupe(u8, env_path);
-    return argv;
+    var parts = try splitShellWords(alloc, editor);
+    errdefer {
+        for (parts.items) |p| alloc.free(p);
+        parts.deinit(alloc);
+    }
+    if (parts.items.len == 0) {
+        try parts.append(alloc, try alloc.dupe(u8, "nano"));
+    }
+    try parts.append(alloc, try alloc.dupe(u8, env_path));
+    return parts.toOwnedSlice(alloc);
 }
 
 pub fn setInteractive(alloc: std.mem.Allocator, io: IO, env_path: []const u8, key: ?[]const u8, value: ?[]const u8) !void {

@@ -44,10 +44,24 @@ pub const Symbol = struct {
     name: []const u8,
     /// `Type` de `Type::name` / `Type.name`, o null.
     qualifier: ?[]const u8 = null,
+    /// Archivo si el query vino como `archivo.rs::simbolo` (estilo codegraph).
+    file: ?[]const u8 = null,
 };
 
-/// `Type::method`, `Type.method` o `mod::Type::method` → nombre + el
-/// segmento anterior.
+fn isFilePrefixForSymbol(head: []const u8) bool {
+    if (head.len == 0) return false;
+    if (std.mem.indexOfAny(u8, head, "/\\") != null) return true;
+    const exts = [_][]const u8{
+        ".zig", ".rs",    ".ts",   ".tsx", ".js",  ".jsx",  ".mjs",   ".cjs",
+        ".py",  ".go",    ".java", ".kt",  ".cs",  ".cpp",  ".c",     ".h",
+        ".hpp", ".swift", ".rb",   ".php", ".lua", ".dart", ".scala",
+    };
+    for (exts) |e| if (std.mem.endsWith(u8, head, e)) return true;
+    return false;
+}
+
+/// `Type::method`, `Type.method`, `mod::Type::method` o `path/file.rs::method`
+/// → nombre + calificador o archivo.
 pub fn splitSymbol(q: []const u8) Symbol {
     const t = std.mem.trim(u8, q, " \t\r\n");
     var last_sep: ?usize = null;
@@ -65,7 +79,13 @@ pub fn splitSymbol(q: []const u8) Symbol {
     }
     const at = last_sep orelse return .{ .name = t };
     const name = t[at + sep_len ..];
+    if (name.len == 0) return .{ .name = t };
     const head = t[0..at];
+    if (sep_len == 2 and isFilePrefixForSymbol(head)) {
+        var f = head;
+        while (std.mem.startsWith(u8, f, "./")) f = f[2..];
+        return .{ .name = name, .qualifier = null, .file = if (f.len > 0) f else null };
+    }
     var start: usize = 0;
     var j: usize = 0;
     while (j < head.len) : (j += 1) {
@@ -75,7 +95,6 @@ pub fn splitSymbol(q: []const u8) Symbol {
         } else if (head[j] == '.') start = j + 1;
     }
     const qual = head[start..];
-    if (name.len == 0) return .{ .name = t };
     return .{ .name = name, .qualifier = if (qual.len > 0) qual else null };
 }
 
@@ -92,18 +111,40 @@ fn prefix(alloc: Allocator, out: *std.ArrayList(u8), opts: grepy.BuildOptions) !
 
 /// Consulta Cypher de callers (`inbound`) o callees.
 pub fn callQuery(alloc: Allocator, sym: Symbol, path: ?[]const u8, inbound: bool, use_qualifier: bool) ![]const u8 {
+    return callQueryWith(alloc, sym, path, inbound, use_qualifier, 1);
+}
+
+/// Consulta Cypher de callers/callees/impact con saltos (`max_hops > 1` sigue
+/// `CALLS|CALL_REFERENCE*1..max_hops` para el radio de impacto).
+pub fn callQueryWith(alloc: Allocator, sym: Symbol, path: ?[]const u8, inbound: bool, use_qualifier: bool, max_hops: u32) ![]const u8 {
     var where: std.ArrayList(u8) = .empty;
     try where.appendSlice(alloc, "f.name = ");
     try where.appendSlice(alloc, try cypherLiteral(alloc, sym.name));
     if (path) |p| {
-        try where.appendSlice(alloc, " AND f.file_path = ");
-        try where.appendSlice(alloc, try cypherLiteral(alloc, p));
+        if (std.mem.indexOfScalar(u8, p, '/') == null and sym.file != null and std.mem.indexOfScalar(u8, sym.file.?, '/') == null) {
+            // Prefijo de solo nombre de archivo (`comfyui.rs::new`).
+            try where.appendSlice(alloc, " AND (f.file_path = ");
+            try where.appendSlice(alloc, try cypherLiteral(alloc, p));
+            try where.appendSlice(alloc, " OR f.file_path ENDS WITH ");
+            try where.appendSlice(alloc, try cypherLiteral(alloc, try std.fmt.allocPrint(alloc, "/{s}", .{p})));
+            try where.append(alloc, ')');
+        } else {
+            try where.appendSlice(alloc, " AND f.file_path = ");
+            try where.appendSlice(alloc, try cypherLiteral(alloc, p));
+        }
     }
     if (use_qualifier) if (sym.qualifier) |q| {
         try where.appendSlice(alloc, " AND f.qualified_name CONTAINS ");
         try where.appendSlice(alloc, try cypherLiteral(alloc, try std.fmt.allocPrint(alloc, ".{s}.", .{q})));
     };
-    const pat = if (inbound) "(c)-[:CALLS]->(f)" else "(f)-[:CALLS]->(c)";
+    const rel_pat = if (max_hops > 1 and inbound)
+        try std.fmt.allocPrint(alloc, "[:CALLS|CALL_REFERENCE*1..{d}]", .{max_hops})
+    else
+        try alloc.dupe(u8, "[:CALLS]");
+    const pat = if (inbound)
+        try std.fmt.allocPrint(alloc, "(c)-{s}->(f)", .{rel_pat})
+    else
+        try std.fmt.allocPrint(alloc, "(f)-{s}->(c)", .{rel_pat});
     const defcol = if (path == null) "f.file_path, " else "";
     return std.fmt.allocPrint(
         alloc,
@@ -114,16 +155,32 @@ pub fn callQuery(alloc: Allocator, sym: Symbol, path: ?[]const u8, inbound: bool
 
 fn relPath(alloc: Allocator, p0: []const u8, opts: grepy.BuildOptions) ![]const u8 {
     // cbm guarda `src/x.zig`: `./src/x.zig` daba 0 filas.
-    var p = p0;
-    while (std.mem.startsWith(u8, p, "./")) p = p[2..];
-    if (opts.root.len > 0 and std.mem.startsWith(u8, p, opts.root) and p.len > opts.root.len and p[opts.root.len] == '/') {
-        return p[opts.root.len + 1 ..];
+    const norm = try grepy.normalizeLexicalAlloc(alloc, p0);
+    errdefer alloc.free(norm);
+    if (opts.root.len > 0 and norm[0] == '/') {
+        const root_norm = try grepy.normalizeLexicalAlloc(alloc, opts.root);
+        defer alloc.free(root_norm);
+        if (norm.len > 1 and std.mem.eql(u8, root_norm, "/")) {
+            const sub = try alloc.dupe(u8, norm[1..]);
+            alloc.free(norm);
+            return sub;
+        }
+        if (std.mem.startsWith(u8, norm, root_norm) and norm.len > root_norm.len and norm[root_norm.len] == '/') {
+            const sub = try alloc.dupe(u8, norm[root_norm.len + 1 ..]);
+            alloc.free(norm);
+            return sub;
+        }
     }
-    if (opts.cwd_rel.len > 0 and p.len > 0 and p[0] != '/') {
-        const clean = if (std.mem.startsWith(u8, p, "./")) p[2..] else p;
-        return std.fmt.allocPrint(alloc, "{s}/{s}", .{ opts.cwd_rel, clean });
+    if (opts.cwd_rel.len > 0 and norm[0] != '/') {
+        const joined = if (std.mem.eql(u8, norm, "."))
+            try alloc.dupe(u8, opts.cwd_rel)
+        else
+            try std.fmt.allocPrint(alloc, "{s}/{s}", .{ opts.cwd_rel, norm });
+        defer alloc.free(joined);
+        alloc.free(norm);
+        return grepy.normalizeLexicalAlloc(alloc, joined);
     }
-    return p;
+    return norm;
 }
 
 /// Mapa de un archivo (Grepy en la lectura): sus símbolos con inicio y fin,
@@ -131,11 +188,12 @@ fn relPath(alloc: Allocator, p0: []const u8, opts: grepy.BuildOptions) ![]const 
 pub fn buildFileSymbols(alloc: Allocator, out: *std.ArrayList(u8), path: []const u8, opts: grepy.BuildOptions) !void {
     try prefix(alloc, out, opts);
     const rel = try relPath(alloc, path, opts);
-    const cy = try std.fmt.allocPrint(alloc, "MATCH (f) WHERE f.file_path = {s} RETURN f.label, f.name, f.start_line, f.end_line ORDER BY f.start_line", .{try cypherLiteral(alloc, rel)});
+    const cy = try std.fmt.allocPrint(alloc, "MATCH (f) WHERE f.file_path = {s} AND NOT f.label IN ['File','Import','Field','Property','EnumMember','Parameter','Export'] RETURN f.label, f.name, f.start_line, f.end_line ORDER BY f.start_line", .{try cypherLiteral(alloc, rel)});
     try out.appendSlice(alloc, "query_graph --project ");
     try out.appendSlice(alloc, try quoted(alloc, opts.cbm.project));
     try out.appendSlice(alloc, " --query ");
     try out.appendSlice(alloc, try quoted(alloc, cy));
+    try out.appendSlice(alloc, " --max-rows 500");
 }
 
 pub fn build(alloc: Allocator, out: *std.ArrayList(u8), args: grepy.Args, opts: grepy.BuildOptions) !void {
@@ -145,18 +203,33 @@ pub fn build(alloc: Allocator, out: *std.ArrayList(u8), args: grepy.Args, opts: 
     switch (op) {
         .callers, .callees, .impact => {
             const sym = splitSymbol(args.query);
-            const path: ?[]const u8 = if (args.path) |p| try relPath(alloc, p, opts) else null;
-            const cy = try callQuery(alloc, sym, path, op != .callees, true);
+            const path: ?[]const u8 = if (args.path) |p|
+                try relPath(alloc, p, opts)
+            else if (sym.file) |f|
+                (if (std.mem.indexOfScalar(u8, f, '/') != null) try relPath(alloc, f, opts) else f)
+            else
+                null;
+            const cy = try callQueryWith(alloc, sym, path, op != .callees, true, if (op == .impact) 2 else 1);
             try out.appendSlice(alloc, "query_graph --project ");
             try out.appendSlice(alloc, project);
             try out.appendSlice(alloc, " --query ");
             try out.appendSlice(alloc, try quoted(alloc, cy));
         },
         .node, .explore => {
+            const trimmed = std.mem.trim(u8, args.query, " \t\r\n");
+            const sym = splitSymbol(trimmed);
+            // cbm califica con `.`, nunca `::`; `file.rs::sym` usa `sym` y el
+            // arnés desambigua con `sym.file`.
+            const qname = if (sym.file != null)
+                sym.name
+            else if (std.mem.indexOf(u8, trimmed, "::") != null)
+                try std.mem.replaceOwned(u8, alloc, trimmed, "::", ".")
+            else
+                trimmed;
             try out.appendSlice(alloc, "get_code_snippet --project ");
             try out.appendSlice(alloc, project);
             try out.appendSlice(alloc, " --qualified-name ");
-            try out.appendSlice(alloc, try quoted(alloc, std.mem.trim(u8, args.query, " \t\r\n")));
+            try out.appendSlice(alloc, try quoted(alloc, qname));
             try out.appendSlice(alloc, " --include-neighbors true");
         },
         .affected => {
@@ -356,11 +429,20 @@ pub fn formatCallsTotals(alloc: Allocator, rows: []const Row, query: []const u8,
 /// El comando de callers/callees, con o sin el calificador del tipo (los
 /// métodos de structs Zig no lo llevan en el nombre calificado de cbm).
 pub fn buildCallsCommand(alloc: Allocator, query: []const u8, path: ?[]const u8, inbound: bool, opts: grepy.BuildOptions, use_qualifier: bool) ![]const u8 {
+    return buildCallsCommandQuery(alloc, query, path, inbound, opts, use_qualifier, 1);
+}
+
+pub fn buildCallsCommandQuery(alloc: Allocator, query: []const u8, path: ?[]const u8, inbound: bool, opts: grepy.BuildOptions, use_qualifier: bool, max_hops: u32) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     try prefix(alloc, &out, opts);
     const sym = splitSymbol(query);
-    const rel: ?[]const u8 = if (path) |p| try relPath(alloc, p, opts) else null;
-    const cy = try callQuery(alloc, sym, rel, inbound, use_qualifier);
+    const rel: ?[]const u8 = if (path) |p|
+        try relPath(alloc, p, opts)
+    else if (sym.file) |f|
+        (if (std.mem.indexOfScalar(u8, f, '/') != null) try relPath(alloc, f, opts) else f)
+    else
+        null;
+    const cy = try callQueryWith(alloc, sym, rel, inbound, use_qualifier, max_hops);
     try out.appendSlice(alloc, "query_graph --project ");
     try out.appendSlice(alloc, try quoted(alloc, opts.cbm.project));
     try out.appendSlice(alloc, " --query ");
@@ -375,6 +457,56 @@ pub fn relativizePaths(alloc: Allocator, text: []const u8, root: []const u8) ![]
     return std.mem.replaceOwned(u8, alloc, text, needle, "");
 }
 
+/// Numera las líneas dentro de `source: |` en la salida de `get_code_snippet`
+/// (`  40\tcódigo`) si hay `start_line` y `source_mode` no es `outline`.
+pub fn numberSnippet(alloc: Allocator, text: []const u8) ![]const u8 {
+    const hdr = std.mem.indexOf(u8, text, "\nsource: |\n") orelse return text;
+    var start_ln: ?u32 = null;
+    var is_outline = false;
+    var hdr_it = std.mem.splitScalar(u8, text[0..hdr], '\n');
+    while (hdr_it.next()) |raw| {
+        const l = std.mem.trimEnd(u8, raw, "\r");
+        if (std.mem.startsWith(u8, l, "start_line: ")) {
+            start_ln = std.fmt.parseInt(u32, std.mem.trim(u8, l["start_line: ".len..], " "), 10) catch null;
+        } else if (std.mem.startsWith(u8, l, "source_mode: ")) {
+            is_outline = std.mem.indexOf(u8, l, "outline") != null;
+        }
+    }
+    const ln0 = start_ln orelse return text;
+    if (is_outline) return text;
+    const body_start = hdr + "\nsource: |\n".len;
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(alloc, text[0..body_start]);
+    var ln = ln0;
+    var pos = body_start;
+    while (pos < text.len) {
+        const nl = std.mem.indexOfScalarPos(u8, text, pos, '\n');
+        const line_end = nl orelse text.len;
+        const l = std.mem.trimEnd(u8, text[pos..line_end], "\r");
+        if (l.len == 0 or !std.mem.startsWith(u8, l, "  ")) break;
+        const body = l[2..];
+        const already_num = if (std.mem.indexOfScalar(u8, body, '\t')) |tab|
+            ((std.fmt.parseInt(u32, body[0..tab], 10) catch 0) == ln)
+        else
+            false;
+        if (already_num) {
+            try out.appendSlice(alloc, l);
+        } else {
+            try out.print(alloc, "  {d}\t{s}", .{ ln, body });
+        }
+        ln += 1;
+        if (nl) |n_idx| {
+            try out.append(alloc, '\n');
+            pos = n_idx + 1;
+        } else {
+            pos = text.len;
+            break;
+        }
+    }
+    if (pos < text.len) try out.appendSlice(alloc, text[pos..]);
+    return out.items;
+}
+
 pub const Ambiguity = struct {
     /// (qualified_name, file_path) de cada definición candidata.
     names: []const []const u8,
@@ -385,7 +517,9 @@ pub const Ambiguity = struct {
 /// get_code_snippet; null si la salida no es eso.
 pub fn parseAmbiguity(alloc: Allocator, text: []const u8) !?Ambiguity {
     const start = std.mem.indexOfScalar(u8, text, '{') orelse return null;
-    const v = std.json.parseFromSliceLeaky(std.json.Value, alloc, text[start .. (std.mem.lastIndexOfScalar(u8, text, '}') orelse text.len - 1) + 1], .{}) catch return null;
+    const end = std.mem.lastIndexOfScalar(u8, text, '}') orelse return null;
+    if (end < start) return null;
+    const v = std.json.parseFromSliceLeaky(std.json.Value, alloc, text[start .. end + 1], .{}) catch return null;
     if (v != .object) return null;
     const st = v.object.get("status") orelse return null;
     if (st != .string or !std.mem.eql(u8, st.string, "ambiguous")) return null;
@@ -418,6 +552,21 @@ pub fn pickByPath(amb: Ambiguity, path: []const u8) ?[]const u8 {
         if (p.len > f.len and std.mem.endsWith(u8, p, f) and p[p.len - f.len - 1] == '/') return qn;
     }
     return null;
+}
+
+/// Si el modelo pidió `Tipo::metodo` sin `path` y `amb` tiene una única
+/// candidata cuyo `qualified_name` contiene `.Tipo.`, se elige directo.
+pub fn pickByQualifier(alloc: Allocator, amb: Ambiguity, qual: []const u8) !?[]const u8 {
+    if (qual.len == 0) return null;
+    const mid = try std.fmt.allocPrint(alloc, ".{s}.", .{qual});
+    var found: ?[]const u8 = null;
+    for (amb.names) |qn| {
+        if (std.mem.indexOf(u8, qn, mid) != null) {
+            if (found != null) return null;
+            found = qn;
+        }
+    }
+    return found;
 }
 
 /// `total:` y `has_more:` de una tabla de `query_graph` (cbm corta las filas).

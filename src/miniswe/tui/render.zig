@@ -66,9 +66,65 @@ pub var thrifty_theme_active: bool = false;
 var active_terminal_background: ?TerminalRgb = null;
 
 var truecolor_enabled: bool = true;
+pub var color_profile: theme_protocol.ColorProfile = .truecolor;
+
+pub fn setColorProfile(profile: theme_protocol.ColorProfile) void {
+    color_profile = profile;
+    truecolor_enabled = (profile == .truecolor);
+}
+
+pub fn colorEnabled() bool {
+    return color_profile != .none;
+}
 
 pub fn setTruecolorSupport(enabled: bool) void {
     truecolor_enabled = enabled;
+    if (color_profile != .none) {
+        color_profile = if (enabled) .truecolor else .ansi256;
+    }
+}
+
+fn plainThemeFrom(theme: shared_theme.Theme) shared_theme.Theme {
+    var plain = theme;
+    plain.divider_style = "";
+    plain.hint_style = "";
+    plain.statusline_style = "";
+    plain.tag_style = "";
+    plain.subtitle_style = "";
+    plain.system_notice_label_style = "";
+    plain.system_notice_text_style = "";
+    plain.dim_style = "";
+    plain.warning_style = "";
+    plain.green_style = "";
+    plain.red_style = "";
+    plain.diff_added_style = "";
+    plain.diff_removed_style = "";
+    plain.diff_added_marker_truecolor = "";
+    plain.diff_removed_marker_truecolor = "";
+    plain.diff_added_marker_fallback = "";
+    plain.diff_removed_marker_fallback = "";
+    plain.approval_button_active_style = "";
+    plain.approval_button_inactive_style = "";
+    plain.selected_completion_style = "";
+    plain.permission_auto_style = "";
+    plain.user_card_marker_style = "";
+    plain.user_card_accent_style = "";
+    plain.inline_code_open = "";
+    plain.link_style = "";
+    plain.task_completed_open = "";
+    plain.tool_stdout_style = "";
+    plain.tool_stderr_style = "";
+    plain.syntax = .{
+        .enabled = false,
+        .keyword_style = "",
+        .string_style = "",
+        .number_style = "",
+        .comment_style = "",
+        .function_style = "",
+        .variable_style = "",
+        .operator_style = "",
+    };
+    return plain;
 }
 
 // A configured light|dark pin (TX_THEME or the settings "theme" key) locks the
@@ -87,49 +143,50 @@ pub fn initTheme(light: bool, terminal_bg: ?TerminalRgb) void {
 }
 
 pub fn applyTheme(theme: shared_theme.Theme, terminal_bg: ?TerminalRgb) void {
-    shared_theme.activate(theme);
-    is_light = theme.light;
+    const resolved = if (color_profile == .none) plainThemeFrom(theme) else theme;
+    shared_theme.activate(resolved);
+    is_light = resolved.light;
     active_terminal_background = terminal_bg;
-    assistant_presentation.applyTheme(theme);
-    divider_style = theme.divider_style;
-    hint_style = theme.hint_style;
-    statusline_style = theme.statusline_style;
-    tag_style = theme.tag_style;
-    subtitle_style = theme.subtitle_style;
-    system_notice_label_style = theme.system_notice_label_style;
-    system_notice_text_style = theme.system_notice_text_style;
-    dim_style = theme.dim_style;
-    warning_style = theme.warning_style;
-    green_style = theme.green_style;
-    red_style = theme.red_style;
-    diff_added_style = theme.diff_added_style;
-    diff_removed_style = theme.diff_removed_style;
-    approval_button_active_style = theme.approval_button_active_style;
-    approval_button_inactive_style = theme.approval_button_inactive_style;
-    selected_completion_style = theme.selected_completion_style;
-    permission_auto_style = theme.permission_auto_style;
-    user_card_marker_style = theme.user_card_marker_style;
-    user_card_accent_style = theme.user_card_accent_style;
-    tool_stderr_style = theme.tool_stderr_style;
-    link_style = theme.link_style;
-    thrifty_theme_active = std.mem.startsWith(u8, theme.name, "thrifty-");
+    assistant_presentation.applyTheme(resolved);
+    divider_style = resolved.divider_style;
+    hint_style = resolved.hint_style;
+    statusline_style = resolved.statusline_style;
+    tag_style = resolved.tag_style;
+    subtitle_style = resolved.subtitle_style;
+    system_notice_label_style = resolved.system_notice_label_style;
+    system_notice_text_style = resolved.system_notice_text_style;
+    dim_style = resolved.dim_style;
+    warning_style = resolved.warning_style;
+    green_style = resolved.green_style;
+    red_style = resolved.red_style;
+    diff_added_style = resolved.diff_added_style;
+    diff_removed_style = resolved.diff_removed_style;
+    approval_button_active_style = resolved.approval_button_active_style;
+    approval_button_inactive_style = resolved.approval_button_inactive_style;
+    selected_completion_style = resolved.selected_completion_style;
+    permission_auto_style = resolved.permission_auto_style;
+    user_card_marker_style = resolved.user_card_marker_style;
+    user_card_accent_style = resolved.user_card_accent_style;
+    tool_stderr_style = resolved.tool_stderr_style;
+    link_style = resolved.link_style;
+    thrifty_theme_active = std.mem.startsWith(u8, resolved.name, "thrifty-");
 
     // Terminal-following defaults keep diff markers monochrome. An explicit
     // light/dark pin or named theme enables its green/red marker colors.
-    const theme_selected = shared_theme.variantPinned() or shared_theme.sourceName() != null or std.mem.startsWith(u8, theme.name, "thrifty-");
-    if (!theme_selected) {
+    const theme_selected = shared_theme.variantPinned() or shared_theme.sourceName() != null or std.mem.startsWith(u8, resolved.name, "thrifty-");
+    if (color_profile == .none or !theme_selected) {
         diff_added_marker_style = "";
         diff_removed_marker_style = "";
     } else if (truecolor_enabled) {
-        diff_added_marker_style = theme.diff_added_marker_truecolor;
-        diff_removed_marker_style = theme.diff_removed_marker_truecolor;
+        diff_added_marker_style = resolved.diff_added_marker_truecolor;
+        diff_removed_marker_style = resolved.diff_removed_marker_truecolor;
     } else {
-        diff_added_marker_style = theme.diff_added_marker_fallback;
-        diff_removed_marker_style = theme.diff_removed_marker_fallback;
+        diff_added_marker_style = resolved.diff_added_marker_fallback;
+        diff_removed_marker_style = resolved.diff_removed_marker_fallback;
     }
 
-    user_message_card.applyTheme(theme, terminal_bg);
-    legacy_theme.applyPalette(theme);
+    user_message_card.applyTheme(resolved, terminal_bg);
+    legacy_theme.applyPalette(resolved);
 }
 
 pub fn themeNeedsUpdate(light: bool, terminal_bg: ?TerminalRgb) bool {
@@ -145,6 +202,8 @@ pub const explicitThemeName = theme_detection.explicitThemeName;
 pub const detectTheme = theme_detection.detectTheme;
 pub const parseOsc11Response = theme_protocol.parseOsc11Response;
 pub const truecolorSupportedForValues = theme_protocol.truecolorSupportedForValues;
+pub const ColorProfile = theme_protocol.ColorProfile;
+pub const colorProfileForValues = theme_protocol.colorProfileForValues;
 
 pub const InputLineView = struct {
     line: []const u8,
@@ -435,10 +494,14 @@ fn appendSessionStatusSegments(
         appendStatusSegment(out, end, effort.displayLabel());
     }
     if (statusline.ultrafast_indicator_active) {
-        const marker_style = if (truecolor_enabled) "\x1b[38;2;255;204;0m" else "\x1b[38;5;220m";
-        var marker_buf: [64]u8 = undefined;
-        const marker = std.mem.print(&marker_buf, "{s}⚡︎{s}", .{ marker_style, statusline_style }) catch "⚡︎";
-        appendStatusSegment(out, end, marker);
+        if (color_profile == .none) {
+            appendStatusSegment(out, end, "⚡︎");
+        } else {
+            const marker_style = if (truecolor_enabled) "\x1b[38;2;255;204;0m" else "\x1b[38;5;220m";
+            var marker_buf: [64]u8 = undefined;
+            const marker = std.mem.print(&marker_buf, "{s}⚡︎{s}", .{ marker_style, statusline_style }) catch "⚡︎";
+            appendStatusSegment(out, end, marker);
+        }
     } else if (fast_indicator_active) {
         appendStatusSegment(out, end, "⚡︎");
     }
@@ -932,11 +995,40 @@ fn titleOutput(raw: ?*anyopaque) std.Io.File {
 const terminal_title_osc_prefix = "\x1b]2;";
 const terminal_title_max_content_bytes: usize = 128;
 const terminal_title_max_label_bytes = terminal_title_max_content_bytes;
+pub const terminal_title_max_osc_bytes: usize = terminal_title_osc_prefix.len + terminal_title_max_content_bytes + 1;
 
-fn sanitizedTerminalTitleLabel(raw: []const u8, buffer: *[terminal_title_max_label_bytes]u8) []const u8 {
+pub const TerminalProgressState = enum {
+    idle,
+    working,
+    blocked,
+};
+
+pub const osc_progress_indeterminate = "\x1b]9;4;3\x07";
+pub const osc_progress_paused = "\x1b]9;4;4\x07";
+pub const osc_progress_clear = "\x1b]9;4;0\x07";
+
+pub const osc_program_status_working = "\x1b]7501;state=working:app=thrifty\x1b\\";
+pub const osc_program_status_blocked = "\x1b]7501;state=blocked:kind=permission:app=thrifty\x1b\\";
+pub const osc_program_status_idle = "\x1b]7501;state=idle:app=thrifty\x1b\\";
+pub const osc_program_status_clear = "\x1b]7501;state=clear\x1b\\";
+pub const osc_title_clear = "\x1b]2;\x07";
+
+pub const title_spinner_frames = [_][]const u8{ "◐", "◓", "◑", "◒" };
+
+/// Returns the animated circle glyph used in the terminal title while active.
+pub fn titleSpinnerGlyph(now_ms: i64) []const u8 {
+    const step: usize = @intCast(@mod(@divFloor(@max(now_ms, 0), 160), title_spinner_frames.len));
+    return title_spinner_frames[step];
+}
+
+fn appendSanitizedTitleBytes(
+    raw: []const u8,
+    buffer: *[terminal_title_max_label_bytes]u8,
+    written: *usize,
+    truncated: *bool,
+) void {
     const marker = "...";
     var source_index: usize = 0;
-    var written: usize = 0;
     while (source_index < raw.len) {
         const sequence_len: usize = std.unicode.utf8ByteSequenceLength(raw[source_index]) catch {
             source_index += 1;
@@ -950,33 +1042,54 @@ fn sanitizedTerminalTitleLabel(raw: []const u8, buffer: *[terminal_title_max_lab
         };
         source_index += sequence_len;
         if (codepoint < 0x20 or (codepoint >= 0x7f and codepoint <= 0x9f)) continue;
-        if (written + sequence_len > buffer.len) {
-            written = text_utils.utf8BackwardBoundary(buffer[0..written], buffer.len - marker.len);
-            @memcpy(buffer[written .. written + marker.len], marker);
-            written += marker.len;
+        if (written.* + sequence_len > buffer.len) {
+            written.* = text_utils.utf8BackwardBoundary(buffer[0..written.*], buffer.len - marker.len);
+            @memcpy(buffer[written.* .. written.* + marker.len], marker);
+            written.* += marker.len;
+            truncated.* = true;
             break;
         }
-        @memcpy(buffer[written .. written + sequence_len], sequence);
-        written += sequence_len;
+        @memcpy(buffer[written.* .. written.* + sequence_len], sequence);
+        written.* += sequence_len;
     }
-    return buffer[0..written];
+}
+
+/// Formats an OSC 2 terminal title sequence with optional leading icon prefix.
+pub fn formatTerminalTitleOsc(
+    prefix: []const u8,
+    raw: []const u8,
+    out_buf: *[terminal_title_max_osc_bytes]u8,
+) []const u8 {
+    var label_buffer: [terminal_title_max_label_bytes]u8 = undefined;
+    var written: usize = 0;
+    var truncated = false;
+    if (prefix.len > 0) {
+        appendSanitizedTitleBytes(prefix, &label_buffer, &written, &truncated);
+        if (!truncated and raw.len > 0) {
+            appendSanitizedTitleBytes(" ", &label_buffer, &written, &truncated);
+        }
+    }
+    if (!truncated and raw.len > 0) {
+        appendSanitizedTitleBytes(raw, &label_buffer, &written, &truncated);
+    }
+    var sequence: std.Io.Writer = .fixed(out_buf);
+    sequence.writeAll(terminal_title_osc_prefix) catch return "";
+    sequence.writeAll(label_buffer[0..written]) catch return "";
+    sequence.writeByte('\x07') catch return "";
+    return sequence.buffered();
 }
 
 fn setTerminalTitleLabel(raw: ?*anyopaque, label: []const u8) void {
     const out = titleOutput(raw);
-    var label_buffer: [terminal_title_max_label_bytes]u8 = undefined;
-    const sanitized = sanitizedTerminalTitleLabel(label, &label_buffer);
-    var sequence_buffer: [terminal_title_osc_prefix.len + terminal_title_max_content_bytes + 1]u8 = undefined;
-    var sequence: std.Io.Writer = .fixed(&sequence_buffer);
-    sequence.writeAll(terminal_title_osc_prefix) catch return;
-    sequence.writeAll(sanitized) catch return;
-    sequence.writeByte('\x07') catch return;
-    out.writeStreamingAll(io_mod.getIo(), sequence.buffered()) catch return;
+    var sequence_buffer: [terminal_title_max_osc_bytes]u8 = undefined;
+    const sequence = formatTerminalTitleOsc("", label, &sequence_buffer);
+    if (sequence.len == 0) return;
+    out.writeStreamingAll(io_mod.getIo(), sequence) catch return;
 }
 
 fn clearTerminalTitleProvider(raw: ?*anyopaque) void {
     const out = titleOutput(raw);
-    out.writeStreamingAll(io_mod.getIo(), "\x1b]2;\x07") catch return;
+    out.writeStreamingAll(io_mod.getIo(), osc_title_clear) catch return;
 }
 
 test "terminal title writes the label to the caller's output file" {
@@ -1032,6 +1145,28 @@ test "terminal title clear restores a predictable empty state" {
     const written = try io_mod.readFileToEnd(alloc, &written_file, 32);
     defer alloc.free(written);
     try std.testing.expectEqualStrings("\x1b]2;\x07", written);
+}
+
+test "titleSpinnerGlyph cycles circle halves and formatTerminalTitleOsc prefixes safely" {
+    try std.testing.expectEqualStrings("◐", titleSpinnerGlyph(0));
+    try std.testing.expectEqualStrings("◓", titleSpinnerGlyph(160));
+    try std.testing.expectEqualStrings("◑", titleSpinnerGlyph(320));
+    try std.testing.expectEqualStrings("◒", titleSpinnerGlyph(480));
+    try std.testing.expectEqualStrings("◐", titleSpinnerGlyph(640));
+
+    var buf: [terminal_title_max_osc_bytes]u8 = undefined;
+    const active = formatTerminalTitleOsc("◐", "Vinculación Smart Bebbia", &buf);
+    try std.testing.expectEqualStrings("\x1b]2;◐ Vinculación Smart Bebbia\x07", active);
+
+    const idle = formatTerminalTitleOsc("", "Vinculación Smart Bebbia", &buf);
+    try std.testing.expectEqualStrings("\x1b]2;Vinculación Smart Bebbia\x07", idle);
+
+    const hostile = formatTerminalTitleOsc("◑", "a\x07\x1b]2;b" ++ text_utils.repeat("é", 80), &buf);
+    try std.testing.expect(hostile.len <= terminal_title_max_osc_bytes);
+    try std.testing.expect(std.mem.startsWith(u8, hostile, "\x1b]2;◑ a]2;b"));
+    try std.testing.expect(std.mem.endsWith(u8, hostile, "...\x07"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, hostile, "\x07"));
+    try std.testing.expect(std.mem.find(u8, hostile[terminal_title_osc_prefix.len..], "\x1b") == null);
 }
 
 pub fn formatResumeHandoff(

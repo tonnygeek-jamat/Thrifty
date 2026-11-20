@@ -56,7 +56,8 @@ const TypeWhenRequest = struct {
         self.polls += 1;
         if (self.polls < 4) return false;
         self.sent = true;
-        self.app.handleTurnInput("uno\x1b\rdos\x01X\r");
+        // El último Enter, con el composer ya vacío, es «enviar ya» (#59).
+        self.app.handleTurnInput("uno\x1b\rdos\x01X\r\r");
         return false;
     }
 };

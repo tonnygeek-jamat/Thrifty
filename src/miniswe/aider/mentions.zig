@@ -497,6 +497,10 @@ pub const FsResolver = struct {
         }
         self.index = .{ .arena = std.heap.ArenaAllocator.init(self.alloc), .max_entries = self.max_entries };
         const idx = &self.index.?;
+        errdefer {
+            idx.arena.deinit();
+            self.index = null;
+        }
         self.walks += 1;
         try self.walk(idx);
         return idx;

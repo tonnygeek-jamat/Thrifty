@@ -15,10 +15,11 @@
 //!               del prompt cache de la config de cliproxy.
 //!   .zai      → open.bigmodel.cn/api/coding/paas/v4 (GLM_API_KEY)
 //!   .kimi     → api.kimi.com/coding/v1 (KIMI_API_KEY)
+//!   .deepseek → api.deepseek.com/v1 (DEEPSEEK_API_KEY)
 const std = @import("std");
 const response_guard = @import("response_guard.zig");
 
-pub const Route = enum { cliproxy, zai, kimi };
+pub const Route = enum { cliproxy, zai, kimi, deepseek };
 
 /// Motivo de un fallo REAL, clasificado desde la respuesta del gateway.
 pub const Health = enum {
@@ -71,6 +72,7 @@ pub const Entry = struct {
     max_output: u32,
     efforts: []const []const u8,
     vision: bool,
+    supports_web_search: bool = false,
     /// Aclaración opcional para la UI (p. ej. dónde está el mismo modelo por
     /// otra cuenta/upstream).
     note: []const u8 = "",
@@ -79,6 +81,7 @@ pub const Entry = struct {
 pub const cliproxy_default_base = "http://127.0.0.1:18317/v1";
 pub const zai_default_base = "https://open.bigmodel.cn/api/coding/paas/v4";
 pub const kimi_default_base = "https://api.kimi.com/coding/v1";
+pub const deepseek_default_base = "https://api.deepseek.com/v1";
 
 pub const entries = [_]Entry{
     // anthropic
@@ -91,6 +94,10 @@ pub const entries = [_]Entry{
     .{ .id = "claude-fable-5-5", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
     // github-copilot
     .{ .id = "claude-fable-5.1", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
+    // anthropic
+    .{ .id = "claude-fable-5-2", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
+    // alias:claude-fable-5-2
+    .{ .id = "claude-fable-5.2", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
     // alias:claude-fable-5-1
     .{ .id = "claude-fable-5.5", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
     // anthropic
@@ -134,32 +141,51 @@ pub const entries = [_]Entry{
     .{ .id = "composer-2.5", .route = .cliproxy, .context_window = 256000, .max_output = 64000, .vision = false, .efforts = &.{ "low", "medium", "high" } },
     // inferido
     .{ .id = "composer-2.5-fast", .route = .cliproxy, .context_window = 256000, .max_output = 64000, .vision = false, .efforts = &.{ "low", "medium", "high" } },
+    // deepseek (catálogo oficial vivo de api.deepseek.com/v1/models)
+    .{ .id = "deepseek-flash", .route = .deepseek, .context_window = 1048576, .max_output = 393216, .vision = true, .efforts = &.{ "off", "low", "high", "max" } },
+    // deepseek (catálogo oficial vivo de api.deepseek.com/v1/models)
+    .{ .id = "deepseek-v4-pro", .route = .deepseek, .context_window = 1048576, .max_output = 393216, .vision = false, .efforts = &.{ "off", "low", "high", "max" } },
     // alias:claude-fable-5-1
     .{ .id = "fable-5-1", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
     // alias:claude-fable-5-1
     .{ .id = "fable-5.1", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
+    // alias:claude-fable-5-2
+    .{ .id = "fable-5-2", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
+    // alias:claude-fable-5-2
+    .{ .id = "fable-5.2", .route = .cliproxy, .context_window = 1000000, .max_output = 128000, .vision = true, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
     // opencode
-    .{ .id = "gemini-3-flash", .route = .cliproxy, .context_window = 1048576, .max_output = 65536, .vision = true, .efforts = &.{ "minimal", "low", "medium", "high" } },
+    .{ .id = "gemini-3-flash", .route = .cliproxy, .context_window = 1048576, .max_output = 65536, .vision = true, .supports_web_search = true, .efforts = &.{ "minimal", "low", "medium", "high" } },
     // google
-    .{ .id = "gemini-3.1-flash-lite", .route = .cliproxy, .context_window = 1048576, .max_output = 65536, .vision = true, .efforts = &.{ "minimal", "low", "medium", "high" } },
+    .{ .id = "gemini-3.1-flash-lite", .route = .cliproxy, .context_window = 1048576, .max_output = 65536, .vision = true, .supports_web_search = true, .efforts = &.{ "minimal", "low", "medium", "high" } },
     // google
-    .{ .id = "gemini-3.5-flash-lite", .route = .cliproxy, .context_window = 1048576, .max_output = 65536, .vision = true, .efforts = &.{ "minimal", "low", "medium", "high" } },
+    .{ .id = "gemini-3.5-flash-lite", .route = .cliproxy, .context_window = 1048576, .max_output = 65536, .vision = true, .supports_web_search = true, .efforts = &.{ "minimal", "low", "medium", "high" } },
     // google
-    .{ .id = "gemini-3.8-flash", .route = .cliproxy, .context_window = 1048576, .max_output = 65536, .vision = true, .efforts = &.{ "low", "medium", "high" } },
+    .{ .id = "gemini-3.8-flash", .route = .cliproxy, .context_window = 1048576, .max_output = 65536, .vision = true, .supports_web_search = true, .efforts = &.{ "low", "medium", "high" } },
     // inferido
-    .{ .id = "gemini-3.8-flash-high", .route = .cliproxy, .context_window = 1000000, .max_output = 64000, .vision = true, .efforts = &.{ "low", "medium", "high" } },
+    .{ .id = "gemini-3.8-flash-high", .route = .cliproxy, .context_window = 1000000, .max_output = 64000, .vision = true, .supports_web_search = true, .efforts = &.{ "low", "medium", "high" } },
     // inferido
-    .{ .id = "gemini-3.8-flash-low", .route = .cliproxy, .context_window = 1000000, .max_output = 64000, .vision = true, .efforts = &.{ "low", "medium", "high" } },
+    .{ .id = "gemini-3.8-flash-low", .route = .cliproxy, .context_window = 1000000, .max_output = 64000, .vision = true, .supports_web_search = true, .efforts = &.{ "low", "medium", "high" } },
     // inferido
-    .{ .id = "gemini-3.8-flash-medium", .route = .cliproxy, .context_window = 1000000, .max_output = 64000, .vision = true, .efforts = &.{ "low", "medium", "high" } },
+    .{ .id = "gemini-3.8-flash-medium", .route = .cliproxy, .context_window = 1000000, .max_output = 64000, .vision = true, .supports_web_search = true, .efforts = &.{ "low", "medium", "high" } },
     // inferido
-    .{ .id = "gemini-4-argon", .route = .cliproxy, .context_window = 1000000, .max_output = 64000, .vision = true, .efforts = &.{ "low", "medium", "high" } },
+    .{ .id = "gemini-3.8-flash-tiered", .route = .cliproxy, .context_window = 1000000, .max_output = 64000, .vision = true, .supports_web_search = true, .efforts = &.{ "low", "medium", "high" } },
     // inferido
-    .{ .id = "gemini-4-argon-high", .route = .cliproxy, .context_window = 1000000, .max_output = 64000, .vision = true, .efforts = &.{ "low", "medium", "high" } },
+    .{ .id = "gemini-4-argon", .route = .cliproxy, .context_window = 1000000, .max_output = 64000, .vision = true, .supports_web_search = true, .efforts = &.{ "low", "medium", "high" } },
     // inferido
-    .{ .id = "gemini-4-argon-low", .route = .cliproxy, .context_window = 1000000, .max_output = 64000, .vision = true, .efforts = &.{ "low", "medium", "high" } },
+    .{ .id = "gemini-4-argon-high", .route = .cliproxy, .context_window = 1000000, .max_output = 64000, .vision = true, .supports_web_search = true, .efforts = &.{ "low", "medium", "high" } },
     // inferido
-    .{ .id = "gemini-4-argon-medium", .route = .cliproxy, .context_window = 1000000, .max_output = 64000, .vision = true, .efforts = &.{ "low", "medium", "high" } },
+    .{ .id = "gemini-4-argon-low", .route = .cliproxy, .context_window = 1000000, .max_output = 64000, .vision = true, .supports_web_search = true, .efforts = &.{ "low", "medium", "high" } },
+    // inferido
+    .{ .id = "gemini-4-argon-medium", .route = .cliproxy, .context_window = 1000000, .max_output = 64000, .vision = true, .supports_web_search = true, .efforts = &.{ "low", "medium", "high" } },
+    // google
+    .{ .id = "gemini-4-hydrogen", .route = .cliproxy, .context_window = 1048576, .max_output = 262144, .vision = true, .supports_web_search = true, .efforts = &.{ "low", "medium", "high", "extra" } },
+    .{ .id = "gemini-4-hydrogen-low", .route = .cliproxy, .context_window = 1048576, .max_output = 262144, .vision = true, .supports_web_search = true, .efforts = &.{ "low", "medium", "high" } },
+    .{ .id = "gemini-4-hydrogen-medium", .route = .cliproxy, .context_window = 1048576, .max_output = 262144, .vision = true, .supports_web_search = true, .efforts = &.{ "low", "medium", "high" } },
+    .{ .id = "gemini-4-hydrogen-high", .route = .cliproxy, .context_window = 1048576, .max_output = 262144, .vision = true, .supports_web_search = true, .efforts = &.{ "low", "medium", "high" } },
+    .{ .id = "gemini-4-hydrogen-xhigh", .route = .cliproxy, .context_window = 1048576, .max_output = 262144, .vision = true, .supports_web_search = true, .efforts = &.{ "low", "medium", "high", "extra" } },
+    .{ .id = "gemini-4-hydrogen-tiered-high", .route = .cliproxy, .context_window = 1048576, .max_output = 262144, .vision = true, .supports_web_search = true, .efforts = &.{ "low", "medium", "high" } },
+    .{ .id = "gemini-4-hydrogen-tiered-xhigh", .route = .cliproxy, .context_window = 1048576, .max_output = 262144, .vision = true, .supports_web_search = true, .efforts = &.{ "low", "medium", "high", "extra" } },
+    .{ .id = "gemini-4-hydrogen-sonar", .route = .cliproxy, .context_window = 1048576, .max_output = 65536, .vision = true, .supports_web_search = true, .efforts = &.{ "low", "medium", "high" } },
     // zai
     .{ .id = "glm-4.5", .route = .zai, .context_window = 131072, .max_output = 98304, .vision = false, .efforts = &.{} },
     // zai
@@ -201,19 +227,27 @@ pub const entries = [_]Entry{
     // zai
     .{ .id = "glm-5v-turbo", .route = .zai, .context_window = 200000, .max_output = 131072, .vision = true, .efforts = &.{} },
     // openai
-    .{ .id = "gpt-5.6-luna", .route = .cliproxy, .context_window = 1050000, .max_output = 128000, .vision = true, .efforts = &.{ "none", "low", "medium", "high", "xhigh", "max" } },
+    .{ .id = "gpt-5.6-luna", .route = .cliproxy, .context_window = 1050000, .max_output = 128000, .vision = true, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
     // openai
-    .{ .id = "gpt-5.6-terra", .route = .cliproxy, .context_window = 1050000, .max_output = 128000, .vision = true, .efforts = &.{ "none", "low", "medium", "high", "xhigh", "max" } },
+    .{ .id = "gpt-5.6-sol", .route = .cliproxy, .context_window = 1050000, .max_output = 128000, .vision = true, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
+    // openai
+    .{ .id = "gpt-5.6-terra", .route = .cliproxy, .context_window = 1050000, .max_output = 128000, .vision = true, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
     // inferido
     .{ .id = "gpt-6-astra", .route = .cliproxy, .context_window = 1050000, .max_output = 128000, .vision = true, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
     // openai
-    .{ .id = "gpt-6-luna", .route = .cliproxy, .context_window = 1050000, .max_output = 128000, .vision = true, .efforts = &.{ "none", "low", "medium", "high", "xhigh", "max" } },
+    .{ .id = "gpt-6-luna", .route = .cliproxy, .context_window = 1050000, .max_output = 128000, .vision = true, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
     // openai
-    .{ .id = "gpt-6-sol", .route = .cliproxy, .context_window = 1050000, .max_output = 128000, .vision = true, .efforts = &.{ "none", "low", "medium", "high", "xhigh", "max" } },
+    .{ .id = "gpt-6-sol", .route = .cliproxy, .context_window = 1050000, .max_output = 128000, .vision = true, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
     // alias:gpt-5.6-terra
-    .{ .id = "gpt-6-terra", .route = .cliproxy, .context_window = 1050000, .max_output = 128000, .vision = true, .efforts = &.{ "none", "low", "medium", "high", "xhigh", "max" } },
+    .{ .id = "gpt-6-terra", .route = .cliproxy, .context_window = 1050000, .max_output = 128000, .vision = true, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
+    // openai
+    .{ .id = "gpt-6.1-sol", .route = .cliproxy, .context_window = 1050000, .max_output = 128000, .vision = true, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
     // alias:gpt-5.6-terra
-    .{ .id = "gpt-6.1-terra", .route = .cliproxy, .context_window = 1050000, .max_output = 128000, .vision = true, .efforts = &.{ "none", "low", "medium", "high", "xhigh", "max" } },
+    .{ .id = "gpt-6.1-terra", .route = .cliproxy, .context_window = 1050000, .max_output = 128000, .vision = true, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
+    // openai
+    .{ .id = "gpt-6.2-astra", .route = .cliproxy, .context_window = 1050000, .max_output = 128000, .vision = true, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
+    // openai
+    .{ .id = "gpt-6.2-sol", .route = .cliproxy, .context_window = 1050000, .max_output = 128000, .vision = true, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
     // xai
     .{ .id = "grok-4.20-0309-non-reasoning", .route = .cliproxy, .context_window = 1000000, .max_output = 30000, .vision = true, .efforts = &.{} },
     // xai
@@ -361,7 +395,7 @@ pub fn explainProviderErrorFor(text: []const u8, ctx: ErrorContext) ?Explanation
         if (status == 401) break :blk .credential;
         if (status == 403 and (containsIgnoreCase(text, "invalid api key") or containsIgnoreCase(text, "unauthorized"))) break :blk .credential;
         if (status == 403 or status == 426) break :blk .quota;
-        if (status == 502 or status == 503 or status == 504) break :blk .unavailable;
+        if (status == 502 or status == 503 or status == 504 or status == 529) break :blk .unavailable;
         return null;
     };
     return .{ .health = health, .note = healthNote(health), .status = status, .message = bodyMessage(text) };
@@ -471,16 +505,117 @@ pub fn apiErrorLine(alloc: std.mem.Allocator, err_name: []const u8, provider_tex
     return std.fmt.allocPrint(alloc, "API: {s} · {s} — {s}", .{ err_name, ex.note, tail });
 }
 
-/// Busca una entrada por id exacto (acepta prefijo de proveedor y no distingue
-/// mayúsculas). Devuelve `null` si el modelo no está portado.
+fn isThinkingPresetOrBudget(tag: []const u8) bool {
+    const trimmed = std.mem.trim(u8, tag, " \t");
+    if (trimmed.len == 0) return false;
+    for ([_][]const u8{ "minimal", "low", "medium", "high", "xhigh", "extra", "max", "auto", "none" }) |preset| {
+        if (std.ascii.eqlIgnoreCase(trimmed, preset)) return true;
+    }
+    for (trimmed) |ch| {
+        if (!std.ascii.isDigit(ch)) return false;
+    }
+    return true;
+}
+
+/// Quita el sufijo de thinking entre paréntesis de cliproxy (`modelo(xhigh)`
+/// o `modelo(32768)`) sin alterar ids con otros caracteres.
+pub fn stripThinkingSuffix(name: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, name, " \t");
+    if (trimmed.len < 3 or trimmed[trimmed.len - 1] != ')') return trimmed;
+    const open = std.mem.lastIndexOfScalar(u8, trimmed, '(') orelse return trimmed;
+    if (open == 0) return trimmed;
+    if (!isThinkingPresetOrBudget(trimmed[open + 1 .. trimmed.len - 1])) return trimmed;
+    return trimmed[0..open];
+}
+
+fn indexOfIgnoreCaseAscii(haystack: []const u8, needle: []const u8) ?usize {
+    if (needle.len == 0) return 0;
+    if (haystack.len < needle.len) return null;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return i;
+    }
+    return null;
+}
+
+fn startsWithIgnoreCaseAscii(haystack: []const u8, needle: []const u8) bool {
+    return haystack.len >= needle.len and std.ascii.eqlIgnoreCase(haystack[0..needle.len], needle);
+}
+
+/// Verdadero para modelos OpenAI / Codex reales con cache implícito por prefijo
+/// (`prompt_cache_key` / `Session-Id`). Excluye dobles sintéticos (`openai/fake*`)
+/// y los pesos abiertos `gpt-oss-*` de Antigravity.
+pub fn isOpenAIModelName(name: []const u8) bool {
+    var bare = stripThinkingSuffix(name);
+    if (std.mem.lastIndexOfScalar(u8, bare, '/')) |slash| bare = bare[slash + 1 ..];
+    bare = std.mem.trim(u8, bare, " \t");
+    if (bare.len == 0) return false;
+    if (startsWithIgnoreCaseAscii(bare, "gpt-oss")) return false;
+    if (startsWithIgnoreCaseAscii(bare, "gpt-") or startsWithIgnoreCaseAscii(bare, "codex-")) return true;
+    for ([_][]const u8{ "o1", "o3", "o4" }) |tag| {
+        if (std.ascii.eqlIgnoreCase(bare, tag)) return true;
+        if (bare.len > tag.len and startsWithIgnoreCaseAscii(bare, tag) and bare[tag.len] == '-') return true;
+    }
+    return false;
+}
+
+pub fn isGeminiModelName(name: []const u8) bool {
+    return indexOfIgnoreCaseAscii(name, "gemini") != null;
+}
+
+/// Verdadero para modelos servidos en ruta directa de DeepSeek (cache
+/// automático en disco por prefijo). Excluye enrutadores de terceros como
+/// `openrouter/` o `groq/`.
+pub fn isDeepSeekModelName(name: []const u8) bool {
+    const trimmed = std.mem.trim(u8, stripThinkingSuffix(name), " \t");
+    if (trimmed.len == 0) return false;
+    if (std.mem.indexOfScalar(u8, trimmed, '/')) |slash| {
+        return std.ascii.eqlIgnoreCase(trimmed[0..slash], "deepseek");
+    }
+    return startsWithIgnoreCaseAscii(trimmed, "deepseek-") or std.ascii.eqlIgnoreCase(trimmed, "deepseek");
+}
+
+/// Gemini 3+ soporta combinar `google_search` nativo con function calling en la
+/// misma petición (Gemini 2.5 y anteriores rechazan mezclarlos).
+pub fn supportsNativeWebSearch(name: []const u8) bool {
+    if (find(name)) |entry| return entry.supports_web_search;
+    var bare = stripThinkingSuffix(name);
+    if (std.mem.lastIndexOfScalar(u8, bare, '/')) |slash| bare = bare[slash + 1 ..];
+    const at = indexOfIgnoreCaseAscii(bare, "gemini-") orelse return false;
+    const after = bare[at + "gemini-".len ..];
+    var major: u32 = 0;
+    var i: usize = 0;
+    while (i < after.len and std.ascii.isDigit(after[i])) : (i += 1) {
+        major = major *| 10 +| @as(u32, after[i] - '0');
+    }
+    if (i == 0) return false;
+    return major >= 3;
+}
+
+/// Busca una entrada por id exacto o variante con cuenta (con o sin sufijo
+/// de thinking entre paréntesis) sin recortar prefijos de proveedor.
+pub fn findExactOrAccount(model_name: []const u8) ?Entry {
+    for (entries) |entry| {
+        if (std.ascii.eqlIgnoreCase(model_name, entry.id)) return entry;
+    }
+    const no_suffix = stripThinkingSuffix(model_name);
+    if (no_suffix.len != model_name.len) {
+        for (entries) |entry| {
+            if (std.ascii.eqlIgnoreCase(no_suffix, entry.id)) return entry;
+        }
+    }
+    return null;
+}
+
+/// Busca una entrada por id exacto (acepta prefijo de proveedor, sufijo de
+/// thinking entre paréntesis de cliproxy y no distingue mayúsculas). Devuelve
+/// `null` si el modelo no está portado.
 pub fn find(model_name: []const u8) ?Entry {
     // Primero el id COMPLETO: el gateway expone variantes por cuenta
     // (`cuenta/modelo`) que apuntan a upstreams distintos y tienen su propia
     // salud. Si se recortara el prefijo de entrada, se perdería esa distinción.
-    for (entries) |entry| {
-        if (std.ascii.eqlIgnoreCase(model_name, entry.id)) return entry;
-    }
-    var bare = model_name;
+    if (findExactOrAccount(model_name)) |entry| return entry;
+    var bare = stripThinkingSuffix(model_name);
     if (std.mem.lastIndexOfScalar(u8, bare, '/')) |slash| bare = bare[slash + 1 ..];
     bare = std.mem.trim(u8, bare, " \t");
     if (bare.len == 0) return null;
@@ -509,6 +644,24 @@ test "el catálogo portado conserva contexto, esfuerzos y ruta de Maka" {
     // Kimi directo.
     const kimi = find("kimi-k3") orelse return error.TestExpectedEntry;
     try std.testing.expectEqual(Route.kimi, kimi.route);
+
+    // Gemini 4 Hydrogen: 1M contexto, 262k output, 4 niveles de razonamiento (low, medium, high, extra).
+    const hydrogen = find("gemini-4-hydrogen") orelse return error.TestExpectedEntry;
+    try std.testing.expectEqual(@as(u32, 1_048_576), hydrogen.context_window);
+    try std.testing.expectEqual(@as(u32, 262_144), hydrogen.max_output);
+    const hydrogen_xhigh = find("gemini-4-hydrogen-xhigh") orelse return error.TestExpectedEntry;
+    try std.testing.expectEqual(@as(u32, 262_144), hydrogen_xhigh.max_output);
+    try std.testing.expectEqualStrings("extra", hydrogen_xhigh.efforts[hydrogen_xhigh.efforts.len - 1]);
+    const hydrogen_sonar = find("gemini-4-hydrogen-sonar") orelse return error.TestExpectedEntry;
+    try std.testing.expectEqual(@as(u32, 65_536), hydrogen_sonar.max_output);
+    try std.testing.expectEqualStrings("high", hydrogen_sonar.efforts[hydrogen_sonar.efforts.len - 1]);
+    try std.testing.expectEqual(@as(usize, 4), hydrogen.efforts.len);
+    try std.testing.expectEqualStrings("low", hydrogen.efforts[0]);
+    try std.testing.expectEqualStrings("medium", hydrogen.efforts[1]);
+    try std.testing.expectEqualStrings("high", hydrogen.efforts[2]);
+    try std.testing.expectEqualStrings("extra", hydrogen.efforts[3]);
+    try std.testing.expectEqual(Route.cliproxy, hydrogen.route);
+    try std.testing.expect(hydrogen.vision);
 
     // Los modelos sin cuota se conservan (el fallo se explica al ocurrir).
     try std.testing.expect(find("grok-4.7") != null);

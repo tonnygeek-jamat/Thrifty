@@ -10,6 +10,7 @@ const display_width = @import("../shared/display_width.zig");
 const block_render = @import("../agent/presentation/block_render.zig");
 const answer_palette = @import("answer_palette.zig");
 const table_layout = @import("table_layout.zig");
+const ui_render = @import("../render.zig");
 
 /// Respuesta viva y su posición en el caché inline por contenido (no por un
 /// offset absoluto: el caché puede compactar por delante).
@@ -95,8 +96,12 @@ pub fn renderAnswerRows(
     cols: u16,
     detailed: bool,
 ) ![]u8 {
-    const light = shared_theme.current().light;
-    const palette = answer_palette.forTheme(light);
+    const active_theme = shared_theme.current();
+    const light = active_theme.light;
+    const palette = if (!active_theme.syntax.enabled and active_theme.divider_style.len == 0)
+        &answer_palette.plain
+    else
+        answer_palette.forTheme(light);
     const saved_headings = block_render.heading_styles;
     block_render.heading_styles = &palette.heading;
     defer block_render.heading_styles = saved_headings;
@@ -401,7 +406,16 @@ const CodeSink = struct {
         const highlighted = if (source.len == 0)
             source
         else if (profile) |p|
-            try code_highlight.highlight(arena, source, p, theme, "\x1b[22m")
+            if (p.diff_lines)
+                try code_highlight.highlightDiff(
+                    arena,
+                    source,
+                    theme,
+                    ui_render.diff_added_marker_style,
+                    ui_render.diff_removed_marker_style,
+                )
+            else
+                try code_highlight.highlight(arena, source, p, theme, "\x1b[22m")
         else
             source;
 

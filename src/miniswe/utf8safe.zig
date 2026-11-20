@@ -175,11 +175,13 @@ fn reviveField(alloc: std.mem.Allocator, object: *std.json.ObjectMap, key: []con
 pub fn reviveByteArrays(alloc: std.mem.Allocator, message: *Value) void {
     if (message.* != .object) return;
     reviveField(alloc, &message.object, "content");
-    const content = message.object.getPtr("content") orelse return;
-    if (content.* != .array) return;
-    for (content.array.items) |*part| {
-        if (part.* != .object) continue;
-        reviveField(alloc, &part.object, "text");
+    if (message.object.getPtr("content")) |content| {
+        if (content.* == .array) {
+            for (content.array.items) |*part| {
+                if (part.* != .object) continue;
+                reviveField(alloc, &part.object, "text");
+            }
+        }
     }
     const extra = message.object.getPtr("extra") orelse return;
     if (extra.* != .object) return;

@@ -152,15 +152,28 @@ const Parser = struct {
         const is_folded = (header.len > 0 and header[0] == '>');
         var keep = false; // '|+', '>+'
         var strip = false; // '|-', '>-'
+        var seen_chomp = false;
+        var explicit_offset: ?usize = null;
         for (header[1..]) |c| {
             switch (c) {
-                '-' => strip = true,
-                '+' => keep = true,
-                '0'...'9' => {},
+                '-' => {
+                    if (seen_chomp) return error.YamlParse;
+                    strip = true;
+                    seen_chomp = true;
+                },
+                '+' => {
+                    if (seen_chomp) return error.YamlParse;
+                    keep = true;
+                    seen_chomp = true;
+                },
+                '1'...'9' => {
+                    if (explicit_offset != null) return error.YamlParse;
+                    explicit_offset = c - '0';
+                },
                 else => return error.YamlParse,
             }
         }
-        var block_indent: ?usize = null;
+        var block_indent: ?usize = if (explicit_offset) |off| key_indent + off else null;
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(self.alloc);
         var prev_was_line = false;
@@ -173,7 +186,11 @@ const Parser = struct {
                 continue;
             }
             if (l.indent <= key_indent) break;
-            if (block_indent == null) block_indent = l.indent;
+            if (block_indent) |bi| {
+                if (l.indent < bi) break;
+            } else {
+                block_indent = l.indent;
+            }
             const extra = l.indent - block_indent.?;
             if (is_folded and prev_was_line and extra == 0) {
                 try buf.append(self.alloc, ' ');
@@ -471,10 +488,12 @@ fn parseFlow(alloc: std.mem.Allocator, src: []const u8) YamlError!Value {
     const inner = s[1 .. s.len - 1];
     if (open == '[') {
         var arr = std.json.Array.init(alloc);
+        if (std.mem.trim(u8, inner, " \t").len == 0) return .{ .array = arr };
         var it = SplitFlow{ .s = inner };
         while (it.next()) |part| {
-            if (std.mem.trim(u8, part, " \t").len == 0 and inner.len == 0) break;
-            try arr.append(try parseFlowScalar(alloc, part));
+            const trimmed = std.mem.trim(u8, part, " \t");
+            if (trimmed.len == 0) continue;
+            try arr.append(try parseFlowScalar(alloc, trimmed));
         }
         return .{ .array = arr };
     }
@@ -597,6 +616,7 @@ fn unescapeDoubleQuoted(alloc: std.mem.Allocator, s: []const u8) ![]const u8 {
                     cp = cp * 16 + d;
                 }
                 i += hexlen;
+                if (cp > 0x10FFFF) return error.YamlParse;
                 var buf: [4]u8 = undefined;
                 const n = std.unicode.utf8Encode(@intCast(cp), &buf) catch return error.YamlParse;
                 try out.appendSlice(alloc, buf[0..n]);

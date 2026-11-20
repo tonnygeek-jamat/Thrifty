@@ -30,6 +30,14 @@ pub fn bashTool(alloc: std.mem.Allocator) std.mem.Allocator.Error!Value {
     return .{ .object = tool };
 }
 
+/// Herramienta built-in `web_search` para modelos servidos vía CLIProxyAPI
+/// (p.ej. Gemini 3+ traducido a `googleSearch: {}`).
+pub fn webSearchTool(alloc: std.mem.Allocator) std.mem.Allocator.Error!Value {
+    var tool: std.json.ObjectMap = .empty;
+    try tool.put(alloc, "type", .{ .string = "web_search" });
+    return .{ .object = tool };
+}
+
 /// bash con `description` opcional: la TUI la pinta como título del paso
 /// ("⏺ Read the project memory index"). bashTool queda intacto (contrato de
 /// paridad con mini-swe-agent); este lo manda solo quien lo pide.

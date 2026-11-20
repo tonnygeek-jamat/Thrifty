@@ -80,10 +80,16 @@ def read_events(path, since):
                 if not isinstance(ev, dict) or "feature" not in ev:
                     bad += 1
                     continue
-                if since is not None and float(ev.get("ts") or 0) < since:
+                try:
+                    ts = float(ev.get("ts") or 0)
+                except (TypeError, ValueError):
+                    bad += 1
                     continue
+                if since is not None and ts < since:
+                    continue
+                ev["_ts_num"] = ts
                 events.append(ev)
-    events.sort(key=lambda e: float(e.get("ts") or 0))
+    events.sort(key=lambda e: e.get("_ts_num", 0.0))
     return events, bad
 
 

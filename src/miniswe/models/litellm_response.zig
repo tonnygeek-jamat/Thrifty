@@ -41,7 +41,7 @@ pub const LitellmResponseModel = struct {
 
     pub fn init(alloc: std.mem.Allocator, opts: Options, env: ?*const EnvMap, runtime: litellm.Runtime) !*LitellmResponseModel {
         const self = try alloc.create(LitellmResponseModel);
-        const env_copy = if (env) |e| e.* else EnvMap.init(alloc);
+        const env_copy = if (env) |e| try e.clone(alloc) else EnvMap.init(alloc);
         self.* = .{
             .opts = .{
                 .model_name = try alloc.dupe(u8, opts.model_name),
@@ -54,6 +54,7 @@ pub const LitellmResponseModel = struct {
                     "strict",
                 .format_error_template = try alloc.dupe(u8, opts.format_error_template),
                 .observation_template = try alloc.dupe(u8, opts.observation_template),
+                .multimodal_regex = try alloc.dupe(u8, opts.multimodal_regex),
             },
             .env = env_copy,
             .runtime = runtime,
@@ -157,7 +158,10 @@ pub const LitellmResponseModel = struct {
         try body.put(alloc, "tools", .{ .array = tools });
         if (self.opts.model_kwargs == .object) {
             var it = self.opts.model_kwargs.object.iterator();
-            while (it.next()) |e| try body.put(alloc, e.key_ptr.*, e.value_ptr.*);
+            while (it.next()) |e| {
+                if (litellm.isLitellmInternalParam(e.key_ptr.*)) continue;
+                try body.put(alloc, e.key_ptr.*, e.value_ptr.*);
+            }
         }
         const body_str = try template.tojson(alloc, .{ .object = body });
         const base = litellm.providerBaseUrl(self.opts.model_name, &self.env);
@@ -182,7 +186,7 @@ pub const LitellmResponseModel = struct {
                 // El 429 guarda su cuerpo como cualquier status (cuota agotada
                 // de z.ai incluida; ver LitellmModel.runTransport).
                 self.provider_error.print("HTTP {d}: {s}", .{ resp.status, resp.body });
-                if (resp.status == 429 and litellm.quotaExhaustedCode(resp.body) != null) {
+                if (resp.status == 429 and litellm.isZaiQuotaExhausted(resp.body)) {
                     return error.RateLimitError;
                 }
                 if (litellm.isAbortError(api_err)) {
@@ -201,7 +205,7 @@ pub const LitellmResponseModel = struct {
                     .give_up => |e| return e,
                     .retry_wait_s => |w| {
                         var wait = w;
-                        if ((resp.status == 429 or resp.status == 503) and resp.retry_after_s != null) {
+                        if ((resp.status == 429 or resp.status == 503 or resp.status == 529) and resp.retry_after_s != null) {
                             const ra = resp.retry_after_s.?;
                             if (ra > litellm.max_retry_after_s) {
                                 self.provider_error.print("HTTP {d} (Retry-After {d}s): {s}", .{ resp.status, ra, resp.body });
@@ -306,6 +310,8 @@ pub const LitellmResponseModel = struct {
                 try extra.put(alloc, "actions", .{ .array = arr });
                 try extra.put(alloc, "cost", .{ .float = cost });
                 try extra.put(alloc, "timestamp", .{ .float = fsutil.nowF64() });
+                const usage_ok = if (parsed == .object) parsed.object.get("usage") else null;
+                try litellm.putUsageTokens(alloc, &extra, usage_ok);
                 var out = try serialize_mod.deepCopy(alloc, parsed);
                 try out.object.put(alloc, "extra", .{ .object = extra });
                 return out;

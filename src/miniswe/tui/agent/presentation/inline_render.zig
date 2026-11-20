@@ -564,11 +564,12 @@ fn emitInlineLink(
     // URL también tiene que quedar seleccionable/copiable en terminales que lo
     // ignoran. La mostramos junto al texto en lugar de esconderla.
     if (link.show_url_after_label and !std.mem.eql(u8, visible_text, link.url)) {
-        try out.appendSlice(alloc, shared_theme.current().dim_style);
+        const dim_style = shared_theme.current().dim_style;
+        try out.appendSlice(alloc, dim_style);
         try out.appendSlice(alloc, " (");
         try out.appendSlice(alloc, link.url);
         try out.appendSlice(alloc, ")");
-        try out.appendSlice(alloc, "\x1b[0m");
+        if (dim_style.len > 0) try out.appendSlice(alloc, "\x1b[0m");
     }
     if (restore_underline_after_link) try out.appendSlice(alloc, ansi.underline_open);
 }

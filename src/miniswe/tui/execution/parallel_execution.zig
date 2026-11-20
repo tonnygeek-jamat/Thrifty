@@ -289,10 +289,7 @@ fn sedReadOnly(args: []const shell_lex.Word) bool {
                         script_seen = true;
                         break;
                     },
-                    'l' => {
-                        if (j + 1 == cluster.len) i += 1;
-                        break;
-                    },
+                    'l' => return false,
                     else => return false,
                 }
             }
@@ -423,11 +420,22 @@ fn sedSubstitute(script: []const u8, start: usize) ?usize {
 /// programa sin redirecciones ni pipes, sin `system`, `getline` ni `@load`.
 fn awkReadOnly(args: []const shell_lex.Word) bool {
     var program_seen = false;
+    var options_done = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const text = args[i].text;
-        if (program_seen) continue;
-        if (std.mem.eql(u8, text, "--")) continue;
+        if (program_seen) {
+            if (!options_done and std.mem.eql(u8, text, "--")) {
+                options_done = true;
+                continue;
+            }
+            if (!options_done and text.len > 1 and text[0] == '-') return false;
+            continue;
+        }
+        if (std.mem.eql(u8, text, "--")) {
+            options_done = true;
+            continue;
+        }
         if (std.mem.startsWith(u8, text, "-F") or std.mem.startsWith(u8, text, "-v")) {
             if (text.len == 2) i += 1;
             continue;
@@ -494,6 +502,16 @@ fn awkProgramReadOnly(program: []const u8) bool {
             '#' => {
                 while (i < program.len and program[i] != '\n') i += 1;
                 continue;
+            },
+            '\\' => {
+                if (i + 1 < program.len and program[i + 1] == '\n') {
+                    i += 2;
+                    continue;
+                }
+                if (i + 2 < program.len and program[i + 1] == '\r' and program[i + 2] == '\n') {
+                    i += 3;
+                    continue;
+                }
             },
             ';', '\n', '{', '}' => {
                 in_print = false;
@@ -635,7 +653,7 @@ fn gitListingOnly(sub: []const u8, args: []const shell_lex.Word) bool {
     const first: []const u8 = if (args.len > 0) args[0].text else "";
     if (std.mem.eql(u8, sub, "remote")) {
         return args.len == 0 or std.mem.eql(u8, first, "-v") or std.mem.eql(u8, first, "--verbose") or
-            std.mem.eql(u8, first, "get-url") or std.mem.eql(u8, first, "show");
+            std.mem.eql(u8, first, "get-url");
     }
     if (std.mem.eql(u8, sub, "stash")) return std.mem.eql(u8, first, "list") or std.mem.eql(u8, first, "show");
     if (std.mem.eql(u8, sub, "worktree")) return std.mem.eql(u8, first, "list");
@@ -778,6 +796,8 @@ const Slot = struct {
     /// Abort de Esc y la interrupción que levante el entorno, por comando:
     /// cada hilo escribe solo en la suya.
     ib: exceptions.InterruptBuffer = .{},
+    /// Progreso vivo de este worker (pid, bytes, silencio, subproceso).
+    live_progress: procrun.LiveProgress = .{},
     // Los escribe el hilo; el dueño los lee después del join.
     result: ?Value = null,
     err: ?anyerror = null,
@@ -946,11 +966,11 @@ pub const Group = struct {
 fn workerMain(group: *Group, slot: *Slot) void {
     defer {
         const visual_code: u8 = if (slot.cancelled_before_start or slot.aborted_at_error)
-            @intFromEnum(SlotVisualStatus.cancelled)
+            @backingInt(SlotVisualStatus.cancelled)
         else if (slot.err != null)
-            @intFromEnum(SlotVisualStatus.failed)
+            @backingInt(SlotVisualStatus.failed)
         else
-            @intFromEnum(SlotVisualStatus.completed);
+            @backingInt(SlotVisualStatus.completed);
         slot.done_status.store(visual_code, .release);
         _ = group.finished.fetchAdd(1, .release);
         std.Io.futexWake(io_mod.getIo(), u32, &group.finished.raw, std.math.maxInt(u32));
@@ -971,7 +991,14 @@ fn workerMain(group: *Group, slot: *Slot) void {
             return;
         };
     }
-    slot.result = group.env.execute(alloc, .{ .object = command_obj }, group.cwd, null, &slot.ib) catch |err| {
+    slot.ib.command_progress = &slot.live_progress;
+    defer slot.ib.command_progress = null;
+    var extra_env = std.process.Environ.Map.init(alloc);
+    extra_env.put("GIT_OPTIONAL_LOCKS", "0") catch {
+        slot.err = error.OutOfMemory;
+        return;
+    };
+    slot.result = group.env.execute(alloc, .{ .object = command_obj }, group.cwd, &extra_env, &slot.ib) catch |err| {
         slot.err = err;
         slot.aborted_at_error = slot.ib.aborted();
         return;

@@ -83,9 +83,9 @@ const ModelMenuLayout = struct {
             };
         }
         const first_item_row = header_rows + roomy_top_gap_rows;
-        const item_budget = row_budget - first_item_row;
+        const item_budget = row_budget -| first_item_row;
         const visible_items: u16 = @intCast(@min(match_count, @max(item_budget, 1), max_visible_items));
-        const show_status = loadedCatalogStatusText(projection.catalog_state) != null and item_budget - visible_items >= status_gap_rows + 1;
+        const show_status = loadedCatalogStatusText(projection.catalog_state) != null and (item_budget -| visible_items) >= status_gap_rows + 1;
         const status_row = if (show_status) first_item_row + visible_items + status_gap_rows else null;
         return .{
             .match_count = match_count,
@@ -107,6 +107,45 @@ pub fn visibleNavigationItemsForBudget(projection: ModelMenuProjection, row_budg
     return ModelMenuLayout.build(projection, row_budget).visible_items;
 }
 
+pub const PreparedModelMenu = struct {
+    projection: ModelMenuProjection,
+    layout: ModelMenuLayout,
+    window_start: usize,
+    facts_col: ?usize,
+    width: u16,
+    row_count: u16,
+};
+
+pub fn prepareModelMenu(
+    projection: ModelMenuProjection,
+    width: u16,
+    row_count: u16,
+) PreparedModelMenu {
+    const layout = if (width > 0 and row_count > 0)
+        ModelMenuLayout.build(projection, row_count)
+    else
+        ModelMenuLayout{};
+    const ready = width > 0 and row_count > 0 and
+        projection.load_state == .ready and
+        layout.match_count > 0;
+    return .{
+        .projection = projection,
+        .layout = layout,
+        .window_start = if (ready)
+            list_window.updateEdgeStart(
+                projection.window_start,
+                layout.match_count,
+                layout.selected,
+                layout.visible_items,
+            )
+        else
+            0,
+        .facts_col = if (ready) modelFactsColumn(projection, width) else null,
+        .width = width,
+        .row_count = row_count,
+    };
+}
+
 pub inline fn composeModelMenuRow(
     alloc: Allocator,
     projection: ModelMenuProjection,
@@ -114,10 +153,24 @@ pub inline fn composeModelMenuRow(
     width: u16,
     row_count: u16,
 ) !std.ArrayList(u8) {
-    const row: std.ArrayList(u8) = .empty;
-    if (width == 0 or row_index >= row_count) return row;
+    return composePreparedModelMenuRow(
+        alloc,
+        prepareModelMenu(projection, width, row_count),
+        row_index,
+    );
+}
 
-    const layout = ModelMenuLayout.build(projection, row_count);
+pub fn composePreparedModelMenuRow(
+    alloc: Allocator,
+    prepared: PreparedModelMenu,
+    row_index: u16,
+) !std.ArrayList(u8) {
+    const row: std.ArrayList(u8) = .empty;
+    const width = prepared.width;
+    if (width == 0 or row_index >= prepared.row_count) return row;
+
+    const projection = prepared.projection;
+    const layout = prepared.layout;
     if (layout.show_header and row_index == 0) return composeHeaderRow(alloc, projection, layout, width);
     if (projection.load_state != .ready or layout.match_count == 0) {
         if (layout.state_row == row_index) return composeStateRow(alloc, projection, width);
@@ -139,13 +192,7 @@ pub inline fn composeModelMenuRow(
     const visible_offset = body_offset / layout.item_stride;
     if (visible_offset >= layout.visible_items) return row;
     const item_row = body_offset % layout.item_stride;
-    const window_start = list_window.updateEdgeStart(
-        projection.window_start,
-        layout.match_count,
-        layout.selected,
-        layout.visible_items,
-    );
-    const display_index = window_start + visible_offset;
+    const display_index = prepared.window_start + visible_offset;
     const item = projection.itemAt(display_index) orelse return row;
 
     if (item_row == 0) {
@@ -153,7 +200,7 @@ pub inline fn composeModelMenuRow(
             alloc,
             item.*,
             display_index == layout.selected,
-            modelFactsColumn(projection, width),
+            prepared.facts_col,
             width,
         );
     }
@@ -319,7 +366,7 @@ fn modelFactsColumn(projection: ModelMenuProjection, width: u16) ?usize {
     }
     if (facts_width == 0 or content_width < indent_width + 8 + 2 + facts_width) return null;
     const natural_column = indent_width + longest_name_width + 2;
-    return @min(natural_column, content_width - facts_width);
+    return @min(natural_column, content_width -| facts_width);
 }
 
 fn composeTitleRow(
@@ -343,14 +390,14 @@ fn composeTitleRow(
     const content_width = @as(usize, width);
     const facts_start = facts_column orelse content_width;
     const show_facts = facts.items.len > 0 and facts_start >= prefix_width + 8 + 2;
-    const id_budget = if (show_facts) facts_start - prefix_width - 2 else content_width -| prefix_width;
+    const id_budget = if (show_facts) facts_start -| prefix_width -| 2 else content_width -| prefix_width;
     try row_text.appendSingleLineMiddleEllipsized(alloc, &row, item.id, id_budget);
-    if (selected) try row.appendSlice(alloc, ui_render.reset_style);
+    try row.appendSlice(alloc, ui_render.reset_style);
 
     if (show_facts) {
         try row_text.appendSpacesToColumn(alloc, &row, facts_start);
         try row.appendSlice(alloc, ui_render.dim_style);
-        try row_text.appendSingleLineEllipsized(alloc, &row, facts.items, content_width - facts_start);
+        try row_text.appendSingleLineEllipsized(alloc, &row, facts.items, content_width -| facts_start);
         try row.appendSlice(alloc, ui_render.reset_style);
     }
     return row;

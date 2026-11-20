@@ -50,6 +50,7 @@ const SERVER_SCRIPT =
     \\    "DESBORDE": [("Grepy", {"query": "manyhits compute value options", "mode": "exact"})],
     \\    "CADENA": [("Grepy", {"query": "retryFinder", "mode": "exact"}), ("Grepy", {"query": "findRetry", "mode": "exact"}), ("Grepy", {"query": "retryLookup", "mode": "exact"})],
     \\    "LECTURA": [("bash", {"command": "cat src/lib.rs", "description": "Read lib"})],
+    \\    "CBMREPAIRS": [("Grepy", {"query": "ComfyUIBridge::new", "mode": "graph", "graph_op": "node"}), ("Grepy", {"query": "Store::zigsave", "mode": "graph", "graph_op": "node"}), ("Grepy", {"query": "src/lib.rs::dup", "mode": "graph", "graph_op": "node"}), ("Grepy", {"query": "sign_session_payload", "mode": "graph", "graph_op": "affected"})],
     \\}
     \\def reply(msg):
     \\    return {"id": "x", "object": "chat.completion", "created": 0, "model": "fake",
@@ -132,6 +133,9 @@ const FAKE_CBM =
     \\  *"query_graph"*"CALLS"*) printf 'rows: 0  (cols: c.label c.name c.file_path c.start_line)\nreturned: 0\n' ;;
     \\  *"query_graph"*"MATCH (f)"*) printf 'rows: 0  (cols: f.label f.name f.file_path f.start_line)\nreturned: 0\n' ;;
     \\  *"--qualified-name 'p.src.lib.dup'"*|*"--qualified-name p.src.lib.dup"*) printf 'name: dup\nfile_path: %s/src/lib.rs\nstart_line: 7\nsource: |\n  fn dup() {}\n' "$PWD" ;;
+    \\  *"--qualified-name 'ComfyUIBridge.new'"*|*"--qualified-name ComfyUIBridge.new"*) printf 'name: new\nfile_path: %s/src/lib.rs\nstart_line: 33\nsource: |\n  fn new() -> Self {}\n' "$PWD" ;;
+    \\  *"--qualified-name 'Store.zigsave'"*|*"--qualified-name Store.zigsave"*) printf 'symbol not found. Use search_graph first.\n'; exit 1 ;;
+    \\  *"--qualified-name 'zigsave'"*|*"--qualified-name zigsave"*) printf 'name: zigsave\nfile_path: %s/src/store.zig\nstart_line: 10\nsource: |\n  pub fn zigsave() void {}\n' "$PWD" ;;
     \\  *"get_code_snippet"*) printf '{"status":"ambiguous","suggestions":[{"qualified_name":"p.src.lib.dup","file_path":"src/lib.rs"},{"qualified_name":"p.src.other.dup","file_path":"src/other.rs"}]}\n' ;;
     \\esac
     \\
@@ -961,4 +965,35 @@ test "PLAN_CONCEPT 1.4 (#19): una lectura no despierta al indexador ni marca suc
     try expectContains(obs[0], "pub fn load_config");
     try testing.expectEqual(before, kicks_seen.load(.acquire));
     try testing.expect(!rt.isDirty());
+}
+
+test "reparaciones Grepy: cbm node Type::method / Zig sin calificador / file::sym y affected con simbolo" {
+    if (!supports_shell) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fx = try setup(alloc, &tmp, 18916);
+    defer fx.deinit();
+    const rt = try withRuntime(alloc, fx.dir, null);
+    defer dropRuntime(rt);
+    try withCbm(rt, fx.bin_dir, alloc);
+    rt.graph_primary = .cbm;
+
+    try submit(fx.app, "CBMREPAIRS");
+    const obs = try fx.lastObservations();
+    try testing.expectEqual(@as(usize, 4), obs.len);
+    // 1) ComfyUIBridge::new -> ComfyUIBridge.new + líneas numeradas.
+    try expectContains(obs[0], "33\tfn new() -> Self {}");
+    try expectContains(obs[0], "file_path: src/lib.rs");
+    try expectContains(try fx.toolCalls(), "--qualified-name ComfyUIBridge.new");
+    // 2) Store::zigsave falla con calificador -> reintenta zigsave y responde con éxito (rc=0).
+    try expectContains(obs[1], "10\tpub fn zigsave() void {}");
+    try expectContains(obs[1], "<returncode>0</returncode>");
+    // 3) src/lib.rs::dup -> extrae dup + desambigua usando src/lib.rs como path.
+    try expectContains(obs[2], "7\tfn dup() {}");
+    // 4) affected con símbolo -> sugiere impact/callers.
+    try expectContains(obs[3], "expects file paths");
+    try expectContains(obs[3], "graph_op='impact'");
 }

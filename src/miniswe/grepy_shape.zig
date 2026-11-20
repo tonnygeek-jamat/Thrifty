@@ -398,15 +398,18 @@ pub fn budgetPlain(alloc: Allocator, text0: []const u8, budget: usize) ![]const 
     const limit_b = budget_bytes -| 200;
     var it = std.mem.splitScalar(u8, text, '\n');
     var full = false;
+    var out_cp: usize = codepoints(out.items);
     while (it.next()) |l| {
         if (l.len == 0) continue;
         lines += 1;
         if (full) continue;
-        if (codepoints(out.items) + codepoints(l) + 1 > limit or out.items.len + l.len + 1 > limit_b) {
+        const l_cp = codepoints(l);
+        if (out_cp + l_cp + 1 > limit or out.items.len + l.len + 1 > limit_b) {
             full = true;
             continue;
         }
         try out.print(alloc, "{s}\n", .{l});
+        out_cp += l_cp + 1;
         shown += 1;
     }
     try out.print(alloc, "[Grepy: showing {d} of {d} lines. Narrow with path/include.]", .{ shown, lines });
@@ -554,10 +557,10 @@ pub const ext_penalty: f64 = 1.0 / 60.0 - 1.0 / 80.0;
 /// ellas la extensión dominante no penaliza (el usuario habla del otro
 /// lenguaje a propósito). Minúsculas, comparadas con las raíces.
 const language_words = [_][]const u8{
-    "python", "script", "scripts", "typescript", "javascript", "rust", "java", "kotlin", "swift", "ruby",
-    "golang", "shell", "bash", "yaml", "json", "markdown", "docs", "readme", "html", "css",
-    "sql", "lua", "dart", "scala", "php", "csharp", "cpp", "zig", "eval", "harness", "benchmark",
-    "notebook", "pipeline", "workflow", "makefile", "dockerfile", "config", "configuration",
+    "python",    "script",   "scripts",  "typescript", "javascript", "rust",       "java",   "kotlin",        "swift", "ruby",
+    "golang",    "shell",    "bash",     "yaml",       "json",       "markdown",   "docs",   "readme",        "html",  "css",
+    "sql",       "lua",      "dart",     "scala",      "php",        "csharp",     "cpp",    "zig",           "eval",  "harness",
+    "benchmark", "notebook", "pipeline", "workflow",   "makefile",   "dockerfile", "config", "configuration",
 };
 
 /// ¿Alguna raíz del query nombra un lenguaje o un tipo de archivo?
@@ -636,64 +639,101 @@ fn extOfType(t: []const u8) ?[]const []const u8 {
 /// Glob como el de rg: `*`, `?`, `**/` (cero o más carpetas), `[...]` y
 /// `{a,b}`.
 fn globMatch(pat: []const u8, s: []const u8) bool {
-    // Llaves: se expande la primera alternativa que calce.
-    if (std.mem.indexOfScalar(u8, pat, '{')) |open| {
-        const close = std.mem.indexOfScalarPos(u8, pat, open, '}') orelse return globSimple(pat, s);
-        var buf: [512]u8 = undefined;
-        var alts = std.mem.splitScalar(u8, pat[open + 1 .. close], ',');
-        while (alts.next()) |alt| {
-            const total = open + alt.len + (pat.len - close - 1);
-            if (total > buf.len) continue;
-            @memcpy(buf[0..open], pat[0..open]);
-            @memcpy(buf[open .. open + alt.len], alt);
-            @memcpy(buf[open + alt.len .. total], pat[close + 1 ..]);
-            if (globMatch(buf[0..total], s)) return true;
+    return globMatchDepth(pat, s, 0);
+}
+
+fn globMatchDepth(pat: []const u8, s: []const u8, depth: u8) bool {
+    const max_brace_depth: u8 = 8;
+    const max_brace_alts: usize = 32;
+    if (depth < max_brace_depth) {
+        if (std.mem.indexOfScalar(u8, pat, '{')) |open| {
+            const close = std.mem.indexOfScalarPos(u8, pat, open, '}') orelse return globSimple(pat, s);
+            var buf: [512]u8 = undefined;
+            var alts = std.mem.splitScalar(u8, pat[open + 1 .. close], ',');
+            var count: usize = 0;
+            while (alts.next()) |alt| {
+                if (count >= max_brace_alts) break;
+                count += 1;
+                const total = open + alt.len + (pat.len - close - 1);
+                if (total > buf.len) continue;
+                @memcpy(buf[0..open], pat[0..open]);
+                @memcpy(buf[open .. open + alt.len], alt);
+                @memcpy(buf[open + alt.len .. total], pat[close + 1 ..]);
+                if (globMatchDepth(buf[0..total], s, depth + 1)) return true;
+            }
+            return false;
         }
-        return false;
     }
     return globSimple(pat, s);
 }
 
+fn matchCharClass(set_raw: []const u8, ch: u8) bool {
+    var set = set_raw;
+    var negate = false;
+    if (set.len > 0 and (set[0] == '!' or set[0] == '^')) {
+        negate = true;
+        set = set[1..];
+    }
+    var hit = false;
+    var k: usize = 0;
+    while (k < set.len) : (k += 1) {
+        if (k + 2 < set.len and set[k + 1] == '-') {
+            if (ch >= set[k] and ch <= set[k + 2]) hit = true;
+            k += 2;
+        } else if (set[k] == ch) {
+            hit = true;
+        }
+    }
+    return hit != negate;
+}
+
 fn globSimple(pat: []const u8, s: []const u8) bool {
-    if (pat.len == 0) return s.len == 0;
-    // `**/` calza cero o más carpetas completas.
-    if (std.mem.startsWith(u8, pat, "**/")) {
-        if (globSimple(pat[3..], s)) return true;
-        var k: usize = 0;
-        while (k < s.len) : (k += 1) {
-            if (s[k] == '/' and globSimple(pat[3..], s[k + 1 ..])) return true;
+    // NFA iterativo sobre estados del patrón: O(pat.len * s.len), sin backtracking exponencial.
+    if (pat.len > 512) return false;
+    var cur: [513]bool = @splat(false);
+    var eating: [513]bool = @splat(false);
+    cur[0] = true;
+    closeGlobEpsilons(pat, &cur);
+
+    for (s) |ch| {
+        var nxt: [513]bool = @splat(false);
+        var nxt_eating: [513]bool = @splat(false);
+        var p: usize = 0;
+        while (p < pat.len) : (p += 1) {
+            if (p + 3 <= pat.len and std.mem.startsWith(u8, pat[p..], "**/")) {
+                if (cur[p] or eating[p]) {
+                    nxt_eating[p] = true;
+                    if (ch == '/') nxt[p + 3] = true;
+                }
+                continue;
+            }
+            if (!cur[p]) continue;
+            if (pat[p] == '*') {
+                nxt[p] = true;
+            } else if (pat[p] == '[') {
+                const close = std.mem.indexOfScalarPos(u8, pat, p + 1, ']') orelse continue;
+                if (matchCharClass(pat[p + 1 .. close], ch)) nxt[close + 1] = true;
+            } else if (pat[p] == '?' or pat[p] == ch) {
+                nxt[p + 1] = true;
+            }
         }
-        return false;
+        closeGlobEpsilons(pat, &nxt);
+        cur = nxt;
+        eating = nxt_eating;
     }
-    if (pat[0] == '*') {
-        var k: usize = 0;
-        while (k <= s.len) : (k += 1) {
-            if (globSimple(pat[1..], s[k..])) return true;
+    return cur[pat.len];
+}
+
+fn closeGlobEpsilons(pat: []const u8, states: *[513]bool) void {
+    var p: usize = 0;
+    while (p < pat.len) : (p += 1) {
+        if (!states[p]) continue;
+        if (p + 3 <= pat.len and std.mem.startsWith(u8, pat[p..], "**/")) {
+            states[p + 3] = true;
+        } else if (pat[p] == '*') {
+            states[p + 1] = true;
         }
-        return false;
     }
-    if (s.len == 0) return false;
-    if (pat[0] == '[') {
-        const close = std.mem.indexOfScalarPos(u8, pat, 1, ']') orelse return false;
-        var set = pat[1..close];
-        var negate = false;
-        if (set.len > 0 and (set[0] == '!' or set[0] == '^')) {
-            negate = true;
-            set = set[1..];
-        }
-        var hit = false;
-        var k: usize = 0;
-        while (k < set.len) : (k += 1) {
-            if (k + 2 < set.len and set[k + 1] == '-') {
-                if (s[0] >= set[k] and s[0] <= set[k + 2]) hit = true;
-                k += 2;
-            } else if (set[k] == s[0]) hit = true;
-        }
-        if (hit == negate) return false;
-        return globSimple(pat[close + 1 ..], s[1..]);
-    }
-    if (pat[0] == '?' or pat[0] == s[0]) return globSimple(pat[1..], s[1..]);
-    return false;
 }
 
 fn baseName(p: []const u8) []const u8 {
@@ -717,9 +757,7 @@ fn passesFilter(file: []const u8, f: BrgFilter) bool {
             } else false;
             if (!ok) return false;
         } else {
-            const dot_ext = std.fmt.allocPrint(std.heap.page_allocator, ".{s}", .{t}) catch return true;
-            defer std.heap.page_allocator.free(dot_ext);
-            if (!std.mem.endsWith(u8, file, dot_ext)) return false;
+            if (file.len < t.len + 1 or file[file.len - t.len - 1] != '.' or !std.mem.endsWith(u8, file, t)) return false;
         }
     }
     if (f.include) |g| {
@@ -742,14 +780,19 @@ pub const SembleHits = struct {
 /// otro.
 pub fn parseSemble(alloc: Allocator, text: []const u8, f: BrgFilter) !?SembleHits {
     const start = std.mem.indexOfScalar(u8, text, '{') orelse return null;
-    const v = std.json.parseFromSliceLeaky(std.json.Value, alloc, text[start .. (std.mem.lastIndexOfScalar(u8, text, '}') orelse text.len - 1) + 1], .{ .ignore_unknown_fields = true }) catch return null;
+    const end = std.mem.lastIndexOfScalar(u8, text, '}') orelse return null;
+    if (end < start) return null;
+    const v = std.json.parseFromSliceLeaky(std.json.Value, alloc, text[start .. end + 1], .{ .ignore_unknown_fields = true }) catch return null;
     if (v != .object) return null;
     const results = v.object.get("results") orelse return null;
     if (results != .array) return null;
     var files: std.ArrayList(Chunk) = .empty;
+    defer files.deinit(alloc);
     var header_only: std.ArrayList(bool) = .empty;
+    defer header_only.deinit(alloc);
     // Raíces del query presentes en la ruta o el snippet (1.4).
     var lex: std.ArrayList(u32) = .empty;
+    defer lex.deinit(alloc);
     var dropped: usize = 0;
     for (results.array.items) |r| {
         if (r != .object) continue;
@@ -818,11 +861,13 @@ pub fn rerankFiles(alloc: Allocator, files: []const Chunk, lex_masks: []const u3
     std.debug.assert(lex_masks.len == files.len);
     const n = files.len;
     const order = try alloc.alloc(usize, n);
+    defer alloc.free(order);
     for (order, 0..) |*o, i| o.* = i;
     const penalize = extPenaltyApplies(f);
     if ((f.stems.len > 0 or penalize) and n > 1) {
         const total: f64 = @floatFromInt(@max(@min(f.stems.len, 32), 1));
         const score = try alloc.alloc(f64, n);
+        defer alloc.free(score);
         for (score, 0..) |*s, i| {
             const frac: f64 = if (f.stems.len > 0) @as(f64, @floatFromInt(@popCount(lex_masks[i]))) / total else 0;
             s.* = 1.0 / (rrf_k + @as(f64, @floatFromInt(i + 1))) + lex_weight * frac / rrf_k;
@@ -838,8 +883,9 @@ pub fn rerankFiles(alloc: Allocator, files: []const Chunk, lex_masks: []const u3
         std.mem.sort(usize, order, S{ .score = score }, S.less);
     }
     var out: std.ArrayList(Chunk) = .empty;
+    errdefer out.deinit(alloc);
     for (order) |i| try out.append(alloc, files[i]);
-    return out.items;
+    return out.toOwnedSlice(alloc);
 }
 
 /// `git check-ignore` de los archivos que quedaron (la red de seguridad
@@ -1219,6 +1265,7 @@ pub fn crossCheckNoteMinus(alloc: Allocator, q: []const u8, rg_count_out: []cons
     var total: usize = 0;
     var lines_seen: usize = 0;
     var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(alloc);
     var it = std.mem.splitScalar(u8, rg_count_out, '\n');
     while (it.next()) |l| {
         const colon = std.mem.lastIndexOfScalar(u8, l, ':') orelse continue;
@@ -1240,6 +1287,7 @@ pub fn crossCheckNoteMinus(alloc: Allocator, q: []const u8, rg_count_out: []cons
     if (files == 0) return try std.fmt.allocPrint(alloc, "[Grepy: exact finds no other text occurrence of '{s}' either.]", .{name});
     const capped = lines_seen > 40;
     const files_txt = if (capped) "40+" else try std.fmt.allocPrint(alloc, "{d}", .{files});
+    defer if (!capped) alloc.free(files_txt);
     return try std.fmt.allocPrint(alloc, "[Grepy: the code graph found nothing, but exact finds '{s}' {s}{d} time{s} in {s} file{s}: {s}{s}. Calls through macros, trait objects, interfaces or auto-imports are invisible to the graph: check them with exact.]", .{
         name,       if (capped) "at least " else "",
         total,      if (total == 1) "" else "s",
@@ -1273,23 +1321,28 @@ pub fn staleNote(alloc: Allocator, named: []const []const u8, extra: usize, refr
 /// ocurrencia menos en su archivo) y sin otras ocurrencias no dice nada.
 pub fn crossCheckNoteExcluding(alloc: Allocator, q: []const u8, rg_count_out: []const u8, def_path: []const u8) !?[]const u8 {
     var kept: std.ArrayList(u8) = .empty;
+    defer kept.deinit(alloc);
     var it = std.mem.splitScalar(u8, rg_count_out, '\n');
     while (it.next()) |l| {
         const colon = std.mem.lastIndexOfScalar(u8, l, ':') orelse continue;
         var n = std.fmt.parseInt(usize, l[colon + 1 ..], 10) catch continue;
         const file = l[0..colon];
-        if (std.mem.eql(u8, file, def_path) or std.mem.endsWith(u8, def_path, file) or std.mem.endsWith(u8, file, def_path)) n -|= 1;
+        if (pathsSame(file, def_path)) n -|= 1;
         if (n == 0) continue;
         try kept.print(alloc, "{s}:{d}\n", .{ file, n });
     }
     if (kept.items.len == 0) return null;
     const note = (try crossCheckNote(alloc, q, kept.items)) orelse return null;
+    defer alloc.free(note);
     return try std.mem.replaceOwned(u8, alloc, note, "the code graph found nothing, but", "the code graph found no callers, but");
 }
 
 fn pathsSame(a: []const u8, b: []const u8) bool {
-    const x = if (std.mem.startsWith(u8, a, "./")) a[2..] else a;
-    const y = if (std.mem.startsWith(u8, b, "./")) b[2..] else b;
+    var x = a;
+    var y = b;
+    while (std.mem.startsWith(u8, x, "./")) x = x[2..];
+    while (std.mem.startsWith(u8, y, "./")) y = y[2..];
+    if (x.len == 0 or y.len == 0) return x.len == y.len;
     if (std.mem.eql(u8, x, y)) return true;
     if (x.len > y.len and std.mem.endsWith(u8, x, y) and x[x.len - y.len - 1] == '/') return true;
     if (y.len > x.len and std.mem.endsWith(u8, y, x) and y[y.len - x.len - 1] == '/') return true;

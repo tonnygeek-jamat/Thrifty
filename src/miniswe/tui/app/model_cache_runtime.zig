@@ -213,7 +213,8 @@ pub const Runtime = struct {
     }
 
     pub fn deinit(self: *Runtime) void {
-        _ = self;
+        if (self.alloc) |alloc| self.menu.deinit(alloc);
+        self.* = .{};
     }
 };
 

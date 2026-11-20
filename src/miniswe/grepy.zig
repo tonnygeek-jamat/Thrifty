@@ -48,7 +48,7 @@ pub const Args = struct {
 /// ganó el versus del 2026-10-31 (PLAN_GREPY_INDEXACION §3.1).
 pub const ConceptEngine = enum { zg, semble };
 /// Motor de graph de una llamada. `none`: no hay grafo para este proyecto.
-pub const GraphEngine = enum { codegraph, cbm, none };
+pub const GraphEngine = enum(u8) { codegraph, cbm, none };
 
 /// Dónde vive semble (instalación propia de Thrifty) y su cache.
 pub const SembleSetup = struct {
@@ -403,28 +403,74 @@ fn limitOf(args: Args) ?u32 {
     return if (n == 0) null else n;
 }
 
+/// Normaliza segmentos `.` y `..` léxicamente sin tocar el sistema de archivos.
+pub fn normalizeLexicalAlloc(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
+    if (path.len == 0) return alloc.dupe(u8, ".");
+    const is_abs = path[0] == '/';
+    var parts: std.ArrayList([]const u8) = .empty;
+    defer parts.deinit(alloc);
+    var it = std.mem.tokenizeScalar(u8, path, '/');
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, ".")) continue;
+        if (std.mem.eql(u8, seg, "..")) {
+            if (parts.items.len > 0 and !std.mem.eql(u8, parts.items[parts.items.len - 1], "..")) {
+                _ = parts.pop();
+            } else if (!is_abs) {
+                try parts.append(alloc, "..");
+            }
+        } else {
+            try parts.append(alloc, seg);
+        }
+    }
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    if (is_abs) try out.append(alloc, '/');
+    for (parts.items, 0..) |seg, i| {
+        if (i > 0) try out.append(alloc, '/');
+        try out.appendSlice(alloc, seg);
+    }
+    if (out.items.len == 0) try out.append(alloc, '.');
+    return out.toOwnedSlice(alloc);
+}
+
 /// La ruta tal como la ve el motor con índice: relativa a la raíz. Una ruta
 /// absoluta bajo la raíz se recorta; una relativa se prefija con el cwd
 /// relativo cuando la sesión corre en una subcarpeta.
 pub fn rootRelative(alloc: std.mem.Allocator, p0: []const u8, opts: BuildOptions) ![]const u8 {
     // `./src` y `src/` son `src` para los índices (un glob `./src/**` no
     // encuentra nada).
-    var p = p0;
-    while (std.mem.startsWith(u8, p, "./")) p = p[2..];
-    if (p.len > 1) p = std.mem.trimEnd(u8, p, "/");
-    if (p.len == 0) p = ".";
-    if (opts.root.len > 0 and std.mem.startsWith(u8, p, opts.root)) {
-        const rest = p[opts.root.len..];
-        if (rest.len == 0) return ".";
-        if (rest[0] == '/') return if (rest.len == 1) "." else rest[1..];
+    const norm = try normalizeLexicalAlloc(alloc, p0);
+    errdefer alloc.free(norm);
+    if (opts.root.len > 0 and norm[0] == '/') {
+        const root_norm = try normalizeLexicalAlloc(alloc, opts.root);
+        defer alloc.free(root_norm);
+        if (std.mem.eql(u8, norm, root_norm)) {
+            alloc.free(norm);
+            return alloc.dupe(u8, ".");
+        }
+        if (std.mem.eql(u8, root_norm, "/")) {
+            const sub = try alloc.dupe(u8, norm[1..]);
+            alloc.free(norm);
+            return sub;
+        }
+        if (std.mem.startsWith(u8, norm, root_norm) and norm.len > root_norm.len and norm[root_norm.len] == '/') {
+            const sub = try alloc.dupe(u8, norm[root_norm.len + 1 ..]);
+            alloc.free(norm);
+            return sub;
+        }
     }
-    if (p.len > 0 and p[0] == '/') return p;
+    if (norm[0] == '/') return norm;
     if (opts.cwd_rel.len > 0) {
-        const clean = if (std.mem.startsWith(u8, p, "./")) p[2..] else p;
-        if (clean.len == 0 or std.mem.eql(u8, clean, ".")) return opts.cwd_rel;
-        return std.fmt.allocPrint(alloc, "{s}/{s}", .{ opts.cwd_rel, clean });
+        if (std.mem.eql(u8, norm, ".")) {
+            alloc.free(norm);
+            return normalizeLexicalAlloc(alloc, opts.cwd_rel);
+        }
+        const joined = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ opts.cwd_rel, norm });
+        defer alloc.free(joined);
+        alloc.free(norm);
+        return normalizeLexicalAlloc(alloc, joined);
     }
-    return p;
+    return norm;
 }
 
 fn exactCore(alloc: std.mem.Allocator, args: Args, opts: BuildOptions, fixed: bool) ![]const u8 {
@@ -452,7 +498,9 @@ fn exactCore(alloc: std.mem.Allocator, args: Args, opts: BuildOptions, fixed: bo
     // `-H --null`: la ruta siempre presente y separada por NUL, para que el
     // arnés la parta sin ambigüedad (el NUL vuelve a `:` antes del modelo).
     if (opts.shaped) try out.appendSlice(alloc, " --sort=path");
-    if (opts.shaped and !json) try out.appendSlice(alloc, " -H --null");
+    // Con `files: true` (`rg -l`), `--null` suprime los `\n`, rompiendo
+    // `| head -n {limit}` y ya no hay columnas que desambiguar.
+    if (opts.shaped and !json and !args.files) try out.appendSlice(alloc, " -H --null");
     const explicit_vendor = if (args.path) |p0| blk: {
         var p = p0;
         while (std.mem.startsWith(u8, p, "./")) p = p[2..];
@@ -918,8 +966,16 @@ pub fn buildCommandWith(alloc: std.mem.Allocator, args: Args, opts: BuildOptions
 pub fn pathOutsideRoot(path: []const u8, root: []const u8, cwd_rel: []const u8) bool {
     if (root.len == 0) return false;
     if (path.len > 0 and path[0] == '/') {
-        if (std.mem.eql(u8, path, root)) return false;
-        return !(std.mem.startsWith(u8, path, root) and path.len > root.len and path[root.len] == '/');
+        var stack_buf: [4096]u8 = undefined;
+        var fb = std.heap.BufferFirstAllocator.init(&stack_buf, std.heap.smp_allocator);
+        var arena = std.heap.ArenaAllocator.init(fb.allocator());
+        defer arena.deinit();
+        const a = arena.allocator();
+        const norm = normalizeLexicalAlloc(a, path) catch return true;
+        const root_norm = normalizeLexicalAlloc(a, root) catch return true;
+        if (std.mem.eql(u8, root_norm, "/")) return false;
+        if (std.mem.eql(u8, norm, root_norm)) return false;
+        return !(std.mem.startsWith(u8, norm, root_norm) and norm.len > root_norm.len and norm[root_norm.len] == '/');
     }
     if (path.len > 0 and path[0] == '~') return true;
     // Profundidad del cwd bajo la raíz contra los `..` del path.
@@ -1283,10 +1339,7 @@ pub fn ensureIndex(alloc: std.mem.Allocator) !Built {
         // Una carpeta de solo lectura no debe impedir arrancar: Grepy queda
         // para otra sesión y el turno usa bash. El caso sin código lo decide
         // codegraph tras inicializar (antes del estado inicial file count=0).
-        const probe = try std.fmt.allocPrint(alloc, "{s}/.thrifty-grepy-write-test", .{root});
-        defer alloc.free(probe);
-        fsutil.writeFile(alloc, probe, "ok") catch return .{ .outcome = .unsupported, .files = 0 };
-        fsutil.deleteFile(alloc, probe) catch {};
+        if (!fsutil.dirWritable(root)) return .{ .outcome = .unsupported, .files = 0 };
     }
     if (!need_graph and !need_engine) {
         // El índice ya existe: sync incremental rápido
@@ -1732,10 +1785,11 @@ fn outsideRoot(alloc: std.mem.Allocator, p: []const u8, root: []const u8) !bool 
     var abs = try resolveHome(alloc, p);
     if (abs.len == 0 or abs[0] != '/') return false;
     if (root.len == 0) return false;
-    var r = root;
+    abs = try normalizeLexicalAlloc(alloc, abs);
+    var r: []const u8 = try normalizeLexicalAlloc(alloc, root);
     if (@import("builtin").os.tag == .macos) {
         abs = try lowerAlloc(alloc, abs);
-        r = try lowerAlloc(alloc, root);
+        r = try lowerAlloc(alloc, r);
     }
     abs = std.mem.trimEnd(u8, abs, "/");
     if (abs.len == 0) return false; // "/" contiene todo

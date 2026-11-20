@@ -223,19 +223,30 @@ fn writeAllFd(fd: std.posix.fd_t, bytes: []const u8) void {
     }
 }
 
-/// Lo que hace una salida anormal antes de morir: congela los frames,
-/// termina los grupos de comandos vivos (TERM, gracia, KILL) y borra sus
-/// temporales, escribe la restauración una sola vez y repone el termios.
-pub fn restoreAbnormal() void {
+/// Restaura escape sequences y termios original sin tocar procesos hijos.
+fn restoreTerminalOnly() void {
     frozen_flag.store(true, .release);
-    procrun.terminateLiveGroups();
     if (!seq_written.swap(true, .acq_rel)) {
-        var buf: [256]u8 = undefined;
-        writeAllFd(out_fd.load(.acquire), buildAbnormalRestore(&buf, snapshot()));
+        const snap = snapshot();
+        if (snap.modes) {
+            var buf: [256]u8 = undefined;
+            const fd = out_fd.load(.acquire);
+            writeAllFd(fd, buildAbnormalRestore(&buf, snap));
+            writeAllFd(fd, "\x1b]9;4;0\x07\x1b]2;\x07");
+        }
     }
     if (raw_active.load(.acquire) and termios_saved.load(.acquire)) {
         _ = std.c.tcsetattr(in_fd.load(.acquire), .NOW, &saved_termios);
     }
+}
+
+/// Lo que hace una salida anormal antes de morir: congela los frames,
+/// restaura el terminal (escape sequences + termios) ANTES de terminar los
+/// grupos de comandos vivos (por si ese wait tarda o llega SIGKILL), y
+/// finalmente mata los grupos de procrun y borra sus temporales.
+pub fn restoreAbnormal() void {
+    restoreTerminalOnly();
+    procrun.terminateLiveGroups();
 }
 
 /// Handler de TERM/HUP/INT/QUIT: restaura, repone la disposición por
@@ -251,7 +262,22 @@ pub fn onFatalSignal(sig: std.posix.SIG) callconv(.c) void {
     std.posix.raise(sig) catch {};
 }
 
+fn onCrashSignal(sig: std.posix.SIG) callconv(.c) void {
+    restoreTerminalOnly();
+    var dfl: std.posix.Sigaction = .{
+        .handler = .{ .handler = std.posix.SIG.DFL },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(sig, &dfl, null);
+    var unmask = std.posix.sigemptyset();
+    std.posix.sigaddset(&unmask, sig);
+    std.posix.sigprocmask(std.posix.SIG.UNBLOCK, &unmask, null);
+    std.posix.raise(sig) catch {};
+}
+
 pub const fatal_signals = [_]std.posix.SIG{ .TERM, .HUP, .INT, .QUIT };
+pub const crash_signals = [_]std.posix.SIG{ .SEGV, .BUS, .ABRT, .ILL, .FPE };
 
 /// Instala onFatalSignal. Va al principio del binario: un Ctrl-C (tty
 /// cocido) o cerrar la pestaña durante el preflight de Grepy también mata
@@ -266,4 +292,11 @@ pub fn installSignalHandlers() void {
         .flags = 0,
     };
     for (fatal_signals) |sig| std.posix.sigaction(sig, &act, null);
+
+    const crash_act: std.posix.Sigaction = .{
+        .handler = .{ .handler = onCrashSignal },
+        .mask = std.posix.sigemptyset(),
+        .flags = std.posix.SA.RESETHAND,
+    };
+    for (crash_signals) |sig| std.posix.sigaction(sig, &crash_act, null);
 }

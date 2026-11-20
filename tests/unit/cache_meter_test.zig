@@ -625,3 +625,110 @@ test "sin expiración medida (DeepSeek) o con prompt chico no se avisa" {
     try submit(small, "sigo");
     try testing.expect(std.mem.indexOf(u8, try small.transcriptTextForTesting(a), "probablemente expiró") == null);
 }
+
+// ---------- /effort dice cuánto cuesta y cómo deshacerlo ----------
+//
+// Auditoría 2026-11-12: cinco cambios de effort a media sesión reescribieron
+// 1.59M tokens de cache (596K en una sola llamada). El aviso salía, pero sin
+// la cifra y sin decir que volver al nivel anterior antes de enviar no cuesta
+// nada.
+
+fn measuredReply(a: std.mem.Allocator, prompt_tokens: i64) !std.json.Value {
+    var extra: std.json.ObjectMap = .empty;
+    try extra.put(a, "prompt_tokens", .{ .integer = prompt_tokens });
+    try extra.put(a, "completion_tokens", .{ .integer = 10 });
+    try extra.put(a, "cached_tokens", .{ .integer = prompt_tokens - 100 });
+    var obj: std.json.ObjectMap = .empty;
+    try obj.put(a, "role", .{ .string = "assistant" });
+    try obj.put(a, "content", .{ .string = "hecho" });
+    try obj.put(a, "extra", .{ .object = extra });
+    return .{ .object = obj };
+}
+
+test "/effort a media sesión: el aviso trae cuánto se reescribe y cómo conservar el cache" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ctx: u8 = 0;
+    const app = try app_mod.ThriftyApp.init(a, .{
+        .replies = &.{ "uno", "dos" },
+        .model_name = "claude-opus-5-5",
+        .model_label = "claude-opus-5-5",
+        .model_factory = .{ .ctx = &ctx, .make = FakeModelFactory.make },
+    });
+    defer app.deinit();
+    try submit(app, "/effort xhigh");
+    try submit(app, "hola");
+    // El proveedor midió 603 381 tokens en la última llamada (fvq5rr77, seq 462).
+    try app.messages.append(a, try measuredReply(a, 603_381));
+
+    try submit(app, "/effort high");
+    const t = try app.transcriptTextForTesting(a);
+    // El texto de siempre, entero…
+    try testing.expect(std.mem.indexOf(u8, t, "effort high · el próximo request se cobra sin cache (cambió la config de la llamada)") != null);
+    // …más la cifra y la salida.
+    try testing.expect(std.mem.indexOf(u8, t, "se reescriben ~603k") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "vuelve a xhigh antes de enviar para conservarlo") != null);
+}
+
+test "/effort a media sesión con un contexto chico no inventa cifras" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ctx: u8 = 0;
+    const app = try app_mod.ThriftyApp.init(a, .{
+        .replies = &.{ "uno", "dos" },
+        .model_name = "claude-opus-5-5",
+        .model_label = "claude-opus-5-5",
+        .model_factory = .{ .ctx = &ctx, .make = FakeModelFactory.make },
+    });
+    defer app.deinit();
+    try submit(app, "/effort xhigh");
+    try submit(app, "hola");
+    try submit(app, "/effort high");
+    const t = try app.transcriptTextForTesting(a);
+    try testing.expect(std.mem.indexOf(u8, t, "effort high · el próximo request se cobra sin cache") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "se reescriben") == null);
+    try testing.expect(std.mem.indexOf(u8, t, "vuelve a xhigh antes de enviar para conservarlo") != null);
+}
+
+test "OpenAI/Codex (gpt-6.1-sol): cache implícito, TTL de 5 min y aviso al cambiar effort (openai/fake no)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const gpt = try app_mod.ThriftyApp.init(a, .{
+        .reply_values = &.{ try oldReply(a, "uno", 400, 30_000), try oldReply(a, "dos", 0, 31_000) },
+        .model_name = "gpt-6.1-sol",
+        .model_label = "gpt-6.1-sol",
+    });
+    defer gpt.deinit();
+    try testing.expect(gpt.resolvedModelCapabilities("gpt-6.1-sol").supports_implicit_caching);
+    try submit(gpt, "hola");
+    try submit(gpt, "sigo");
+    try testing.expect(std.mem.indexOf(u8, try gpt.transcriptTextForTesting(a), "probablemente expiró") != null);
+
+    var ctx: u8 = 0;
+    const gpt_effort = try app_mod.ThriftyApp.init(a, .{
+        .replies = &.{ "uno", "dos" },
+        .model_name = "gpt-6.1-sol",
+        .model_label = "gpt-6.1-sol",
+        .model_factory = .{ .ctx = &ctx, .make = FakeModelFactory.make },
+    });
+    defer gpt_effort.deinit();
+    try submit(gpt_effort, "/effort xhigh");
+    try submit(gpt_effort, "hola");
+    try submit(gpt_effort, "/effort high");
+    try testing.expect(std.mem.indexOf(u8, try gpt_effort.transcriptTextForTesting(a), "effort high · el próximo request se cobra sin cache") != null);
+
+    const fake = try app_mod.ThriftyApp.init(a, .{
+        .reply_values = &.{ try oldReply(a, "uno", 2400, 30_000), try oldReply(a, "dos", 0, 31_000) },
+        .model_name = "openai/fake",
+        .model_label = "openai/fake",
+    });
+    defer fake.deinit();
+    try testing.expect(!fake.resolvedModelCapabilities("openai/fake").supports_implicit_caching);
+    try submit(fake, "hola");
+    try submit(fake, "sigo");
+    try testing.expect(std.mem.indexOf(u8, try fake.transcriptTextForTesting(a), "probablemente expiró") == null);
+}

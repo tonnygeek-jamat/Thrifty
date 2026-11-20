@@ -10,8 +10,27 @@
 //! (/records, /verbose, /tools, /theme) reusan el kind más cercano. El
 //! registro de fx queda intacto (espejo verbatim).
 const command_specs = @import("command_specs.zig");
+const mod_registry = @import("../mods/registry.zig");
 
 const SlashSpec = command_specs.SlashSpec;
+
+pub const slash_arg_completions = [_]mod_registry.ArgumentCompletion{
+    .{ .full = "/theme light", .description = "switch to light color theme" },
+    .{ .full = "/theme dark", .description = "switch to dark color theme" },
+    .{ .full = "/theme auto", .description = "match terminal background" },
+    .{ .full = "/effort auto", .description = "model default reasoning effort" },
+    .{ .full = "/effort low", .description = "fast answers with minimal reasoning" },
+    .{ .full = "/effort medium", .description = "balanced reasoning depth" },
+    .{ .full = "/effort high", .description = "maximum reasoning depth" },
+    .{ .full = "/verbose on", .description = "show intermediate model reasoning" },
+    .{ .full = "/verbose off", .description = "hide intermediate model reasoning" },
+    .{ .full = "/tools on", .description = "show tool activity blocks" },
+    .{ .full = "/tools off", .description = "hide tool activity blocks" },
+    .{ .full = "/thinking on", .description = "stream live thinking preview" },
+    .{ .full = "/thinking off", .description = "hide live thinking preview" },
+    .{ .full = "/yolo on", .description = "run all commands without confirmation" },
+    .{ .full = "/yolo off", .description = "require confirmation for destructive commands" },
+};
 
 pub const slash_specs = [_]SlashSpec{
     .{ .kind = .help, .command = "/help", .help_entry = "/help", .completion_description = "show this list", .presentation_category = .general, .show_in_welcome = true },
@@ -35,4 +54,8 @@ pub const slash_specs = [_]SlashSpec{
     .{ .kind = .quit, .command = "/quit", .aliases = &.{"/exit"}, .help_entry = "/quit (/exit)", .completion_description = "end the session", .presentation_category = .general, .show_in_welcome = true },
 };
 
-pub const slash_registry = command_specs.SlashRegistry{ .commands = slash_specs[0..] };
+pub const slash_registry = command_specs.SlashRegistry{
+    .commands = slash_specs[0..],
+    .arguments = slash_arg_completions[0..],
+    .builtin_arg_completions = false,
+};

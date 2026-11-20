@@ -566,3 +566,58 @@ test "graph node con un código ya leído y sin cambios: el bloque no se repite,
     try testing.expect((try gr.dedupeNodeSource(a, node.items, "/root", &ledger, &.{true})) == null);
     try testing.expect((try gr.dedupeNodeSource(a, node.items, "/root", &ledger, &.{false})) == null);
 }
+
+test "reparaciones Grepy read: Dockerfile/Makefile como rutas, Module de archivo fuera del mapa y dedupe de cbm node" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Archivos conocidos sin extensión y extensiones de config comunes.
+    for ([_][]const u8{ "Makefile", "Dockerfile", "docker/Containerfile", "Justfile", "config/app.conf", ".env", "flake.nix", "notes.txt" }) |q| {
+        if (!gr.looksLikeFilePath(q)) {
+            std.debug.print("\n--- debió reconocerse como archivo: {s}\n", .{q});
+            return error.TestExpectedFile;
+        }
+    }
+    try testing.expect(!gr.looksLikeFilePath("Recorder::shot"));
+    try testing.expect(!gr.looksLikeFilePath("run_demo"));
+
+    // parseCbmSymbols descarta el nodo `Module` del propio archivo pero conserva `mod tests`.
+    const cbm_with_mod =
+        \\rows: 4  (cols: f.label f.name f.start_line f.end_line)
+        \\  File comfyui.rs "0" "0"
+        \\  Module src/api/handlers/comfyui.rs "1" "82"
+        \\  Module tests "40" "80"
+        \\  Function run "10" "35"
+        \\returned: 4
+    ;
+    const mmap = (try gr.parseCbmSymbols(a, cbm_with_mod)).?;
+    try testing.expectEqual(@as(usize, 2), mmap.symbols.len);
+    try testing.expectEqualStrings("run", mmap.symbols[0].name);
+    try testing.expectEqualStrings("tests", mmap.symbols[1].name);
+
+    // nodeShownLines y dedupeNodeSource entienden bloques YAML `source: |` de cbm
+    // (numerados o sin numerar) y omiten bloques `source_mode: outline`.
+    const cbm_node = "name: long_fn\nfile_path: src/a.rs\nstart_line: 10\nend_line: 24\nsource_mode: full\nsource: |\n" ++
+        "  10\tfn long_fn() {\n" ++
+        "  11\t    let a = 1;\n  12\t    let b = 2;\n  13\t    let c = 3;\n  14\t    let d = 4;\n" ++
+        "  15\t    let e = 5;\n  16\t    let f = 6;\n  17\t    let g = 7;\n  18\t    let h = 8;\n" ++
+        "  19\t    let i = 9;\n  20\t    let j = 10;\n  21\t}\nmatch_method: suffix\ncallers: 1\n";
+    const clines = try gr.nodeShownLines(a, cbm_node);
+    try testing.expectEqual(@as(usize, 12), clines.len);
+    try testing.expectEqualStrings("src/a.rs", clines[0].path);
+    try testing.expectEqual(@as(u32, 10), clines[0].line);
+    try testing.expectEqualStrings("fn long_fn() {", clines[0].text);
+
+    var cledger: gr.Ledger = .{};
+    const cid = try cledger.callIndex(a, "c_read");
+    for (clines) |cl| try cledger.record(a, "/root/src/a.rs", cl.line, cl.text, cid);
+    const ded = (try gr.dedupeNodeSource(a, cbm_node, "/root", &cledger, &.{true})).?;
+    try expectHas(ded, "file_path: src/a.rs\n");
+    try expectHas(ded, "  [source lines 10-21 of src/a.rs unchanged since you read them above; not repeated]\n");
+    try expectHas(ded, "callers: 1\n");
+    try expectLacks(ded, "let e = 5;");
+
+    const cbm_outline = "file_path: src/a.rs\nstart_line: 1\nsource_mode: outline\nsource: |\n  fn a()\n";
+    try testing.expectEqual(@as(usize, 0), (try gr.nodeShownLines(a, cbm_outline)).len);
+}

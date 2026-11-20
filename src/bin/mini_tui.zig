@@ -156,22 +156,26 @@ fn runSessionsList(a: std.mem.Allocator, io: *cli.CliIo, env: anytype, args: []c
 }
 
 fn runSessionsRemove(a: std.mem.Allocator, io: *cli.CliIo, env: anytype, args: []const []const u8) !u8 {
-    if (args.len != 1 or args[0].len == 0) {
+    const query: []const u8 = if (args.len == 1 and args[0].len > 0)
+        args[0]
+    else if (args.len == 2 and std.mem.eql(u8, args[0], "--") and args[1].len > 0)
+        args[1]
+    else {
         std.debug.print("Usage: thrifty sessions rm <id|prefijo>\n", .{});
         return 2;
-    }
+    };
     var maybe_store = try openSessionsStore(a, env);
     if (maybe_store == null) return 1;
     var store = &maybe_store.?;
     defer store.close(a);
-    const id = switch (try store.resolve(a, args[0])) {
+    const id = switch (try store.resolve(a, query)) {
         .found => |found| found,
         .none => {
-            std.debug.print("Error: no hay ninguna sesión «{s}».\n", .{args[0]});
+            std.debug.print("Error: no hay ninguna sesión «{s}».\n", .{query});
             return 1;
         },
         .ambiguous => |n| {
-            std.debug.print("Error: «{s}» coincide con {d} sesiones; escribe más caracteres del id.\n", .{ args[0], n });
+            std.debug.print("Error: «{s}» coincide con {d} sesiones; escribe más caracteres del id.\n", .{ query, n });
             return 1;
         },
     };
@@ -207,11 +211,23 @@ fn runSessionsPrune(a: std.mem.Allocator, io: *cli.CliIo, env: anytype, args: []
                 std.debug.print("Error: --days espera un número: {s}\n", .{args[i]});
                 return 2;
             };
+        } else if (std.mem.startsWith(u8, arg, "--days=")) {
+            const val = arg["--days=".len..];
+            days = std.fmt.parseInt(u32, val, 10) catch {
+                std.debug.print("Error: --days espera un número: {s}\n", .{val});
+                return 2;
+            };
         } else if (std.mem.eql(u8, arg, "--keep")) {
             if (i + 1 >= args.len) return 2;
             i += 1;
             keep = std.fmt.parseInt(usize, args[i], 10) catch {
                 std.debug.print("Error: --keep espera un número: {s}\n", .{args[i]});
+                return 2;
+            };
+        } else if (std.mem.startsWith(u8, arg, "--keep=")) {
+            const val = arg["--keep=".len..];
+            keep = std.fmt.parseInt(usize, val, 10) catch {
+                std.debug.print("Error: --keep espera un número: {s}\n", .{val});
                 return 2;
             };
         } else {
@@ -348,31 +364,51 @@ fn sessionJsonExport(a: std.mem.Allocator, loaded: tui.session_history.Loaded) !
     try w.writeAll(",\"messages\":[");
     for (loaded.bodies, 0..) |body, index| {
         if (index > 0) try w.writeAll(",");
-        try w.writeAll(body);
+        var scanner = std.json.Scanner.initCompleteInput(a, body);
+        defer scanner.deinit();
+        const valid_json = blk: {
+            while (true) {
+                const tok = scanner.next() catch break :blk false;
+                if (tok == .end_of_document) break :blk true;
+            }
+        };
+        if (valid_json and body.len > 0) {
+            try w.writeAll(body);
+        } else {
+            try std.json.Stringify.encodeJsonString(body, .{}, w);
+        }
     }
     try w.writeAll("]}\n");
     return out.toOwnedSlice();
 }
 
+fn appendSafeExport(a: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8) !void {
+    const safe = try safeExportText(a, text);
+    defer if (safe.ptr != text.ptr) a.free(safe);
+    try out.appendSlice(a, safe);
+}
+
 fn sessionMarkdownExport(a: std.mem.Allocator, loaded: tui.session_history.Loaded) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
-    try out.print(a, "# Thrifty session {s}\n\n- workspace: `{s}`\n- model: `{s}`\n- effort: `{s}`\n- turns: {d}\n\n", .{
-        loaded.meta.id,
-        loaded.meta.cwd,
-        loaded.meta.model,
-        loaded.meta.effort,
-        loaded.meta.user_turns,
-    });
+    try out.appendSlice(a, "# Thrifty session ");
+    try appendSafeExport(a, &out, loaded.meta.id);
+    try out.appendSlice(a, "\n\n- workspace: `");
+    try appendSafeExport(a, &out, loaded.meta.cwd);
+    try out.appendSlice(a, "`\n- model: `");
+    try appendSafeExport(a, &out, loaded.meta.model);
+    try out.appendSlice(a, "`\n- effort: `");
+    try appendSafeExport(a, &out, loaded.meta.effort);
+    try out.print(a, "`\n- turns: {d}\n\n", .{loaded.meta.user_turns});
     if (loaded.compaction) |compaction| {
         try out.appendSlice(a, "## Contexto compactado\n\n```json\n");
-        try out.appendSlice(a, compaction);
+        try appendSafeExport(a, &out, compaction);
         try out.appendSlice(a, "\n```\n\n");
     }
     for (loaded.bodies) |body| {
         const value = std.json.parseFromSliceLeaky(std.json.Value, a, body, .{}) catch {
             try out.appendSlice(a, "```json\n");
-            try out.appendSlice(a, body);
+            try appendSafeExport(a, &out, body);
             try out.appendSlice(a, "\n```\n\n");
             continue;
         };
@@ -380,26 +416,27 @@ fn sessionMarkdownExport(a: std.mem.Allocator, loaded: tui.session_history.Loade
         const role = if (role_value) |role| (if (role == .string) role.string else "message") else "message";
         const content_value = if (value == .object) value.object.get("content") else null;
         const content = content_value orelse @as(std.json.Value, .null);
-        try out.print(a, "## {s}\n\n", .{role});
+        try out.appendSlice(a, "## ");
+        try appendSafeExport(a, &out, role);
+        try out.appendSlice(a, "\n\n");
         if (content == .string) {
-            const safe = try safeExportText(a, content.string);
-            defer if (safe.ptr != content.string.ptr) a.free(safe);
-            try out.appendSlice(a, safe);
+            try appendSafeExport(a, &out, content.string);
             try out.appendSlice(a, "\n\n");
         } else {
             try out.appendSlice(a, "```json\n");
-            try out.appendSlice(a, body);
+            try appendSafeExport(a, &out, body);
             try out.appendSlice(a, "\n```\n\n");
         }
     }
     return out.toOwnedSlice(a);
 }
 
-pub fn panic(msg: []const u8, error_return_trace: ?*std.builtin.StackTrace, ret_addr: ?usize) noreturn {
-    _ = error_return_trace;
+fn panicHandler(msg: []const u8, first_trace_addr: ?usize) noreturn {
     tui.exit_guard.restoreAbnormal();
-    std.debug.defaultPanic(msg, ret_addr);
+    std.debug.defaultPanic(msg, first_trace_addr);
 }
+
+pub const panic = std.debug.FullPanic(panicHandler);
 
 fn warnIfProxyModelRequest(
     alloc: std.mem.Allocator,
@@ -472,6 +509,7 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     // --help/-h ANTES de cualquier carga de config global: `env -i mini-tui
     // --help` no debe morir con NoHomeDirectory (PLAN_TUI.md §3.8).
     for (argv[1..]) |s| {
+        if (std.mem.eql(u8, s, "--")) break;
         if (std.mem.eql(u8, s, "-h") or std.mem.eql(u8, s, "--help")) {
             const io = try cli.CliIo.init(a);
             io.write(HELP);
@@ -533,11 +571,28 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         }
     }
     var initial_prompt: ?[]const u8 = null;
+    var after_double_dash = false;
     var i: usize = 1;
     while (i < argv.len) : (i += 1) {
         const s = argv[i];
-        if (std.mem.eql(u8, s, "--yolo") or std.mem.eql(u8, s, "--full-access")) {
+        if (!after_double_dash and std.mem.eql(u8, s, "--")) {
+            after_double_dash = true;
+            continue;
+        }
+        if (after_double_dash) {
+            if (initial_prompt != null) {
+                io.print("Error: sólo puede haber un PROMPT posicional; usa comillas si contiene espacios\n", .{});
+                return 2;
+            }
+            initial_prompt = s;
+            continue;
+        }
+        if (std.mem.eql(u8, s, "--yolo") or std.mem.eql(u8, s, "--full-access") or std.mem.eql(u8, s, "--yolo=true")) {
             yolo_override = true;
+            continue;
+        }
+        if (std.mem.eql(u8, s, "--no-yolo") or std.mem.eql(u8, s, "--yolo=false")) {
+            yolo_override = false;
             continue;
         }
         if (std.mem.eql(u8, s, "--multitask")) {
@@ -655,10 +710,9 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     const empty_obj = std.json.Value{ .object = std.json.ObjectMap.empty };
     var model_cfg = if (config == .object) config.object.get("model") orelse empty_obj else empty_obj;
     if (model_cfg != .object) model_cfg = empty_obj;
+    const supports_grepy = miniswe.models.supportsGrepyTool(&model_cfg);
+    if (!supports_grepy) search_tool = .bash;
     var model_obj = try model_cfg.object.clone(a);
-    if (search_tool == .grepy) {
-        try model_obj.put(a, "search_tool", .{ .string = "grepy" });
-    }
     if (model_obj.get("cost_tracking") == null) {
         try model_obj.put(a, "cost_tracking", .{ .string = "ignore_errors" });
     }
@@ -747,9 +801,19 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
             };
         }
     }
+    if (supports_grepy) {
+        try model_obj.put(a, "search_tool", .{ .string = if (search_tool == .grepy) "grepy" else "bash" });
+    } else {
+        _ = model_obj.orderedRemove("search_tool");
+    }
+    model_cfg = .{ .object = model_obj };
     // Al salir, lo que el indexador esté corriendo se aborta; la próxima
     // sesión detecta lo que quedó a medias y lo repara.
-    defer if (grepy_started) |g| g.indexer.stop();
+    defer if (grepy_started) |g| {
+        miniswe.grepy_runtime.setCurrent(null);
+        g.indexer.stop();
+        g.runtime.deinit();
+    };
     // Ventana de contexto REAL del modelo (CONTRATO_CACHE_TOKENS §ventana):
     // `model.context_window` del config, con `MSWEA_CONTEXT_WINDOW` como
     // override. Si no se conoce, no se inventa denominador: el statusline
@@ -757,7 +821,7 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     const explicit_context_window: ?u32 = blk: {
         if (model_cfg == .object) {
             if (model_cfg.object.get("context_window")) |v| {
-                if (v == .integer and v.integer > 0) break :blk @intCast(v.integer);
+                if (v == .integer and v.integer > 0) break :blk @intCast(@min(v.integer, std.math.maxInt(u32)));
             }
         }
         if (env.get("MSWEA_CONTEXT_WINDOW")) |s| {
@@ -988,6 +1052,12 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     // Tema del terminal: OSC 11/COLORFGBG con valla DA y timeout corto. Se
     // pregunta DESPUÉS del probe CPR para no comerse prompt/teclas iniciales;
     // la preferencia guardada por /theme puede sobreescribirla en App.init.
+    tui.render.setColorProfile(tui.render.colorProfileForValues(
+        env.get("NO_COLOR"),
+        env.get("CLICOLOR_FORCE"),
+        env.get("COLORTERM"),
+        env.get("TERM_PROGRAM"),
+    ));
     const theme_light = themeOverride(&env) orelse tui.render.detectTheme(a, &state).light;
     // Arranque limpio estilo fx (startup_scrollback): las filas del shell se
     // EMPUJAN al scrollback con saltos de línea y el welcome cae en la fila
@@ -1006,9 +1076,7 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
             // terminal lento nunca muestre el frame a medias. Tras una señal
             // o un crash ya no se pinta: la restauración es lo último.
             if (bytes.len == 0 or tui.exit_guard.frozen()) return;
-            self.io.write("\x1b[?2026h");
-            self.io.write(bytes);
-            self.io.write("\x1b[?2026l");
+            self.io.writeWrapped("\x1b[?2026h", bytes, "\x1b[?2026l");
         }
     };
 
@@ -1206,6 +1274,7 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         .welcome_art = true,
         .home = env.get("HOME") orelse "",
         .initial_theme_light = theme_light,
+        .record_frame_log = false,
     });
     defer app.deinit();
 
@@ -1234,11 +1303,9 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     }
     if (initial_prompt != null and !should_exit and !app.exitRequested()) {
         const prompt = initial_prompt.?;
-        for (prompt) |b| app.ingestByte(b) catch |err| {
+        app.submitPromptLiteral(prompt) catch |err| {
             std.debug.print("Error: prompt inicial: {s}\n", .{@errorName(err)});
-            break;
         };
-        app.ingestByte('\r') catch {};
     }
 
     var loop_err: ?anyerror = null;

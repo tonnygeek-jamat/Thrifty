@@ -51,6 +51,8 @@ pub const Profile = struct {
     /// Diff patches paint line-wise (+/-, hunks, file headers) instead of
     /// running the tokenizer.
     diff_lines: bool = false,
+    /// When true, `'` highlights only short char literals (not Rust lifetimes).
+    char_single_quotes: bool = false,
     keywords: []const u8 = "",
     literals: []const u8 = "",
     keyword_case: KeywordCase = .sensitive,
@@ -118,8 +120,19 @@ const profiles = [_]Profile{
         .label = "zig",
         .aliases = &.{"zig"},
         .line_comments = &.{"//"},
-        .quotes = double_quote,
-        .keywords = &packWords(.{ "const", "var", "fn", "pub", "return", "if", "else", "while", "for", "struct", "enum", "union", "try", "catch", "comptime", "defer", "errdefer", "async", "await", "anytype", "void" }),
+        .quotes = double_single_quotes,
+        .char_single_quotes = true,
+        .keywords = &packWords(.{
+            "const",       "var",       "fn",        "pub",      "return",      "if",
+            "else",        "while",     "for",       "switch",   "struct",      "enum",
+            "union",       "opaque",    "error",     "anyerror", "try",         "catch",
+            "orelse",      "and",       "or",        "comptime", "defer",       "errdefer",
+            "async",       "await",     "anytype",   "void",     "unreachable", "break",
+            "continue",    "inline",    "test",      "export",   "extern",      "packed",
+            "threadlocal", "volatile",  "allowzero", "align",    "linksection", "callconv",
+            "noalias",     "nosuspend", "resume",    "suspend",  "asm",         "addrspace",
+        }),
+        .literals = &packWords(.{ "true", "false", "null", "undefined" }),
     },
     .{
         .label = "ts",
@@ -200,6 +213,7 @@ const profiles = [_]Profile{
         .line_comments = &.{"//"},
         .block_comment = .{ .start = "/*", .end = "*/" },
         .quotes = double_single_quotes,
+        .char_single_quotes = true,
         .keywords = &packWords(.{ "fn", "let", "mut", "pub", "struct", "enum", "impl", "trait", "use", "mod", "crate", "return", "if", "else", "match", "for", "while", "loop", "async", "await", "move", "where", "self", "super" }),
         .literals = &packWords(.{ "true", "false", "None", "Some" }),
         .detection = .rust_function,
@@ -220,6 +234,7 @@ const profiles = [_]Profile{
         .line_comments = &.{"//"},
         .block_comment = .{ .start = "/*", .end = "*/" },
         .quotes = double_single_quotes,
+        .char_single_quotes = true,
         .keywords = &packWords(.{ "auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else", "enum", "extern", "float", "for", "goto", "if", "int", "long", "return", "short", "signed", "sizeof", "static", "struct", "switch", "typedef", "union", "unsigned", "void", "volatile", "while" }),
         .literals = &packWords(.{ "true", "false", "NULL" }),
     },
@@ -229,6 +244,7 @@ const profiles = [_]Profile{
         .line_comments = &.{"//"},
         .block_comment = .{ .start = "/*", .end = "*/" },
         .quotes = double_single_quotes,
+        .char_single_quotes = true,
         .keywords = &packWords(.{ "auto", "bool", "class", "const", "constexpr", "decltype", "delete", "enum", "explicit", "friend", "inline", "namespace", "new", "nullptr", "private", "protected", "public", "template", "this", "typename", "using", "virtual", "void" }),
         .literals = &packWords(.{ "true", "false", "nullptr", "NULL" }),
     },
@@ -238,6 +254,7 @@ const profiles = [_]Profile{
         .line_comments = &.{"//"},
         .block_comment = .{ .start = "/*", .end = "*/" },
         .quotes = double_single_quotes,
+        .char_single_quotes = true,
         .keywords = &packWords(.{ "class", "namespace", "using", "public", "private", "protected", "internal", "static", "void", "string", "int", "var", "new", "return", "if", "else", "for", "foreach", "while", "async", "await", "interface", "record", "get", "set" }),
         .literals = &packWords(.{ "true", "false", "null" }),
     },
@@ -247,6 +264,7 @@ const profiles = [_]Profile{
         .line_comments = &.{"//"},
         .block_comment = .{ .start = "/*", .end = "*/" },
         .quotes = double_single_quotes,
+        .char_single_quotes = true,
         .keywords = &packWords(.{ "class", "interface", "package", "import", "public", "private", "protected", "static", "final", "void", "new", "return", "if", "else", "for", "while", "try", "catch", "throws", "extends", "implements", "record", "var" }),
         .literals = &packWords(.{ "true", "false", "null" }),
     },
@@ -256,6 +274,7 @@ const profiles = [_]Profile{
         .line_comments = &.{"//"},
         .block_comment = .{ .start = "/*", .end = "*/" },
         .quotes = double_single_quotes,
+        .char_single_quotes = true,
         .keywords = &packWords(.{ "fun", "val", "var", "class", "object", "interface", "package", "import", "public", "private", "return", "if", "else", "when", "for", "while", "try", "catch", "data", "sealed", "suspend" }),
         .literals = &packWords(.{ "true", "false", "null" }),
     },
@@ -497,9 +516,12 @@ fn matchesTypeScriptAssertion(source: []const u8) bool {
 fn isValidJson(alloc: Allocator, source: []const u8) bool {
     const trimmed = std.mem.trim(u8, source, " \t\r\n");
     if (trimmed.len == 0 or (trimmed[0] != '{' and trimmed[0] != '[')) return false;
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, trimmed, .{}) catch return false;
-    defer parsed.deinit();
-    return parsed.value == .object or parsed.value == .array;
+    var scanner = std.json.Scanner.initCompleteInput(alloc, trimmed);
+    defer scanner.deinit();
+    while (true) {
+        const tok = scanner.next() catch return false;
+        if (tok == .end_of_document) return true;
+    }
 }
 
 fn matchesShellShebang(source: []const u8) bool {

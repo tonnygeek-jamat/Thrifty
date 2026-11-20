@@ -24,11 +24,21 @@ pub const CommandRunner = struct {
 var real_runner_ctx: u8 = 0;
 
 fn realRunnerCall(_: *anyopaque, alloc: std.mem.Allocator, argv: []const []const u8, timeout_s: u32) anyerror!RunResult {
-    var empty: std.ArrayList(?[*:0]const u8) = .empty;
-    try empty.append(alloc, null);
-    const res = try procrun.runSession(alloc, argv, "", empty.items, timeout_s, false);
+    const envp = try procrun.inheritedEnvp(alloc);
+    const res = try procrun.runSession(alloc, argv, "", envp, timeout_s, true);
     if (res.timed_out) return error.CommandTimeout;
     return .{ .returncode = res.returncode, .stdout = res.output };
+}
+
+pub fn isSafeContainerId(id: []const u8) bool {
+    if (id.len == 0 or id.len > 256 or id[0] == '-') return false;
+    for (id) |c| {
+        switch (c) {
+            'A'...'Z', 'a'...'z', '0'...'9', '.', '_', '-' => {},
+            else => return false,
+        }
+    }
+    return true;
 }
 
 pub fn realRunner() CommandRunner {
@@ -70,17 +80,20 @@ pub const DockerEnvironment = struct {
         const argv = try buildStartCommand(alloc, opts, executable, name);
         // Contrato: el timeout del runner en el arranque se tolera (container_id
         // queda null); un rc != 0 sí revienta (check=True).
-        var id: []const u8 = "";
+        var cid: ?[]const u8 = null;
         if (runner.call(runner.ctx, alloc, argv, opts.pull_timeout)) |res| {
             if (res.returncode != 0) return error.ContainerStartFailed;
-            id = std.mem.trim(u8, res.stdout, " \t\r\n");
+            const trimmed = std.mem.trim(u8, res.stdout, " \t\r\n");
+            if (trimmed.len > 0) {
+                cid = try alloc.dupe(u8, trimmed);
+            }
         } else |err| {
             if (err != error.CommandTimeout) return err;
         }
         return .{
             .opts = try dupeOpts(alloc, opts, executable),
             .executable = try alloc.dupe(u8, executable),
-            .container_id = try alloc.dupe(u8, id),
+            .container_id = cid,
             .runner = runner,
         };
     }
@@ -141,10 +154,10 @@ pub const DockerEnvironment = struct {
 
     pub fn cleanup(self: DockerEnvironment, alloc: std.mem.Allocator) !void {
         const cid = self.container_id orelse return;
-        const c = try cleanupCommand(alloc, self.executable, cid);
-        var empty: std.ArrayList(?[*:0]const u8) = .empty;
-        try empty.append(alloc, null);
-        _ = procrun.runSession(alloc, &[_][]const u8{ "/bin/sh", "-c", c }, "", empty.items, 0, false) catch {};
+        if (!isSafeContainerId(cid)) return;
+        const envp = try procrun.inheritedEnvp(alloc);
+        _ = procrun.runSession(alloc, &[_][]const u8{ self.executable, "stop", cid }, "", envp, 60, true) catch {};
+        _ = procrun.runSession(alloc, &[_][]const u8{ self.executable, "rm", "-f", cid }, "", envp, 30, true) catch {};
     }
 };
 

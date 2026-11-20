@@ -60,6 +60,16 @@ pub const light: Palette = .{
     .table = .{ .border = "\x1b[38;5;250m", .header = "\x1b[1;38;5;31m" },
 };
 
+pub const plain: Palette = .{
+    .heading = .{ "", "", "", "", "", "" },
+    .marker = .{ "", "", "" },
+    .quote_bar = "",
+    .rule = "",
+    .code_frame = "",
+    .code_label = "",
+    .table = .{},
+};
+
 pub fn forTheme(is_light: bool) *const Palette {
     return if (is_light) &light else &dark;
 }

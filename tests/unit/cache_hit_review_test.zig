@@ -9,6 +9,7 @@
 //!   conversación o sin cambio, no.
 const std = @import("std");
 const testing = std.testing;
+const helpers = @import("test_helpers");
 const miniswe = @import("miniswe");
 const usage_tokens = miniswe.models.usage_tokens;
 const litellm = miniswe.models.litellm;
@@ -101,4 +102,127 @@ test "cambiar el effort a media conversación avisa que se pierde el cache" {
     // Otro nivel a media conversación: aviso.
     try submit(app, "/effort low");
     try testing.expect(std.mem.indexOf(u8, try app.transcriptTextForTesting(a), "effort low · " ++ notice) != null);
+}
+
+test "Gemini: no muta el historial en reparación de mojibake y protege STOP/SAFETY/grounding" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1) Modelo bare de CLIProxy (`gemini-4-hydrogen`): `repairMessage` no altera el prefix cacheado.
+    var ctx: u8 = 0;
+    const app = try app_mod.ThriftyApp.init(a, .{
+        .replies = &.{"ok"},
+        .model_name = "gemini-4-hydrogen",
+        .model_label = "gemini-4-hydrogen",
+        .model_factory = .{ .ctx = &ctx, .make = FakeModelFactory.make },
+    });
+    defer app.deinit();
+    var msg_obj: std.json.ObjectMap = .empty;
+    try msg_obj.put(a, "role", .{ .string = "assistant" });
+    // Secuencia mojibake UTF-8 que `repairMessage` sí corrige en z.ai.
+    const original = "caf\xC3\x83\xC2\xA9";
+    try msg_obj.put(a, "content", .{ .string = original });
+    var msg_val = std.json.Value{ .object = msg_obj };
+    app.repairMessage(&msg_val);
+    try testing.expectEqualStrings(original, msg_val.object.get("content").?.string);
+
+    // Capacidades resueltas para Gemini vía CLIProxy.
+    const caps = app.resolvedModelCapabilities("gemini-4-hydrogen(xhigh)");
+    try testing.expect(caps.supports_implicit_caching);
+    try testing.expect(caps.supports_web_search);
+}
+
+test "DeepSeek: cache implícito, capacidades vivas, esfuerzo off y no rompe prefijo en mojibake" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var ctx: u8 = 0;
+    const app = try app_mod.ThriftyApp.init(a, .{
+        .replies = &.{ "uno", "dos" },
+        .model_name = "deepseek-flash",
+        .model_label = "deepseek-flash",
+        .model_factory = .{ .ctx = &ctx, .make = FakeModelFactory.make },
+    });
+    defer app.deinit();
+
+    const flash = app.resolvedModelCapabilities("deepseek-flash");
+    try testing.expect(flash.supports_implicit_caching);
+    try testing.expectEqual(@as(?u32, 1_048_576), flash.context_window);
+    try testing.expectEqual(@as(?u32, 393_216), flash.max_output_tokens);
+    try testing.expect(flash.supports_vision);
+    try testing.expectEqual(.native, flash.image_input_support);
+    try testing.expectEqual(@as(usize, 4), flash.reasoning_efforts.len);
+    try testing.expectEqualStrings("off", flash.reasoning_efforts.values[0].label());
+
+    const pro = app.resolvedModelCapabilities("deepseek-v4-pro");
+    try testing.expect(pro.supports_implicit_caching);
+    try testing.expect(!pro.supports_vision);
+    try testing.expectEqual(.non_native, pro.image_input_support);
+
+    try testing.expect(!app.resolvedModelCapabilities("openrouter/deepseek/deepseek-r1").supports_implicit_caching);
+
+    // /effort off en DeepSeek se acepta sin error y aplica el nivel.
+    try submit(app, "/effort off");
+    try testing.expect(std.mem.indexOf(u8, try app.transcriptTextForTesting(a), "no soporta effort") == null);
+}
+
+test "retención escalonada de imágenes en prefijo (DeepSeek/Anthropic vs z.ai)" {
+    // Algoritmo por cuantos escalonados (DSH content.ts): no desliza cada turno.
+    try testing.expectEqual(@as(usize, 0), app_mod.prefixImageOffloadCount(&.{ 500, 500, 500 }, 10, 2000, 2, 1000));
+    try testing.expectEqual(@as(usize, 2), app_mod.prefixImageOffloadCount(&.{ 700, 700, 700 }, 10, 2000, 2, 1000));
+    try testing.expectEqual(@as(usize, 2), app_mod.prefixImageOffloadCount(&.{ 700, 700, 700, 200 }, 10, 2000, 2, 1000));
+    try testing.expectEqual(@as(usize, 3), app_mod.prefixImageOffloadCount(&.{ 700, 700, 700, 200, 800 }, 10, 2000, 2, 1000));
+    try testing.expectEqual(@as(usize, 2), app_mod.prefixImageOffloadCount(&.{ 10, 10, 10, 10 }, 3, 10_000, 2, 1000));
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const image_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/capture.png", .{tmp.sub_path[0..]});
+    try helpers.writeFile(a, image_path, "\x89PNG\r\n\x1a\n" ++ "cuerpo");
+    const cmd = try std.fmt.allocPrint(a, "/image {s}", .{image_path});
+
+    // DeepSeek: la imagen del turno 1 se retiene intacta en el turno 2 para no romper el KV cache.
+    var ds = try app_mod.ThriftyApp.init(a, .{
+        .replies = &.{ "uno", "dos" },
+        .model_name = "deepseek-flash",
+        .model_label = "deepseek-flash",
+    });
+    defer ds.deinit();
+    try submit(ds, cmd);
+    try submit(ds, "analiza esto");
+    try submit(ds, "sigue sobre lo mismo");
+    const ds_second = try ds.queryMessagesJsonForTesting(a);
+    try testing.expect(std.mem.indexOf(u8, ds_second, "data:image/png;base64,") != null);
+    try testing.expect(std.mem.indexOf(u8, ds_second, "[imagen omitida del contexto]") == null);
+
+    // Claude (cache con breakpoints): también conserva el prefijo con la imagen del turno 1.
+    var claude = try app_mod.ThriftyApp.init(a, .{
+        .replies = &.{ "uno", "dos" },
+        .model_name = "claude-opus-5-5",
+        .model_label = "claude-opus-5-5",
+    });
+    defer claude.deinit();
+    try submit(claude, cmd);
+    try submit(claude, "analiza esto");
+    try submit(claude, "sigue sobre lo mismo");
+    const claude_second = try claude.queryMessagesJsonForTesting(a);
+    try testing.expect(std.mem.indexOf(u8, claude_second, "data:image/png;base64,") != null);
+
+    // Z.AI (sin cache de prefijo en imágenes): sigue omitiendo la imagen anterior al llegar otro turno.
+    var zai = try app_mod.ThriftyApp.init(a, .{
+        .replies = &.{ "uno", "dos" },
+        .model_name = "zai/glm-5.3-flash",
+        .model_label = "zai/glm-5.3-flash",
+    });
+    defer zai.deinit();
+    try submit(zai, cmd);
+    try submit(zai, "analiza esto");
+    try submit(zai, "sigue sobre lo mismo");
+    const zai_second = try zai.queryMessagesJsonForTesting(a);
+    try testing.expect(std.mem.indexOf(u8, zai_second, "data:image/png;base64,") == null);
+    try testing.expect(std.mem.indexOf(u8, zai_second, "[imagen omitida del contexto]") != null);
 }

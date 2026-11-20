@@ -21,3 +21,6 @@ __pycache__/
 # Logs y volcados de depuración
 *.log
 core
+
+# Estado de Claude
+.claude/

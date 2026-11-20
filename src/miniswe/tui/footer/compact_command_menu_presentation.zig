@@ -288,12 +288,12 @@ fn composeWorkspaceActionRow(
     }
 
     const info_start = info_column orelse {
-        try row_text.appendSingleLineEllipsized(alloc, &row, label, total_width - used_prefix);
+        try row_text.appendSingleLineEllipsized(alloc, &row, label, total_width -| used_prefix);
         try row.appendSlice(alloc, ui_render.reset_style);
         return row;
     };
     if (info_start <= used_prefix + 2) {
-        try row_text.appendSingleLineEllipsized(alloc, &row, label, total_width - used_prefix);
+        try row_text.appendSingleLineEllipsized(alloc, &row, label, total_width -| used_prefix);
         try row.appendSlice(alloc, ui_render.reset_style);
         return row;
     }
@@ -301,15 +301,15 @@ fn composeWorkspaceActionRow(
         alloc,
         &row,
         label,
-        info_start - used_prefix - 1,
+        info_start -| used_prefix -| 1,
     );
     try row.appendSlice(alloc, ui_render.reset_style);
 
     const used = display_width.visibleWidthIgnoringAnsi(row.items);
     if (used >= info_start) return row;
-    try row.appendNTimes(alloc, ' ', info_start - used);
+    try row.appendNTimes(alloc, ' ', info_start -| used);
     try row.appendSlice(alloc, ui_render.dim_style);
-    try row_text.appendSingleLineEllipsized(alloc, &row, info, total_width - info_start);
+    try row_text.appendSingleLineEllipsized(alloc, &row, info, total_width -| info_start);
     try row.appendSlice(alloc, ui_render.reset_style);
     return row;
 }
@@ -337,7 +337,7 @@ fn workspaceActionInfoColumn(
         );
     }
     if (content_width < indent + 8 + column_gap + widest_info) return null;
-    return @min(indent + longest_label + column_gap, content_width - widest_info);
+    return @min(indent + longest_label + column_gap, content_width -| widest_info);
 }
 
 fn workspaceSummaryValueColumn(width: u16) usize {
@@ -388,9 +388,9 @@ fn composeLabelValueRow(
     if (used >= total_width) return row;
     const actual_target = @max(target, used + 1);
     if (actual_target >= total_width) return row;
-    try row.appendNTimes(alloc, ' ', actual_target - used);
+    try row.appendNTimes(alloc, ' ', actual_target -| used);
     try row.appendSlice(alloc, ui_render.dim_style);
-    try row_text.appendSingleLineEllipsized(alloc, &row, value, total_width - actual_target);
+    try row_text.appendSingleLineEllipsized(alloc, &row, value, total_width -| actual_target);
     try row.appendSlice(alloc, ui_render.reset_style);
     return row;
 }

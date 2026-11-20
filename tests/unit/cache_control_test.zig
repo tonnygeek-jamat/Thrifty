@@ -166,3 +166,46 @@ test "last_n_messages_offset está deprecado: no tiene efecto" {
     const without = try cache_control.setCacheControl(a, src.array.items, .default_end, 0);
     try helpers.expectJsonEq(try helpers.arrayOf(a, without), try helpers.arrayOf(a, with_offset));
 }
+
+// ---------- Peticiones que no deben dejar nada escrito en el cache ----------
+//
+// El resumen de una compactación que va como transcripción es un request de
+// un solo uso: su prefijo no vuelve a pedirse. Marcarlo hacía que el
+// proveedor lo ESCRIBIERA en cache (25% más caro) para nada.
+
+test "marcadores apagados: default_end no marca nada; encendidos de nuevo, marca como siempre" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = try helpers.parseJson(a,
+        \\[{"role":"system","content":"reglas"},{"role":"user","content":"u1"},{"role":"assistant","content":"a1"},{"role":"user","content":"resume esto"}]
+    );
+
+    cache_control.setMarkersOff(true);
+    const off = try cache_control.setCacheControl(a, src.array.items, .default_end, 0);
+    cache_control.setMarkersOff(false);
+    try std.testing.expectEqual(@as(usize, 4), off.len);
+    const off_json = try std.json.Stringify.valueAlloc(a, try helpers.arrayOf(a, off), .{});
+    try std.testing.expect(std.mem.indexOf(u8, off_json, "cache_control") == null);
+    // El contenido viaja tal cual (sin promoverlo a bloques).
+    try std.testing.expectEqualStrings("resume esto", helpers.str(off[3].object.get("content").?));
+    try std.testing.expectEqualStrings("reglas", helpers.str(off[0].object.get("content").?));
+
+    const on = try cache_control.setCacheControl(a, src.array.items, .default_end, 0);
+    const on_json = try std.json.Stringify.valueAlloc(a, try helpers.arrayOf(a, on), .{});
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, on_json, "cache_control"));
+}
+
+test "marcadores apagados: una marca que ya traía el mensaje también se quita" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = try helpers.parseJson(a,
+        \\[{"role":"user","content":[{"type":"text","text":"viejo","cache_control":{"type":"ephemeral"}}]},{"role":"user","content":"nuevo"}]
+    );
+    cache_control.setMarkersOff(true);
+    defer cache_control.setMarkersOff(false);
+    const out = try cache_control.setCacheControl(a, src.array.items, .default_end, 0);
+    const json = try std.json.Stringify.valueAlloc(a, try helpers.arrayOf(a, out), .{});
+    try std.testing.expect(std.mem.indexOf(u8, json, "cache_control") == null);
+}

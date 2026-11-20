@@ -46,6 +46,7 @@ pub const no_time_limit_note = "Commands have no time limit: long builds, test s
 /// prompt entre sesiones. Determinista para las mismas variables.
 pub fn environmentNote(alloc: std.mem.Allocator, vars: std.json.Value) ![]const u8 {
     var obj: std.json.ObjectMap = if (vars == .object) try vars.object.clone(alloc) else .empty;
+    defer obj.deinit(alloc);
     if (obj.get("locale") == null) {
         try obj.put(alloc, "locale", .{ .string = localeFromVars(obj) });
     }
@@ -127,6 +128,7 @@ pub fn localeFromVars(vars: std.json.ObjectMap) []const u8 {
 /// cache queda byte-estable.
 pub fn render(alloc: std.mem.Allocator, custom: ?[]const u8, vars: std.json.Value) ![]const u8 {
     var obj: std.json.ObjectMap = if (vars == .object) try vars.object.clone(alloc) else .empty;
+    defer obj.deinit(alloc);
     if (obj.get("locale") == null) {
         try obj.put(alloc, "locale", .{ .string = localeFromVars(obj) });
     }

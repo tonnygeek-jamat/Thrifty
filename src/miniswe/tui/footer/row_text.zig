@@ -40,15 +40,27 @@ pub fn appendClipped(alloc: Allocator, out: *std.ArrayList(u8), bytes: []const u
 
     var visible: usize = 0;
     var i: usize = 0;
+    var sgr_open = false;
+    var osc8_open = false;
+    var clipped = false;
     while (i < bytes.len) {
         if (bytes[i] == 0x1b) {
             const end = display_width.ansiSequenceEnd(bytes, i);
-            try out.appendSlice(alloc, bytes[i..end]);
+            const seq = bytes[i..end];
+            try out.appendSlice(alloc, seq);
+            if (seq.len >= 3 and seq[1] == '[' and seq[seq.len - 1] == 'm') {
+                sgr_open = !display_width.isSgrReset(seq);
+            } else if (display_width.osc8Opens(seq)) |opens| {
+                osc8_open = opens;
+            }
             i = end;
             continue;
         }
         if (bytes[i] == '\n' or bytes[i] == '\r') {
-            if (visible + 1 > width_usize) break;
+            if (visible + 1 > width_usize) {
+                clipped = true;
+                break;
+            }
             try out.append(alloc, ' ');
             visible += 1;
             i += 1;
@@ -58,11 +70,18 @@ pub fn appendClipped(alloc: Allocator, out: *std.ArrayList(u8), bytes: []const u
         const unit = display_width.displayUnitAt(bytes, i);
         if (unit.byte_len == 0) break;
         const cell_width = unit.cell_width;
-        if (visible + cell_width > width_usize) break;
+        if (visible + cell_width > width_usize) {
+            clipped = true;
+            break;
+        }
 
         try out.appendSlice(alloc, bytes[i .. i + unit.byte_len]);
         visible += cell_width;
         i += unit.byte_len;
+    }
+    if (clipped) {
+        if (osc8_open) try out.appendSlice(alloc, "\x1b]8;;\x1b\\");
+        if (sgr_open) try out.appendSlice(alloc, "\x1b[0m");
     }
 }
 

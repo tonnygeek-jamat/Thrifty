@@ -48,23 +48,50 @@ fn newApp(alloc: std.mem.Allocator, context_window: ?u32) !*app_mod.ThriftyApp {
     });
 }
 
-test "#/compact sin ventana conocida avisa y no toca el historial" {
+test "#/compact sin ventana conocida compacta igual: el modelo no cuenta" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
     var app = try newApp(a, null);
     defer app.deinit();
+    // ~60K tokens estimados: rebasa los 50K de la regla del usuario.
+    try app.messages.append(a, try message(a, "user", try filler(a, 120_000)));
+    try app.messages.append(a, try message(a, "assistant", try filler(a, 120_000)));
+    try app.messages.append(a, try message(a, "user", "petición nueva"));
+
+    for ("/compact") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+    try testing.expectEqual(@as(u32, 1), app.compactionGenerations());
+
+    const text = try app.transcriptTextForTesting(a);
+    try testing.expect(std.mem.indexOf(u8, text, "compactado ×1") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "ventana de contexto desconocida") == null);
+    const sent = try app.queryMessagesJsonForTesting(a);
+    try testing.expect(std.mem.indexOf(u8, sent, "petición nueva") != null);
+    try testing.expect(sent.len < 4_000);
+}
+
+test "#/compact por debajo de 50K avisa con la regla y no toca el historial" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var app = try newApp(a, 1_000_000);
+    defer app.deinit();
     try app.messages.append(a, try message(a, "user", try filler(a, 4000)));
     try app.messages.append(a, try message(a, "assistant", try filler(a, 4000)));
     try app.messages.append(a, try message(a, "user", "nuevo"));
 
-    const changed = try app.runCompaction(null, null);
-    try testing.expect(!changed);
+    for ("/compact") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
     try testing.expectEqual(@as(u32, 0), app.compactionGenerations());
 
     const text = try app.transcriptTextForTesting(a);
-    try testing.expect(std.mem.indexOf(u8, text, "ventana de contexto desconocida") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "50K") != null);
+    // El aviso dice la regla; ya no culpa a la ventana ni al presupuesto.
+    try testing.expect(std.mem.indexOf(u8, text, "ventana") == null);
+    try testing.expect(std.mem.indexOf(u8, text, "ya cabe en el presupuesto") == null);
 }
 
 test "#/compact resume el tramo viejo y la vista enviada se encoge" {
@@ -593,4 +620,338 @@ test "resumen: si el prefijo no cabe en la ventana cae a la transcripción" {
     try testing.expect(std.mem.indexOf(u8, text, "--- TRANSCRIPCIÓN ---") != null);
     // El respaldo respeta su presupuesto: nada de mandar 800K caracteres.
     try testing.expect(text.len < 400_000);
+}
+
+// ---------- La regla del usuario: manual desde 50K, automática rebasando 500K ----------
+//
+// 2026-11-11, sesión real fvq5rr77 (Fable 5.2, 1M): la automática y `/compact`
+// contestaban «no hay frontera de turno o paso válida para recortar» en cada
+// paso mientras el contexto subía de 406K a 667K. Dos causas, las dos fijadas
+// aquí: la guarda que exigía un mensaje del usuario en el tramo a descartar
+// (imposible tras un corte a mitad de turno) y el presupuesto a conservar
+// aplicado en caracteres/4 contra un disparo medido en tokens del proveedor.
+
+/// Un paso de herramienta: el asistente (con lo que el proveedor midió en la
+/// petición que lo produjo) y su resultado.
+fn appendStep(
+    alloc: std.mem.Allocator,
+    app: *app_mod.ThriftyApp,
+    prompt_tokens: u64,
+    output_chars: usize,
+) !void {
+    const id = try std.fmt.allocPrint(alloc, "call_{d}", .{app.messages.items.len});
+    var function: std.json.ObjectMap = .empty;
+    try function.put(alloc, "name", .{ .string = "bash" });
+    try function.put(alloc, "arguments", .{ .string = "{\"command\":\"ls\"}" });
+    var call: std.json.ObjectMap = .empty;
+    try call.put(alloc, "id", .{ .string = id });
+    try call.put(alloc, "type", .{ .string = "function" });
+    try call.put(alloc, "function", .{ .object = function });
+    var calls = std.json.Array.init(alloc);
+    try calls.append(.{ .object = call });
+    var extra: std.json.ObjectMap = .empty;
+    try extra.put(alloc, "prompt_tokens", .{ .integer = @intCast(prompt_tokens) });
+    try extra.put(alloc, "completion_tokens", .{ .integer = 10 });
+    var assistant: std.json.ObjectMap = .empty;
+    try assistant.put(alloc, "role", .{ .string = "assistant" });
+    try assistant.put(alloc, "content", .{ .string = "" });
+    try assistant.put(alloc, "tool_calls", .{ .array = calls });
+    try assistant.put(alloc, "extra", .{ .object = extra });
+    try app.messages.append(alloc, .{ .object = assistant });
+
+    var tool: std.json.ObjectMap = .empty;
+    try tool.put(alloc, "role", .{ .string = "tool" });
+    try tool.put(alloc, "tool_call_id", .{ .string = id });
+    try tool.put(alloc, "content", .{ .string = try filler(alloc, output_chars) });
+    try app.messages.append(alloc, .{ .object = tool });
+}
+
+/// Estimación (caracteres/4) de lo que viaja en la próxima petición.
+fn sentEstimate(app: *app_mod.ThriftyApp) u64 {
+    const items = app.messages.items;
+    if (app.compaction_state.active()) {
+        const from = @min(app.compaction_state.first_kept, items.len);
+        return tui.compaction.budget.estimateMessagesTokens(items[from..]) +
+            tui.compaction.budget.estimateTextTokens(app.compactionSummary());
+    }
+    return tui.compaction.budget.estimateMessagesTokens(items);
+}
+
+/// `count` pasos de ~2K tokens estimados dentro del MISMO turno. El proveedor
+/// mide `ratio_x10 / 10` veces la estimación de lo que se le envía (10 = igual;
+/// 19 = Fable 5.2).
+fn appendSteps(alloc: std.mem.Allocator, app: *app_mod.ThriftyApp, count: usize, ratio_x10: u64) !void {
+    var n: usize = 0;
+    while (n < count) : (n += 1) {
+        try appendStep(alloc, app, sentEstimate(app) * ratio_x10 / 10, 8_000);
+    }
+}
+
+fn roleAt(app: *app_mod.ThriftyApp, index: usize) []const u8 {
+    return app.messages.items[index].object.get("role").?.string;
+}
+
+test "#/compact a 100K con ventana de 1M compacta y conserva unos 20K" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var app = try newApp(a, 1_000_000);
+    defer app.deinit();
+    // Diez turnos de ~10K tokens: 100K. La queja del 2026-11-04: aquí
+    // `/compact` contestaba «lo enviado ya cabe en el presupuesto».
+    var turn: usize = 0;
+    while (turn < 10) : (turn += 1) {
+        try app.messages.append(a, try message(a, "user", try filler(a, 20_000)));
+        try app.messages.append(a, try message(a, "assistant", try filler(a, 20_000)));
+    }
+    try app.messages.append(a, try message(a, "user", "petición nueva"));
+
+    for ("/compact") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+    try testing.expectEqual(@as(u32, 1), app.compactionGenerations());
+
+    const kept = tui.compaction.budget.estimateMessagesTokens(app.messages.items[app.compaction_state.first_kept..]);
+    try testing.expect(kept <= 20_000);
+    try testing.expect(app.estimatedContextTokens() < 25_000);
+    const text = try app.transcriptTextForTesting(a);
+    try testing.expect(std.mem.indexOf(u8, text, "ya cabe en el presupuesto") == null);
+}
+
+test "#/compact: si no hay nada anterior que resumir lo dice sin inventar fronteras" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var app = try newApp(a, 1_000_000);
+    defer app.deinit();
+    // Un solo mensaje enorme: rebasa 50K pero no hay conversación delante.
+    try app.messages.append(a, try message(a, "user", try filler(a, 240_000)));
+
+    for ("/compact") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+    try testing.expectEqual(@as(u32, 0), app.compactionGenerations());
+
+    const text = try app.transcriptTextForTesting(a);
+    try testing.expect(std.mem.indexOf(u8, text, "nada anterior que resumir") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "frontera") == null);
+}
+
+test "auto: rebasando 500K con cualquier modelo, aunque no se conozca su ventana" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var app = try newApp(a, null);
+    defer app.deinit();
+    try testing.expectEqual(@as(usize, 500_000), app.compactionThreshold());
+
+    try app.messages.append(a, try message(a, "user", "uno"));
+    try app.messages.append(a, try measuredMessage(a, "respuesta", 490_000));
+    try app.messages.append(a, try message(a, "user", "dos"));
+    try app.messages.append(a, try measuredMessage(a, "respuesta", 500_000));
+    try testing.expect(!app.shouldAutoCompact());
+
+    try app.messages.append(a, try message(a, "user", "tres"));
+    try app.messages.append(a, try measuredMessage(a, "respuesta", 510_000));
+    try testing.expect(app.shouldAutoCompact());
+}
+
+test "auto: la ventana del catálogo no adelanta el umbral" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // glm-4.6 declara 204.8K en el catálogo. Con la regla vieja compactaba al
+    // 80% de eso; ahora el modelo no cuenta: 500K, o el límite real cuando el
+    // proveedor lo dé.
+    const window = root.models.context_windows.lookup("glm-4.6");
+    try testing.expectEqual(@as(?u32, 204_800), window);
+    const app = try app_mod.ThriftyApp.init(a, .{
+        .reply_values = &.{},
+        .model_name = "glm-4.6",
+        .context_window = window,
+        .env = .{ .local = try root.environments.local.LocalEnvironment.init(a, .{}) },
+    });
+    defer app.deinit();
+    try testing.expectEqual(@as(usize, 500_000), app.compactionThreshold());
+}
+
+test "auto: con el límite real que dio el proveedor corre al 80% de ese límite" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var app = try newApp(a, null);
+    defer app.deinit();
+    try app.learnWindowFromOverflow("This model's maximum context length is 200000 tokens");
+    try testing.expectEqual(@as(usize, 160_000), app.compactionThreshold());
+}
+
+test "auto: tras cortar a mitad de turno, la siguiente pasada no se atasca" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Límite explícito de 64K: compacta en 51.2K y conserva 12.8K.
+    var app = try newApp(a, 64_000);
+    defer app.deinit();
+    try app.messages.append(a, try message(a, "user", "revisa los cobros recurrentes"));
+    // Un solo turno largo: 30 pasos (~60K) sin ningún otro mensaje del usuario.
+    try appendSteps(a, app, 30, 10);
+
+    try testing.expect(app.shouldAutoCompact());
+    try testing.expect(try app.runCompaction(null, null));
+    try testing.expectEqual(@as(u32, 1), app.compactionGenerations());
+    // No cabía ningún mensaje del usuario: el corte cayó en un paso.
+    try testing.expectEqualStrings("assistant", roleAt(app, app.compaction_state.first_kept));
+    try testing.expect(!app.shouldAutoCompact());
+
+    // El turno sigue. Lo que se envía ya no trae NINGÚN mensaje del usuario.
+    try appendSteps(a, app, 25, 10);
+    try testing.expect(app.shouldAutoCompact());
+    try testing.expect(try app.runCompaction(null, null));
+    try testing.expectEqual(@as(u32, 2), app.compactionGenerations());
+    try testing.expectEqualStrings("assistant", roleAt(app, app.compaction_state.first_kept));
+    try testing.expect(!app.shouldAutoCompact());
+
+    const text = try app.transcriptTextForTesting(a);
+    try testing.expect(std.mem.indexOf(u8, text, "compactado ×2") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "no hay frontera") == null);
+    // La petición original sobrevive en el resumen aunque se recompacte.
+    try testing.expect(std.mem.indexOf(u8, app.compactionSummary(), "revisa los cobros recurrentes") != null);
+}
+
+test "auto: un mensaje nuevo tras el corte a mitad de turno tampoco atasca" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var app = try newApp(a, 64_000);
+    defer app.deinit();
+    try app.messages.append(a, try message(a, "user", "revisa los cobros recurrentes"));
+    try appendSteps(a, app, 30, 10);
+    try testing.expect(try app.runCompaction(null, null));
+    try testing.expectEqualStrings("assistant", roleAt(app, app.compaction_state.first_kept));
+
+    // La forma exacta de fvq5rr77: el turno cortado termina, llega otro
+    // mensaje y, cuando toca compactar, ese mensaje es el corte candidato. El
+    // tramo anterior a él son puros pasos.
+    try appendSteps(a, app, 18, 10);
+    try app.messages.append(a, try message(a, "user", "ahora mira los logs de QA"));
+    const second_user = app.messages.items.len - 1;
+    try appendSteps(a, app, 3, 10);
+
+    try testing.expect(app.shouldAutoCompact());
+    try testing.expect(try app.runCompaction(null, null));
+    try testing.expectEqual(@as(u32, 2), app.compactionGenerations());
+    try testing.expectEqual(second_user, app.compaction_state.first_kept);
+    try testing.expect(!app.shouldAutoCompact());
+
+    const text = try app.transcriptTextForTesting(a);
+    try testing.expect(std.mem.indexOf(u8, text, "no hay frontera") == null);
+    const sent = try app.queryMessagesJsonForTesting(a);
+    try testing.expect(std.mem.indexOf(u8, sent, "ahora mira los logs de QA") != null);
+}
+
+test "escala: con un proveedor que cuenta 1.9× lo conservado se mide en sus tokens" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Límite de 1M: compacta al rebasar 500K y conserva 200K, en tokens DEL PROVEEDOR.
+    var app = try newApp(a, 1_000_000);
+    defer app.deinit();
+    try app.messages.append(a, try message(a, "user", "revisa los cobros recurrentes"));
+    // 135 pasos = ~270K estimados que el proveedor cuenta como ~513K.
+    try appendSteps(a, app, 135, 19);
+
+    try testing.expect(app.shouldAutoCompact());
+    try testing.expect(try app.runCompaction(null, null));
+    try testing.expectEqual(@as(u32, 1), app.compactionGenerations());
+
+    const kept = tui.compaction.budget.estimateMessagesTokens(app.messages.items[app.compaction_state.first_kept..]);
+    // 200K del proveedor son ~105K estimados. Antes se conservaban 200K
+    // ESTIMADOS: ~380K reales, pegados al umbral (fvq5rr77 anunció
+    // «474k → 194k» y el siguiente request midió 367 388).
+    try testing.expect(kept <= 106_000);
+    try testing.expect(kept >= 90_000);
+    // El estado y el aviso hablan en tokens del proveedor, no en estimados.
+    try testing.expect(app.compaction_state.tokens_after >= kept * 18 / 10);
+    try testing.expect(app.compaction_state.tokens_after <= 215_000);
+    try testing.expect(app.estimatedContextTokens() <= 215_000);
+    try testing.expect(!app.shouldAutoCompact());
+}
+
+test "escala: un proveedor que cuenta menos que la estimación no infla lo conservado" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var app = try newApp(a, 64_000);
+    defer app.deinit();
+    try app.messages.append(a, try message(a, "user", try filler(a, 30_000)));
+    // El proveedor midió 10 tokens donde la estimación da ~15K (así miden los
+    // servidores de prueba). Lo conservado sigue acotado por la estimación:
+    // nunca más que el presupuesto en ninguna de las dos cuentas.
+    try app.messages.append(a, try measuredMessage(a, try filler(a, 30_000), 10));
+    try app.messages.append(a, try message(a, "user", "petición nueva"));
+
+    try testing.expect(try app.runCompaction(null, null));
+    const kept = tui.compaction.budget.estimateMessagesTokens(app.messages.items[app.compaction_state.first_kept..]);
+    try testing.expect(kept <= 12_800);
+}
+
+test "auto: si no hay nada que valga recortar no escribe avisos en cada paso" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var app = try newApp(a, 64_000);
+    defer app.deinit();
+    // Casi todo lo enviado es UN paso con una salida enorme: delante sólo
+    // está la petición, y resumirla no baja nada.
+    try app.messages.append(a, try message(a, "user", "corre el reporte"));
+    try appendStep(a, app, 60_000, 240_000);
+    try app.messages.append(a, try message(a, "tool", try filler(a, 4_000)));
+
+    try testing.expect(app.shouldAutoCompact());
+    try testing.expect(!(try app.runCompaction(null, null)));
+    try testing.expect(!(try app.runCompaction(null, null)));
+    try testing.expectEqual(@as(u32, 0), app.compactionGenerations());
+
+    const text = try app.transcriptTextForTesting(a);
+    try testing.expect(std.mem.indexOf(u8, text, "compactar:") == null);
+    // Tampoco deja «No context to compact.» parpadeando en el footer.
+    try testing.expect(app.compaction_progress.snapshot.operation == null);
+}
+
+test "recompactar sin modelo conserva el resumen anterior" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const app = try app_mod.ThriftyApp.init(a, .{
+        .reply_values = &.{
+            try message(a, "assistant", "## Objetivo\nRESUMEN-UNO escrito por el modelo"),
+        },
+        .context_window = 64_000,
+        .env = .{ .local = try root.environments.local.LocalEnvironment.init(a, .{}) },
+    });
+    defer app.deinit();
+    try app.messages.append(a, try message(a, "user", try filler(a, 30_000)));
+    try app.messages.append(a, try message(a, "assistant", try filler(a, 30_000)));
+    try app.messages.append(a, try message(a, "user", "segunda petición"));
+    try testing.expect(try app.runCompaction(app.model, null));
+    try testing.expect(std.mem.indexOf(u8, app.compactionSummary(), "RESUMEN-UNO") != null);
+
+    // La conversación sigue y la siguiente pasada se queda sin modelo.
+    try app.messages.append(a, try message(a, "assistant", try filler(a, 60_000)));
+    try app.messages.append(a, try message(a, "user", "tercera petición"));
+    try testing.expect(try app.runCompaction(null, null));
+    try testing.expectEqual(@as(u32, 2), app.compactionGenerations());
+
+    const summary = app.compactionSummary();
+    try testing.expect(std.mem.indexOf(u8, summary, "RESUMEN-UNO") != null);
+    try testing.expect(std.mem.indexOf(u8, summary, "segunda petición") != null);
 }

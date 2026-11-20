@@ -1,10 +1,13 @@
 //! CONTRATO unit:compactación — presupuesto, corte del historial, resumen y
 //! vista de consulta, a través de la API pública del módulo.
 //!
-//! La regla del usuario es explícita en tokens, no en porcentaje suelto:
-//! 1M compacta en 400K; 300K y 250K compactan en 200K; los chicos usan el 80%
-//! de su ventana. El corte va SIEMPRE en un mensaje de usuario, así que no
-//! puede partir un par tool_call/resultado.
+//! La regla del usuario (2026-11-04, reafirmada 2026-11-11 y ajustada a 500K
+//! el 2026-11-16) no depende del modelo: `/compact` trabaja siempre que el
+//! contexto rebase 50K y la automática corre al rebasar 500K. Sólo un límite
+//! REAL conocido (config explícita, o el que dio el proveedor al rechazar por
+//! tamaño) la adelanta al 80% de ese límite. Cuando la regla pide compactar,
+//! se compacta: el corte va en un mensaje del usuario o en un paso completo
+//! del asistente, así que no puede partir un par tool_call/resultado.
 const std = @import("std");
 const testing = std.testing;
 const tui = @import("miniswe").tui;
@@ -23,22 +26,43 @@ fn filler(alloc: std.mem.Allocator, len: usize, byte: u8) ![]const u8 {
     return buf;
 }
 
-test "presupuesto: 1M compacta en 400K y no espera al 80% de la ventana" {
-    try testing.expectEqual(@as(?usize, 400_000), compaction.thresholdFor(1_000_000));
+test "presupuesto: 1M compacta en 500K y no espera al 80% de la ventana" {
+    try testing.expectEqual(@as(?usize, 500_000), compaction.thresholdFor(1_000_000));
 }
 
-test "presupuesto: 300K y 250K compactan en 200K" {
-    try testing.expectEqual(@as(?usize, 200_000), compaction.thresholdFor(300_000));
-    try testing.expectEqual(@as(?usize, 200_000), compaction.thresholdFor(250_000));
+test "presupuesto: con un límite real conocido compacta al 80%, con tope en 500K" {
+    try testing.expectEqual(@as(usize, 400_000), compaction.thresholdFor(500_000));
+    try testing.expectEqual(@as(usize, 240_000), compaction.thresholdFor(300_000));
+    try testing.expectEqual(@as(usize, 200_000), compaction.thresholdFor(250_000));
+    try testing.expectEqual(@as(usize, 51_200), compaction.thresholdFor(64_000));
+    try testing.expectEqual(@as(usize, 25_600), compaction.thresholdFor(32_000));
+    try testing.expectEqual(@as(usize, 500_000), compaction.thresholdFor(2_000_000));
 }
 
-test "presupuesto: sin ventana conocida no hay compactación" {
-    try testing.expectEqual(@as(?usize, null), compaction.thresholdFor(null));
-    try testing.expectEqual(@as(?usize, null), compaction.thresholdFor(32_000));
+test "presupuesto: sin límite real conocido compacta en 500K, sea cual sea el modelo" {
+    try testing.expectEqual(@as(usize, 500_000), compaction.thresholdFor(null));
+    try testing.expectEqual(@as(usize, 500_000), compaction.thresholdFor(0));
+    // Y lo que se conserva es la mitad de ese umbral.
+    try testing.expectEqual(@as(usize, 250_000), compaction.keepBudgetFor(null, 500_000));
+}
+
+test "presupuesto: /compact trabaja desde 50K y conserva 20K" {
+    try testing.expectEqual(@as(usize, 50_000), compaction.budget.manual_min_context_tokens);
+    try testing.expectEqual(@as(usize, 20_000), compaction.budget.manual_keep_tokens);
+}
+
+test "escala: lo que se conserva se pasa de tokens del proveedor a la estimación" {
+    // Sesión real fvq5rr77 (Fable 5.2): el proveedor midió 667 232 tokens
+    // donde la estimación de caracteres/4 daba 353 264 (×1.89).
+    const medido = compaction.budget.Correction{ .estimated = 353_264, .measured = 667_232 };
+    const keep = medido.toEstimate(200_000);
+    try testing.expect(keep > 100_000 and keep < 110_000);
+    // Sin medición no hay nada que convertir.
+    try testing.expectEqual(@as(usize, 200_000), (compaction.budget.Correction{}).toEstimate(200_000));
 }
 
 test "presupuesto: lo conservado es el 20% de la ventana, acotado por el umbral" {
-    try testing.expectEqual(@as(usize, 200_000), compaction.keepBudgetFor(1_000_000, 400_000));
+    try testing.expectEqual(@as(usize, 200_000), compaction.keepBudgetFor(1_000_000, 500_000));
     try testing.expectEqual(@as(usize, 50_000), compaction.keepBudgetFor(250_000, 200_000));
 }
 
@@ -72,6 +96,117 @@ test "corte: compactar sólo la cabeza política y el primer turno es no-op" {
     try items.append(a, try message(a, "system", "REGLAS DEL ARNÉS"));
     try items.append(a, try message(a, "user", "primer turno"));
     try testing.expect(compaction.slice.plan(items.items, 0) == null);
+}
+
+test "corte: tras un corte a mitad de turno, un tramo sin mensajes del usuario también se compacta" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Lo enviado arranca en un paso del asistente: así queda el historial
+    // después de un corte a mitad de turno. El único usuario es el del turno
+    // nuevo, y delante de él sólo hay pasos (sesión fvq5rr77: 223 mensajes).
+    var items: std.ArrayList(std.json.Value) = .empty;
+    try items.append(a, try message(a, "assistant", try filler(a, 400, 'a')));
+    try items.append(a, try message(a, "tool", try filler(a, 400, 't')));
+    try items.append(a, try message(a, "assistant", try filler(a, 400, 'b')));
+    try items.append(a, try message(a, "tool", try filler(a, 400, 'u')));
+    try items.append(a, try message(a, "user", try filler(a, 400, 'v')));
+    try items.append(a, try message(a, "assistant", try filler(a, 400, 'w')));
+
+    const keep = compaction.budget.estimateMessageTokens(items.items[4]) +
+        compaction.budget.estimateMessageTokens(items.items[5]);
+    const plan = compaction.slice.plan(items.items, keep) orelse return error.ExpectedPlan;
+    try testing.expectEqual(@as(usize, 4), plan.first_kept);
+    try testing.expectEqual(compaction.slice.Role.user, compaction.slice.roleOf(items.items[plan.first_kept]));
+    try testing.expectEqual(@as(usize, 4), plan.dropped_messages);
+}
+
+test "corte: un turno largo sin más mensajes del usuario se corta en un paso completo" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var items: std.ArrayList(std.json.Value) = .empty;
+    var n: usize = 0;
+    while (n < 4) : (n += 1) {
+        try items.append(a, try message(a, "assistant", try filler(a, 400, 'a')));
+        try items.append(a, try message(a, "tool", try filler(a, 400, 't')));
+    }
+    const keep = compaction.budget.estimateMessageTokens(items.items[6]) +
+        compaction.budget.estimateMessageTokens(items.items[7]);
+    const plan = compaction.slice.plan(items.items, keep) orelse return error.ExpectedPlan;
+    try testing.expectEqual(@as(usize, 6), plan.first_kept);
+    try testing.expectEqual(compaction.slice.Role.assistant, compaction.slice.roleOf(items.items[plan.first_kept]));
+}
+
+test "corte: con sólo la cabeza política por delante no hay nada que resumir" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var items: std.ArrayList(std.json.Value) = .empty;
+    try items.append(a, try message(a, "system", try filler(a, 4000, 's')));
+    try items.append(a, try message(a, "user", "primer turno"));
+    try items.append(a, try message(a, "assistant", "ok"));
+    // Cabe el turno entero y delante sólo queda el system prompt: resumirlo
+    // gastaría una llamada para no quitar nada de la conversación.
+    const keep = compaction.budget.estimateMessageTokens(items.items[1]) +
+        compaction.budget.estimateMessageTokens(items.items[2]);
+    try testing.expect(compaction.slice.plan(items.items, keep) == null);
+    try testing.expect(compaction.slice.planLatestBoundary(items.items[0..2]) == null);
+}
+
+test "corte: si ningún corte cabe en lo que se conserva queda el último paso completo" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var items: std.ArrayList(std.json.Value) = .empty;
+    try items.append(a, try message(a, "user", try filler(a, 400, 'u')));
+    try items.append(a, try message(a, "assistant", try filler(a, 400, 'a')));
+    try items.append(a, try message(a, "tool", try filler(a, 400, 't')));
+    try items.append(a, try message(a, "assistant", try filler(a, 400, 'b')));
+    // Una salida enorme: el último paso solo ya rebasa lo que se conserva.
+    try items.append(a, try message(a, "tool", try filler(a, 40_000, 'z')));
+
+    try testing.expect(compaction.slice.plan(items.items, 100) == null);
+    const plan = compaction.slice.choose(items.items, 100) orelse return error.ExpectedPlan;
+    try testing.expectEqual(@as(usize, 3), plan.first_kept);
+    try testing.expectEqual(compaction.slice.Role.assistant, compaction.slice.roleOf(items.items[plan.first_kept]));
+}
+
+test "corte: lo que ya cabe en lo que se conserva no se toca" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var items: std.ArrayList(std.json.Value) = .empty;
+    try items.append(a, try message(a, "user", "corto"));
+    try items.append(a, try message(a, "assistant", "corto"));
+    try testing.expect(compaction.slice.choose(items.items, 1_000_000) == null);
+}
+
+test "resumen determinista: recompactar sin modelo conserva el resumen anterior" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Tramo de puros pasos (sin mensajes del usuario): su digest solo no dice
+    // de qué iba el trabajo. El resumen anterior tiene que seguir ahí.
+    var items: std.ArrayList(std.json.Value) = .empty;
+    try items.append(a, try message(a, "assistant", "reviso los logs"));
+    try items.append(a, try message(a, "tool", "salida"));
+
+    const anterior = "## Objetivo\nmigrar el cobro recurrente";
+    const text = try compaction.summary.fallbackSummary(a, anterior, items.items);
+    try testing.expect(std.mem.indexOf(u8, text, "migrar el cobro recurrente") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "tool calls") != null);
+    // Sin resumen anterior es el digest de siempre.
+    try testing.expectEqualStrings(
+        try compaction.summary.deterministicDigest(a, items.items),
+        try compaction.summary.fallbackSummary(a, "", items.items),
+    );
 }
 
 test "directivo: el resumen debe pedir handles M#/T#" {

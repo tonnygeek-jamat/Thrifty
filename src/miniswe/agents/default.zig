@@ -154,6 +154,8 @@ pub const DefaultAgent = struct {
                 .tui_format_error_template = if (config.tui_format_error_template) |t| try alloc.dupe(u8, t) else null,
                 .mode = try alloc.dupe(u8, config.mode),
                 .guard_destructive = config.guard_destructive,
+                .show_thinking = config.show_thinking,
+                .multitask = config.multitask,
             },
             .start = fsutil.nowF64(),
         };
@@ -221,6 +223,11 @@ pub const DefaultAgent = struct {
     pub fn getTemplateVars(self: *DefaultAgent, alloc: std.mem.Allocator, env_extra: ?*EnvMap) !Value {
         _ = env_extra;
         var vars: std.json.ObjectMap = .empty;
+        const evars = try self.environment.getTemplateVars(alloc);
+        if (evars == .object) {
+            var eit = evars.object.iterator();
+            while (eit.next()) |e| try vars.put(alloc, e.key_ptr.*, e.value_ptr.*);
+        }
         const cfg_dump = try self.config.dump(alloc);
         var it = cfg_dump.object.iterator();
         while (it.next()) |e| try vars.put(alloc, e.key_ptr.*, e.value_ptr.*);
@@ -233,11 +240,6 @@ pub const DefaultAgent = struct {
         if (mvars == .object) {
             var mit = mvars.object.iterator();
             while (mit.next()) |e| try vars.put(alloc, e.key_ptr.*, e.value_ptr.*);
-        }
-        const evars = try self.environment.getTemplateVars(alloc);
-        if (evars == .object) {
-            var eit = evars.object.iterator();
-            while (eit.next()) |e| try vars.put(alloc, e.key_ptr.*, e.value_ptr.*);
         }
         if (self.extra_template_vars == .object) {
             var xit = self.extra_template_vars.object.iterator();

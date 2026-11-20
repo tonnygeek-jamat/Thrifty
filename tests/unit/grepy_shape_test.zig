@@ -849,3 +849,66 @@ test "versus Rust en un segundo repo: lo que codegraph contesta solo con Rust va
     try testing.expect(!shape.postPlan(.{ .mode = "graph", .engine = "codegraph", .op = "node", .text = rust }).rust_via_cbm);
     try testing.expect(!shape.postPlan(.{ .mode = "graph", .engine = "codegraph", .op = "callers", .text = mixed }).rust_via_cbm);
 }
+
+test "reparaciones Grepy: exact files+limit sin --null; cbm file::sym, impact 2 saltos, node ::→., pickByQualifier y numberSnippet" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1) exact con files=true + limit (con shaped=true) omite `--null` para que
+    //    `| head -n` corte realmente, mientras `count=true` mantiene `-H --null`.
+    const files_lim = try grepy.buildCommandWith(a, .{ .query = "grepy", .mode = .exact, .files = true, .limit = 2 }, .{ .shaped = true });
+    try testing.expect(has(files_lim, " | head -n 2"));
+    try testing.expect(has(files_lim, " -l"));
+    try testing.expect(!has(files_lim, "--null"));
+    const count_lim = try grepy.buildCommandWith(a, .{ .query = "grepy", .mode = .exact, .count = true, .limit = 2 }, .{ .shaped = true });
+    try testing.expect(has(count_lim, "-H --null"));
+    try testing.expect(has(count_lim, " | head -n 2"));
+
+    // 2) cbm splitSymbol no confunde extensión `.rs` de `archivo.rs::sym` con qualifier.
+    const f_sym = cbm.splitSymbol("src/api/handlers/comfyui.rs::new");
+    try testing.expectEqualStrings("new", f_sym.name);
+    try testing.expect(f_sym.qualifier == null);
+    try testing.expectEqualStrings("src/api/handlers/comfyui.rs", f_sym.file.?);
+    const bare_f_sym = cbm.splitSymbol("comfyui.rs::new");
+    try testing.expectEqualStrings("new", bare_f_sym.name);
+    try testing.expect(bare_f_sym.qualifier == null);
+    try testing.expectEqualStrings("comfyui.rs", bare_f_sym.file.?);
+
+    // 3) cbm impact usa CALLS|CALL_REFERENCE*1..2, node convierte Type::method → Type.method
+    //    y archivo.rs::sym → sym, y buildFileSymbols filtra ruido con --max-rows 500.
+    const opts: grepy.BuildOptions = .{ .root = "/repo", .cbm_ready = true, .graph_primary = .cbm, .codegraph_ready = false, .cbm = .{ .bin = "/t/cbm", .cache_dir = "/c/cbm", .project = "grepy-abc" } };
+    const imp = try grepy.buildCommandWith(a, .{ .query = "src/api/handlers/comfyui.rs::new", .mode = .graph, .graph_op = .impact }, opts);
+    try testing.expect(has(imp, "CALLS|CALL_REFERENCE*1..2"));
+    try testing.expect(has(imp, "f.name = '\\''new'\\''"));
+    try testing.expect(has(imp, "f.file_path = '\\''src/api/handlers/comfyui.rs'\\''"));
+    try testing.expect(!has(imp, "CONTAINS '\\''.rs.'\\''"));
+
+    const node_colon = try grepy.buildCommandWith(a, .{ .query = "ComfyUIBridge::new", .mode = .graph, .graph_op = .node }, opts);
+    try testing.expect(has(node_colon, "--qualified-name 'ComfyUIBridge.new'"));
+    const node_file = try grepy.buildCommandWith(a, .{ .query = "src/api/handlers/comfyui.rs::new", .mode = .graph, .graph_op = .node }, opts);
+    try testing.expect(has(node_file, "--qualified-name 'new'"));
+
+    var fmap_cmd: std.ArrayList(u8) = .empty;
+    try cbm.buildFileSymbols(a, &fmap_cmd, "src/lib.rs", opts);
+    try testing.expect(has(fmap_cmd.items, "NOT f.label IN ['\\''File'\\'',"));
+    try testing.expect(has(fmap_cmd.items, "--max-rows 500"));
+
+    // 4) numberSnippet numera `source: |` (y no toca `outline`); pickByQualifier desambigua.
+    const raw_snip = "file_path: src/a.rs\nstart_line: 40\nsource_mode: full\nsource: |\n  fn a() {\n  \n  }\nmatch_method: suffix\n";
+    const num_snip = try cbm.numberSnippet(a, raw_snip);
+    try testing.expect(has(num_snip, "source: |\n  40\tfn a() {\n  41\t\n  42\t}\nmatch_method: suffix"));
+    const out_snip = "file_path: src/a.rs\nstart_line: 1\nsource_mode: outline\nsource: |\n  fn a()\n";
+    try testing.expectEqualStrings(out_snip, try cbm.numberSnippet(a, out_snip));
+
+    const amb_q: cbm.Ambiguity = .{
+        .names = &.{ "proj.src.a.ComfyUIBridge.new", "proj.src.b.Other.new" },
+        .files = &.{ "src/a.rs", "src/b.rs" },
+    };
+    try testing.expectEqualStrings("proj.src.a.ComfyUIBridge.new", (try cbm.pickByQualifier(a, amb_q, "ComfyUIBridge")).?);
+    const amb_dup: cbm.Ambiguity = .{
+        .names = &.{ "proj.src.a.Bridge.new", "proj.src.b.Bridge.new" },
+        .files = &.{ "src/a.rs", "src/b.rs" },
+    };
+    try testing.expect((try cbm.pickByQualifier(a, amb_dup, "Bridge")) == null);
+}

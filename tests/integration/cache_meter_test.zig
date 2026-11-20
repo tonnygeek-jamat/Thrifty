@@ -72,6 +72,9 @@ const SERVER_SCRIPT =
     \\                     for i, k in enumerate(["a", "b"])]
     \\            resp = reply({"role": "assistant", "content": None, "reasoning_content": "RAZONA-PASO", "tool_calls": calls},
     \\                         "tool_calls", usage(10000, 9000, 50))
+    \\        elif "CONTEXTO-GRANDE" in lt:
+    \\            resp = reply({"role": "assistant", "content": "RESPUESTA-CHARLA", "reasoning_content": "RAZONA-CHARLA"},
+    \\                         "stop", usage(60000, 59990, 20))
     \\        elif "SIN-USAGE" in lt:
     \\            resp = reply({"role": "assistant", "content": "RESPUESTA-SIN-USAGE"}, "stop", None)
     \\        elif "ESPERA" in lt:
@@ -332,14 +335,17 @@ test "/compact: el resumen entra al badge y a /usage, y -c lo restaura con el mi
     try fx.init(alloc, &tmp, "21734");
     defer fx.deinit();
 
-    const big_a = try std.mem.concat(alloc, u8, &.{ "charla ", &(@as([40_000]u8, @splat('a'))) });
-    const big_b = try std.mem.concat(alloc, u8, &.{ "charla ", &(@as([40_000]u8, @splat('b'))) });
+    // La orden manual trabaja cuando el contexto rebasa 50K: el proveedor
+    // mide 60K en estos dos turnos (contrato #58). Con un límite de 1M la
+    // automática (500K) no se mete en el escenario.
+    const big_a = try std.mem.concat(alloc, u8, &.{ "CONTEXTO-GRANDE ", &(@as([40_000]u8, @splat('a'))) });
+    const big_b = try std.mem.concat(alloc, u8, &.{ "CONTEXTO-GRANDE ", &(@as([40_000]u8, @splat('b'))) });
     var id: []const u8 = undefined;
     var calls_live: usize = 0;
     var cost_live: f64 = 0;
     var prompt_live: u64 = 0;
     {
-        const app = try fx.app(64_000);
+        const app = try fx.app(1_000_000);
         defer app.deinit();
         try app.submitTextForTesting(big_a);
         try app.submitTextForTesting(big_b);
@@ -363,7 +369,7 @@ test "/compact: el resumen entra al badge y a /usage, y -c lo restaura con el mi
     try testing.expectEqual(@as(usize, 3), calls_live);
     try testing.expect(cost_live > 0);
 
-    const back = try fx.app(64_000);
+    const back = try fx.app(1_000_000);
     defer back.deinit();
     try back.resumeAtStartup(.{ .id = id }, true);
     try testing.expectEqual(calls_live, back.usageTurns());

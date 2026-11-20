@@ -130,16 +130,18 @@ const known_models = [_]struct {
     .{ .id = "grok-4.5", .context_window = 500_000, .efforts = &.{ "low", "medium", "high" } },
     .{ .id = "grok-4.6", .context_window = 500_000, .efforts = &.{ "low", "medium", "high", "xhigh" } },
     .{ .id = "grok-4.7", .context_window = 500_000, .efforts = &.{ "low", "medium", "high", "xhigh" } },
-    .{ .id = "deepseek-flash", .context_window = 1_000_000, .efforts = &.{ "low", "high", "max" } },
-    .{ .id = "deepseek-v4-flash", .context_window = 1_000_000, .efforts = &.{ "low", "high", "max" } },
-    .{ .id = "deepseek-v4.1-flash", .context_window = 1_000_000, .efforts = &.{ "low", "high", "max" } },
-    .{ .id = "deepseek-v4.1-flash-1017", .context_window = 1_000_000, .efforts = &.{ "low", "high", "max" } },
-    .{ .id = "deepseek-v4-pro", .context_window = 1_000_000, .efforts = &.{ "low", "high", "max" } },
+    .{ .id = "deepseek-flash", .context_window = 1_048_576, .efforts = &.{ "off", "low", "high", "max" } },
+    .{ .id = "deepseek-v4-flash", .context_window = 1_048_576, .efforts = &.{ "off", "low", "high", "max" } },
+    .{ .id = "deepseek-v4.1-flash", .context_window = 1_048_576, .efforts = &.{ "off", "low", "high", "max" } },
+    .{ .id = "deepseek-v4.1-flash-1017", .context_window = 1_048_576, .efforts = &.{ "off", "low", "high", "max" } },
+    .{ .id = "deepseek-v4-pro", .context_window = 1_048_576, .efforts = &.{ "off", "low", "high", "max" } },
     // Canonical ids served by the local cliproxy gateway. Personal aliases are
     // deliberately absent; only what the upstream catalog names.
     .{ .id = "claude-fable-5", .context_window = 1_000_000, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
     .{ .id = "claude-fable-5-1", .context_window = 1_000_000, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
     .{ .id = "claude-fable-5.1", .context_window = 1_000_000, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
+    .{ .id = "claude-fable-5-2", .context_window = 1_000_000, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
+    .{ .id = "claude-fable-5.2", .context_window = 1_000_000, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
     .{ .id = "claude-opus-5", .context_window = 1_000_000, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
     .{ .id = "claude-opus-5-5", .context_window = 1_000_000, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
     .{ .id = "claude-opus-5.5", .context_window = 1_000_000, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
@@ -147,12 +149,33 @@ const known_models = [_]struct {
     .{ .id = "claude-sonnet-5.5", .context_window = 1_000_000, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
     .{ .id = "claude-opus-4-6-thinking", .context_window = 1_000_000, .efforts = &.{ "low", "medium", "high", "max" } },
     .{ .id = "claude-opus-4.6-thinking", .context_window = 1_000_000, .efforts = &.{ "low", "medium", "high", "max" } },
+    .{ .id = "gpt-5.6-luna", .context_window = 1_050_000, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
     .{ .id = "gpt-5.6-terra", .context_window = 1_050_000, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
     .{ .id = "gpt-6-astra", .context_window = 1_050_000, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
+    .{ .id = "gpt-6-luna", .context_window = 1_050_000, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
+    .{ .id = "gpt-6-sol", .context_window = 1_050_000, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
+    .{ .id = "gpt-6-terra", .context_window = 1_050_000, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
+    .{ .id = "gpt-6.1-sol", .context_window = 1_050_000, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
+    .{ .id = "gpt-6.1-terra", .context_window = 1_050_000, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
+    .{ .id = "gpt-6.2-astra", .context_window = 1_050_000, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
+    .{ .id = "gpt-6.2-sol", .context_window = 1_050_000, .efforts = &.{ "low", "medium", "high", "xhigh", "max" } },
     .{ .id = "gemini-3.8-flash", .context_window = 1_048_576, .efforts = &.{ "low", "medium", "high" } },
     .{ .id = "gemini-3.8-flash-low", .context_window = 1_048_576, .efforts = &.{ "low", "medium", "high" } },
+    .{ .id = "gemini-3.8-flash-medium", .context_window = 1_048_576, .efforts = &.{ "low", "medium", "high" } },
     .{ .id = "gemini-3.8-flash-high", .context_window = 1_048_576, .efforts = &.{ "low", "medium", "high" } },
+    .{ .id = "gemini-3.8-flash-tiered", .context_window = 1_048_576, .efforts = &.{ "low", "medium", "high" } },
+    .{ .id = "gemini-4-argon", .context_window = 1_048_576, .efforts = &.{ "low", "medium", "high" } },
+    .{ .id = "gemini-4-argon-low", .context_window = 1_048_576, .efforts = &.{ "low", "medium", "high" } },
+    .{ .id = "gemini-4-argon-medium", .context_window = 1_048_576, .efforts = &.{ "low", "medium", "high" } },
     .{ .id = "gemini-4-argon-high", .context_window = 1_048_576, .efforts = &.{ "low", "medium", "high" } },
+    .{ .id = "gemini-4-hydrogen", .context_window = 1_048_576, .efforts = &.{ "low", "medium", "high", "extra" } },
+    .{ .id = "gemini-4-hydrogen-low", .context_window = 1_048_576, .efforts = &.{ "low", "medium", "high" } },
+    .{ .id = "gemini-4-hydrogen-medium", .context_window = 1_048_576, .efforts = &.{ "low", "medium", "high" } },
+    .{ .id = "gemini-4-hydrogen-high", .context_window = 1_048_576, .efforts = &.{ "low", "medium", "high" } },
+    .{ .id = "gemini-4-hydrogen-xhigh", .context_window = 1_048_576, .efforts = &.{ "low", "medium", "high", "extra" } },
+    .{ .id = "gemini-4-hydrogen-tiered-high", .context_window = 1_048_576, .efforts = &.{ "low", "medium", "high" } },
+    .{ .id = "gemini-4-hydrogen-tiered-xhigh", .context_window = 1_048_576, .efforts = &.{ "low", "medium", "high", "extra" } },
+    .{ .id = "gemini-4-hydrogen-sonar", .context_window = 1_048_576, .efforts = &.{ "low", "medium", "high" } },
     .{ .id = "qwen3.8-max", .context_window = 1_000_000, .efforts = &.{ "low", "medium", "xhigh" } },
     .{ .id = "muse-spark-1.3", .context_window = 1_048_576, .efforts = &.{ "minimal", "low", "medium", "high", "xhigh" } },
     .{ .id = "muse-wonder-1.0", .context_window = 1_048_576, .efforts = &.{ "minimal", "low", "medium", "high", "xhigh", "max" } },
@@ -163,12 +186,63 @@ const known_models = [_]struct {
     .{ .id = "k3.1-pro-highspeed", .context_window = 1_048_576, .efforts = &.{ "low", "high", "max" } },
 };
 
+fn isThinkingPresetOrDigits(tag: []const u8) bool {
+    if (tag.len == 0) return false;
+    const presets = [_][]const u8{ "minimal", "low", "medium", "high", "xhigh", "extra", "max", "none", "auto", "off" };
+    for (presets) |p| {
+        if (std.ascii.eqlIgnoreCase(tag, p)) return true;
+    }
+    for (tag) |c| {
+        if (!std.ascii.isDigit(c)) return false;
+    }
+    return true;
+}
+
+fn stripThinkingSuffix(model: []const u8) []const u8 {
+    if (model.len < 3 or model[model.len - 1] != ')') return model;
+    const open = std.mem.lastIndexOfScalar(u8, model, '(') orelse return model;
+    const tag = model[open + 1 .. model.len - 1];
+    if (!isThinkingPresetOrDigits(tag)) return model;
+    return model[0..open];
+}
+
+fn indexOfIgnoreCaseAscii(haystack: []const u8, needle: []const u8) ?usize {
+    if (needle.len == 0) return 0;
+    if (haystack.len < needle.len) return null;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return i;
+    }
+    return null;
+}
+
+fn isGeminiName(model: []const u8) bool {
+    var bare = stripThinkingSuffix(model);
+    if (std.mem.lastIndexOfScalar(u8, bare, '/')) |slash| bare = bare[slash + 1 ..];
+    return indexOfIgnoreCaseAscii(bare, "gemini-") != null;
+}
+
+fn supportsGeminiWebSearch(model: []const u8) bool {
+    var bare = stripThinkingSuffix(model);
+    if (std.mem.lastIndexOfScalar(u8, bare, '/')) |slash| bare = bare[slash + 1 ..];
+    const at = indexOfIgnoreCaseAscii(bare, "gemini-") orelse return false;
+    const after = bare[at + "gemini-".len ..];
+    var major: u32 = 0;
+    var i: usize = 0;
+    while (i < after.len and std.ascii.isDigit(after[i])) : (i += 1) {
+        major = major *| 10 +| @as(u32, after[i] - '0');
+    }
+    if (i == 0) return false;
+    return major >= 3;
+}
+
 fn knownModel(model: []const u8) ?@TypeOf(known_models[0]) {
+    const bare = stripThinkingSuffix(model);
     for (known_models) |entry| {
-        if (std.mem.eql(u8, model, entry.id)) return entry;
-        if (model.len > entry.id.len and
-            model[model.len - entry.id.len - 1] == '/' and
-            std.mem.eql(u8, model[model.len - entry.id.len ..], entry.id))
+        if (std.mem.eql(u8, bare, entry.id)) return entry;
+        if (bare.len > entry.id.len and
+            bare[bare.len - entry.id.len - 1] == '/' and
+            std.mem.eql(u8, bare[bare.len - entry.id.len ..], entry.id))
         {
             return entry;
         }
@@ -176,9 +250,43 @@ fn knownModel(model: []const u8) ?@TypeOf(known_models[0]) {
     return null;
 }
 
+fn startsWithIgnoreCaseAscii(haystack: []const u8, needle: []const u8) bool {
+    return haystack.len >= needle.len and std.ascii.eqlIgnoreCase(haystack[0..needle.len], needle);
+}
+
+/// True for real OpenAI / Codex models (implicit prefix KV caching), excluding
+/// synthetic test doubles (`openai/fake*`) and open-weight `gpt-oss-*` models.
+pub fn isOpenAIName(model: []const u8) bool {
+    var bare = stripThinkingSuffix(model);
+    if (std.mem.lastIndexOfScalar(u8, bare, '/')) |slash| bare = bare[slash + 1 ..];
+    bare = std.mem.trim(u8, bare, " \t");
+    if (bare.len == 0) return false;
+    if (startsWithIgnoreCaseAscii(bare, "gpt-oss")) return false;
+    if (startsWithIgnoreCaseAscii(bare, "gpt-") or startsWithIgnoreCaseAscii(bare, "codex-")) return true;
+    for ([_][]const u8{ "o1", "o3", "o4" }) |tag| {
+        if (std.ascii.eqlIgnoreCase(bare, tag)) return true;
+        if (bare.len > tag.len and startsWithIgnoreCaseAscii(bare, tag) and bare[tag.len] == '-') return true;
+    }
+    return false;
+}
+
+pub fn isDeepSeekName(model: []const u8) bool {
+    const trimmed = std.mem.trim(u8, stripThinkingSuffix(model), " \t");
+    if (trimmed.len == 0) return false;
+    if (std.mem.indexOfScalar(u8, trimmed, '/')) |slash| {
+        return std.ascii.eqlIgnoreCase(trimmed[0..slash], "deepseek");
+    }
+    return startsWithIgnoreCaseAscii(trimmed, "deepseek-") or std.ascii.eqlIgnoreCase(trimmed, "deepseek");
+}
+
 pub fn capabilitiesForModel(model: []const u8) Capabilities {
-    var capabilities = Capabilities{ .intrinsic_fast = std.mem.endsWith(u8, model, "-fast") };
-    if (knownModel(model)) |entry| {
+    const bare = stripThinkingSuffix(model);
+    var capabilities = Capabilities{
+        .intrinsic_fast = std.mem.endsWith(u8, bare, "-fast"),
+        .supports_implicit_caching = isGeminiName(bare) or isOpenAIName(bare) or isDeepSeekName(bare),
+        .supports_web_search = supportsGeminiWebSearch(bare),
+    };
+    if (knownModel(bare)) |entry| {
         capabilities.context_window = entry.context_window;
         capabilities.supports_tool_use = true;
         var options: ReasoningEffortOptions = .{};
@@ -204,8 +312,10 @@ test "known models carry Maka's context windows and reasoning levels" {
     try std.testing.expectEqual(@as(usize, 4), prefixed.reasoning_efforts.len);
 
     const deepseek = capabilitiesForModel("deepseek-v4-pro");
-    try std.testing.expectEqual(@as(?u32, 1_000_000), deepseek.context_window);
-    try std.testing.expectEqualStrings("max", deepseek.reasoning_efforts.values[2].displayLabel());
+    try std.testing.expectEqual(@as(?u32, 1_048_576), deepseek.context_window);
+    try std.testing.expectEqualStrings("off", deepseek.reasoning_efforts.values[0].displayLabel());
+    try std.testing.expectEqualStrings("max", deepseek.reasoning_efforts.values[3].displayLabel());
+    try std.testing.expect(deepseek.supports_implicit_caching);
 
     const kimi = capabilitiesForModel("k3.1-pro");
     try std.testing.expectEqual(@as(?u32, 262_144), kimi.context_window);
@@ -215,6 +325,14 @@ test "known models carry Maka's context windows and reasoning levels" {
     const kimi_highspeed = capabilitiesForModel("k3.1-pro-highspeed");
     try std.testing.expectEqual(@as(?u32, 1_048_576), kimi_highspeed.context_window);
     try std.testing.expectEqual(@as(usize, 3), kimi_highspeed.reasoning_efforts.len);
+
+    const hydrogen = capabilitiesForModel("gemini-4-hydrogen");
+    try std.testing.expectEqual(@as(?u32, 1_048_576), hydrogen.context_window);
+    try std.testing.expectEqual(@as(usize, 4), hydrogen.reasoning_efforts.len);
+    try std.testing.expectEqualStrings("low", hydrogen.reasoning_efforts.values[0].displayLabel());
+    try std.testing.expectEqualStrings("medium", hydrogen.reasoning_efforts.values[1].displayLabel());
+    try std.testing.expectEqualStrings("high", hydrogen.reasoning_efforts.values[2].displayLabel());
+    try std.testing.expectEqualStrings("extra", hydrogen.reasoning_efforts.values[3].displayLabel());
 }
 
 pub fn resolveForApp(comptime App: type, app: *App, model: []const u8) Capabilities {
@@ -492,4 +610,44 @@ test "request controls remain safe across repeated state transitions" {
 test "generic fallback capabilities contain no vendor policy" {
     const fallback = capabilitiesForModel("anthropic/claude-any");
     try std.testing.expect(fallback.context_window == null);
+}
+
+test "capabilitiesForModel strips cliproxy thinking suffix and sets Gemini cache/web flags" {
+    const h = capabilitiesForModel("gemini-4-hydrogen(xhigh)");
+    try std.testing.expectEqual(@as(?u32, 1_048_576), h.context_window);
+    try std.testing.expect(h.supports_implicit_caching);
+    try std.testing.expect(h.supports_web_search);
+    try std.testing.expect(h.supports_reasoning);
+
+    const g25 = capabilitiesForModel("gemini-2.5-flash");
+    try std.testing.expect(g25.supports_implicit_caching);
+    try std.testing.expect(!g25.supports_web_search);
+}
+
+test "capabilitiesForModel sets OpenAI/Codex implicit caching and efforts while excluding stubs" {
+    const sol61 = capabilitiesForModel("gpt-6.1-sol(xhigh)");
+    try std.testing.expectEqual(@as(?u32, 1_050_000), sol61.context_window);
+    try std.testing.expect(sol61.supports_implicit_caching);
+    try std.testing.expect(!sol61.supports_web_search);
+    try std.testing.expect(sol61.supports_reasoning);
+    try std.testing.expectEqual(@as(usize, 5), sol61.reasoning_efforts.len);
+    try std.testing.expectEqualStrings("low", sol61.reasoning_efforts.values[0].label());
+    try std.testing.expectEqualStrings("max", sol61.reasoning_efforts.values[4].label());
+
+    const sol62 = capabilitiesForModel("gpt-6.2-sol(max)");
+    try std.testing.expectEqual(@as(?u32, 1_050_000), sol62.context_window);
+    try std.testing.expect(sol62.supports_implicit_caching);
+    try std.testing.expectEqual(@as(usize, 5), sol62.reasoning_efforts.len);
+
+    const astra62 = capabilitiesForModel("openai/gpt-6.2-astra(xhigh)");
+    try std.testing.expectEqual(@as(?u32, 1_050_000), astra62.context_window);
+    try std.testing.expect(astra62.supports_implicit_caching);
+    try std.testing.expectEqual(@as(usize, 5), astra62.reasoning_efforts.len);
+
+    const sol56 = capabilitiesForModel("gpt-5.6-sol");
+    try std.testing.expect(sol56.supports_implicit_caching);
+    try std.testing.expect(!sol56.supports_web_search);
+
+    try std.testing.expect(!capabilitiesForModel("openai/fake").supports_implicit_caching);
+    try std.testing.expect(!capabilitiesForModel("gpt-oss-120b-medium").supports_implicit_caching);
 }

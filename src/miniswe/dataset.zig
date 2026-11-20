@@ -23,10 +23,38 @@ pub fn encodeQuery(alloc: std.mem.Allocator, s: []const u8) ![]const u8 {
     return out.items;
 }
 
+fn isRetryableStatus(status: u16) bool {
+    return status == 429 or (status >= 500 and status <= 599);
+}
+
 fn fetchJson(alloc: std.mem.Allocator, url: []const u8) !Value {
-    const res = try httpclient.get(alloc, url, .{ .content_type = "application/json" });
-    if (res.status != 200) return error.DatasetHttpError;
-    return std.json.parseFromSliceLeaky(Value, alloc, res.body, .{}) catch error.DatasetBadJson;
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    const io = threaded.io();
+    var attempt: u32 = 0;
+    while (true) {
+        attempt += 1;
+        const res = httpclient.get(alloc, url, .{
+            .content_type = "application/json",
+            .timeout_seconds = 30,
+            .idle_timeout_seconds = 30,
+        }) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (attempt >= 3) return err;
+            std.Io.sleep(io, std.Io.Duration.fromMilliseconds(@as(i64, attempt) * 200), .awake) catch {};
+            continue;
+        };
+        if (res.status == 200) {
+            return std.json.parseFromSliceLeaky(Value, alloc, res.body, .{}) catch |err| switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.DatasetBadJson,
+            };
+        }
+        if (isRetryableStatus(res.status) and attempt < 3) {
+            std.Io.sleep(io, std.Io.Duration.fromMilliseconds(@as(i64, attempt) * 200), .awake) catch {};
+            continue;
+        }
+        return error.DatasetHttpError;
+    }
 }
 
 pub const DEFAULT_BASE = "https://datasets-server.huggingface.co";

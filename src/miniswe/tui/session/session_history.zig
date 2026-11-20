@@ -192,9 +192,8 @@ pub const Store = struct {
         std.Io.Dir.cwd().setFilePermissions(io, dir, private_dir, .{}) catch {};
         const path = try std.fs.path.joinZ(alloc, &.{ dir, db_file_name });
         defer alloc.free(path);
-        // 250 ms basta para el writer vivo normal; si otra terminal retiene la
-        // base, la UI no puede quedarse cinco segundos congelada por un paso.
-        var db = try sqlite.Db.open(path, 250);
+        // 2000 ms para tolerar escrituras concurrentes entre terminales.
+        var db = try sqlite.Db.open(path, 2000);
         errdefer db.close();
         // WAL: los lectores no bloquean al que escribe. FULL: cada commit se
         // sincroniza al disco antes de volver (sobrevive a un apagón).
@@ -205,7 +204,8 @@ pub const Store = struct {
         }
         const version = try db.scalarInt("PRAGMA user_version");
         if (version > schema_version) return error.SessionDbTooNew;
-        try db.exec(schema);
+        try db.exec("PRAGMA foreign_keys=ON");
+        if (version < schema_version) try db.exec(schema);
         try ensureAuxUsageColumn(db);
         std.Io.Dir.cwd().setFilePermissions(io, path, private_file, .{}) catch {};
         const wal = try std.fs.path.joinZ(alloc, &.{ dir, "sessions.db-wal" });
@@ -230,6 +230,7 @@ pub const Store = struct {
     /// Escribe un paso de la sesión en una sola transacción.
     pub fn write(self: *Store, w: Write) !void {
         std.debug.assert(w.roles.len == w.bodies.len);
+        if (!isValidId(w.meta.id)) return error.InvalidSessionId;
         try self.db.begin();
         errdefer self.db.rollback();
         if (w.create) {
@@ -296,7 +297,7 @@ pub const Store = struct {
     pub fn listRecent(self: *Store, alloc: Allocator, opts: ListOptions) ![]Meta {
         const base = "SELECT " ++ meta_columns ++ " FROM sessions WHERE user_turns > 0 AND id <> ?1";
         var stmt = if (opts.cwd != null)
-            try self.db.prepare(base ++ " AND (cwd = ?3 OR cwd LIKE ?4) ORDER BY updated_at_ms DESC LIMIT ?2")
+            try self.db.prepare(base ++ " AND (cwd = ?3 OR (cwd >= ?4 AND cwd < ?5)) ORDER BY updated_at_ms DESC LIMIT ?2")
         else
             try self.db.prepare(base ++ " ORDER BY updated_at_ms DESC LIMIT ?2");
         defer stmt.deinit();
@@ -306,10 +307,14 @@ pub const Store = struct {
             var end = cwd.len;
             while (end > 0 and cwd[end - 1] == '/') end -= 1;
             const trimmed = cwd[0..end];
-            const descendant_prefix = try std.fmt.allocPrint(alloc, "{s}/%", .{trimmed});
-            defer alloc.free(descendant_prefix);
+            // '/' + 1 == '0' en ASCII: [trimmed + "/", trimmed + "0") cubre exactamente "{trimmed}/..." usando el índice.
+            const desc_start = try std.fmt.allocPrint(alloc, "{s}/", .{trimmed});
+            defer alloc.free(desc_start);
+            const desc_end = try std.fmt.allocPrint(alloc, "{s}0", .{trimmed});
+            defer alloc.free(desc_end);
             try stmt.bindText(3, cwd);
-            try stmt.bindText(4, descendant_prefix);
+            try stmt.bindText(4, desc_start);
+            try stmt.bindText(5, desc_end);
         }
         var out: std.ArrayList(Meta) = .empty;
         errdefer {
@@ -323,20 +328,23 @@ pub const Store = struct {
     /// Cuántas sesiones con turnos hay (en `cwd`, o en total).
     pub fn count(self: *Store, cwd: ?[]const u8) !usize {
         var stmt = if (cwd != null)
-            try self.db.prepare("SELECT count(*) FROM sessions WHERE user_turns > 0 AND (cwd = ?1 OR cwd LIKE ?2)")
+            try self.db.prepare("SELECT count(*) FROM sessions WHERE user_turns > 0 AND (cwd = ?1 OR (cwd >= ?2 AND cwd < ?3))")
         else
             try self.db.prepare("SELECT count(*) FROM sessions WHERE user_turns > 0");
         defer stmt.deinit();
         if (cwd) |d| {
-            // `count` no tiene allocator: el prefijo máximo es PATH_MAX, un
-            // buffer local basta y evita cambiar la firma pública.
-            var prefix_buf: [std.fs.max_path_bytes + 2]u8 = undefined;
+            // `count` no tiene allocator: el prefijo máximo es PATH_MAX, buffers
+            // locales bastan y evitan cambiar la firma pública.
+            var start_buf: [std.fs.max_path_bytes + 2]u8 = undefined;
+            var end_buf: [std.fs.max_path_bytes + 2]u8 = undefined;
             var end = d.len;
             while (end > 0 and d[end - 1] == '/') end -= 1;
             const trimmed = d[0..end];
-            const prefix = std.fmt.bufPrint(&prefix_buf, "{s}/%", .{trimmed}) catch return error.PathTooLong;
+            const desc_start = std.fmt.bufPrint(&start_buf, "{s}/", .{trimmed}) catch return error.PathTooLong;
+            const desc_end = std.fmt.bufPrint(&end_buf, "{s}0", .{trimmed}) catch return error.PathTooLong;
             try stmt.bindText(1, d);
-            try stmt.bindText(2, prefix);
+            try stmt.bindText(2, desc_start);
+            try stmt.bindText(3, desc_end);
         }
         if (!try stmt.step()) return 0;
         return @intCast(stmt.columnInt(0));
@@ -380,6 +388,7 @@ pub const Store = struct {
     }
 
     pub fn loadMeta(self: *Store, alloc: Allocator, id: []const u8) !?Meta {
+        if (!isValidId(id)) return error.InvalidSessionId;
         var stmt = try self.db.prepare("SELECT " ++ meta_columns ++ " FROM sessions WHERE id=?1");
         defer stmt.deinit();
         try stmt.bindText(1, id);
@@ -432,7 +441,12 @@ pub const Store = struct {
 
     /// La sesión completa: metadatos, mensajes en orden y compactación.
     pub fn load(self: *Store, alloc: Allocator, id: []const u8) !?Loaded {
-        var meta = (try self.loadMeta(alloc, id)) orelse return null;
+        try self.db.beginDeferred();
+        errdefer self.db.rollback();
+        var meta = (try self.loadMeta(alloc, id)) orelse {
+            try self.db.commit();
+            return null;
+        };
         errdefer meta.deinit(alloc);
         var compaction: ?[]u8 = null;
         errdefer if (compaction) |cj| alloc.free(cj);
@@ -456,20 +470,32 @@ pub const Store = struct {
         defer stmt.deinit();
         try stmt.bindText(1, id);
         while (try stmt.step()) try bodies.append(alloc, try alloc.dupe(u8, stmt.columnText(0)));
+        try self.db.commit();
         return .{ .meta = meta, .bodies = try bodies.toOwnedSlice(alloc), .compaction = compaction, .aux_usage = aux_usage };
     }
 
     /// Borra una sesión y sus mensajes. El candado se toma primero: una
     /// terminal con esa sesión abierta gana y el rm falla sin tocar la base.
     pub fn remove(self: *Store, alloc: Allocator, id: []const u8) !void {
+        if (!isValidId(id)) return error.InvalidSessionId;
         var lock = (try tryLock(alloc, self.dir, id)) orelse return error.SessionLocked;
         defer lock.release();
+        const history_key = try std.fmt.allocPrint(alloc, "prompt_history:{s}", .{id});
+        defer alloc.free(history_key);
         try self.db.begin();
         errdefer self.db.rollback();
-        var stmt = try self.db.prepare("DELETE FROM sessions WHERE id=?1");
-        defer stmt.deinit();
-        try stmt.bindText(1, id);
-        try stmt.run();
+        {
+            var stmt = try self.db.prepare("DELETE FROM sessions WHERE id=?1");
+            defer stmt.deinit();
+            try stmt.bindText(1, id);
+            try stmt.run();
+        }
+        {
+            var meta_stmt = try self.db.prepare("DELETE FROM meta WHERE key=?1");
+            defer meta_stmt.deinit();
+            try meta_stmt.bindText(1, history_key);
+            try meta_stmt.run();
+        }
         try self.db.commit();
         try self.deleteLockFile(alloc, id);
     }
@@ -511,10 +537,7 @@ pub const Store = struct {
             if (index < keep_limit) continue;
             if (candidate.updated_at_ms > cutoff) continue;
             if (opts.dry_run) {
-                if (try tryLock(alloc, self.dir, candidate.id)) |lock| {
-                    var held = lock;
-                    held.release();
-                } else {
+                if (try isLockedWithoutCreate(alloc, self.dir, candidate.id)) {
                     report.skipped_locked += 1;
                     continue;
                 }
@@ -535,6 +558,7 @@ pub const Store = struct {
     }
 
     fn deleteLockFile(self: *Store, alloc: Allocator, id: []const u8) !void {
+        if (!isValidId(id)) return error.InvalidSessionId;
         const io = io_mod.getIo();
         const name = try std.fmt.allocPrint(alloc, "{s}/locks/{s}.lock", .{ self.dir, id });
         defer alloc.free(name);
@@ -566,9 +590,7 @@ pub const Store = struct {
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         const io = io_mod.getIo();
-        var imported: usize = 0;
-        try self.db.begin();
-        errdefer self.db.rollback();
+        var pending: std.ArrayList(Legacy) = .empty;
         if (std.Io.Dir.cwd().openDir(io, self.dir, .{ .iterate = true })) |opened| {
             var dir = opened;
             defer dir.close(io);
@@ -577,9 +599,15 @@ pub const Store = struct {
                 if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".json")) continue;
                 const bytes = dir.readFileAlloc(io, entry.name, arena, .limited(1 << 28)) catch continue;
                 const legacy = parseLegacy(arena, entry.name, bytes) orelse continue;
-                if (try self.importOne(arena, legacy)) imported += 1;
+                try pending.append(arena, legacy);
             }
         } else |_| {}
+        var imported: usize = 0;
+        try self.db.begin();
+        errdefer self.db.rollback();
+        for (pending.items) |legacy| {
+            if (try self.importOne(arena, legacy)) imported += 1;
+        }
         try self.setMetaValue(legacy_import_key, imported);
         try self.db.commit();
         return imported;
@@ -801,8 +829,19 @@ pub const Lock = struct {
     }
 };
 
+/// Valida que el id de sesión contenga únicamente ASCII seguro (`[A-Za-z0-9_-]`),
+/// evitando traversal de rutas en archivos `.lock`.
+pub fn isValidId(id: []const u8) bool {
+    if (id.len == 0 or id.len > 64) return false;
+    for (id) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '-')) return false;
+    }
+    return true;
+}
+
 /// null = otra terminal tiene la sesión abierta ahora mismo.
 pub fn tryLock(alloc: Allocator, dir: []const u8, id: []const u8) !?Lock {
+    if (!isValidId(id)) return error.InvalidSessionId;
     const io = io_mod.getIo();
     const locks_dir = try std.fs.path.join(alloc, &.{ dir, "locks" });
     defer alloc.free(locks_dir);
@@ -816,4 +855,19 @@ pub fn tryLock(alloc: Allocator, dir: []const u8, id: []const u8) !?Lock {
         return null;
     }
     return .{ .file = file };
+}
+
+fn isLockedWithoutCreate(alloc: Allocator, dir: []const u8, id: []const u8) !bool {
+    if (!isValidId(id)) return error.InvalidSessionId;
+    const io = io_mod.getIo();
+    const name = try std.fmt.allocPrint(alloc, "{s}/locks/{s}.lock", .{ dir, id });
+    defer alloc.free(name);
+    const file = std.Io.Dir.cwd().openFile(io, name, .{ .mode = .read_write }) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    defer file.close(io);
+    if (!try file.tryLock(io, .exclusive)) return true;
+    file.unlock(io);
+    return false;
 }

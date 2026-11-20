@@ -88,9 +88,11 @@ pub fn normalize(usage: ?Value) Tokens {
         // Chat completions: `prompt_tokens` es el total e incluye el cache.
         out.prompt = prompt;
         out.cached = nested(o, "prompt_tokens_details", "cached_tokens") orelse
+            nested(o, "prompt_tokens_details", "cachedContentTokenCount") orelse
             count(o.get("prompt_cache_hit_tokens")) orelse
             // Moonshot/Kimi publican el hit al nivel de `usage`.
             count(o.get("cached_tokens")) orelse
+            count(o.get("cachedContentTokenCount")) orelse
             0;
         out.cache_miss = count(o.get("prompt_cache_miss_tokens")) orelse 0;
         // Escrituras de cache en el dialecto chat (Claude vía cliproxy u
@@ -115,6 +117,18 @@ pub fn normalize(usage: ?Value) Tokens {
         out.cached = nested(o, "input_tokens_details", "cached_tokens") orelse 0;
         out.cache_write = nested(o, "input_tokens_details", "cache_write_tokens") orelse 0;
         out.completion = count(o.get("output_tokens")) orelse 0;
+    } else if (count(o.get("promptTokenCount"))) |prompt| {
+        // Gemini native `usageMetadata`: `promptTokenCount` incluye
+        // `cachedContentTokenCount`; `thoughtsTokenCount` es razonamiento.
+        out.prompt = prompt;
+        out.cached = count(o.get("cachedContentTokenCount")) orelse 0;
+        const candidates = count(o.get("candidatesTokenCount")) orelse 0;
+        const thoughts = count(o.get("thoughtsTokenCount")) orelse 0;
+        if (count(o.get("totalTokenCount"))) |total| {
+            out.completion = if (total > prompt) total - prompt else candidates +| thoughts;
+        } else {
+            out.completion = candidates +| thoughts;
+        }
     } else {
         // Sin total de prompt: el proveedor puede aun así declarar el miss
         // (Maka: "records that reported the miss but no prompt total").

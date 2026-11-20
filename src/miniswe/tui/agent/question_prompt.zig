@@ -14,6 +14,8 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const edit_contract = @import("../input/editor_state.zig");
 const io_mod = @import("../shared/io.zig");
 const text_boundaries = @import("../input/text_boundaries.zig");
+const text_utils = @import("../shared/text_utils.zig");
+const display_width = @import("../shared/display_width.zig");
 const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
@@ -585,10 +587,30 @@ pub const QuestionPrompt = struct {
         if (!self.isFreeformSelected()) return .inactive;
         if (bytes.len == 0) return .inserted;
         std.debug.assert(std.unicode.utf8ValidateSlice(bytes));
+
+        var clean: std.ArrayList(u8) = .empty;
+        defer clean.deinit(alloc);
+        try clean.ensureTotalCapacity(alloc, bytes.len);
+        var i: usize = 0;
+        while (i < bytes.len) {
+            if (bytes[i] == '\r') {
+                try clean.append(alloc, '\n');
+                i += if (i + 1 < bytes.len and bytes[i + 1] == '\n') @as(usize, 2) else 1;
+                continue;
+            }
+            const rune = display_width.decodeNextRune(bytes, i);
+            if (rune.len == 0) break;
+            if (!text_utils.isUnsafeControlOrBidi(rune.codepoint)) {
+                try clean.appendSlice(alloc, bytes[i .. i + rune.len]);
+            }
+            i += rune.len;
+        }
+        if (clean.items.len == 0) return .inserted;
+
         var entry = &self.entries.items[self.current_index];
-        if (!edit_contract.canInsert(entry.freeform_buffer.items.len, bytes.len, max_len)) return .limit_exceeded;
-        try entry.freeform_buffer.insertSlice(alloc, entry.freeform_cursor, bytes);
-        entry.freeform_cursor += bytes.len;
+        if (!edit_contract.canInsert(entry.freeform_buffer.items.len, clean.items.len, max_len)) return .limit_exceeded;
+        try entry.freeform_buffer.insertSlice(alloc, entry.freeform_cursor, clean.items);
+        entry.freeform_cursor += clean.items.len;
         entry.freeform_preferred_column = null;
         return .inserted;
     }

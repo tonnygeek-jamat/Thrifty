@@ -114,12 +114,14 @@ pub const SingularityEnvironment = struct {
     }
 
     pub fn cleanup(self: SingularityEnvironment, alloc: std.mem.Allocator) !void {
-        var threaded = std.Io.Threaded.init(alloc, .{});
-        defer threaded.deinit();
+        _ = alloc;
+        if (!std.mem.startsWith(u8, self.sandbox_dir, "/tmp/")) return;
+        const basename = self.sandbox_dir["/tmp/".len..];
+        if (!docker.isSafeContainerId(basename)) return;
+        var threaded: std.Io.Threaded = .init_single_threaded;
         const io = threaded.io();
         var tmp_dir = std.Io.Dir.openDirAbsolute(io, "/tmp", .{}) catch return;
         defer tmp_dir.close(io);
-        const basename = self.sandbox_dir["/tmp/".len..];
         tmp_dir.deleteTree(io, basename) catch {};
     }
 };

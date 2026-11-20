@@ -5,6 +5,7 @@
 //! `view.zig`. Así `/resume` y la re-compactación siguen teniendo el historial
 //! completo y el usuario conserva su scrollback.
 const std = @import("std");
+const budget = @import("budget.zig");
 
 pub const State = struct {
     /// Resumen vigente (dueño: el allocator con el que se fijó).
@@ -25,6 +26,11 @@ pub const State = struct {
     /// evidencia auditable de qué se resumió.
     records: []u8 = &.{},
     records_owned: bool = false,
+    /// Ratio proveedor/estimación medido justo antes de compactar. Lo medido
+    /// antes del corte ya no describe lo que se envía, pero el ratio sí sigue
+    /// valiendo: con él la ocupación tras compactar se publica en tokens del
+    /// proveedor hasta que llegue la primera medición nueva.
+    scale: budget.Correction = .{},
 
     pub fn active(self: State) bool {
         return self.owned and self.summary.len > 0 and self.first_kept > 0;
@@ -38,8 +44,9 @@ pub const State = struct {
 
     /// Guarda la evidencia auditable de la pasada (texto del ledger).
     pub fn setRecords(self: *State, alloc: std.mem.Allocator, text: []const u8) !void {
+        const copy = try alloc.dupe(u8, text);
         if (self.records_owned and self.records.len > 0) alloc.free(self.records);
-        self.records = try alloc.dupe(u8, text);
+        self.records = copy;
         self.records_owned = true;
     }
 
@@ -54,8 +61,9 @@ pub const State = struct {
         tokens_after: u64,
         messages_at_compaction: usize,
     ) !void {
+        const copy = try alloc.dupe(u8, summary_text);
         if (self.owned and self.summary.len > 0) alloc.free(self.summary);
-        self.summary = try alloc.dupe(u8, summary_text);
+        self.summary = copy;
         self.owned = true;
         self.first_kept = first_kept;
         self.messages_at_compaction = messages_at_compaction;

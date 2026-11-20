@@ -137,6 +137,8 @@ const contracts = [_]Contract{
     .{ .name = "tui-latency", .path = "tests/unit/tui_latency_test.zig", .kind = .unit },
     // Respuesta del asistente: tablas en caja ajustadas al ancho y paleta
     .{ .name = "answer-render", .path = "tests/unit/answer_render_test.zig", .kind = .unit },
+    // tarjeta de aprobación de comandos: marco, resaltado y ancho
+    .{ .name = "approval-card", .path = "tests/unit/approval_card_test.zig", .kind = .unit },
     // UTF-8: tojson sin bytes inválidos ni panic, salida saneada, plantillas
     // en code points y repairMojibake con texto truncado (lote utf8-plantillas)
     .{ .name = "fix-utf8-plantillas", .path = "tests/unit/fix_utf8_plantillas_test.zig", .kind = .unit },
@@ -151,6 +153,9 @@ const contracts = [_]Contract{
     .{ .name = "turn-aborted-marker", .path = "tests/unit/turn_aborted_marker_test.zig", .kind = .unit },
     // compactación de contexto: /compact + auto-compact por presupuesto
     .{ .name = "compaction", .path = "tests/unit/compaction_test.zig", .kind = .unit },
+    // compactación y cache del proveedor: cuándo el resumen puede leerse del cache
+    .{ .name = "compaction-cache", .path = "tests/unit/compaction_cache_test.zig", .kind = .unit },
+    .{ .name = "prompt-queue", .path = "tests/unit/prompt_queue_test.zig", .kind = .unit },
     // búsqueda: picker @ (índice de archivos) y /records (evidencia M/T)
     .{ .name = "search-records", .path = "tests/unit/search_records_test.zig", .kind = .unit },
     // auditoría terminal-salida: restauración al salir, señales, crash y arranque
@@ -179,6 +184,8 @@ const contracts = [_]Contract{
     .{ .name = "error-json-toolcall", .path = "tests/integration/error_json_toolcall_test.zig", .kind = .integration },
     .{ .name = "proxy-http", .path = "tests/integration/proxy_http_test.zig", .kind = .integration },
     .{ .name = "compaction-app", .path = "tests/integration/compaction_app_test.zig", .kind = .integration },
+    .{ .name = "compaction-cache", .path = "tests/integration/compaction_cache_test.zig", .kind = .integration },
+    .{ .name = "prompt-queue", .path = "tests/integration/prompt_queue_test.zig", .kind = .integration },
     // Esc, steering y pasos detallados con transporte HTTP y bash reales
     .{ .name = "tui-live-steps", .path = "tests/integration/tui_live_steps_test.zig", .kind = .integration },
     .{ .name = "tui-composer-turno", .path = "tests/integration/tui_composer_turno_test.zig", .kind = .integration },
@@ -215,6 +222,7 @@ const contracts = [_]Contract{
     .{ .name = "tui-multitask", .path = "tests/integration/tui_multitask_test.zig", .kind = .integration },
     .{ .name = "tui-latency", .path = "tests/integration/tui_latency_test.zig", .kind = .integration },
     .{ .name = "answer-render", .path = "tests/integration/answer_render_test.zig", .kind = .integration },
+    .{ .name = "approval-card", .path = "tests/integration/approval_card_test.zig", .kind = .integration },
     .{ .name = "fix-utf8-plantillas", .path = "tests/integration/fix_utf8_plantillas_test.zig", .kind = .integration },
     .{ .name = "tui-teclas-kitty", .path = "tests/integration/tui_teclas_kitty_test.zig", .kind = .integration },
     .{ .name = "fix-terminal-salida", .path = "tests/integration/fix_terminal_salida_test.zig", .kind = .integration },
@@ -238,6 +246,8 @@ const contracts = [_]Contract{
     .{ .name = "error-json-toolcall", .path = "tests/e2e/error_json_toolcall_test.zig", .kind = .e2e },
     .{ .name = "proxy-http", .path = "tests/e2e/proxy_http_test.zig", .kind = .e2e },
     .{ .name = "compact", .path = "tests/e2e/tui_compact_test.zig", .kind = .e2e },
+    .{ .name = "compaction-cache", .path = "tests/e2e/tui_compaction_cache_test.zig", .kind = .e2e },
+    .{ .name = "prompt-queue", .path = "tests/e2e/tui_prompt_queue_test.zig", .kind = .e2e },
     // pasos detallados y Esc en el binario real (PTY)
     .{ .name = "tui-live-steps", .path = "tests/e2e/tui_live_steps_test.zig", .kind = .e2e },
     .{ .name = "tui-composer-turno", .path = "tests/e2e/tui_composer_turno_test.zig", .kind = .e2e },
@@ -282,6 +292,7 @@ const contracts = [_]Contract{
     .{ .name = "tui-multitask", .path = "tests/e2e/tui_multitask_test.zig", .kind = .e2e },
     .{ .name = "tui-latency", .path = "tests/e2e/tui_latency_test.zig", .kind = .e2e },
     .{ .name = "answer-render", .path = "tests/e2e/answer_render_test.zig", .kind = .e2e },
+    .{ .name = "approval-card", .path = "tests/e2e/tui_approval_card_test.zig", .kind = .e2e },
     .{ .name = "fix-utf8-plantillas", .path = "tests/e2e/fix_utf8_plantillas_test.zig", .kind = .e2e },
     .{ .name = "tui-teclas-kitty", .path = "tests/e2e/tui_teclas_kitty_test.zig", .kind = .e2e },
     .{ .name = "fix-terminal-salida", .path = "tests/e2e/fix_terminal_salida_test.zig", .kind = .e2e },
@@ -300,15 +311,41 @@ const ExeSpec = struct {
 
 const exes = [_]ExeSpec{
     .{ .name = "mini", .src = "src/bin/mini.zig" },
-    // alias de pyproject.toml [project.scripts]: mini-swe-agent = mini
-    .{ .name = "mini-swe-agent", .src = "src/bin/mini.zig" },
     .{ .name = "mini-extra", .src = "src/bin/mini_extra.zig" },
-    // alias de pyproject.toml: mini-e = mini-extra
-    .{ .name = "mini-e", .src = "src/bin/mini_extra.zig" },
     .{ .name = "mini-hello-world", .src = "src/bin/hello_world.zig" },
     // cascaron TUI fx (contrato e2e:tui-cli)
     .{ .name = "mini-tui", .src = "src/bin/mini_tui.zig" },
 };
+
+const AliasSpec = struct {
+    name: []const u8,
+    target_idx: usize,
+};
+
+const aliases = [_]AliasSpec{
+    // alias de pyproject.toml [project.scripts]: mini-swe-agent = mini
+    .{ .name = "mini-swe-agent", .target_idx = 0 },
+    // alias de pyproject.toml: mini-e = mini-extra
+    .{ .name = "mini-e", .target_idx = 1 },
+};
+
+fn createMinisweModule(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    strip: ?bool,
+) *std.Build.Module {
+    const mod = b.createModule(.{
+        .root_source_file = b.path("src/miniswe.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+    });
+    // El arnés TUI usa std.heap.c_allocator (debug_trace verbatim) y los
+    // extern "c" de PTY/termios: libc va linkiada en todos los módulos.
+    mod.link_libc = true;
+    return mod;
+}
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -316,24 +353,23 @@ pub fn build(b: *std.Build) void {
     // salvo tui-runtime-tests que fuerza ReleaseSafe). `-Doptimize=ReleaseSafe`
     // produce el binario de producción; sin flag, Debug como antes.
     const optimize = b.standardOptimizeOption(.{});
+    const strip = b.option(bool, "strip", "Strip debug symbols from binaries");
     const test_step = b.step("test", "Ejecuta TODOS los contratos (unit + integration + e2e)");
     const unit_step = b.step("test:unit", "Contratos unitarios");
     const integration_step = b.step("test:integration", "Contratos de integración");
     const e2e_step = b.step("test:e2e", "Contratos end-to-end (requieren binarios compilados)");
     const contracts_step = b.step("contracts", "Compilar+correr todos los contratos (paso default)");
+    const check_step = b.step("check", "Compila binarios sin ejecutar pruebas ni instalar");
+    const fmt_step = b.step("fmt", "Verifica formato de src/ y build.zig");
     b.default_step = contracts_step;
     contracts_step.dependOn(test_step);
 
+    fmt_step.dependOn(&b.addFmt(.{ .paths = &.{ b.path("src"), b.path("build.zig") }, .check = true }).step);
+
     // Módulo raíz del clon. Los contratos importan `miniswe` como módulo
     // explícito para que build.zig siga siendo la única firma de superficie.
-    const miniswe_mod = b.createModule(.{
-        .root_source_file = b.path("src/miniswe.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    // El arnés TUI usa std.heap.c_allocator (debug_trace verbatim) y los
-    // extern "c" de PTY/termios: libc va linkiada en todos los módulos.
-    miniswe_mod.link_libc = true;
+    const miniswe_mod = createMinisweModule(b, target, optimize, strip);
+    const miniswe_release_mod = createMinisweModule(b, target, .ReleaseSafe, strip);
 
     // Helpers compartidos de los tests (módulo aparte para poder importarlo
     // desde todos los contratos sin salirnos del path del módulo).
@@ -355,13 +391,14 @@ pub fn build(b: *std.Build) void {
     // Binarios del clon. No existen todavía -> `zig build` truena hasta que
     // la implementación los provea.
     var artifacts: [exes.len]*std.Build.Step.Compile = undefined;
-    var install_steps: [exes.len]*std.Build.Step = undefined;
+    var install_steps: [exes.len + aliases.len]*std.Build.Step = undefined;
 
     for (exes, 0..) |spec, i| {
         const exe_mod = b.createModule(.{
             .root_source_file = b.path(spec.src),
             .target = target,
             .optimize = optimize,
+            .strip = strip,
         });
         exe_mod.addImport("miniswe", miniswe_mod);
         exe_mod.link_libc = true;
@@ -373,11 +410,21 @@ pub fn build(b: *std.Build) void {
             .name = spec.name,
             .root_module = exe_mod,
         });
+        check_step.dependOn(&exe.step);
         const install = b.addInstallArtifact(exe, .{});
         const exe_step = b.step(b.fmt("install:{s}", .{spec.name}), b.fmt("Instala el binario {s}", .{spec.name}));
         exe_step.dependOn(&install.step);
+        b.getInstallStep().dependOn(&install.step);
         artifacts[i] = exe;
         install_steps[i] = &install.step;
+    }
+
+    for (aliases, 0..) |alias, i| {
+        const install = b.addInstallBinFile(artifacts[alias.target_idx].getEmittedBin(), alias.name);
+        const exe_step = b.step(b.fmt("install:{s}", .{alias.name}), b.fmt("Instala el alias {s}", .{alias.name}));
+        exe_step.dependOn(&install.step);
+        b.getInstallStep().dependOn(&install.step);
+        install_steps[exes.len + i] = &install.step;
     }
 
     // Binario diario del dueño (decisión de producto #6): siempre
@@ -387,26 +434,30 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/bin/mini_tui.zig"),
         .target = target,
         .optimize = .ReleaseSafe,
+        .strip = strip,
     });
-    thrifty_mod.addImport("miniswe", miniswe_mod);
+    thrifty_mod.addImport("miniswe", miniswe_release_mod);
     thrifty_mod.link_libc = true;
     thrifty_mod.linkSystemLibrary("sqlite3", .{});
     const thrifty_exe = b.addExecutable(.{
         .name = "thrifty",
         .root_module = thrifty_mod,
     });
+    check_step.dependOn(&thrifty_exe.step);
     const install_thrifty = b.addInstallArtifact(thrifty_exe, .{
         .dest_dir = .{ .override = .{ .custom = "thrifty/bin" } },
     });
     const thrifty_step = b.step("install:thrifty", "Instala el binario diario en zig-out/thrifty/bin (ReleaseSafe)");
     thrifty_step.dependOn(&install_thrifty.step);
+    b.getInstallStep().dependOn(&install_thrifty.step);
 
     for (contracts) |c| {
+        const is_release_test = std.mem.eql(u8, c.name, "tui-runtime-tests");
         const t_mod = b.createModule(.{
             .root_source_file = b.path(c.path),
             .target = target,
         });
-        t_mod.addImport("miniswe", miniswe_mod);
+        t_mod.addImport("miniswe", if (is_release_test) miniswe_release_mod else miniswe_mod);
         t_mod.addImport("test_helpers", helpers_mod);
         t_mod.addImport("test_vt", vt_mod);
         t_mod.link_libc = true;
@@ -417,7 +468,7 @@ pub fn build(b: *std.Build) void {
         // en debug, bajo carga sostenida del host, cruza el segundo y el
         // contrato flaquetea sin que nada cambie. ReleaseSafe conserva todos
         // los checks de seguridad: mismas aserciones, mismo contrato.
-        if (std.mem.eql(u8, c.name, "tui-runtime-tests")) {
+        if (is_release_test) {
             t_mod.optimize = .ReleaseSafe;
         }
         const t = b.addTest(.{

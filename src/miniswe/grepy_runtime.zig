@@ -16,6 +16,14 @@ const Allocator = std.mem.Allocator;
 /// Runtime de la sesión en curso (lo fija `mini_tui` tras el gate de Grepy).
 pub var current: ?*Runtime = null;
 
+pub fn getCurrent() ?*Runtime {
+    return @atomicLoad(?*Runtime, &current, .acquire);
+}
+
+pub fn setCurrent(rt: ?*Runtime) void {
+    @atomicStore(?*Runtime, &current, rt, .release);
+}
+
 /// Archivos sucios que se recuerdan con nombre; el resto solo se cuenta.
 pub const max_dirty_named: usize = 64;
 
@@ -93,27 +101,35 @@ pub const Runtime = struct {
         return self.foreground.load(.acquire) > 0;
     }
 
+    pub fn graphPrimary(self: *const Runtime) grepy.GraphEngine {
+        return @atomicLoad(grepy.GraphEngine, &self.graph_primary, .acquire);
+    }
+
+    pub fn setGraphPrimary(self: *Runtime, e: grepy.GraphEngine) void {
+        @atomicStore(grepy.GraphEngine, &self.graph_primary, e, .release);
+    }
+
     pub fn isReady(self: *const Runtime, e: Engine) bool {
-        return self.ready.load(.acquire) & @intFromEnum(e) != 0;
+        return self.ready.load(.acquire) & @backingInt(e) != 0;
     }
 
     pub fn setReady(self: *Runtime, e: Engine, on: bool) void {
         if (on) {
-            _ = self.ready.fetchOr(@intFromEnum(e), .acq_rel);
+            _ = self.ready.fetchOr(@backingInt(e), .acq_rel);
         } else {
-            _ = self.ready.fetchAnd(~@intFromEnum(e), .acq_rel);
+            _ = self.ready.fetchAnd(~@backingInt(e), .acq_rel);
         }
     }
 
     pub fn isRefreshing(self: *const Runtime, e: Engine) bool {
-        return self.refreshing.load(.acquire) & @intFromEnum(e) != 0;
+        return self.refreshing.load(.acquire) & @backingInt(e) != 0;
     }
 
     pub fn setRefreshing(self: *Runtime, e: Engine, on: bool) void {
         if (on) {
-            _ = self.refreshing.fetchOr(@intFromEnum(e), .acq_rel);
+            _ = self.refreshing.fetchOr(@backingInt(e), .acq_rel);
         } else {
-            _ = self.refreshing.fetchAnd(~@intFromEnum(e), .acq_rel);
+            _ = self.refreshing.fetchAnd(~@backingInt(e), .acq_rel);
         }
     }
 
@@ -134,7 +150,7 @@ pub const Runtime = struct {
             .shaped = true,
             .concept = if (semble_ok) .semble else .zg,
             .semble = semble,
-            .graph_primary = self.graph_primary,
+            .graph_primary = self.graphPrimary(),
             .codegraph_ready = self.isReady(.codegraph),
             .cbm_ready = self.isReady(.cbm),
             .cbm = self.cbm,

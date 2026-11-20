@@ -40,8 +40,10 @@ pub fn CommandRegistry(comptime Command: type) type {
         };
 
         commands: []const Command = &.{},
-        /// Argument completions the app supplies at run time, all for one command.
+        /// Argument completions the app supplies at run time.
         arguments: []const ArgumentCompletion = &.{},
+        /// Legacy built-in fx arg completions (allowlist/statusline/sound/permissions/workspace).
+        builtin_arg_completions: bool = true,
 
         pub fn lookup(self: Self, command: []const u8) ?*const Command {
             const matched = self.matchExact(command) orelse return null;

@@ -589,27 +589,23 @@ pub fn slashCompletionPrefix(registry: SlashRegistry, input: []const u8) ?[]cons
 }
 
 pub fn slashCompletionCount(registry: SlashRegistry, prefix: []const u8) usize {
-    if (runtimeArgQuery(registry, prefix)) |query| {
-        var count: usize = 0;
-        for (registry.arguments) |entry| {
-            if (runtimeArgMatches(registry, entry.full, query)) count += 1;
+    if (runtimeArgCount(registry, prefix)) |count| return count;
+    if (registry.builtin_arg_completions) {
+        if (allowlistArgCompletionPrefix(prefix)) |query| {
+            return allowlistArgCompletionCount(query);
         }
-        return count;
-    }
-    if (allowlistArgCompletionPrefix(prefix)) |query| {
-        return allowlistArgCompletionCount(query);
-    }
-    if (statuslineArgCompletionPrefix(prefix)) |query| {
-        return statuslineArgCompletionCount(query);
-    }
-    if (notificationsArgCompletionPrefix(prefix)) |query| {
-        return notificationsArgCompletionCount(query);
-    }
-    if (permissionsArgCompletionPrefix(prefix)) |query| {
-        return permissionsArgCompletionCount(query);
-    }
-    if (workspaceArgCompletionPrefix(prefix)) |query| {
-        return workspaceArgCompletionCount(query);
+        if (statuslineArgCompletionPrefix(prefix)) |query| {
+            return statuslineArgCompletionCount(query);
+        }
+        if (notificationsArgCompletionPrefix(prefix)) |query| {
+            return notificationsArgCompletionCount(query);
+        }
+        if (permissionsArgCompletionPrefix(prefix)) |query| {
+            return permissionsArgCompletionCount(query);
+        }
+        if (workspaceArgCompletionPrefix(prefix)) |query| {
+            return workspaceArgCompletionCount(query);
+        }
     }
     if (prefix.len == 0 or prefix[0] != '/') return 0;
     var count: usize = 0;
@@ -621,23 +617,25 @@ pub fn slashCompletionCount(registry: SlashRegistry, prefix: []const u8) usize {
 }
 
 pub fn nthSlashCompletion(registry: SlashRegistry, prefix: []const u8, n: usize) ?[]const u8 {
-    if (runtimeArgQuery(registry, prefix)) |query| {
-        return (nthRuntimeArg(registry, query, n) orelse return null).full;
+    if (nthRuntimeArgMatch(registry, prefix, n)) |m| {
+        return m.entry.full;
     }
-    if (allowlistArgCompletionPrefix(prefix)) |query| {
-        return nthAllowlistArgCompletion(query, n);
-    }
-    if (statuslineArgCompletionPrefix(prefix)) |query| {
-        return nthStatuslineArgCompletion(query, n);
-    }
-    if (notificationsArgCompletionPrefix(prefix)) |query| {
-        return nthNotificationsArgCompletion(query, n);
-    }
-    if (permissionsArgCompletionPrefix(prefix)) |query| {
-        return nthPermissionsArgCompletion(query, n);
-    }
-    if (workspaceArgCompletionPrefix(prefix)) |query| {
-        return nthWorkspaceArgCompletion(query, n);
+    if (registry.builtin_arg_completions) {
+        if (allowlistArgCompletionPrefix(prefix)) |query| {
+            return nthAllowlistArgCompletion(query, n);
+        }
+        if (statuslineArgCompletionPrefix(prefix)) |query| {
+            return nthStatuslineArgCompletion(query, n);
+        }
+        if (notificationsArgCompletionPrefix(prefix)) |query| {
+            return nthNotificationsArgCompletion(query, n);
+        }
+        if (permissionsArgCompletionPrefix(prefix)) |query| {
+            return nthPermissionsArgCompletion(query, n);
+        }
+        if (workspaceArgCompletionPrefix(prefix)) |query| {
+            return nthWorkspaceArgCompletion(query, n);
+        }
     }
     if (prefix.len == 0 or prefix[0] != '/') return null;
     const match = nthSlashCommandCompletionMatch(registry, prefix, n) orelse return null;
@@ -657,56 +655,67 @@ pub fn argCompletionAnchor(prefix: []const u8) usize {
     return 0;
 }
 
+pub fn argCompletionAnchorFor(registry: SlashRegistry, prefix: []const u8) usize {
+    if (runtimeArgAnchor(registry, prefix)) |anchor| return anchor;
+    if (!registry.builtin_arg_completions) return 0;
+    return argCompletionAnchor(prefix);
+}
+
 /// Like `nthSlashCompletion` but returns the display label only.
 /// For argument completions the command prefix is stripped so the bar
 /// shows only the argument. For everything else the
 /// full command string is returned unchanged.
 pub fn nthSlashCompletionLabel(registry: SlashRegistry, prefix: []const u8, n: usize) ?[]const u8 {
-    if (runtimeArgQuery(registry, prefix)) |query| {
-        const entry = nthRuntimeArg(registry, query, n) orelse return null;
-        return entry.full[runtimeArgCommand(registry).len + 1 ..];
+    if (nthRuntimeArgMatch(registry, prefix, n)) |m| {
+        return m.entry.full[m.label_offset..];
     }
-    if (allowlistArgCompletionPrefix(prefix)) |query| {
-        return nthAllowlistArgLabel(query, n);
-    }
-    if (statuslineArgCompletionPrefix(prefix)) |query| {
-        return nthStatuslineArgLabel(query, n);
-    }
-    if (notificationsArgCompletionPrefix(prefix)) |query| {
-        return nthNotificationsArgLabel(query, n);
-    }
-    if (permissionsArgCompletionPrefix(prefix)) |query| {
-        return nthPermissionsArgLabel(query, n);
-    }
-    if (workspaceArgCompletionPrefix(prefix)) |query| {
-        return nthWorkspaceArgLabel(query, n);
+    if (registry.builtin_arg_completions) {
+        if (allowlistArgCompletionPrefix(prefix)) |query| {
+            return nthAllowlistArgLabel(query, n);
+        }
+        if (statuslineArgCompletionPrefix(prefix)) |query| {
+            return nthStatuslineArgLabel(query, n);
+        }
+        if (notificationsArgCompletionPrefix(prefix)) |query| {
+            return nthNotificationsArgLabel(query, n);
+        }
+        if (permissionsArgCompletionPrefix(prefix)) |query| {
+            return nthPermissionsArgLabel(query, n);
+        }
+        if (workspaceArgCompletionPrefix(prefix)) |query| {
+            return nthWorkspaceArgLabel(query, n);
+        }
     }
     return nthSlashCompletion(registry, prefix, n);
 }
 
 pub fn nthSlashCompletionDescription(registry: SlashRegistry, prefix: []const u8, n: usize) ?[]const u8 {
-    if (runtimeArgQuery(registry, prefix)) |query| {
-        return (nthRuntimeArg(registry, query, n) orelse return null).description;
+    if (nthRuntimeArgMatch(registry, prefix, n)) |m| {
+        return m.entry.description;
     }
-    if (allowlistArgCompletionPrefix(prefix) != null) return null;
-    if (statuslineArgCompletionPrefix(prefix) != null) return null;
-    if (notificationsArgCompletionPrefix(prefix) != null) return null;
-    if (permissionsArgCompletionPrefix(prefix) != null) return null;
-    if (workspaceArgCompletionPrefix(prefix) != null) return null;
+    if (registry.builtin_arg_completions) {
+        if (allowlistArgCompletionPrefix(prefix) != null) return null;
+        if (statuslineArgCompletionPrefix(prefix) != null) return null;
+        if (notificationsArgCompletionPrefix(prefix) != null) return null;
+        if (permissionsArgCompletionPrefix(prefix) != null) return null;
+        if (workspaceArgCompletionPrefix(prefix) != null) return null;
+    }
     if (prefix.len == 0 or prefix[0] != '/') return null;
     return (nthSlashCommandCompletionMatch(registry, prefix, n) orelse return null).spec.completion_description;
 }
 
 pub fn nthSlashCompletionCategory(registry: SlashRegistry, prefix: []const u8, n: usize) ?SlashPresentationCategory {
-    if (argCompletionAnchor(prefix) != 0) return null;
+    if (argCompletionAnchorFor(registry, prefix) != 0) return null;
     if (prefix.len == 0 or prefix[0] != '/') return null;
     return (nthSlashCommandCompletionMatch(registry, prefix, n) orelse return null).spec.presentation_category;
 }
 
 pub fn slashCompletionHasArgs(registry: SlashRegistry, command: []const u8) bool {
-    if (allowlistCompletionHasArgs(command)) return true;
-    if (std.mem.eql(u8, command, "/workspace add") or
-        std.mem.eql(u8, command, "/workspace remove")) return true;
+    if (registry.builtin_arg_completions) {
+        if (allowlistCompletionHasArgs(command)) return true;
+        if (std.mem.eql(u8, command, "/workspace add") or
+            std.mem.eql(u8, command, "/workspace remove")) return true;
+    }
     for (registry.commands) |spec| {
         if (std.mem.eql(u8, spec.command, command)) return spec.has_args;
         for (spec.aliases) |alias| {
@@ -889,34 +898,54 @@ fn mcpVerbsOn() bool {
     return std.mem.eql(u8, value, "v2");
 }
 
-fn runtimeArgCommand(registry: SlashRegistry) []const u8 {
-    const first = registry.arguments[0].full;
-    return first[0 .. std.mem.findScalar(u8, first, ' ') orelse first.len];
+const RuntimeArgMatch = struct {
+    entry: mod_registry.ArgumentCompletion,
+    label_offset: usize,
+};
+
+fn runtimeArgCommandOf(full: []const u8) []const u8 {
+    return full[0 .. std.mem.findScalar(u8, full, ' ') orelse full.len];
 }
 
-/// What follows the command the app's completions are for, untrimmed at
-/// the end so a finished word moves on to the next one.
-fn runtimeArgQuery(registry: SlashRegistry, prefix: []const u8) ?[]const u8 {
-    if (registry.arguments.len == 0) return null;
-    const command = runtimeArgCommand(registry);
-    if (!std.mem.startsWith(u8, prefix, command) or prefix.len == command.len) return null;
-    if (prefix[command.len] != ' ') return null;
-    return std.mem.trimStart(u8, prefix[command.len..], " ");
+fn matchRuntimeArgCommand(full: []const u8, prefix: []const u8) ?usize {
+    const command = runtimeArgCommandOf(full);
+    if (command.len == 0 or command.len >= full.len) return null;
+    if (!std.ascii.startsWithIgnoreCase(prefix, command) or prefix.len <= command.len) return null;
+    if (prefix[command.len] != ' ' and prefix[command.len] != '\t') return null;
+    return command.len;
 }
 
-/// A verb matches before its first space, and `VERB NAME` after it.
-fn runtimeArgMatches(registry: SlashRegistry, full: []const u8, query: []const u8) bool {
-    const rest = full[runtimeArgCommand(registry).len + 1 ..];
+fn runtimeArgAnchor(registry: SlashRegistry, prefix: []const u8) ?usize {
+    for (registry.arguments) |entry| {
+        if (matchRuntimeArgCommand(entry.full, prefix)) |cmd_len| return cmd_len + 1;
+    }
+    return null;
+}
+
+fn runtimeArgMatchesEntry(entry: mod_registry.ArgumentCompletion, prefix: []const u8) ?usize {
+    const cmd_len = matchRuntimeArgCommand(entry.full, prefix) orelse return null;
+    const query = std.mem.trimStart(u8, prefix[cmd_len..], " \t");
+    const rest = entry.full[cmd_len + 1 ..];
     const naming = std.mem.findScalar(u8, query, ' ') != null;
-    if (naming != (std.mem.findScalar(u8, rest, ' ') != null)) return false;
-    return std.ascii.startsWithIgnoreCase(rest, query);
+    if (naming != (std.mem.findScalar(u8, rest, ' ') != null)) return null;
+    if (!std.ascii.startsWithIgnoreCase(rest, query)) return null;
+    return cmd_len + 1;
 }
 
-fn nthRuntimeArg(registry: SlashRegistry, query: []const u8, n: usize) ?mod_registry.ArgumentCompletion {
+fn runtimeArgCount(registry: SlashRegistry, prefix: []const u8) ?usize {
+    if (runtimeArgAnchor(registry, prefix) == null) return null;
+    var count: usize = 0;
+    for (registry.arguments) |entry| {
+        if (runtimeArgMatchesEntry(entry, prefix) != null) count += 1;
+    }
+    return count;
+}
+
+fn nthRuntimeArgMatch(registry: SlashRegistry, prefix: []const u8, n: usize) ?RuntimeArgMatch {
     var idx: usize = 0;
     for (registry.arguments) |entry| {
-        if (!runtimeArgMatches(registry, entry.full, query)) continue;
-        if (idx == n) return entry;
+        const label_offset = runtimeArgMatchesEntry(entry, prefix) orelse continue;
+        if (idx == n) return .{ .entry = entry, .label_offset = label_offset };
         idx += 1;
     }
     return null;

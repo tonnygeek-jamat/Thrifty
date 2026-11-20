@@ -631,7 +631,12 @@ fn evalIn(scope: *Scope, e: *Expr) TemplateError!Value {
                     return error.TemplateSyntaxError;
                 },
                 .add => {
-                    if (l == .integer and r == .integer) return .{ .integer = l.integer + r.integer };
+                    if (l == .integer and r == .integer) {
+                        return if (std.math.add(i64, l.integer, r.integer)) |res|
+                            .{ .integer = res }
+                        else |_|
+                            .{ .float = @as(f64, @floatFromInt(l.integer)) + @as(f64, @floatFromInt(r.integer)) };
+                    }
                     if (l == .string and r == .string) {
                         const joined = try std.mem.concat(scope.alloc, u8, &[_][]const u8{ l.string, r.string });
                         return .{ .string = joined };
@@ -642,14 +647,24 @@ fn evalIn(scope: *Scope, e: *Expr) TemplateError!Value {
                     return error.TemplateSyntaxError;
                 },
                 .sub => {
-                    if (l == .integer and r == .integer) return .{ .integer = l.integer - r.integer };
+                    if (l == .integer and r == .integer) {
+                        return if (std.math.sub(i64, l.integer, r.integer)) |res|
+                            .{ .integer = res }
+                        else |_|
+                            .{ .float = @as(f64, @floatFromInt(l.integer)) - @as(f64, @floatFromInt(r.integer)) };
+                    }
                     if (toF64(l)) |lf| {
                         if (toF64(r)) |rf| return .{ .float = lf - rf };
                     }
                     return error.TemplateSyntaxError;
                 },
                 .mul => {
-                    if (l == .integer and r == .integer) return .{ .integer = l.integer * r.integer };
+                    if (l == .integer and r == .integer) {
+                        return if (std.math.mul(i64, l.integer, r.integer)) |res|
+                            .{ .integer = res }
+                        else |_|
+                            .{ .float = @as(f64, @floatFromInt(l.integer)) * @as(f64, @floatFromInt(r.integer)) };
+                    }
                     if (toF64(l)) |lf| {
                         if (toF64(r)) |rf| return .{ .float = lf * rf };
                     }
@@ -675,7 +690,12 @@ fn evalIn(scope: *Scope, e: *Expr) TemplateError!Value {
         .not => |x| return .{ .bool = !truthy(try evalIn(scope, x)) },
         .neg => |x| {
             const v = try evalIn(scope, x);
-            if (v == .integer) return .{ .integer = -v.integer };
+            if (v == .integer) {
+                if (v.integer == std.math.minInt(i64)) {
+                    return .{ .float = -@as(f64, @floatFromInt(v.integer)) };
+                }
+                return .{ .integer = -v.integer };
+            }
             if (toF64(v)) |f| return .{ .float = -f };
             return error.TemplateSyntaxError;
         },
@@ -691,16 +711,14 @@ fn evalIn(scope: *Scope, e: *Expr) TemplateError!Value {
             var hi: i64 = len;
             if (s.lo) |lex| {
                 const lv = try evalIn(scope, lex);
-                var x = toF64(lv) orelse return error.TemplateSyntaxError;
-                x = @trunc(x);
-                lo = @intFromFloat(x);
+                const x = toF64(lv) orelse return error.TemplateSyntaxError;
+                lo = floatToI64(x) orelse return error.TemplateSyntaxError;
                 if (lo < 0) lo = len + lo;
             }
             if (s.hi) |hex| {
                 const hv = try evalIn(scope, hex);
-                var x = toF64(hv) orelse return error.TemplateSyntaxError;
-                x = @trunc(x);
-                hi = @intFromFloat(x);
+                const x = toF64(hv) orelse return error.TemplateSyntaxError;
+                hi = floatToI64(x) orelse return error.TemplateSyntaxError;
                 if (hi < 0) hi = len + hi;
             }
             if (lo < 0) lo = 0;
@@ -729,7 +747,7 @@ fn evalIn(scope: *Scope, e: *Expr) TemplateError!Value {
             const v = try evalIn(scope, ix.e);
             const iv = try evalIn(scope, ix.i);
             const idx_f = toF64(iv) orelse return error.TemplateSyntaxError;
-            var idx: i64 = @intFromFloat(@trunc(idx_f));
+            var idx: i64 = floatToI64(idx_f) orelse return error.TemplateSyntaxError;
             const len: i64 = switch (v) {
                 .string => |x| @intCast(utf8safe.countCodepoints(x)),
                 .array => |x| @intCast(x.items.len),
@@ -776,16 +794,18 @@ fn evalIn(scope: *Scope, e: *Expr) TemplateError!Value {
             if (std.mem.eql(u8, f.name, "int")) {
                 if (f.args.len == 1) {
                     const fallback = try evalIn(scope, f.args[0]);
-                    if (toF64(v) == null) return fallback;
+                    const parsed = parseIntFilterValue(v) orelse return fallback;
+                    return .{ .integer = parsed };
                 }
-                const number = toF64(v) orelse return .{ .integer = 0 };
-                return .{ .integer = @intFromFloat(@trunc(number)) };
+                const parsed = parseIntFilterValue(v) orelse return .{ .integer = 0 };
+                return .{ .integer = parsed };
             }
             if (std.mem.eql(u8, f.name, "trim")) {
-                const chars = if (f.args.len == 1)
-                    (try evalIn(scope, f.args[0])).string
-                else
-                    " \t\n\r\x0b\x0c";
+                const chars = if (f.args.len == 1) blk: {
+                    const arg = try evalIn(scope, f.args[0]);
+                    if (arg != .string) return error.TemplateSyntaxError;
+                    break :blk arg.string;
+                } else " \t\n\r\x0b\x0c";
                 return switch (v) {
                     .string => |s| .{ .string = std.mem.trim(u8, s, chars) },
                     else => v,
@@ -793,12 +813,19 @@ fn evalIn(scope: *Scope, e: *Expr) TemplateError!Value {
             }
             if (std.mem.eql(u8, f.name, "replace")) {
                 if (f.args.len < 2) return error.TemplateSyntaxError;
-                const old = (try evalIn(scope, f.args[0])).string;
-                const new = (try evalIn(scope, f.args[1])).string;
+                const old_val = try evalIn(scope, f.args[0]);
+                const new_val = try evalIn(scope, f.args[1]);
+                if (old_val != .string or new_val != .string) return error.TemplateSyntaxError;
+                const old = old_val.string;
+                const new = new_val.string;
                 var remaining: ?usize = null;
                 if (f.args.len == 3) {
                     const count = toF64(try evalIn(scope, f.args[2])) orelse return error.TemplateSyntaxError;
-                    if (count >= 0) remaining = @intFromFloat(@max(0, @trunc(count)));
+                    if (!std.math.isFinite(count)) return error.TemplateSyntaxError;
+                    if (count >= 0) {
+                        const ci = floatToI64(count) orelse std.math.maxInt(i64);
+                        remaining = @intCast(ci);
+                    }
                 }
                 if (v != .string or old.len == 0) return error.TemplateSyntaxError;
                 var out: std.ArrayList(u8) = .empty;
@@ -906,6 +933,36 @@ pub fn fmtValue(alloc: std.mem.Allocator, v: Value) TemplateError![]const u8 {
     };
 }
 
+/// Convierte un float finito al entero truncado en rango i64.
+fn floatToI64(x: f64) ?i64 {
+    if (!std.math.isFinite(x)) return null;
+    const t = @trunc(x);
+    if (t < @as(f64, @floatFromInt(std.math.minInt(i64))) or t >= 9223372036854775808.0) return null;
+    return @intFromFloat(t);
+}
+
+fn parseIntFilterValue(v: Value) ?i64 {
+    switch (v) {
+        .integer => |i| return i,
+        .float => |f| return floatToI64(f),
+        .bool => |b| return @intFromBool(b),
+        .number_string => |s| {
+            const trimmed = std.mem.trim(u8, s, " \t\r\n");
+            if (std.fmt.parseInt(i64, trimmed, 10)) |i| return i else |_| {}
+            if (std.fmt.parseFloat(f64, trimmed)) |f| return floatToI64(f) else |_| {}
+            return null;
+        },
+        .string => |s| {
+            const trimmed = std.mem.trim(u8, s, " \t\r\n");
+            if (trimmed.len == 0) return null;
+            if (std.fmt.parseInt(i64, trimmed, 10)) |i| return i else |_| {}
+            if (std.fmt.parseFloat(f64, trimmed)) |f| return floatToI64(f) else |_| {}
+            return null;
+        },
+        else => return null,
+    }
+}
+
 /// json.dumps con separadores por defecto de Python (", " y ": ").
 pub fn tojson(alloc: std.mem.Allocator, v: Value) TemplateError![]const u8 {
     var buf: std.ArrayList(u8) = .empty;
@@ -914,26 +971,33 @@ pub fn tojson(alloc: std.mem.Allocator, v: Value) TemplateError![]const u8 {
 }
 
 fn appendUnicodeEscape(alloc: std.mem.Allocator, buf: *std.ArrayList(u8), cp: u21) TemplateError!void {
+    var tmp: [6]u8 = undefined;
     if (cp >= 0x10000) {
         const adjusted = cp - 0x10000;
         const hi: u16 = 0xD800 + @as(u16, @intCast(adjusted >> 10));
         const lo: u16 = 0xDC00 + @as(u16, @intCast(adjusted & 0x3FF));
-        const hs = std.fmt.allocPrint(alloc, "\\u{x:0>4}", .{hi}) catch return error.OutOfMemory;
-        const ls = std.fmt.allocPrint(alloc, "\\u{x:0>4}", .{lo}) catch return error.OutOfMemory;
+        const hs = std.fmt.bufPrint(&tmp, "\\u{x:0>4}", .{hi}) catch unreachable;
         try buf.appendSlice(alloc, hs);
+        const ls = std.fmt.bufPrint(&tmp, "\\u{x:0>4}", .{lo}) catch unreachable;
         try buf.appendSlice(alloc, ls);
     } else {
-        const hs = std.fmt.allocPrint(alloc, "\\u{x:0>4}", .{cp}) catch return error.OutOfMemory;
+        const hs = std.fmt.bufPrint(&tmp, "\\u{x:0>4}", .{cp}) catch unreachable;
         try buf.appendSlice(alloc, hs);
     }
 }
 
 fn tojsonString(alloc: std.mem.Allocator, buf: *std.ArrayList(u8), s: []const u8) TemplateError!void {
     try buf.append(alloc, '"');
+    var clean_start: usize = 0;
     var i: usize = 0;
     while (i < s.len) {
         const c = s[i];
         if (c < 0x80) {
+            if (c >= 0x20 and c != '"' and c != '\\') {
+                i += 1;
+                continue;
+            }
+            if (i > clean_start) try buf.appendSlice(alloc, s[clean_start..i]);
             switch (c) {
                 '"' => try buf.appendSlice(alloc, "\\\""),
                 '\\' => try buf.appendSlice(alloc, "\\\\"),
@@ -942,30 +1006,23 @@ fn tojsonString(alloc: std.mem.Allocator, buf: *std.ArrayList(u8), s: []const u8
                 '\t' => try buf.appendSlice(alloc, "\\t"),
                 0x08 => try buf.appendSlice(alloc, "\\b"),
                 0x0C => try buf.appendSlice(alloc, "\\f"),
-                else => {
-                    if (c < 0x20) {
-                        try appendUnicodeEscape(alloc, buf, c);
-                    } else {
-                        try buf.append(alloc, c);
-                    }
-                },
+                else => try appendUnicodeEscape(alloc, buf, c),
             }
             i += 1;
+            clean_start = i;
         } else if (utf8safe.validSeqLen(s, i)) |n| {
             // UTF-8 crudo (no \uXXXX): el stack de zai/bigmodel alimenta los
             // escapes literales al modelo y este genera mojibake al copiarlos.
-            try buf.appendSlice(alloc, s[i .. i + n]);
             i += n;
         } else {
-            // Byte que no forma un carácter completo y válido (continuación
-            // suelta, secuencia truncada al final, Latin-1): se escapa como
-            // latin-1. Antes la continuación salía cruda (body con UTF-8
-            // inválido → 400) y la secuencia truncada llegaba al assert de
-            // utf8Decode (panic). El JSON sale SIEMPRE como UTF-8 válido.
+            // Byte inválido escapeado como latin-1 para garantizar UTF-8 válido.
+            if (i > clean_start) try buf.appendSlice(alloc, s[clean_start..i]);
             try appendUnicodeEscape(alloc, buf, c);
             i += 1;
+            clean_start = i;
         }
     }
+    if (i > clean_start) try buf.appendSlice(alloc, s[clean_start..i]);
     try buf.append(alloc, '"');
 }
 
@@ -1136,19 +1193,36 @@ const TplParser = struct {
             .stmt => "%}",
             .comment => "#}",
         };
-        const dash_at = std.mem.indexOfPos(u8, self.src, self.pos, dash);
-        const plain_at = std.mem.indexOfPos(u8, self.src, self.pos, plain);
-        if (dash_at) |d| {
-            if (plain_at == null or d <= plain_at.?) {
-                const content = self.src[self.pos..d];
-                self.pos = d + dash.len;
+        var i = self.pos;
+        var in_sq = false;
+        var in_dq = false;
+        while (i < self.src.len) {
+            const c = self.src[i];
+            if (kind != .comment and (in_sq or in_dq)) {
+                if (c == '\\' and i + 1 < self.src.len) {
+                    i += 2;
+                    continue;
+                }
+                if (in_sq and c == '\'') in_sq = false else if (in_dq and c == '"') in_dq = false;
+                i += 1;
+                continue;
+            }
+            if (kind != .comment and (c == '\'' or c == '"')) {
+                if (c == '\'') in_sq = true else in_dq = true;
+                i += 1;
+                continue;
+            }
+            if (std.mem.startsWith(u8, self.src[i..], dash)) {
+                const content = self.src[self.pos..i];
+                self.pos = i + dash.len;
                 return .{ .content = content, .right_strip = true };
             }
-        }
-        if (plain_at) |p| {
-            const content = self.src[self.pos..p];
-            self.pos = p + plain.len;
-            return .{ .content = content, .right_strip = false };
+            if (std.mem.startsWith(u8, self.src[i..], plain)) {
+                const content = self.src[self.pos..i];
+                self.pos = i + plain.len;
+                return .{ .content = content, .right_strip = false };
+            }
+            i += 1;
         }
         self.problem = "unclosed tag";
         return error.TemplateSyntaxError;
@@ -1184,9 +1258,10 @@ const TplParser = struct {
     }
 
     fn statement(self: *TplParser, content: []const u8) TemplateError!void {
-        var it = std.mem.tokenizeAny(u8, content, " \t");
+        const trimmed_stmt = std.mem.trim(u8, content, " \t\r\n");
+        var it = std.mem.tokenizeAny(u8, trimmed_stmt, " \t\r\n");
         const word = it.next() orelse return error.TemplateSyntaxError;
-        const rest = std.mem.trim(u8, content[word.len..], " \t");
+        const rest = std.mem.trimStart(u8, it.rest(), " \t\r\n");
         if (std.mem.eql(u8, word, "if")) {
             if (rest.len == 0) return error.TemplateSyntaxError;
             const cond = try self.parseCond(rest);

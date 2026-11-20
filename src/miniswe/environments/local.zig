@@ -37,14 +37,18 @@ pub const LocalEnvironment = struct {
         const envp = try buildEnvp(alloc, self.opts.env, extra_env);
         const shell_bin = if (fsutil.fileExists(alloc, "/bin/bash")) "/bin/bash" else "/bin/sh";
         const timeout = timeoutOf(command_msg) orelse self.opts.timeout;
-        const res = try procrun.runSessionAbortable(
+        const res = try procrun.runSessionAbortableOpts(
             alloc,
             &[_][]const u8{ shell_bin, "-c", command },
             eff_cwd,
             envp,
             timeout,
             true,
-            &ib.abort,
+            .{
+                .abort = &ib.abort,
+                .progress = ib.command_progress,
+                .role = .foreground,
+            },
         );
         var o: std.json.ObjectMap = .empty;
         if (res.aborted) {
@@ -168,16 +172,26 @@ fn dupeOpts(alloc: std.mem.Allocator, opts: Options) std.mem.Allocator.Error!Opt
     };
 }
 
+fn containsIgnoreCaseAscii(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0 or haystack.len < needle.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
 /// Claves sensibles que el modelo NO hereda del host. Una explicita en
 /// `environment.env` o `extra_env` (por ejemplo un test/fake) sí pasa: aquí
 /// sólo se filtra la herencia implícita.
 pub fn isSensitiveHostEnvKey(key: []const u8) bool {
-    if (std.mem.startsWith(u8, key, "AWS_") and std.mem.indexOf(u8, key, "KEY") != null) return true;
-    const sensitive_words = [_][]const u8{ "TOKEN", "SECRET", "PASSWORD", "API_KEY", "PRIVATE_KEY" };
+    if (std.ascii.eqlIgnoreCase(key, "SSH_AUTH_SOCK")) return false;
+    if (key.len >= 4 and std.ascii.eqlIgnoreCase(key[0..4], "AWS_") and containsIgnoreCaseAscii(key, "KEY")) return true;
+    const sensitive_words = [_][]const u8{ "TOKEN", "SECRET", "PASSWORD", "API_KEY", "PRIVATE_KEY", "CREDENTIAL", "PASSPHRASE", "AUTH" };
     for (sensitive_words) |word| {
-        if (std.mem.indexOf(u8, key, word) != null) return true;
+        if (containsIgnoreCaseAscii(key, word)) return true;
     }
-    return std.mem.endsWith(u8, key, "_KEY") and !std.mem.eql(u8, key, "SSH_AUTH_SOCK");
+    return key.len >= 4 and std.ascii.eqlIgnoreCase(key[key.len - 4 ..], "_KEY");
 }
 
 /// envp: config primero (pisa), luego extra, luego el host sin duplicados.

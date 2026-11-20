@@ -260,6 +260,22 @@ fn scanTokens(alloc: Allocator, command: []const u8) !std.ArrayList(Token) {
             i += 1;
             continue;
         }
+        if (b == '\'' or b == '"') {
+            if (quotedSinglePath(command, i)) |quoted| {
+                try tokens.append(alloc, .{
+                    .pos = quoted.inner_start,
+                    .text = quoted.inner,
+                    .after_cd = std.mem.eql(u8, prev_word, "cd"),
+                    .after_redirect = redirect_next or std.mem.eql(u8, prev_word, "tee") or std.mem.eql(u8, prev_word, "-a"),
+                });
+                redirect_next = false;
+                prev_word = quoted.inner;
+                i = quoted.end;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
         if (isSeparator(b)) {
             i += 1;
             continue;
@@ -277,6 +293,32 @@ fn scanTokens(alloc: Allocator, command: []const u8) !std.ArrayList(Token) {
         prev_word = word;
     }
     return tokens;
+}
+
+const QuotedToken = struct {
+    inner_start: usize,
+    inner: []const u8,
+    end: usize,
+};
+
+fn quotedSinglePath(command: []const u8, start: usize) ?QuotedToken {
+    const quote = command[start];
+    const opposite: u8 = if (quote == '"') '\'' else '"';
+    var j = start + 1;
+    while (j < command.len) : (j += 1) {
+        const c = command[j];
+        if (c == quote) {
+            return .{
+                .inner_start = start + 1,
+                .inner = command[start + 1 .. j],
+                .end = j + 1,
+            };
+        }
+        if (c == opposite or c == '\n' or c == '\r' or c == ';' or c == '|' or c == '&' or c == '<' or c == '>' or c == '(' or c == ')') {
+            return null;
+        }
+    }
+    return null;
 }
 
 fn isSeparator(b: u8) bool {
@@ -328,8 +370,7 @@ const ReadResult = union(enum) { text: []u8, missing, skip };
 /// Lee el archivo si es texto chico. `skip` cubre carpetas, binarios,
 /// archivos grandes y cualquier error que no sea "no existe".
 fn readSmallText(alloc: Allocator, abs: []const u8) !ReadResult {
-    var threaded = std.Io.Threaded.init(alloc, .{});
-    defer threaded.deinit();
+    var threaded: std.Io.Threaded = .init_single_threaded;
     const io = threaded.io();
     // Solo archivos regulares: leer /dev/stdin, una tty o un FIFO que el
     // comando nombre bloquearía la TUI esperando datos que nunca llegan.
@@ -351,9 +392,9 @@ fn readSmallText(alloc: Allocator, abs: []const u8) !ReadResult {
 }
 
 fn parentExists(alloc: Allocator, abs: []const u8) bool {
+    _ = alloc;
     const parent = std.fs.path.dirname(abs) orelse return false;
-    var threaded = std.Io.Threaded.init(alloc, .{});
-    defer threaded.deinit();
+    var threaded: std.Io.Threaded = .init_single_threaded;
     const io = threaded.io();
     var dir = std.Io.Dir.cwd().openDir(io, parent, .{}) catch return false;
     dir.close(io);

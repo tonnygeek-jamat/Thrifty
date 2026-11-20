@@ -205,8 +205,11 @@ pub const InteractiveAgent = struct {
             .yolo, .human => return false,
             .confirm => {},
         }
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const scratch = arena.allocator();
         for (self.config.whitelist_actions) |pattern| {
-            if (regexlite.findFirst(std.heap.page_allocator, pattern, command) catch null) |m| {
+            if (regexlite.findFirst(scratch, pattern, command) catch null) |m| {
                 if (m.whole.start == 0) return false;
             }
         }
@@ -269,7 +272,11 @@ pub const InteractiveAgent = struct {
         const q = try std.fmt.allocPrint(alloc, "Execute {d} action(s)? ", .{commands.len});
         self.write(q);
         const answer = try self.readLine(alloc);
-        if (answer.len == 0 or std.mem.eql(u8, answer, "/y")) return;
+        if (answer.len == 0) return;
+        if (std.mem.eql(u8, answer, "/y")) {
+            self.config.mode = .yolo;
+            return;
+        }
         if (std.mem.eql(u8, answer, "/u")) {
             self.config.mode = .human;
             const msgs = try alloc.alloc(Value, 1);
@@ -397,18 +404,23 @@ pub const InteractiveAgent = struct {
         }
 
         var outputs: std.ArrayList(Value) = .empty;
+        var pending_interrupt: ?exceptions.Interrupt = null;
         for (actions) |action| {
             var cmd: std.json.ObjectMap = .empty;
             try cmd.put(alloc, "command", action.object.get("command") orelse Value{ .string = "" });
             const out = try self.environment.execute(alloc, .{ .object = cmd }, "", null, &self.ib);
-            if (self.ib.take()) |interrupt| {
-                self.exit_messages = interrupt.messages;
-                return interrupt.err;
-            }
             try outputs.append(alloc, out);
+            if (self.ib.take()) |interrupt| {
+                pending_interrupt = interrupt;
+                break;
+            }
         }
         const obs = try self.model.formatObservationMessages(alloc, msg, outputs.items, null);
         try self.addMessages(alloc, obs);
+        if (pending_interrupt) |interrupt| {
+            self.exit_messages = interrupt.messages;
+            return interrupt.err;
+        }
     }
 
     fn addMessagesRaw(self: *InteractiveAgent, alloc: std.mem.Allocator, msgs: []const Value) !void {

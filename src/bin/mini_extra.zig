@@ -141,48 +141,107 @@ fn parseBenchFlags(a: std.mem.Allocator, args: []const []const u8) !BenchFlags {
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const s2 = args[i];
-        if (std.mem.eql(u8, s2, "-h") or std.mem.eql(u8, s2, "--help")) {
+        var eq_val: ?[]const u8 = null;
+        var name: []const u8 = s2;
+        if (std.mem.startsWith(u8, s2, "--")) {
+            if (std.mem.indexOfScalar(u8, s2, '=')) |eq| {
+                name = s2[0..eq];
+                eq_val = s2[eq + 1 ..];
+            }
+        }
+        if (std.mem.eql(u8, name, "-h") or std.mem.eql(u8, name, "--help")) {
             f.help = true;
-        } else if (std.mem.eql(u8, s2, "--subset") and i + 1 < args.len) {
-            i += 1;
-            f.subset = args[i];
-        } else if (std.mem.eql(u8, s2, "--split") and i + 1 < args.len) {
-            i += 1;
-            f.split = args[i];
-        } else if (std.mem.eql(u8, s2, "--slice") and i + 1 < args.len) {
-            i += 1;
-            f.slice_spec = args[i];
-        } else if (std.mem.eql(u8, s2, "--filter") and i + 1 < args.len) {
-            i += 1;
-            f.filter_spec = args[i];
-        } else if (std.mem.eql(u8, s2, "--shuffle")) {
-            f.shuffle = true;
-        } else if ((std.mem.eql(u8, s2, "-o") or std.mem.eql(u8, s2, "--output") or std.mem.eql(u8, s2, "--output-path")) and i + 1 < args.len) {
-            i += 1;
-            f.output = args[i];
-        } else if ((std.mem.eql(u8, s2, "-w") or std.mem.eql(u8, s2, "--workers")) and i + 1 < args.len) {
-            i += 1;
-            f.workers = std.fmt.parseInt(u32, args[i], 10) catch 1;
-        } else if ((std.mem.eql(u8, s2, "-m") or std.mem.eql(u8, s2, "--model") or std.mem.eql(u8, s2, "--model-name")) and i + 1 < args.len) {
-            i += 1;
-            f.model = args[i];
-        } else if (std.mem.eql(u8, s2, "--model-class") and i + 1 < args.len) {
-            i += 1;
-            f.model_class = args[i];
-        } else if (std.mem.eql(u8, s2, "--redo-existing")) {
+        } else if (std.mem.eql(u8, name, "--subset")) {
+            if (eq_val) |v| {
+                f.subset = v;
+            } else if (i + 1 < args.len) {
+                i += 1;
+                f.subset = args[i];
+            }
+        } else if (std.mem.eql(u8, name, "--split")) {
+            if (eq_val) |v| {
+                f.split = v;
+            } else if (i + 1 < args.len) {
+                i += 1;
+                f.split = args[i];
+            }
+        } else if (std.mem.eql(u8, name, "--slice")) {
+            if (eq_val) |v| {
+                f.slice_spec = v;
+            } else if (i + 1 < args.len) {
+                i += 1;
+                f.slice_spec = args[i];
+            }
+        } else if (std.mem.eql(u8, name, "--filter")) {
+            if (eq_val) |v| {
+                f.filter_spec = v;
+            } else if (i + 1 < args.len) {
+                i += 1;
+                f.filter_spec = args[i];
+            }
+        } else if (std.mem.eql(u8, name, "--shuffle")) {
+            f.shuffle = if (eq_val) |v|
+                !(std.ascii.eqlIgnoreCase(v, "false") or std.mem.eql(u8, v, "0"))
+            else
+                true;
+        } else if (std.mem.eql(u8, name, "-o") or std.mem.eql(u8, name, "--output") or std.mem.eql(u8, name, "--output-path")) {
+            if (eq_val) |v| {
+                f.output = v;
+            } else if (i + 1 < args.len) {
+                i += 1;
+                f.output = args[i];
+            }
+        } else if (std.mem.eql(u8, name, "-w") or std.mem.eql(u8, name, "--workers")) {
+            if (eq_val) |v| {
+                f.workers = std.fmt.parseInt(u32, v, 10) catch 1;
+            } else if (i + 1 < args.len) {
+                i += 1;
+                f.workers = std.fmt.parseInt(u32, args[i], 10) catch 1;
+            }
+        } else if (std.mem.eql(u8, name, "-m") or std.mem.eql(u8, name, "--model") or std.mem.eql(u8, name, "--model-name")) {
+            if (eq_val) |v| {
+                f.model = v;
+            } else if (i + 1 < args.len) {
+                i += 1;
+                f.model = args[i];
+            }
+        } else if (std.mem.eql(u8, name, "--model-class")) {
+            if (eq_val) |v| {
+                f.model_class = v;
+            } else if (i + 1 < args.len) {
+                i += 1;
+                f.model_class = args[i];
+            }
+        } else if (std.mem.eql(u8, name, "--redo-existing")) {
             f.redo_existing = true;
-        } else if ((std.mem.eql(u8, s2, "-c") or std.mem.eql(u8, s2, "--config")) and i + 1 < args.len) {
-            i += 1;
-            try f.specs.append(a, args[i]);
-        } else if (std.mem.eql(u8, s2, "--environment-class") and i + 1 < args.len) {
-            i += 1;
-            f.environment_class = args[i];
-        } else if ((std.mem.eql(u8, s2, "-i") or std.mem.eql(u8, s2, "--instance")) and i + 1 < args.len) {
-            i += 1;
-            f.instance_spec = args[i];
-        } else if (std.mem.eql(u8, s2, "--instances-file") and i + 1 < args.len) {
-            i += 1;
-            f.instances_file = args[i];
+        } else if (std.mem.eql(u8, name, "-c") or std.mem.eql(u8, name, "--config")) {
+            if (eq_val) |v| {
+                try f.specs.append(a, v);
+            } else if (i + 1 < args.len) {
+                i += 1;
+                try f.specs.append(a, args[i]);
+            }
+        } else if (std.mem.eql(u8, name, "--environment-class")) {
+            if (eq_val) |v| {
+                f.environment_class = v;
+            } else if (i + 1 < args.len) {
+                i += 1;
+                f.environment_class = args[i];
+            }
+        } else if (std.mem.eql(u8, name, "-i") or std.mem.eql(u8, name, "--instance")) {
+            if (eq_val) |v| {
+                f.instance_spec = v;
+            } else if (i + 1 < args.len) {
+                i += 1;
+                f.instance_spec = args[i];
+            }
+        } else if (std.mem.eql(u8, name, "--instances-file")) {
+            if (eq_val) |v| {
+                f.instances_file = v;
+            } else if (i + 1 < args.len) {
+                i += 1;
+                f.instances_file = args[i];
+            }
         }
     }
     return f;
@@ -291,7 +350,7 @@ fn configCmd(a: std.mem.Allocator, io: *cli.CliIo, env: *miniswe.EnvMap, args: [
     };
     if (eql(cmd, "setup")) {
         try run_config.setup(a, cfg_io, gcf, env);
-        try miniswe.loadGlobalDotenv(a, gcf, env, false);
+        try miniswe.loadGlobalDotenv(a, gcf, env, true);
         return 0;
     }
     if (eql(cmd, "set")) {
@@ -311,7 +370,7 @@ fn configCmd(a: std.mem.Allocator, io: *cli.CliIo, env: *miniswe.EnvMap, args: [
         }
         if (key.len == 0) return 1;
         try run_config.setKey(a, gcf, key, val);
-        try miniswe.loadGlobalDotenv(a, gcf, env, false);
+        try miniswe.loadGlobalDotenv(a, gcf, env, true);
         return 0;
     }
     if (eql(cmd, "unset")) {
@@ -324,7 +383,7 @@ fn configCmd(a: std.mem.Allocator, io: *cli.CliIo, env: *miniswe.EnvMap, args: [
         }
         if (key.len == 0) return 1;
         try run_config.unsetKey(a, gcf, key);
-        try miniswe.loadGlobalDotenv(a, gcf, env, false);
+        try miniswe.loadGlobalDotenv(a, gcf, env, true);
         return 0;
     }
     if (eql(cmd, "edit")) {
@@ -340,13 +399,21 @@ fn configCmd(a: std.mem.Allocator, io: *cli.CliIo, env: *miniswe.EnvMap, args: [
 }
 
 fn inspectCmd(a: std.mem.Allocator, io: *cli.CliIo, args: []const []const u8) !u8 {
-    if (hasHelp(args)) {
-        io.write(INSPECTOR_HELP);
-        return 0;
+    var after_double_dash = false;
+    for (args) |s| {
+        if (eql(s, "--")) break;
+        if (eql(s, "-h") or eql(s, "--help")) {
+            io.write(INSPECTOR_HELP);
+            return 0;
+        }
     }
     var path: ?[]const u8 = null;
     for (args) |s| {
-        if (std.mem.startsWith(u8, s, "-")) continue;
+        if (!after_double_dash and eql(s, "--")) {
+            after_double_dash = true;
+            continue;
+        }
+        if (!after_double_dash and std.mem.startsWith(u8, s, "-")) continue;
         path = s;
         break;
     }

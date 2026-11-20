@@ -38,6 +38,8 @@ const discarded_sgr_mouse_stage: u8 = 13;
 const discarded_x10_mouse_stage: u8 = 14;
 const control_sequence_discard_stage: u8 = 15;
 const kitty_escape_event_type_stage: u8 = 16;
+const kitty_keycode_subparam_stage: u8 = 17;
+const kitty_text_subparam_stage: u8 = 18;
 const sgr_mouse_max_bytes: u8 = 18;
 const control_sequence_discard_max_bytes: u16 = 32;
 const kitty_up_key: u16 = 57352;
@@ -245,11 +247,11 @@ fn kittyUnicodeKeyAction(keycode: u16, modifiers: u16, meta_prefixed: bool) Inpu
         if (keycode == 'e' or keycode == 'E') return composerMove(.line_end, mods);
         if (keycode == 'f' or keycode == 'F') return composerMove(.character_right, mods);
     }
-    if (keycode == 'b' and (mods & alt_modifier) != 0) {
+    if ((keycode == 'b' or keycode == 'B') and (mods & alt_modifier) != 0) {
         if ((mods & shift_modifier) != 0) return composerMove(.word_left, mods);
         return .word_left;
     }
-    if (keycode == 'f' and (mods & alt_modifier) != 0) {
+    if ((keycode == 'f' or keycode == 'F') and (mods & alt_modifier) != 0) {
         if ((mods & shift_modifier) != 0) return composerMove(.word_right, mods);
         return .word_right;
     }
@@ -608,6 +610,11 @@ pub fn consumeInputEscapeByteWithMouse(
                 return null;
             }
 
+            if (byte == ':') {
+                setBaseEscapeStage(stage, kitty_keycode_subparam_stage);
+                return null;
+            }
+
             if (byte == ';') {
                 param2.* = param.*;
                 param.* = 0;
@@ -770,6 +777,43 @@ pub fn consumeInputEscapeByteWithMouse(
                 param.* = (param.* & 0xFFF0) | @min(event_digits, 0x0F);
                 return null;
             }
+            if (byte == ';') {
+                setBaseEscapeStage(stage, kitty_text_subparam_stage);
+                return null;
+            }
+            if (byte == 'u') {
+                const meta_prefixed = hasMetaPrefix(stage.*);
+                const keycode = param2.*;
+                const modifiers = param.* >> 4;
+                const event_type = param.* & 0x0F;
+                resetMouseEscapeDecode(stage, param, param2, mouse);
+                if (event_type == 1 or event_type == 2) {
+                    return kittyUnicodeKeyAction(keycode, modifiers, meta_prefixed);
+                }
+                return .ignore;
+            }
+            return beginControlSequenceDiscard(stage, param, param2, mouse, byte);
+        },
+        // Kitty keycode subparameters (`keycode:shifted:base`): keep primary `param.*`.
+        kitty_keycode_subparam_stage => {
+            if ((byte >= '0' and byte <= '9') or byte == ':') return null;
+            if (byte == ';') {
+                param2.* = param.*;
+                param.* = 0;
+                setBaseEscapeStage(stage, 5);
+                return null;
+            }
+            if (byte == 'u') {
+                const meta_prefixed = hasMetaPrefix(stage.*);
+                const value = param.*;
+                resetMouseEscapeDecode(stage, param, param2, mouse);
+                return kittyUnicodeKeyAction(value, 0, meta_prefixed);
+            }
+            return beginControlSequenceDiscard(stage, param, param2, mouse, byte);
+        },
+        // Optional Kitty 3rd `;text-codepoints` parameter after `modifier:event-type`.
+        kitty_text_subparam_stage => {
+            if ((byte >= '0' and byte <= '9') or byte == ':') return null;
             if (byte == 'u') {
                 const meta_prefixed = hasMetaPrefix(stage.*);
                 const keycode = param2.*;

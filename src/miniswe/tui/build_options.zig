@@ -4,6 +4,6 @@
 //! estáticos: la versión del clon de Thrifty. Si el build de Thrifty
 //! quiere inyectar la versión real, este archivo es el punto de reemplazo.
 
-pub const app_version = "0.1.0";
+pub const app_version = "2.4.6";
 pub const git_commit = "unknown";
 pub const update_channel = "stable";

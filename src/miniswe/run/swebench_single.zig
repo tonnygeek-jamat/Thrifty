@@ -20,13 +20,12 @@ pub fn defaultOutputPath(alloc: std.mem.Allocator, env: *EnvMap) ![]const u8 {
 }
 
 pub fn selectInstance(alloc: std.mem.Allocator, instances: []const Value, spec: []const u8) !Value {
-    _ = alloc;
     // spec numerico: indice sobre los ids ORDENADOS
     if (std.fmt.parseInt(usize, spec, 10)) |idx| {
         var ids: std.ArrayList([]const u8) = .empty;
-        const arena_alloc = std.heap.page_allocator;
+        defer ids.deinit(alloc);
         for (instances) |v| {
-            ids.append(arena_alloc, litellm.strOf(v.object.get("instance_id"))) catch {};
+            try ids.append(alloc, litellm.strOf(v.object.get("instance_id")));
         }
         std.mem.sort([]const u8, ids.items, {}, struct {
             fn lt(_: void, a: []const u8, b: []const u8) bool {
@@ -153,6 +152,7 @@ pub fn runSingleWithInstances(alloc: std.mem.Allocator, opts: RunSingleOptions) 
 
     var fallback_env: ?std.process.Environ.Map = null;
     if (opts.env_map == null) fallback_env = std.process.Environ.Map.init(alloc);
+    defer if (fallback_env) |*fe| fe.deinit();
     const env_ptr: *std.process.Environ.Map = opts.env_map orelse &fallback_env.?;
     var config = try buildConfig(alloc, .{
         .config_specs = opts.config_specs,

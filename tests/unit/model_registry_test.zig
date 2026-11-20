@@ -211,6 +211,43 @@ test "getModel: anthropic inyecta set_cache_control=default_end SOLO donde el ca
     try std.testing.expect(mcfg.object.get("set_cache_control") == null);
 }
 
+// El catálogo trae alias sin el prefijo `claude-` (fable-5-2, fable-5.1…).
+// Sin reconocerlos, esas sesiones viajaban SIN puntos de cache y sin el aviso
+// de cache vencido (auditoría 2026-11-12).
+test "isAnthropicModelName: los alias de la familia Claude sin prefijo también" {
+    for ([_][]const u8{ "fable-5-2", "fable-5.2", "fable-5-1", "fable-5.1", "Fable-5-2", "haiku-5-5", "mythos-5" }) |alias| {
+        if (!models.isAnthropicModelName(alias)) {
+            std.debug.print("\n--- no se reconoce como Anthropic: {s}\n", .{alias});
+            return error.AliasNotRecognized;
+        }
+    }
+    // Ningún otro modelo del catálogo cambia de bando.
+    for ([_][]const u8{ "glm-5.3-flash", "zai/glm-5.3", "k3", "k3.1-pro", "gemini-3-flash", "gpt-5.5", "deepseek/deepseek-v4-flash", "muse-wonder-full-1.0" }) |other| {
+        try std.testing.expect(!models.isAnthropicModelName(other));
+    }
+    // Todos los ids del catálogo con «fable» en el nombre son de Anthropic.
+    for (models.model_registry.entries) |entry| {
+        if (std.mem.indexOf(u8, entry.id, "fable") != null) try std.testing.expect(models.isAnthropicModelName(entry.id));
+    }
+}
+
+test "getModel: el alias fable-5-2 recibe set_cache_control como su nombre completo" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "fable-5-2", "claude-fable-5-2" }) |name| {
+        const cfg = try helpers.parseJson(a, try std.fmt.allocPrint(a, "{{\"model_class\":\"litellm\",\"model_name\":\"{s}\",\"model_kwargs\":{{}}}}", .{name}));
+        const model = try models.getModel(a, null, &cfg, null, .{});
+        const dumped = try model.serialize(a);
+        const mcfg = dumped.object.get("info").?.object.get("config").?.object.get("model").?;
+        const mode = mcfg.object.get("set_cache_control") orelse {
+            std.debug.print("\n--- {s}: sin set_cache_control\n", .{name});
+            return error.NoCacheControlForAlias;
+        };
+        try std.testing.expectEqualStrings("default_end", helpers.str(mode));
+    }
+}
+
 test "getModel: set_cache_control explícito en config NO se pisa" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -303,4 +340,112 @@ test "notice de error: nombra el motivo real y el mensaje del proveedor" {
     // Sin texto reconocible: el formato de siempre, sin explicación inventada.
     const plain = try registry.apiErrorLine(a, "InternalServerError", "HTTP 500: boom");
     try std.testing.expectEqualStrings("API: InternalServerError — el turno se cerró; reintenta", plain);
+}
+
+test "Gemini: sufijos thinking de cliproxy, búsqueda nativa 3+ y capabilities" {
+    const hydrogen = registry.find("gemini-4-hydrogen(xhigh)") orelse return error.TestExpectedEntry;
+    try std.testing.expectEqualStrings("gemini-4-hydrogen", hydrogen.id);
+    try std.testing.expectEqual(@as(u32, 262_144), hydrogen.max_output);
+    try std.testing.expect(hydrogen.supports_web_search);
+    try std.testing.expectEqual(@as(usize, 4), hydrogen.efforts.len);
+    try std.testing.expectEqualStrings("extra", hydrogen.efforts[3]);
+
+    const hydrogen_xhigh = registry.find("gemini-4-hydrogen-xhigh") orelse return error.TestExpectedEntry;
+    try std.testing.expectEqual(@as(u32, 262_144), hydrogen_xhigh.max_output);
+    try std.testing.expectEqual(@as(usize, 4), hydrogen_xhigh.efforts.len);
+    try std.testing.expectEqualStrings("extra", hydrogen_xhigh.efforts[3]);
+
+    const hydrogen_high = registry.find("gemini-4-hydrogen-high") orelse return error.TestExpectedEntry;
+    try std.testing.expectEqual(@as(u32, 262_144), hydrogen_high.max_output);
+    try std.testing.expectEqual(@as(usize, 3), hydrogen_high.efforts.len);
+    try std.testing.expectEqualStrings("high", hydrogen_high.efforts[2]);
+
+    const hydrogen_sonar = registry.find("gemini-4-hydrogen-sonar") orelse return error.TestExpectedEntry;
+    try std.testing.expectEqual(@as(u32, 65_536), hydrogen_sonar.max_output);
+    try std.testing.expectEqual(@as(usize, 3), hydrogen_sonar.efforts.len);
+
+    const budget = registry.find("gemini/gemini-3-flash(8192)") orelse return error.TestExpectedEntry;
+    try std.testing.expectEqualStrings("gemini-3-flash", budget.id);
+
+    try std.testing.expect(registry.supportsNativeWebSearch("gemini-4-hydrogen"));
+    try std.testing.expect(registry.supportsNativeWebSearch("gemini-10-pro"));
+    try std.testing.expect(!registry.supportsNativeWebSearch("gemini-2.5-flash"));
+    try std.testing.expect(!registry.supportsNativeWebSearch("claude-opus-5-5"));
+}
+
+test "OpenAI/Codex: gpt-6.1-sol y gpt-5.6-sol en cliproxy, efforts sin none e isOpenAIModelName" {
+    const sol61 = registry.find("gpt-6.1-sol") orelse return error.TestExpectedEntry;
+    try std.testing.expectEqual(registry.Route.cliproxy, sol61.route);
+    try std.testing.expectEqual(@as(u32, 1050000), sol61.context_window);
+    try std.testing.expectEqual(@as(usize, 5), sol61.efforts.len);
+    try std.testing.expectEqualStrings("low", sol61.efforts[0]);
+    try std.testing.expectEqualStrings("max", sol61.efforts[4]);
+
+    const sol61_prefixed = registry.find("openai/gpt-6.1-sol(xhigh)") orelse return error.TestExpectedEntry;
+    try std.testing.expectEqualStrings("gpt-6.1-sol", sol61_prefixed.id);
+    try std.testing.expectEqual(registry.Route.cliproxy, sol61_prefixed.route);
+
+    const astra62 = registry.find("gpt-6.2-astra") orelse return error.TestExpectedEntry;
+    try std.testing.expectEqual(registry.Route.cliproxy, astra62.route);
+    try std.testing.expectEqual(@as(u32, 1050000), astra62.context_window);
+    try std.testing.expectEqual(@as(u32, 128000), astra62.max_output);
+    try std.testing.expect(astra62.vision);
+    try std.testing.expectEqual(@as(usize, 5), astra62.efforts.len);
+    try std.testing.expectEqualStrings("max", astra62.efforts[4]);
+
+    const sol62 = registry.find("openai/gpt-6.2-sol(max)") orelse return error.TestExpectedEntry;
+    try std.testing.expectEqualStrings("gpt-6.2-sol", sol62.id);
+    try std.testing.expectEqual(registry.Route.cliproxy, sol62.route);
+    try std.testing.expectEqual(@as(u32, 1050000), sol62.context_window);
+    try std.testing.expectEqual(@as(u32, 128000), sol62.max_output);
+    try std.testing.expectEqual(@as(usize, 5), sol62.efforts.len);
+
+    const sol56 = registry.find("gpt-5.6-sol") orelse return error.TestExpectedEntry;
+    try std.testing.expectEqual(registry.Route.cliproxy, sol56.route);
+    try std.testing.expectEqual(@as(usize, 5), sol56.efforts.len);
+
+    try std.testing.expect(registry.isOpenAIModelName("gpt-6.2-astra"));
+    try std.testing.expect(registry.isOpenAIModelName("gpt-6.2-sol(xhigh)"));
+    try std.testing.expect(registry.isOpenAIModelName("gpt-6.1-sol"));
+    try std.testing.expect(registry.isOpenAIModelName("gpt-6.1-sol(xhigh)"));
+    try std.testing.expect(registry.isOpenAIModelName("openai/gpt-6-astra"));
+    try std.testing.expect(registry.isOpenAIModelName("tonnygeek/gpt-5.6-sol"));
+    try std.testing.expect(registry.isOpenAIModelName("codex-auto-review"));
+    try std.testing.expect(registry.isOpenAIModelName("o3"));
+    try std.testing.expect(registry.isOpenAIModelName("o4-mini"));
+    try std.testing.expect(!registry.isOpenAIModelName("openai/fake"));
+    try std.testing.expect(!registry.isOpenAIModelName("openai/fake-cache"));
+    try std.testing.expect(!registry.isOpenAIModelName("gpt-oss-120b-medium"));
+    try std.testing.expect(!registry.isOpenAIModelName("tonnygeek/gpt-oss-120b-medium"));
+    try std.testing.expect(!registry.isOpenAIModelName("gemini-4-hydrogen"));
+}
+
+test "DeepSeek: catalogo vivo (deepseek-flash y deepseek-v4-pro), off e isDeepSeekModelName" {
+    const flash = registry.find("deepseek-flash") orelse return error.TestExpectedEntry;
+    try std.testing.expectEqual(registry.Route.deepseek, flash.route);
+    try std.testing.expectEqual(@as(u32, 1_048_576), flash.context_window);
+    try std.testing.expectEqual(@as(u32, 393_216), flash.max_output);
+    try std.testing.expect(flash.vision);
+    try std.testing.expectEqual(@as(usize, 4), flash.efforts.len);
+    try std.testing.expectEqualStrings("off", flash.efforts[0]);
+    try std.testing.expectEqualStrings("max", flash.efforts[3]);
+
+    const prefixed_flash = registry.find("deepseek/deepseek-flash") orelse return error.TestExpectedEntry;
+    try std.testing.expectEqualStrings("deepseek-flash", prefixed_flash.id);
+
+    const pro = registry.find("deepseek-v4-pro") orelse return error.TestExpectedEntry;
+    try std.testing.expectEqual(registry.Route.deepseek, pro.route);
+    try std.testing.expectEqual(@as(u32, 1_048_576), pro.context_window);
+    try std.testing.expect(!pro.vision);
+    try std.testing.expectEqual(@as(usize, 4), pro.efforts.len);
+
+    try std.testing.expect(registry.isDeepSeekModelName("deepseek-flash"));
+    try std.testing.expect(registry.isDeepSeekModelName("deepseek/deepseek-flash"));
+    try std.testing.expect(registry.isDeepSeekModelName("deepseek/r1"));
+    try std.testing.expect(registry.isDeepSeekModelName("deepseek-v4.1-flash"));
+    try std.testing.expect(registry.isDeepSeekModelName("deepseek-v4-pro(max)"));
+    try std.testing.expect(!registry.isDeepSeekModelName("openrouter/deepseek/deepseek-r1"));
+    try std.testing.expect(!registry.isDeepSeekModelName("groq/deepseek-r1-distill"));
+    try std.testing.expect(!registry.isDeepSeekModelName("gemini-4-hydrogen"));
+    try std.testing.expect(!registry.isDeepSeekModelName(""));
 }

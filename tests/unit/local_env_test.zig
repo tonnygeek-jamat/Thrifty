@@ -267,3 +267,94 @@ test "serialize: environment_type completo estilo Python y config dump" {
     try std.testing.expectEqual(@as(i64, 30), helpers.i64v(ec.object.get("timeout").?));
     try helpers.expectJsonEq(try helpers.parseJson(a, "{}"), ec.object.get("env").?);
 }
+
+test "procrun: LiveProgress mide salida, subproceso activo y copyFirstLivePath prefiere foreground" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const procrun = miniswe.procrun;
+
+    var bg_abort = std.atomic.Value(bool).init(false);
+    const Bg = struct {
+        abort: *const std.atomic.Value(bool),
+        fn run(flag: *const std.atomic.Value(bool)) void {
+            var empty = [_]?[*:0]const u8{null};
+            var ba = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer ba.deinit();
+            _ = procrun.runSessionAbortableOpts(ba.allocator(), &.{ "/bin/sh", "-c", "sleep 2" }, "", &empty, 5, true, .{
+                .abort = flag,
+                .role = .background,
+            }) catch {};
+        }
+    };
+    const bg_th = try std.Thread.spawn(.{}, Bg.run, .{&bg_abort});
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    defer {
+        bg_abort.store(true, .release);
+        bg_th.join();
+    }
+
+    var wait_bg: usize = 0;
+    while (procrun.liveGroupCount() == 0 and wait_bg < 100) : (wait_bg += 1) {
+        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(10), .awake) catch {};
+    }
+    var bg_path_buf: [96]u8 = undefined;
+    const bg_path = try a.dupe(u8, procrun.copyFirstLivePath(&bg_path_buf).?);
+
+    var lp = procrun.LiveProgress{};
+    var fg_abort = std.atomic.Value(bool).init(false);
+    const Fg = struct {
+        progress: *procrun.LiveProgress,
+        abort: *const std.atomic.Value(bool),
+        fn run(self: @This()) void {
+            var empty = [_]?[*:0]const u8{null};
+            var fa = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer fa.deinit();
+            _ = procrun.runSessionAbortableOpts(
+                fa.allocator(),
+                &.{ "/bin/sh", "-c", "printf 'linea-uno\\n' && python3 -c 'import time; time.sleep(0.8)'" },
+                "",
+                &empty,
+                5,
+                true,
+                .{ .abort = self.abort, .progress = self.progress, .role = .foreground },
+            ) catch {};
+        }
+    };
+    const fg_th = try std.Thread.spawn(.{}, Fg.run, .{Fg{ .progress = &lp, .abort = &fg_abort }});
+    var fg_joined = false;
+    defer if (!fg_joined) {
+        fg_abort.store(true, .release);
+        fg_th.join();
+    };
+
+    var observed = lp.snapshot();
+    var fg_selected: []const u8 = "";
+    var polls: usize = 0;
+    while (polls < 60) : (polls += 1) {
+        observed = lp.snapshot();
+        var sel_buf: [96]u8 = undefined;
+        if (procrun.copyFirstLivePath(&sel_buf)) |sel| {
+            if (!std.mem.eql(u8, sel, bg_path)) {
+                fg_selected = try a.dupe(u8, sel);
+                if (observed.output_bytes >= 10 and observed.childName().len > 0) break;
+            }
+        }
+        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(25), .awake) catch {};
+    }
+
+    try std.testing.expect(observed.active);
+    try std.testing.expect(observed.pid > 0);
+    try std.testing.expect(observed.output_bytes >= 10);
+    try std.testing.expect(fg_selected.len > 0);
+    try std.testing.expectEqualStrings(observed.outPath(), fg_selected);
+    try std.testing.expect(!std.mem.eql(u8, fg_selected, bg_path));
+    try std.testing.expect(observed.childName().len > 0);
+
+    fg_th.join();
+    fg_joined = true;
+    try std.testing.expect(!lp.snapshot().active);
+    bg_abort.store(true, .release);
+}

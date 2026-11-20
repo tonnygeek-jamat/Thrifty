@@ -95,6 +95,23 @@ pub fn truecolorSupportedForValues(colorterm: ?[]const u8, term_program: ?[]cons
     return true;
 }
 
+pub const ColorProfile = enum { truecolor, ansi256, none };
+
+pub fn colorProfileForValues(
+    no_color: ?[]const u8,
+    clicolor_force: ?[]const u8,
+    colorterm: ?[]const u8,
+    term_program: ?[]const u8,
+) ColorProfile {
+    const forced = if (clicolor_force) |value| (value.len > 0 and !std.mem.eql(u8, value, "0")) else false;
+    if (!forced) {
+        if (no_color) |value| {
+            if (value.len > 0) return .none;
+        }
+    }
+    return if (truecolorSupportedForValues(colorterm, term_program)) .truecolor else .ansi256;
+}
+
 test "truecolorSupportedForValues honors COLORTERM over program name" {
     try std.testing.expect(truecolorSupportedForValues("truecolor", "Apple_Terminal"));
 }

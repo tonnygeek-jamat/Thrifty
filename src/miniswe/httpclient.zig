@@ -50,7 +50,8 @@ fn hostOf(uri: std.Uri) []const u8 {
 
 fn localHost(host: []const u8) bool {
     if (std.ascii.eqlIgnoreCase(host, "localhost") or std.ascii.eqlIgnoreCase(host, "::1")) return true;
-    if (std.mem.endsWith(u8, host, ".localhost")) return true;
+    const suffix = ".localhost";
+    if (host.len > suffix.len and std.ascii.eqlIgnoreCase(host[host.len - suffix.len ..], suffix)) return true;
     var octets: [4]u8 = undefined;
     var count: usize = 0;
     var parts = std.mem.splitScalar(u8, host, '.');
@@ -64,12 +65,17 @@ fn localHost(host: []const u8) bool {
 }
 
 fn noProxyEntry(entry_in: []const u8) []const u8 {
-    var entry = entry_in;
+    const entry = entry_in;
     if (entry.len > 0 and entry[0] == '[') {
         const end = std.mem.indexOfScalar(u8, entry, ']') orelse return entry[1..];
         return entry[1..end];
     }
-    if (std.mem.indexOfScalar(u8, entry, ':')) |colon| return entry[0..colon];
+    if (std.mem.indexOfScalar(u8, entry, ':')) |first_colon| {
+        // Solo host:port trae un único ':'; IPv6 sin corchetes lleva más de uno.
+        if (std.mem.indexOfScalarPos(u8, entry, first_colon + 1, ':') == null) {
+            return entry[0..first_colon];
+        }
+    }
     return entry;
 }
 
@@ -273,6 +279,8 @@ fn race(
     }
 }
 
+const max_response_bytes: usize = 64 * 1024 * 1024;
+
 fn fetchOnce(
     alloc: std.mem.Allocator,
     client: *std.http.Client,
@@ -285,7 +293,9 @@ fn fetchOnce(
 ) FetchResult {
     if (method == .POST) return postOnce(alloc, client, url, payload orelse "", opts, progress, activity);
     var aw = std.Io.Writer.Allocating.init(alloc);
+    errdefer aw.deinit();
     const extra = try alloc.alloc(std.http.Header, opts.headers.len);
+    defer alloc.free(extra);
     for (opts.headers, 0..) |h, i| extra[i] = .{ .name = h.name, .value = h.value };
 
     // El GET sigue por client.fetch: dataset.zig necesita sus redirecciones.
@@ -300,7 +310,8 @@ fn fetchOnce(
             .user_agent = .{ .override = opts.user_agent },
         },
     });
-    return .{ .status = @backingInt(res.status), .body = try alloc.dupe(u8, aw.written()) };
+    if (aw.written().len > max_response_bytes) return error.ResponseTooLarge;
+    return .{ .status = @backingInt(res.status), .body = try aw.toOwnedSlice() };
 }
 
 /// Causa de un `error.ReadFailed` del cuerpo. Con el head ya leído, la
@@ -334,6 +345,7 @@ fn postOnce(
     activity: ?*Activity,
 ) FetchResult {
     const extra = try alloc.alloc(std.http.Header, opts.headers.len);
+    defer alloc.free(extra);
     for (opts.headers, 0..) |h, i| extra[i] = .{ .name = h.name, .value = h.value };
 
     const uri = try std.Uri.parse(url);
@@ -377,6 +389,7 @@ fn postOnce(
     }
 
     var aw = std.Io.Writer.Allocating.init(alloc);
+    errdefer aw.deinit();
     const decompress_buffer: []u8 = switch (response.head.content_encoding) {
         .identity => &.{},
         .zstd => try alloc.alloc(u8, std.compress.zstd.default_window_len),
@@ -393,12 +406,14 @@ fn postOnce(
     // streamRemaining: se lee hasta EndOfStream).
     while (true) {
         const before = aw.written().len;
-        _ = reader.stream(&aw.writer, .unlimited) catch |err| switch (err) {
+        const limit = max_response_bytes -| before;
+        _ = reader.stream(&aw.writer, .limited(limit + 1)) catch |err| switch (err) {
             error.EndOfStream => break,
             error.ReadFailed => return readFailure(&response),
             else => |e| return e,
         };
         const written = aw.written();
+        if (written.len > max_response_bytes) return error.ResponseTooLarge;
         if (written.len > before) {
             touchActivity(activity);
             if (opts.body_sink) |sink| sink.write(sink.ctx, written[before..]);
@@ -407,7 +422,7 @@ fn postOnce(
 
     return .{
         .status = @backingInt(response.head.status),
-        .body = try alloc.dupe(u8, aw.written()),
+        .body = try aw.toOwnedSlice(),
         .retry_after_s = retry_after_s,
     };
 }
@@ -456,7 +471,7 @@ const Pool = struct {
         if (origin_now.len > self.origin_buf.len) return;
         @memcpy(self.origin_buf[0..origin_now.len], origin_now);
         self.origin_len = origin_now.len;
-        self.last_clean_ms = realMs(self.threaded.io());
+        self.last_clean_ms = awakeMs(self.threaded.io());
     }
 };
 
@@ -471,10 +486,6 @@ fn acquirePool() ?*Pool {
         pool.ready = true;
     }
     return &pool;
-}
-
-fn realMs(io: std.Io) i64 {
-    return @intCast(@divTrunc(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_ms));
 }
 
 /// "https://host:puerto" de una URL (sin ruta): lo que comparte una
@@ -534,7 +545,7 @@ fn pooledPost(alloc: std.mem.Allocator, p: *Pool, url: []const u8, payload: []co
     const conns = &p.client.connection_pool;
     if (conns.free_len > 0) {
         const keep = p.origin_len > 0 and std.mem.eql(u8, p.origin(), target) and
-            realMs(io) - p.last_clean_ms <= pool_idle_ttl_ms and idleConnectionAlive(conns);
+            awakeMs(io) - p.last_clean_ms <= pool_idle_ttl_ms and idleConnectionAlive(conns);
         if (!keep) dropIdle(conns, io);
     }
     const reused = conns.free_len > 0;

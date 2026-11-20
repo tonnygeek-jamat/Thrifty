@@ -8,6 +8,7 @@
 const std = @import("std");
 const question_prompt = @import("../agent/question_prompt.zig");
 const display_width = @import("../shared/display_width.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 const ui_render = @import("../render.zig");
 const question_freeform_layout = @import("question_freeform_layout.zig");
@@ -87,7 +88,7 @@ fn writeQuestionPanelQuestion(
             nextWrappedTextLine(question, start, content_width);
         try writer.writeAll("  ");
         try writer.writeAll(ui_render.bold_style);
-        try writer.writeAll(question[start..line.content_end]);
+        try text_utils.writeTerminalSafePreservingZwj(writer, question[start..line.content_end]);
         try writer.writeAll(ui_render.reset_style);
         try writer.writeByte('\n');
         if (question.len == 0) break;
@@ -152,7 +153,7 @@ fn writeQuestionPanelOptionLine(
                 try writer.splatByteAll(' ', prefix_width);
                 try writer.writeAll(option_style);
             }
-            if (label_available) try writer.writeAll(label[label_start..label_line.content_end]);
+            if (label_available) try text_utils.writeTerminalSafePreservingZwj(writer, label[label_start..label_line.content_end]);
             try writer.writeAll(ui_render.reset_style);
 
             if (description_available) {
@@ -166,7 +167,7 @@ fn writeQuestionPanelOptionLine(
                     try writer.writeByte(' ');
                 }
                 try writer.writeAll(ui_render.dim_style);
-                try writer.writeAll(description[description_start..description_line.content_end]);
+                try text_utils.writeTerminalSafePreservingZwj(writer, description[description_start..description_line.content_end]);
                 try writer.writeAll(ui_render.reset_style);
             }
             try writer.writeByte('\n');
@@ -193,7 +194,7 @@ fn writeQuestionPanelOptionLine(
             try writer.splatByteAll(' ', prefix_width);
             try writer.writeAll(option_style);
         }
-        try writer.writeAll(label[start..line.content_end]);
+        try text_utils.writeTerminalSafePreservingZwj(writer, label[start..line.content_end]);
         try writer.writeAll(ui_render.reset_style);
         try writer.writeByte('\n');
         if (label.len == 0) break;
@@ -208,7 +209,7 @@ fn writeQuestionPanelOptionLine(
             const line = nextWrappedTextLine(description, description_start, description_width);
             try writer.splatByteAll(' ', prefix_width);
             try writer.writeAll(ui_render.dim_style);
-            try writer.writeAll(description[description_start..line.content_end]);
+            try text_utils.writeTerminalSafePreservingZwj(writer, description[description_start..line.content_end]);
             try writer.writeAll(ui_render.reset_style);
             try writer.writeByte('\n');
             description_start = line.next_start;
@@ -373,19 +374,19 @@ fn writeSelectedFreeformOptionLines(
         }
 
         if (cursor >= start and cursor < end) {
-            try writer.writeAll(buffer[start..cursor]);
+            try text_utils.writeTerminalSafePreservingZwj(writer, buffer[start..cursor]);
             try writer.writeAll(ui_render.reset_style);
             try writer.writeAll(reverse);
             const cursor_unit = display_width.displayUnitAt(buffer, cursor);
             const cursor_end = @min(cursor + cursor_unit.byte_len, end);
-            try writer.writeAll(buffer[cursor..cursor_end]);
+            try text_utils.writeTerminalSafePreservingZwj(writer, buffer[cursor..cursor_end]);
             try writer.writeAll(ui_render.reset_style);
             if (cursor_end < end) {
                 try writer.writeAll(ui_render.selected_completion_style);
-                try writer.writeAll(buffer[cursor_end..end]);
+                try text_utils.writeTerminalSafePreservingZwj(writer, buffer[cursor_end..end]);
             }
         } else {
-            try writer.writeAll(buffer[start..end]);
+            try text_utils.writeTerminalSafePreservingZwj(writer, buffer[start..end]);
         }
 
         if (cursor == end and line.hard_break) {
@@ -406,9 +407,11 @@ fn writeSelectedFreeformOptionLines(
 
     if (trailing_hard_break or (cursor == buffer.len and last_width == content_width)) {
         try writer.splatByteAll(' ', prefix_width);
-        try writer.writeAll(reverse);
-        try writer.writeByte(' ');
-        try writer.writeAll(ui_render.reset_style);
+        if (cursor == buffer.len) {
+            try writer.writeAll(reverse);
+            try writer.writeByte(' ');
+            try writer.writeAll(ui_render.reset_style);
+        }
         try writer.writeByte('\n');
     }
 }
@@ -507,7 +510,7 @@ fn writeResolutionField(
 
         if (style) |row_style| try writer.writeAll(row_style);
         try writer.writeAll(prefix);
-        try writer.writeAll(text[start..line.content_end]);
+        try text_utils.writeTerminalSafePreservingZwj(writer, text[start..line.content_end]);
         if (style != null) try writer.writeAll(ui_render.reset_style);
         try writer.writeByte('\n');
 

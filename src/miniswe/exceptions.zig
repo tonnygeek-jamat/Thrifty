@@ -3,6 +3,7 @@
 //! mensajes exit que acompañan al interrupt (equivalente de e.messages).
 const std = @import("std");
 const Value = std.json.Value;
+const procrun = @import("procrun.zig");
 
 /// exit_status de Python (atributo de clase de cada excepción).
 pub const ExitStatus = enum {
@@ -241,6 +242,9 @@ pub const InterruptBuffer = struct {
     /// Razonamiento en vivo (vista previa del «Thinking»): lo publica el
     /// transporte en streaming, lo lee la TUI.
     reasoning: ReasoningTap = .{},
+    /// Progreso vivo del comando en curso (opcional): lo actualiza `procrun`
+    /// mientras el proceso corre y lo lee la TUI para mostrar actividad real.
+    command_progress: ?*procrun.LiveProgress = null,
 
     pub fn aborted(self: *const InterruptBuffer) bool {
         return self.abort.load(.acquire);

@@ -109,16 +109,69 @@ fn matching(p: Projection) usize {
     return n;
 }
 
+pub const PreparedMcpHostMenu = struct {
+    projection: Projection,
+    width: u16,
+    row_count: u16,
+    arena: std.heap.ArenaAllocator,
+    list_buf: [256]menu.Row = undefined,
+    list_len: usize = 0,
+    open_row: ?menu.Row = null,
+    screen_layout: ?menu.Layout = null,
+
+    pub fn deinit(self: *PreparedMcpHostMenu) void {
+        self.arena.deinit();
+    }
+};
+
+pub fn prepareMcpHostMenu(alloc: Allocator, p: Projection, width: u16, row_count: u16) PreparedMcpHostMenu {
+    var out: PreparedMcpHostMenu = .{
+        .projection = p,
+        .width = width,
+        .row_count = row_count,
+        .arena = .init(alloc),
+    };
+    if (width == 0 or row_count == 0 or !p.active()) return out;
+    switch (p.state.screen) {
+        .list => {
+            const view = menu.viewOf(&p.state, p.rows, p.filter, p.tools, &out.list_buf);
+            out.list_len = view.rows.len;
+        },
+        .server => {
+            out.open_row = p.openRow();
+            if (out.open_row) |r| out.screen_layout = p.screenLayout(r, width);
+        },
+        .confirm => {
+            out.open_row = p.openRow();
+            if (out.open_row) |r| if (asksInPlace(p)) {
+                out.screen_layout = p.screenLayout(r, width);
+            };
+        },
+    }
+    return out;
+}
+
+pub fn composePreparedRow(alloc: Allocator, prepared: *PreparedMcpHostMenu, index: u16) !Row {
+    const p = prepared.projection;
+    const width = prepared.width;
+    const row_count = prepared.row_count;
+    if (width == 0 or index >= row_count or !p.active()) return .empty;
+    const arena = prepared.arena.allocator();
+    return switch (p.state.screen) {
+        .list => listRow(alloc, arena, p, prepared.list_buf[0..prepared.list_len], index, width, row_count),
+        .server => serverRow(alloc, arena, p, prepared.open_row, prepared.screen_layout, index, width, row_count),
+        .confirm => if (asksInPlace(p))
+            serverRow(alloc, arena, p, prepared.open_row, prepared.screen_layout, index, width, row_count)
+        else
+            confirmRow(alloc, arena, p, prepared.open_row, index, width),
+    };
+}
+
 pub fn composeRow(alloc: Allocator, p: Projection, index: u16, width: u16, row_count: u16) !Row {
     if (width == 0 or index >= row_count or !p.active()) return .empty;
-    var arena_state: std.heap.ArenaAllocator = .init(alloc);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    return switch (p.state.screen) {
-        .list => listRow(alloc, arena, p, index, width, row_count),
-        .server => serverRow(alloc, arena, p, index, width, row_count),
-        .confirm => if (asksInPlace(p)) serverRow(alloc, arena, p, index, width, row_count) else confirmRow(alloc, arena, p, index, width),
-    };
+    var prepared = prepareMcpHostMenu(alloc, p, width, row_count);
+    defer prepared.deinit();
+    return composePreparedRow(alloc, &prepared, index);
 }
 
 fn title(alloc: Allocator, name: []const u8, meta: []const u8, width: u16) !Row {
@@ -135,9 +188,7 @@ fn title(alloc: Allocator, name: []const u8, meta: []const u8, width: u16) !Row 
     return row;
 }
 
-fn listRow(alloc: Allocator, arena: Allocator, p: Projection, index: u16, width: u16, row_count: u16) !Row {
-    var buf: [256]menu.Row = undefined;
-    const rows = menu.viewOf(&p.state, p.rows, p.filter, p.tools, &buf).rows;
+fn listRow(alloc: Allocator, arena: Allocator, p: Projection, rows: []const menu.Row, index: u16, width: u16, row_count: u16) !Row {
     if (index == 0) {
         const meta = if (p.rows.len == 0)
             "none yet"
@@ -300,10 +351,10 @@ fn serverLine(alloc: Allocator, arena: Allocator, p: Projection, r: menu.Row, l:
     return row;
 }
 
-fn serverRow(alloc: Allocator, arena: Allocator, shown: Projection, index: u16, width: u16, row_count: u16) !Row {
-    const r = shown.openRow() orelse return .empty;
+fn serverRow(alloc: Allocator, arena: Allocator, shown: Projection, open_row: ?menu.Row, cached_layout: ?menu.Layout, index: u16, width: u16, row_count: u16) !Row {
+    const r = open_row orelse return .empty;
     if (index == 0) return title(alloc, r.status.name, try serverMeta(arena, r), width);
-    const l = shown.screenLayout(r, width);
+    const l = cached_layout orelse shown.screenLayout(r, width);
     // A filter typed since the last key can leave fewer items than the
     // selection's place; draw it on the last one left.
     var p = shown;
@@ -393,8 +444,8 @@ fn confirmLines(p: Projection, r: menu.Row, width: u16, out: *Confirm) []const C
     return out.lines[0..n];
 }
 
-fn confirmRow(alloc: Allocator, arena: Allocator, p: Projection, index: u16, width: u16) !Row {
-    const r = p.openRow() orelse return .empty;
+fn confirmRow(alloc: Allocator, arena: Allocator, p: Projection, open_row: ?menu.Row, index: u16, width: u16) !Row {
+    const r = open_row orelse return .empty;
     if (index == 0) return title(alloc, r.status.name, try serverMeta(arena, r), width);
     var confirm: Confirm = undefined;
     const lines = confirmLines(p, r, width, &confirm);

@@ -31,11 +31,26 @@ fn isLongFlagWithEq(s: []const u8, name: []const u8) ?[]const u8 {
     return null;
 }
 
+fn parseBoolFlagValue(raw: []const u8) ?bool {
+    if (raw.len == 0 or std.ascii.eqlIgnoreCase(raw, "true") or eql(raw, "1") or std.ascii.eqlIgnoreCase(raw, "yes")) return true;
+    if (std.ascii.eqlIgnoreCase(raw, "false") or eql(raw, "0") or std.ascii.eqlIgnoreCase(raw, "no")) return false;
+    return null;
+}
+
 fn parseArgs(a: std.mem.Allocator, args: []const []const u8) !Parsed {
     var p: Parsed = .{};
+    var after_double_dash = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const s = args[i];
+        if (!after_double_dash and eql(s, "--")) {
+            after_double_dash = true;
+            continue;
+        }
+        if (after_double_dash) {
+            p.usage_error = s;
+            return p;
+        }
         var val: ?[]const u8 = null;
         var name: []const u8 = s;
         if (std.mem.startsWith(u8, s, "--")) {
@@ -71,7 +86,12 @@ fn parseArgs(a: std.mem.Allocator, args: []const []const u8) !Parsed {
         } else if (eql(name, "-t") or eql(name, "--task")) {
             p.task = val;
         } else if (eql(name, "-y") or eql(name, "--yolo")) {
-            p.yolo = true;
+            p.yolo = parseBoolFlagValue(val.?) orelse {
+                p.usage_error = s;
+                return p;
+            };
+        } else if (eql(name, "--no-yolo")) {
+            p.yolo = false;
         } else if (eql(name, "-l") or eql(name, "--cost-limit")) {
             p.cost_limit = std.fmt.parseFloat(f64, val.?) catch {
                 p.usage_error = "Invalid value for cost limit";
@@ -82,7 +102,10 @@ fn parseArgs(a: std.mem.Allocator, args: []const []const u8) !Parsed {
         } else if (eql(name, "-o") or eql(name, "--output")) {
             p.output = val;
         } else if (eql(name, "--exit-immediately")) {
-            p.exit_immediately = true;
+            p.exit_immediately = parseBoolFlagValue(val.?) orelse {
+                p.usage_error = s;
+                return p;
+            };
         } else if (eql(name, "-h") or eql(name, "--help")) {
             p.help = true;
         } else if (eql(name, "--version")) {
@@ -141,7 +164,9 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         .readLine = cli.cliReadLine,
         .write = cli.cliWrite,
     };
-    _ = try miniswe.run.config.configureIfFirstTime(a, cfg_io, &env);
+    if (try miniswe.run.config.configureIfFirstTime(a, cfg_io, &env)) {
+        try miniswe.loadGlobalDotenv(a, gcf, &env, true);
+    }
 
     // specs: -c repetidos o default (MSWEA_MINI_CONFIG_PATH / mini.yaml)
     const specs: []const []const u8 = if (p.config_specs.items.len > 0)
@@ -209,7 +234,7 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         .ctx = io,
         .readLine = cli.cliReadLine,
         .write = cli.cliWrite,
-        .interactive = false,
+        .interactive = std.c.isatty(std.posix.STDIN_FILENO) != 0,
     };
     const agent = try miniswe.agents.getAgent(a, model, environment, agent_cfg, "interactive", iio);
     _ = agent.run(a, task) catch |err| {

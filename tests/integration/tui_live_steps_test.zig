@@ -310,7 +310,8 @@ test "steer con el request en vuelo: se corta y se vuelve a pedir con el mensaje
     defer tmp.cleanup();
     var fx = try setup(alloc, &tmp, 18784);
     defer fx.deinit();
-    var hook = TypeWhen{ .app = fx.app, .bytes = "mejor en rust\r", .during = .request };
+    // Enter encola; el segundo, con el composer vacío, es «enviar ya» (#59).
+    var hook = TypeWhen{ .app = fx.app, .bytes = "mejor en rust\r\r", .during = .request };
     fx.app.opts.cancel_hook = TypeWhen.poll;
     fx.app.opts.cancel_ctx = &hook;
 

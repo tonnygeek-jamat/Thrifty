@@ -109,7 +109,7 @@ const SessionMenuLayout = struct {
                 .visible_session_items = 1,
                 .first_item_row = 2,
                 .item_stride = compact_item_stride,
-                .load_more_row = row_budget - 1,
+                .load_more_row = row_budget -| 1,
                 .feedback_row = 1,
                 .row_count = row_budget,
             };
@@ -145,7 +145,7 @@ const SessionMenuLayout = struct {
 
         const first_item_row = header_rows + roomy_top_gap_rows;
         const item_stride = title_rows + path_rows + item_gap_rows;
-        const item_budget = (row_budget - first_item_row +| item_gap_rows) / item_stride;
+        const item_budget = (row_budget -| first_item_row +| item_gap_rows) / item_stride;
         const visible_items: u16 = @intCast(@min(session_count, @max(item_budget, 1), max_visible_items));
         return .{
             .session_count = session_count,
@@ -156,7 +156,7 @@ const SessionMenuLayout = struct {
             .first_item_row = first_item_row,
             .item_stride = item_stride,
             .feedback_row = if (projection.selection_failure != null) 1 else null,
-            .row_count = first_item_row + visible_items * item_stride - item_gap_rows,
+            .row_count = first_item_row + visible_items * item_stride -| item_gap_rows,
         };
     }
 
@@ -208,6 +208,38 @@ pub fn visibleNavigationItemsForBudget(projection: SessionMenuProjection, row_bu
     return SessionMenuLayout.build(projection, row_budget).visible_items;
 }
 
+pub const PreparedSessionMenu = struct {
+    projection: SessionMenuProjection,
+    layout: SessionMenuLayout,
+    window_start: usize,
+    columns: MetadataColumns,
+    width: u16,
+    row_budget: u16,
+};
+
+pub fn prepareSessionMenu(
+    projection: SessionMenuProjection,
+    width: u16,
+    row_budget: u16,
+) PreparedSessionMenu {
+    const layout = if (width > 0 and row_budget > 0)
+        SessionMenuLayout.build(projection, row_budget)
+    else
+        SessionMenuLayout{};
+    const active_rows = width > 0 and row_budget > 0 and
+        projection.load_state == .ready and
+        layout.navigation_count > 0 and
+        layout.visible_session_items > 0;
+    return .{
+        .projection = projection,
+        .layout = layout,
+        .window_start = if (active_rows) sessionWindowStart(projection, layout) else 0,
+        .columns = if (active_rows) matchingColumns(projection) else .{},
+        .width = width,
+        .row_budget = row_budget,
+    };
+}
+
 pub fn composeSessionMenuRow(
     alloc: Allocator,
     projection: SessionMenuProjection,
@@ -215,10 +247,24 @@ pub fn composeSessionMenuRow(
     width: u16,
     row_budget: u16,
 ) !std.ArrayList(u8) {
-    const row: std.ArrayList(u8) = .empty;
-    if (width == 0 or row_index >= row_budget) return row;
+    return composePreparedSessionMenuRow(
+        alloc,
+        prepareSessionMenu(projection, width, row_budget),
+        row_index,
+    );
+}
 
-    const layout = SessionMenuLayout.build(projection, row_budget);
+pub fn composePreparedSessionMenuRow(
+    alloc: Allocator,
+    prepared: PreparedSessionMenu,
+    row_index: u16,
+) !std.ArrayList(u8) {
+    const row: std.ArrayList(u8) = .empty;
+    const width = prepared.width;
+    if (width == 0 or row_index >= prepared.row_budget) return row;
+
+    const projection = prepared.projection;
+    const layout = prepared.layout;
     if (row_index >= layout.row_count) return row;
     if (layout.show_header and row_index == 0) return composeHeaderRow(alloc, projection, layout, width);
     if (layout.feedback_row == row_index) {
@@ -242,23 +288,21 @@ pub fn composeSessionMenuRow(
     const body_offset = row_index - layout.first_item_row;
     const visible_offset = body_offset / layout.item_stride;
     if (visible_offset >= layout.visible_session_items) return row;
-    const window_start = sessionWindowStart(projection, layout);
-    const display_index = window_start + visible_offset;
+    const display_index = prepared.window_start + visible_offset;
     const summary = projection.itemAt(display_index) orelse return row;
 
     // item_stride is 1: every session is a single row.
-    const columns = matchingColumns(projection);
     if (layout.feedback_inline) {
         return composeCompactFailureTitleRow(
             alloc,
             summary.*,
             display_index == layout.selected,
             projection.now_ms,
-            columns,
+            prepared.columns,
             width,
         );
     }
-    return composeTitleRow(alloc, summary.*, display_index == layout.selected, projection.now_ms, columns, width);
+    return composeTitleRow(alloc, summary.*, display_index == layout.selected, projection.now_ms, prepared.columns, width);
 }
 
 fn sessionWindowStart(projection: SessionMenuProjection, layout: SessionMenuLayout) usize {
@@ -422,9 +466,9 @@ fn composeTitleRow(
         // keeps its own digits in line. The turn count closes the row, so it
         // needs no trailing padding.
         try row.appendSlice(alloc, workspace);
-        try row.appendNTimes(alloc, ' ', workspace_col - display_width.visibleWidth(workspace));
+        try row.appendNTimes(alloc, ' ', workspace_col -| display_width.visibleWidth(workspace));
         try row.appendSlice(alloc, " · ");
-        try row.appendNTimes(alloc, ' ', age_col - display_width.visibleWidth(age));
+        try row.appendNTimes(alloc, ' ', age_col -| display_width.visibleWidth(age));
         try row.appendSlice(alloc, age);
         try row.appendSlice(alloc, " · ");
         try row.appendSlice(alloc, turns);

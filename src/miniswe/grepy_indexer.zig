@@ -51,7 +51,7 @@ pub const Plan = struct {
     steps: [6]Step = undefined,
     len: usize = 0,
 
-    fn add(self: *Plan, s: Step) void {
+    pub fn add(self: *Plan, s: Step) void {
         self.steps[self.len] = s;
         self.len += 1;
     }
@@ -194,6 +194,7 @@ pub const Indexer = struct {
             .zg_index => self.rt.setRefreshing(.zg, true),
             else => {},
         };
+        errdefer self.clearPlannedRefreshing();
         self.thread = try std.Thread.spawn(.{}, run, .{self});
     }
 
@@ -249,12 +250,12 @@ pub const Indexer = struct {
     }
 
     fn sleepMs(self: *const Indexer, ms: u64) void {
+        var threaded: std.Io.Threaded = .init_single_threaded;
+        const io = threaded.io();
         var left = ms;
         while (left > 0 and !self.aborted()) {
             const chunk = @min(left, 200);
-            var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
-            defer threaded.deinit();
-            std.Io.sleep(threaded.io(), std.Io.Duration.fromMilliseconds(@intCast(chunk)), .awake) catch {};
+            std.Io.sleep(io, std.Io.Duration.fromMilliseconds(@intCast(chunk)), .awake) catch {};
             left -= chunk;
         }
     }
@@ -428,9 +429,14 @@ pub const Indexer = struct {
     fn runStep(self: *Indexer, a: Allocator, s: Step) !StepResult {
         const eng = engineOf(s);
         // Un solo escritor por raíz entre sesiones.
-        const lock_fd = acquireLock(a, self.setup.lock_path) orelse {
-            self.rt.other_writer.store(true, .release);
-            return .skipped;
+        const lock_fd: c_int = switch (acquireLock(a, self.setup.lock_path)) {
+            .acquired => |fd| fd,
+            .none => -1,
+            .contended => {
+                self.rt.other_writer.store(true, .release);
+                return .skipped;
+            },
+            .failed => return .failed,
         };
         defer releaseLock(lock_fd);
         self.rt.other_writer.store(false, .release);
@@ -509,9 +515,12 @@ pub const Indexer = struct {
                 switch (grepy_state.codegraphHealth(a, st.output, false)) {
                     .no_symbols => {
                         // Sin gramática (p. ej. solo YAML): se deshace y el
-                        // grafo queda para cbm o para nadie.
+                        // grafo queda para cbm o para nadie. Desactivarlo en
+                        // `setup` evita repetir init -> uninit en cada turno.
                         _ = try self.exec(a, "codegraph uninit -f");
                         self.rt.setReady(.codegraph, false);
+                        self.setup.use_codegraph = false;
+                        if (!self.setup.use_cbm) self.rt.setGraphPrimary(.none);
                     },
                     else => self.rt.setReady(.codegraph, true),
                 }
@@ -576,7 +585,10 @@ pub const Indexer = struct {
     }
 
     fn exec(self: *Indexer, a: Allocator, cmd: []const u8) !procrun.SessionResult {
-        return procrun.runSessionAbortable(a, &[_][]const u8{ "/bin/sh", "-c", cmd }, self.setup.root, self.envp, 3600, true, &self.abort);
+        return procrun.runSessionAbortableOpts(a, &[_][]const u8{ "/bin/sh", "-c", cmd }, self.setup.root, self.envp, 3600, true, .{
+            .abort = &self.abort,
+            .role = .background,
+        });
     }
 };
 
@@ -630,20 +642,29 @@ pub fn childEnv(alloc: Allocator) ![]const ?[*:0]const u8 {
     return list.items;
 }
 
-fn acquireLock(alloc: Allocator, path: []const u8) ?c_int {
-    if (path.len == 0) return -1;
+const LockResult = union(enum) {
+    acquired: c_int,
+    contended,
+    failed,
+    none,
+};
+
+fn acquireLock(alloc: Allocator, path: []const u8) LockResult {
+    if (path.len == 0) return .none;
     if (std.fs.path.dirname(path)) |dir| fsutil.makeDirPath(alloc, dir) catch {};
-    const z = alloc.dupeSentinel(u8, path, 0) catch return null;
+    const z = alloc.dupeSentinel(u8, path, 0) catch return .failed;
     // CLOEXEC: un hijo que escape del grupo no hereda el lock.
     const fd = std.c.open(z, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true }, @as(std.c.mode_t, 0o644));
-    if (fd < 0) return -1;
+    if (fd < 0) return .failed;
     const LOCK_EX: c_int = 2;
     const LOCK_NB: c_int = 4;
     if (std.c.flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        const err = std.c.errno(-1);
         _ = std.c.close(fd);
-        return null;
+        if (err == .AGAIN) return .contended;
+        return .failed;
     }
-    return fd;
+    return .{ .acquired = fd };
 }
 
 fn releaseLock(fd: c_int) void {
@@ -672,7 +693,9 @@ pub fn codegraphLockAlive(alloc: Allocator, root: []const u8) bool {
     const path = std.fmt.allocPrint(alloc, "{s}/.codegraph/codegraph.lock", .{root}) catch return false;
     const text = fsutil.readFileAlloc(alloc, path) catch return false;
     const pid = std.fmt.parseInt(std.c.pid_t, std.mem.trim(u8, text, " \r\n\t"), 10) catch return true;
-    return std.c.kill(pid, @fromBackingInt(@intCast(0))) == 0;
+    if (pid <= 0) return false;
+    if (std.c.kill(pid, @fromBackingInt(@intCast(0))) == 0) return true;
+    return std.c.errno(-1) == .PERM;
 }
 
 fn clearDeadCodegraphLock(alloc: Allocator, root: []const u8) void {

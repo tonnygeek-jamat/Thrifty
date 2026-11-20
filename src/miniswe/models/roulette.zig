@@ -9,51 +9,61 @@ const litellm = @import("litellm.zig");
 const actions_text = @import("actions_text.zig");
 const fsutil = @import("../fsutil.zig");
 
-fn buildSubs(alloc: std.mem.Allocator, model_kwargs: Value, env: ?*const EnvMap) ![]models_mod.Model {
-    var list: std.ArrayList(models_mod.Model) = .empty;
-    if (model_kwargs != .array) return list.items;
-    for (model_kwargs.array.items) |cfg| {
-        if (cfg != .object) continue;
-        var cfg_copy = cfg;
-        const m = models_mod.getModel(alloc, null, &cfg_copy, env, .{}) catch continue;
-        try list.append(alloc, m);
-    }
-    return list.items;
-}
+const SubModel = struct {
+    model: models_mod.Model,
+    name: []const u8,
+};
 
-fn subName(model_kwargs: Value, i: usize) []const u8 {
-    if (model_kwargs != .array or i >= model_kwargs.array.items.len) return "";
-    const cfg = model_kwargs.array.items[i];
-    if (cfg != .object) return "";
-    return litellm.strOf(cfg.object.get("model_name"));
+const SharedState = struct {
+    subs: []SubModel,
+    n_calls: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+};
+
+fn buildState(alloc: std.mem.Allocator, model_kwargs: Value, env: ?*const EnvMap) !*SharedState {
+    var list: std.ArrayList(SubModel) = .empty;
+    if (model_kwargs == .array) {
+        for (model_kwargs.array.items) |cfg| {
+            if (cfg != .object) continue;
+            var cfg_copy = cfg;
+            const m = models_mod.getModel(alloc, null, &cfg_copy, env, .{}) catch continue;
+            const name = litellm.strOf(cfg.object.get("model_name"));
+            try list.append(alloc, .{
+                .model = m,
+                .name = try alloc.dupe(u8, name),
+            });
+        }
+    }
+    const state = try alloc.create(SharedState);
+    state.* = .{ .subs = try list.toOwnedSlice(alloc) };
+    return state;
 }
 
 pub const RouletteModel = struct {
     model_name: []const u8 = "roulette",
     model_kwargs: Value,
-    models: []models_mod.Model,
-    n_calls: u64 = 0,
+    state: *SharedState,
 
     pub fn init(alloc: std.mem.Allocator, model_kwargs: Value, env: ?*const EnvMap) !RouletteModel {
         return .{
             .model_kwargs = try serialize_mod.deepCopy(alloc, model_kwargs),
-            .models = try buildSubs(alloc, model_kwargs, env),
+            .state = try buildState(alloc, model_kwargs, env),
         };
     }
 
     pub fn query(self: *const RouletteModel, alloc: std.mem.Allocator, messages: []const Value, ib: *const exceptions.InterruptBuffer) anyerror!Value {
-        const i: usize = if (self.models.len == 0) return error.NoSubmodels else @intCast(fsutil.randomU32() % @as(u32, @intCast(self.models.len)));
-        var msg = try self.models[i].query(alloc, messages, ib);
-        const chosen = subName(self.model_kwargs, i);
+        const subs = self.state.subs;
+        if (subs.len == 0) return error.NoSubmodels;
+        const i: usize = @intCast(fsutil.randomU32() % @as(u32, @intCast(subs.len)));
+        var msg = try subs[i].model.query(alloc, messages, ib);
         if (msg == .object) {
-            try msg.object.put(alloc, "model_name", .{ .string = try alloc.dupe(u8, chosen) });
+            try msg.object.put(alloc, "model_name", .{ .string = try alloc.dupe(u8, subs[i].name) });
         }
-        @constCast(self).n_calls += 1;
+        _ = self.state.n_calls.fetchAdd(1, .monotonic);
         return msg;
     }
 
     pub fn nCalls(self: *const RouletteModel) u64 {
-        return self.n_calls;
+        return self.state.n_calls.load(.monotonic);
     }
 
     pub fn formatObservationMessages(self: *const RouletteModel, alloc: std.mem.Allocator, message: Value, outputs: []const Value, template_vars: ?Value) ![]Value {
@@ -84,45 +94,45 @@ pub const RouletteModel = struct {
 pub const InterleavingModel = struct {
     model_name: []const u8 = "interleaving",
     model_kwargs: Value,
-    models: []models_mod.Model,
+    state: *SharedState,
     sequence: ?[]const i64,
-    n_calls: u64 = 0,
 
     pub fn init(alloc: std.mem.Allocator, model_kwargs: Value, env: ?*const EnvMap, sequence: ?[]const i64) !InterleavingModel {
         return .{
             .model_kwargs = try serialize_mod.deepCopy(alloc, model_kwargs),
-            .models = try buildSubs(alloc, model_kwargs, env),
+            .state = try buildState(alloc, model_kwargs, env),
             .sequence = sequence,
         };
     }
 
-    fn pick(self: *const InterleavingModel) usize {
-        const n = self.n_calls;
+    fn pick(self: *const InterleavingModel) !usize {
+        const subs = self.state.subs;
+        if (subs.len == 0) return error.NoSubmodels;
+        const n = self.state.n_calls.load(.monotonic);
         if (self.sequence) |seq| {
             if (seq.len == 0) return 0;
             const idx = seq[@intCast(n % seq.len)];
-            if (idx >= 0 and @as(usize, @intCast(idx)) < self.models.len) {
+            if (idx >= 0 and @as(usize, @intCast(idx)) < subs.len) {
                 return @intCast(idx);
             }
             return 0;
         }
-        if (self.models.len == 0) return 0;
-        return @intCast(n % self.models.len);
+        return @intCast(n % subs.len);
     }
 
     pub fn query(self: *const InterleavingModel, alloc: std.mem.Allocator, messages: []const Value, ib: *const exceptions.InterruptBuffer) anyerror!Value {
-        const i = self.pick();
-        var msg = try self.models[i].query(alloc, messages, ib);
-        const chosen = subName(self.model_kwargs, i);
+        const subs = self.state.subs;
+        const i = try self.pick();
+        var msg = try subs[i].model.query(alloc, messages, ib);
         if (msg == .object) {
-            try msg.object.put(alloc, "model_name", .{ .string = try alloc.dupe(u8, chosen) });
+            try msg.object.put(alloc, "model_name", .{ .string = try alloc.dupe(u8, subs[i].name) });
         }
-        @constCast(self).n_calls += 1;
+        _ = self.state.n_calls.fetchAdd(1, .monotonic);
         return msg;
     }
 
     pub fn nCalls(self: *const InterleavingModel) u64 {
-        return self.n_calls;
+        return self.state.n_calls.load(.monotonic);
     }
 
     pub fn formatObservationMessages(self: *const InterleavingModel, alloc: std.mem.Allocator, message: Value, outputs: []const Value, template_vars: ?Value) ![]Value {

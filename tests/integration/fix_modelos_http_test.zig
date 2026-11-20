@@ -621,12 +621,21 @@ test "politica-reintentos: un 503 recuperado publica el reintento que el footer 
 
     // El footer pinta el label de reintento a partir de ese estado: se
     // reproducen los valores fotografiados y se pide el planner input.
+    // Con wait_until_ms == 0 (intento ya en vuelo), no muestra "en 0s".
     app.ib.retry.publish(snap.attempt, snap.max, 0, snap.status, snap.reason);
     app.thinking = true;
     const label = app.footerPlannerInput().active_label;
     try testing.expect(label != null);
     try testing.expect(std.mem.indexOf(u8, label.?, "reintentando 1/3") != null);
     try testing.expect(std.mem.indexOf(u8, label.?, "HTTP 503") != null);
+    try testing.expect(std.mem.indexOf(u8, label.?, "en 0s") == null);
+
+    // Con backoff activo (wait_until_ms > 0), sí muestra el temporizador "en Xs".
+    app.ib.retry.publish(snap.attempt, snap.max, 2500, snap.status, snap.reason);
+    const waiting_label = app.footerPlannerInput().active_label;
+    try testing.expect(waiting_label != null);
+    try testing.expect(std.mem.indexOf(u8, waiting_label.?, "reintentando 1/3 en ") != null);
+    try testing.expect(std.mem.indexOf(u8, waiting_label.?, "HTTP 503") != null);
     app.ib.retry.clear();
     app.thinking = false;
 }

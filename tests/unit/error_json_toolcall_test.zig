@@ -92,3 +92,22 @@ test "JSON válido sigue produciendo una acción" {
     try std.testing.expect(out == .actions);
     try std.testing.expectEqualStrings("echo ok", helpers.str(out.actions[0].object.get("command").?));
 }
+
+test "format_error template maneja MAX_TOKENS y MALFORMED_FUNCTION_CALL de Gemini" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const tpl = miniswe.tui.format_error.default_template;
+    var max_kw: std.json.ObjectMap = .empty;
+    try max_kw.put(a, "finish_reason", .{ .string = "MAX_TOKENS" });
+    const out_max = try actions.parseToolcallActions(a, &.{}, tpl, .{ .object = max_kw });
+    try std.testing.expect(out_max == .format_error);
+    try std.testing.expect(std.mem.indexOf(u8, helpers.str(out_max.format_error.object.get("content").?), "output token limit (finish_reason=MAX_TOKENS)") != null);
+
+    var mf_kw: std.json.ObjectMap = .empty;
+    try mf_kw.put(a, "finish_reason", .{ .string = "MALFORMED_FUNCTION_CALL" });
+    const out_mf = try actions.parseToolcallActions(a, &.{}, tpl, .{ .object = mf_kw });
+    try std.testing.expect(out_mf == .format_error);
+    try std.testing.expect(std.mem.indexOf(u8, helpers.str(out_mf.format_error.object.get("content").?), "tool call was malformed (finish_reason=MALFORMED_FUNCTION_CALL)") != null);
+}

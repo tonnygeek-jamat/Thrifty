@@ -7,6 +7,10 @@
 //! módulos-arnés fx (auth, skills, mcp, session, workspace, model_cache)
 //! resuelven contra sus TALLADOS INERTES (ver esos archivos); el resto es
 //! byte-idéntico.
+//!
+//! Edición de Thrifty (2026-11-13, cola de mensajes): `RenderContext` gana
+//! `queue_panel` y, con él puesto, `steeringBannerRows` pide las filas del
+//! panel (`queue_panel.zig`). Sin él todo sigue como en fx.
 const std = @import("std");
 const question_prompt = @import("../agent/question_prompt.zig");
 const approval_prompt = @import("../permissions/approval_prompt.zig");
@@ -41,6 +45,7 @@ const render_engine = @import("../render_engine.zig");
 const render_request = @import("../render_request.zig");
 const transcript_runtime = @import("../transcript/runtime.zig");
 const interaction_state = @import("interaction_state.zig");
+const queue_panel = @import("queue_panel.zig");
 
 const activity_overlay = render_engine.activity_overlay;
 const StreamState = types.StreamState;
@@ -436,6 +441,9 @@ pub const RenderContext = struct {
     permission_mode: types.PermissionMode = .ask,
     steering_messages: []const []const u8 = &.{},
     steering_waits_for_boundary: bool = false,
+    /// Thrifty: la cola se pinta como panel (título, números y teclas) en
+    /// vez de las filas sueltas de fx. null = filas de fx.
+    queue_panel: ?queue_panel.View = null,
     fast_indicator_active: bool = false,
     effort: types.ReasoningEffort = .auto,
     model_supports_effort: bool = false,
@@ -613,6 +621,12 @@ pub fn steeringBannerRowsForMessages(
 }
 
 pub fn steeringBannerRows(ctx: RenderContext, width: u16) u16 {
+    if (ctx.queue_panel != null) {
+        const rows = queue_panel.contentRows(ctx.steering_messages, width);
+        // Una fila de aire arriba (la separa de la fila de actividad) y otra
+        // abajo (del composer).
+        return if (rows == 0) 0 else rows +| queue_panel.top_gap_rows +| steering_composer_gap_rows;
+    }
     return steeringBannerRowsForMessages(
         ctx.steering_messages,
         ctx.steering_waits_for_boundary,

@@ -60,12 +60,66 @@ pub fn clipboardErrorNotice(err: anyerror) []const u8 {
     };
 }
 
+fn inheritedEnvp(alloc: std.mem.Allocator) ?[]?[*:0]const u8 {
+    var list: std.ArrayList(?[*:0]const u8) = .empty;
+    var i: usize = 0;
+    while (std.c.environ[i]) |entry| : (i += 1) {
+        list.append(alloc, entry) catch {
+            list.deinit(alloc);
+            return null;
+        };
+    }
+    list.append(alloc, null) catch {
+        list.deinit(alloc);
+        return null;
+    };
+    return list.toOwnedSlice(alloc) catch {
+        list.deinit(alloc);
+        return null;
+    };
+}
+
+fn runSessionInherited(
+    alloc: std.mem.Allocator,
+    argv: []const []const u8,
+    timeout_s: u32,
+) procrun.RunError!procrun.SessionResult {
+    const env = inheritedEnvp(alloc);
+    defer if (env) |e| alloc.free(e);
+    const slice: []const ?[*:0]const u8 = if (env) |e| e else &[_]?[*:0]const u8{null};
+    return procrun.runSession(alloc, argv, "", slice, timeout_s, false);
+}
+
+fn privateTempDir(alloc: std.mem.Allocator) CaptureError![]u8 {
+    const uid = std.c.getuid();
+    const base_raw: []const u8 = if (std.c.getenv("TMPDIR")) |v| std.mem.span(v) else "/tmp";
+    const base_trimmed = std.mem.trimEnd(u8, base_raw, "/");
+    const base = if (base_trimmed.len > 0 and std.mem.indexOfAny(u8, base_trimmed, "\"\\\n\r\x00") == null)
+        base_trimmed
+    else
+        "/tmp";
+    const dir = std.fmt.allocPrint(alloc, "{s}/thrifty-paste-{d}", .{ base, uid }) catch return error.OutOfMemory;
+    errdefer alloc.free(dir);
+    const dir_z = alloc.dupeSentinel(u8, dir, 0) catch return error.OutOfMemory;
+    defer alloc.free(dir_z);
+    _ = std.c.mkdir(dir_z.ptr, 0o700);
+    const fd = std.c.open(dir_z.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true });
+    if (fd < 0) return error.ClipboardUnavailable;
+    defer _ = std.c.close(fd);
+    var st: std.c.Stat = undefined;
+    if (std.c.fstat(fd, &st) != 0) return error.ClipboardUnavailable;
+    if (st.uid != uid) return error.ClipboardUnavailable;
+    _ = std.c.fchmod(fd, 0o700);
+    return dir;
+}
+
 fn captureCommandOutputAsImage(alloc: std.mem.Allocator, argv: []const []const u8) CaptureError!?Captured {
-    const result = procrun.runSession(alloc, argv, "", &[_]?[*:0]const u8{}, 10, false) catch return null;
+    const result = runSessionInherited(alloc, argv, 10) catch return null;
     if (result.returncode != 0 or result.timed_out) {
         if (result.output.len > 0) alloc.free(result.output);
         return null;
     }
+    errdefer if (result.output.len > 0) alloc.free(result.output);
     const media_type = image_data.detectMediaTypeFromBytes(result.output) orelse {
         return .{ .bytes = result.output, .media_type = "", .path = try alloc.dupe(u8, "") };
     };
@@ -102,24 +156,27 @@ pub fn loadImageFile(alloc: std.mem.Allocator, path: []const u8) CaptureError!Ca
     var resolved_bytes = bytes;
     var resolved_media_type: ?[]const u8 = image_data.detectMediaTypeFromBytes(bytes);
     if (resolved_media_type == null and isConvertibleFormat(path)) {
-        var rand_bytes: [8]u8 = undefined;
-        fsutil.randomBytes(&rand_bytes);
-        const temp_png = std.fmt.allocPrint(alloc, "/tmp/thrifty-conv-{x}.png", .{&rand_bytes}) catch null;
-        if (temp_png) |tmp| {
-            defer alloc.free(tmp);
-            defer fsutil.deleteFile(alloc, tmp) catch {};
-            if (convertToPng(alloc, path, tmp)) {
-                if (fsutil.readFileAlloc(alloc, tmp)) |converted| {
-                    if (converted.len > 0 and converted.len <= max_bytes) {
-                        alloc.free(resolved_bytes);
-                        resolved_bytes = converted;
-                        resolved_media_type = image_data.detectMediaTypeFromBytes(converted);
-                    } else {
-                        alloc.free(converted);
-                    }
-                } else |_| {}
+        if (privateTempDir(alloc)) |temp_dir| {
+            defer alloc.free(temp_dir);
+            var rand_bytes: [8]u8 = undefined;
+            fsutil.randomBytes(&rand_bytes);
+            const temp_png = std.fmt.allocPrint(alloc, "{s}/thrifty-conv-{x}.png", .{ temp_dir, &rand_bytes }) catch null;
+            if (temp_png) |tmp| {
+                defer alloc.free(tmp);
+                defer fsutil.deleteFile(alloc, tmp) catch {};
+                if (convertToPng(alloc, path, tmp)) {
+                    if (fsutil.readFileAlloc(alloc, tmp)) |converted| {
+                        if (converted.len > 0 and converted.len <= max_bytes) {
+                            alloc.free(resolved_bytes);
+                            resolved_bytes = converted;
+                            resolved_media_type = image_data.detectMediaTypeFromBytes(converted);
+                        } else {
+                            alloc.free(converted);
+                        }
+                    } else |_| {}
+                }
             }
-        }
+        } else |_| {}
     }
     const media_type = resolved_media_type orelse {
         alloc.free(resolved_bytes);
@@ -139,14 +196,12 @@ pub fn loadImageFile(alloc: std.mem.Allocator, path: []const u8) CaptureError!Ca
 
 fn convertToPng(alloc: std.mem.Allocator, source: []const u8, destination: []const u8) bool {
     if (builtin.os.tag == .macos) {
-        const res = procrun.runSession(
+        const res = runSessionInherited(
             alloc,
             &[_][]const u8{ "/usr/bin/sips", "-s", "format", "png", source, "--out", destination },
-            "",
-            &[_]?[*:0]const u8{},
             30,
-            false,
         ) catch return false;
+        defer if (res.output.len > 0) alloc.free(res.output);
         return res.returncode == 0;
     }
     if (builtin.os.tag == .linux) {
@@ -157,17 +212,9 @@ fn convertToPng(alloc: std.mem.Allocator, source: []const u8, destination: []con
             &.{ "/usr/bin/ffmpeg", "-y", "-i", source, destination },
         };
         for (candidates) |argv| {
-            const res = procrun.runSession(
-                alloc,
-                argv,
-                "",
-                &[_]?[*:0]const u8{},
-                30,
-                false,
-            ) catch continue;
-            const ok = res.returncode == 0 and fsutil.fileExists(alloc, destination);
-            if (res.output.len > 0) alloc.free(res.output);
-            if (ok) return true;
+            const res = runSessionInherited(alloc, argv, 30) catch continue;
+            defer if (res.output.len > 0) alloc.free(res.output);
+            if (res.returncode == 0 and fsutil.fileExists(alloc, destination)) return true;
         }
     }
     return false;
@@ -205,6 +252,32 @@ fn extensionFor(media_type: []const u8) []const u8 {
     return "png";
 }
 
+fn probeDimensions(alloc: std.mem.Allocator, source_path: []const u8) ?Dimensions {
+    if (builtin.os.tag == .macos) {
+        const probe = runSessionInherited(
+            alloc,
+            &[_][]const u8{ "/usr/bin/sips", "-g", "pixelWidth", "-g", "pixelHeight", source_path },
+            15,
+        ) catch return null;
+        defer if (probe.output.len > 0) alloc.free(probe.output);
+        if (probe.returncode != 0) return null;
+        return parseSipsDimensions(probe.output);
+    }
+    if (builtin.os.tag == .linux) {
+        const probes = [_][]const []const u8{
+            &.{ "/usr/bin/magick", "identify", "-format", "pixelWidth: %w\npixelHeight: %h\n", source_path },
+            &.{ "/usr/bin/identify", "-format", "pixelWidth: %w\npixelHeight: %h\n", source_path },
+        };
+        for (probes) |argv| {
+            const probe = runSessionInherited(alloc, argv, 15) catch continue;
+            defer if (probe.output.len > 0) alloc.free(probe.output);
+            if (probe.returncode != 0) continue;
+            if (parseSipsDimensions(probe.output)) |dims| return dims;
+        }
+    }
+    return null;
+}
+
 /// Reduce la imagen a `max_edge` px de lado mayor usando `sips` (nativo de
 /// macOS) cuando excede ese tamaño. Nunca toca el archivo original del
 /// usuario: trabaja sobre una copia temporal. Si algo falla, deja la imagen
@@ -212,41 +285,32 @@ fn extensionFor(media_type: []const u8) []const u8 {
 fn downscaleForModel(alloc: std.mem.Allocator, captured: *Captured, max_edge: u32) void {
     if (captured.bytes.len == 0 or max_edge == 0) return;
 
+    const temp_dir = privateTempDir(alloc) catch return;
+    defer alloc.free(temp_dir);
+
     var rand_bytes: [8]u8 = undefined;
     fsutil.randomBytes(&rand_bytes);
     const ext = extensionFor(captured.media_type);
-    const source_path = std.fmt.allocPrint(alloc, "/tmp/thrifty-img-{x}.{s}", .{ &rand_bytes, ext }) catch return;
+    const source_path = std.fmt.allocPrint(alloc, "{s}/thrifty-img-{x}.{s}", .{ temp_dir, &rand_bytes, ext }) catch return;
     defer alloc.free(source_path);
     defer fsutil.deleteFile(alloc, source_path) catch {};
     fsutil.writeFile(alloc, source_path, captured.bytes) catch return;
 
-    const probe = procrun.runSession(
-        alloc,
-        &[_][]const u8{ "/usr/bin/sips", "-g", "pixelWidth", "-g", "pixelHeight", source_path },
-        "",
-        &[_]?[*:0]const u8{},
-        15,
-        false,
-    ) catch return;
-    const dimensions = parseSipsDimensions(probe.output) orelse return;
-    if (probe.output.len > 0) alloc.free(probe.output);
+    const dimensions = probeDimensions(alloc, source_path) orelse return;
     if (@max(dimensions.width, dimensions.height) <= max_edge) return;
 
-    const scaled_path = std.fmt.allocPrint(alloc, "/tmp/thrifty-img-small-{x}.{s}", .{ &rand_bytes, ext }) catch return;
+    const scaled_path = std.fmt.allocPrint(alloc, "{s}/thrifty-img-small-{x}.{s}", .{ temp_dir, &rand_bytes, ext }) catch return;
     defer alloc.free(scaled_path);
     defer fsutil.deleteFile(alloc, scaled_path) catch {};
     const edge_arg = std.fmt.allocPrint(alloc, "{d}", .{max_edge}) catch return;
     defer alloc.free(edge_arg);
-    const scaled_result = procrun.runSession(
+    const scaled_result = runSessionInherited(
         alloc,
         if (builtin.os.tag == .macos)
             &[_][]const u8{ "/usr/bin/sips", "-Z", edge_arg, source_path, "--out", scaled_path }
         else
             &[_][]const u8{ "/usr/bin/magick", source_path, "-auto-orient", "-resize", edge_arg, scaled_path },
-        "",
-        &[_]?[*:0]const u8{},
         30,
-        false,
     ) catch return;
     if (scaled_result.output.len > 0) alloc.free(scaled_result.output);
 
@@ -291,16 +355,19 @@ pub fn captureFromClipboard(alloc: std.mem.Allocator) CaptureError!Captured {
     }
     if (builtin.os.tag != .macos) return error.ClipboardUnavailable;
 
+    const temp_dir = try privateTempDir(alloc);
+    defer alloc.free(temp_dir);
+
     var rand_bytes: [8]u8 = undefined;
     // Mismo generador que usa procrun para sus temporales.
     fsutil.randomBytes(&rand_bytes);
-    const png_path = std.fmt.allocPrint(alloc, "/tmp/thrifty-paste-{x}.png", .{&rand_bytes}) catch
+    const png_path = std.fmt.allocPrint(alloc, "{s}/thrifty-paste-{x}.png", .{ temp_dir, &rand_bytes }) catch
         return error.OutOfMemory;
     defer alloc.free(png_path);
-    const tiff_path = std.fmt.allocPrint(alloc, "/tmp/thrifty-paste-{x}.tiff", .{&rand_bytes}) catch
+    const tiff_path = std.fmt.allocPrint(alloc, "{s}/thrifty-paste-{x}.tiff", .{ temp_dir, &rand_bytes }) catch
         return error.OutOfMemory;
     defer alloc.free(tiff_path);
-    const script_path = std.fmt.allocPrint(alloc, "/tmp/thrifty-paste-{x}.applescript", .{&rand_bytes}) catch
+    const script_path = std.fmt.allocPrint(alloc, "{s}/thrifty-paste-{x}.applescript", .{ temp_dir, &rand_bytes }) catch
         return error.OutOfMemory;
     defer alloc.free(script_path);
     // Los temporales se borran siempre, salga bien o mal.
@@ -338,27 +405,23 @@ pub fn captureFromClipboard(alloc: std.mem.Allocator) CaptureError!Captured {
     defer alloc.free(script);
     fsutil.writeFile(alloc, script_path, script) catch return error.ClipboardUnavailable;
 
-    const result = procrun.runSession(
+    const result = runSessionInherited(
         alloc,
         &[_][]const u8{ "/usr/bin/osascript", script_path },
-        "",
-        &[_]?[*:0]const u8{},
         10,
-        false,
     ) catch return error.ClipboardUnavailable;
+    defer if (result.output.len > 0) alloc.free(result.output);
     const answer = std.mem.trim(u8, result.output, " \t\r\n");
 
     if (std.mem.eql(u8, answer, "png")) return loadImageFile(alloc, png_path);
     if (std.mem.eql(u8, answer, "tiff")) {
-        const converted = procrun.runSession(
+        const converted = runSessionInherited(
             alloc,
             &[_][]const u8{ "/usr/bin/sips", "-s", "format", "png", tiff_path, "--out", png_path },
-            "",
-            &[_]?[*:0]const u8{},
             15,
-            false,
         ) catch return error.ClipboardUnavailable;
-        _ = converted;
+        defer if (converted.output.len > 0) alloc.free(converted.output);
+        if (converted.returncode != 0) return error.NoImageInClipboard;
         return loadImageFile(alloc, png_path);
     }
     if (std.mem.startsWith(u8, answer, "furl:")) {

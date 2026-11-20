@@ -798,6 +798,187 @@ pub const FormatStyles = struct {
     reset: []const u8 = "\x1b[0m",
 };
 
+fn lineNum1(index: usize) u32 {
+    return @intCast(@min(index + 1, std.math.maxInt(u32)));
+}
+
+/// Bounded Myers O((N+M)D) line diff after common prefix/suffix trimming.
+/// Borrowed slices in the returned `DiffLine` entries point into `old_lines`
+/// and `new_lines`; caller frees the returned slice with `alloc`.
+pub fn diffLineSlices(alloc: Allocator, old_lines: []const []const u8, new_lines: []const []const u8) ![]DiffLine {
+    var prefix: usize = 0;
+    while (prefix < old_lines.len and prefix < new_lines.len and
+        std.mem.eql(u8, old_lines[prefix], new_lines[prefix])) : (prefix += 1)
+    {}
+    var suffix: usize = 0;
+    while (suffix < old_lines.len - prefix and suffix < new_lines.len - prefix and
+        std.mem.eql(u8, old_lines[old_lines.len - 1 - suffix], new_lines[new_lines.len - 1 - suffix])) : (suffix += 1)
+    {}
+
+    var result: std.ArrayList(DiffLine) = .empty;
+    errdefer result.deinit(alloc);
+
+    for (0..prefix) |i| {
+        try result.append(alloc, .{
+            .op = .equal,
+            .old_num = lineNum1(i),
+            .new_num = lineNum1(i),
+            .text = old_lines[i],
+        });
+    }
+
+    const mid_old = old_lines[prefix .. old_lines.len - suffix];
+    const mid_new = new_lines[prefix .. new_lines.len - suffix];
+    const n = mid_old.len;
+    const m = mid_new.len;
+    const max_i32_half: usize = @intCast(@divTrunc(std.math.maxInt(i32), 2));
+
+    if (n == 0) {
+        for (mid_new, 0..) |text, i| {
+            try result.append(alloc, .{ .op = .add, .new_num = lineNum1(prefix + i), .text = text });
+        }
+    } else if (m == 0) {
+        for (mid_old, 0..) |text, i| {
+            try result.append(alloc, .{ .op = .remove, .old_num = lineNum1(prefix + i), .text = text });
+        }
+    } else if (n > max_i32_half or m > max_i32_half) {
+        for (mid_old, 0..) |text, i| {
+            try result.append(alloc, .{ .op = .remove, .old_num = lineNum1(prefix + i), .text = text });
+        }
+        for (mid_new, 0..) |text, i| {
+            try result.append(alloc, .{ .op = .add, .new_num = lineNum1(prefix + i), .text = text });
+        }
+    } else {
+        const max_d: usize = 2048;
+        const d_limit = @min(n + m, max_d);
+        var trace: std.ArrayList(i32) = .empty;
+        defer trace.deinit(alloc);
+
+        var x0: usize = 0;
+        while (x0 < n and x0 < m and std.mem.eql(u8, mid_old[x0], mid_new[x0])) : (x0 += 1) {}
+        try trace.append(alloc, @intCast(x0));
+
+        var found_d: ?usize = if (x0 == n and x0 == m) 0 else null;
+        var d: usize = 1;
+        while (found_d == null and d <= d_limit) : (d += 1) {
+            const row_start = trace.items.len;
+            try trace.appendNTimes(alloc, -1, 2 * d + 1);
+            const prev_offset = (d - 1) * (d - 1);
+            const prev_row = trace.items[prev_offset .. prev_offset + 2 * (d - 1) + 1];
+            const cur_row = trace.items[row_start .. row_start + 2 * d + 1];
+            const d_i: isize = @intCast(d);
+            const prev_d_i: isize = d_i - 1;
+            const n_i: isize = @intCast(n);
+            const m_i: isize = @intCast(m);
+
+            var k_i: isize = -d_i;
+            while (k_i <= d_i) : (k_i += 2) {
+                const prev_right: i32 = if (k_i > -d_i) prev_row[@intCast((k_i - 1) + prev_d_i)] else -1;
+                const prev_down: i32 = if (k_i < d_i) prev_row[@intCast((k_i + 1) + prev_d_i)] else -1;
+                const can_right = prev_right >= 0 and @as(isize, prev_right) < n_i;
+                const can_down = prev_down >= 0 and (@as(isize, prev_down) - (k_i + 1)) < m_i;
+                if (!can_right and !can_down) continue;
+                const take_down = can_down and (!can_right or prev_right < prev_down);
+                var x: usize = if (take_down) @intCast(prev_down) else @intCast(prev_right + 1);
+                var y: usize = @intCast(@as(isize, @intCast(x)) - k_i);
+                while (x < n and y < m and std.mem.eql(u8, mid_old[x], mid_new[y])) {
+                    x += 1;
+                    y += 1;
+                }
+                cur_row[@intCast(k_i + d_i)] = @intCast(x);
+                if (x == n and y == m) {
+                    found_d = d;
+                    break;
+                }
+            }
+        }
+
+        if (found_d) |total_d| {
+            var mid_ops: std.ArrayList(DiffLine) = .empty;
+            defer mid_ops.deinit(alloc);
+            var x: usize = n;
+            var y: usize = m;
+            var bd: usize = total_d;
+            const n_i: isize = @intCast(n);
+            const m_i: isize = @intCast(m);
+            while (bd > 0) : (bd -= 1) {
+                const k_i: isize = @as(isize, @intCast(x)) - @as(isize, @intCast(y));
+                const bd_i: isize = @intCast(bd);
+                const prev_d_i: isize = bd_i - 1;
+                const prev_offset = (bd - 1) * (bd - 1);
+                const prev_row = trace.items[prev_offset .. prev_offset + 2 * (bd - 1) + 1];
+                const prev_right: i32 = if (k_i > -bd_i) prev_row[@intCast((k_i - 1) + prev_d_i)] else -1;
+                const prev_down: i32 = if (k_i < bd_i) prev_row[@intCast((k_i + 1) + prev_d_i)] else -1;
+                const can_right = prev_right >= 0 and @as(isize, prev_right) < n_i;
+                const can_down = prev_down >= 0 and (@as(isize, prev_down) - (k_i + 1)) < m_i;
+                const take_down = can_down and (!can_right or prev_right < prev_down);
+                const prev_x: usize = if (take_down) @intCast(prev_down) else @intCast(prev_right);
+                const prev_k: isize = if (take_down) k_i + 1 else k_i - 1;
+                const prev_y: usize = @intCast(@as(isize, @intCast(prev_x)) - prev_k);
+                while (x > prev_x and y > prev_y) {
+                    x -= 1;
+                    y -= 1;
+                    try mid_ops.append(alloc, .{
+                        .op = .equal,
+                        .old_num = lineNum1(prefix + x),
+                        .new_num = lineNum1(prefix + y),
+                        .text = mid_old[x],
+                    });
+                }
+                if (take_down) {
+                    y -= 1;
+                    try mid_ops.append(alloc, .{
+                        .op = .add,
+                        .new_num = lineNum1(prefix + y),
+                        .text = mid_new[y],
+                    });
+                } else {
+                    x -= 1;
+                    try mid_ops.append(alloc, .{
+                        .op = .remove,
+                        .old_num = lineNum1(prefix + x),
+                        .text = mid_old[x],
+                    });
+                }
+            }
+            while (x > 0 and y > 0) {
+                x -= 1;
+                y -= 1;
+                try mid_ops.append(alloc, .{
+                    .op = .equal,
+                    .old_num = lineNum1(prefix + x),
+                    .new_num = lineNum1(prefix + y),
+                    .text = mid_old[x],
+                });
+            }
+            var ri = mid_ops.items.len;
+            while (ri > 0) {
+                ri -= 1;
+                try result.append(alloc, mid_ops.items[ri]);
+            }
+        } else {
+            for (mid_old, 0..) |text, i| {
+                try result.append(alloc, .{ .op = .remove, .old_num = lineNum1(prefix + i), .text = text });
+            }
+            for (mid_new, 0..) |text, i| {
+                try result.append(alloc, .{ .op = .add, .new_num = lineNum1(prefix + i), .text = text });
+            }
+        }
+    }
+
+    for (0..suffix) |k| {
+        const oi = old_lines.len - suffix + k;
+        const ni = new_lines.len - suffix + k;
+        try result.append(alloc, .{
+            .op = .equal,
+            .old_num = lineNum1(oi),
+            .new_num = lineNum1(ni),
+            .text = old_lines[oi],
+        });
+    }
+    return result.toOwnedSlice(alloc);
+}
+
 pub fn compute(alloc: Allocator, old_text: []const u8, new_text: []const u8) ![]DiffLine {
     var old_lines: std.ArrayList([]const u8) = .empty;
     defer old_lines.deinit(alloc);
@@ -808,62 +989,7 @@ pub fn compute(alloc: Allocator, old_text: []const u8, new_text: []const u8) ![]
     try appendLines(alloc, &new_lines, new_text);
     try appendTrailingNewlineMarker(alloc, &old_lines, &new_lines, old_text, new_text);
 
-    const old_len = old_lines.items.len;
-    const new_len = new_lines.items.len;
-    const stride = new_len + 1;
-
-    const table = try alloc.alloc(u32, (old_len + 1) * stride);
-    defer alloc.free(table);
-    @memset(table, 0);
-
-    var old_index: usize = 1;
-    while (old_index <= old_len) : (old_index += 1) {
-        var new_index: usize = 1;
-        while (new_index <= new_len) : (new_index += 1) {
-            if (std.mem.eql(u8, old_lines.items[old_index - 1], new_lines.items[new_index - 1])) {
-                table[old_index * stride + new_index] = table[(old_index - 1) * stride + new_index - 1] + 1;
-            } else {
-                const left = table[old_index * stride + new_index - 1];
-                const up = table[(old_index - 1) * stride + new_index];
-                table[old_index * stride + new_index] = @max(left, up);
-            }
-        }
-    }
-
-    var result: std.ArrayList(DiffLine) = .empty;
-    errdefer result.deinit(alloc);
-
-    var old_cursor = old_len;
-    var new_cursor = new_len;
-    while (old_cursor > 0 or new_cursor > 0) {
-        if (old_cursor > 0 and new_cursor > 0 and std.mem.eql(u8, old_lines.items[old_cursor - 1], new_lines.items[new_cursor - 1])) {
-            try result.append(alloc, .{
-                .op = .equal,
-                .old_num = @intCast(old_cursor),
-                .new_num = @intCast(new_cursor),
-                .text = old_lines.items[old_cursor - 1],
-            });
-            old_cursor -= 1;
-            new_cursor -= 1;
-        } else if (new_cursor > 0 and (old_cursor == 0 or table[old_cursor * stride + new_cursor - 1] >= table[(old_cursor - 1) * stride + new_cursor])) {
-            try result.append(alloc, .{
-                .op = .add,
-                .new_num = @intCast(new_cursor),
-                .text = new_lines.items[new_cursor - 1],
-            });
-            new_cursor -= 1;
-        } else {
-            try result.append(alloc, .{
-                .op = .remove,
-                .old_num = @intCast(old_cursor),
-                .text = old_lines.items[old_cursor - 1],
-            });
-            old_cursor -= 1;
-        }
-    }
-
-    std.mem.reverse(DiffLine, result.items);
-    return result.toOwnedSlice(alloc);
+    return diffLineSlices(alloc, old_lines.items, new_lines.items);
 }
 
 pub fn buildBoundedPreview(
@@ -1090,7 +1216,13 @@ fn appendDiffRenderLine(
     try out.append(alloc, previewLineSign(line.op));
     if (accent) try out.appendSlice(alloc, line_style);
     try out.append(alloc, ' ');
-    try out.appendSlice(alloc, line.text);
+    if (text_utils.isTerminalSafe(line.text) and line.text.len <= max_encoded_line_bytes) {
+        try out.appendSlice(alloc, line.text);
+    } else {
+        var encoded = try text_utils.encodeTerminalSafe(alloc, line.text, max_encoded_line_bytes);
+        defer encoded.deinit(alloc);
+        try out.appendSlice(alloc, encoded.bytes);
+    }
     try out.appendSlice(alloc, styles.reset);
     try out.append(alloc, '\n');
 }

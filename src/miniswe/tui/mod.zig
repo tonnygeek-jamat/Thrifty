@@ -46,6 +46,10 @@ pub const workspace_ignore = @import("workspace/ignore.zig");
 pub const wildmatch = @import("workspace/wildmatch.zig");
 /// Presentación detallada de herramientas (⏺ título, ⎿ comando, diffs).
 pub const tool_rows = @import("output/tool_rows.zig");
+/// Tarjeta con la que se pide aprobar un comando (marco, resaltado, ancho).
+pub const approval_card = @import("output/approval_card.zig");
+/// Panel de la cola: mensajes enviados mientras el turno trabaja.
+pub const queue_panel = @import("footer/queue_panel.zig");
 /// Vista previa del razonamiento en vivo bajo «• Thinking».
 pub const thinking_preview = @import("output/thinking_preview.zig");
 /// Multitask: qué acciones corren en grupo y el ejecutor del grupo.

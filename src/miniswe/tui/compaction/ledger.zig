@@ -9,6 +9,7 @@
 //! compactación: se numeran en orden de aparición sobre el tramo resumido.
 const std = @import("std");
 const slice = @import("slice.zig");
+const utf8safe = @import("../../utf8safe.zig");
 
 pub const Kind = enum {
     /// Mensaje del usuario: abre un turno.
@@ -55,25 +56,8 @@ pub const BuildOptions = struct {
     result_chars: usize = 200,
 };
 
-fn contentTextOf(msg: std.json.Value) []const u8 {
-    if (msg != .object) return "";
-    const content = msg.object.get("content") orelse return "";
-    return switch (content) {
-        .string => |s| s,
-        .array => |a| blk: {
-            for (a.items) |part| {
-                if (part != .object) continue;
-                const t = part.object.get("text") orelse continue;
-                if (t == .string) break :blk t.string;
-            }
-            break :blk "";
-        },
-        else => "",
-    };
-}
-
 fn flattenClip(alloc: std.mem.Allocator, text: []const u8, limit: usize) ![]const u8 {
-    const slice_len = @min(text.len, limit);
+    const slice_len = utf8safe.backwardBoundary(text, @min(text.len, limit));
     var out = try alloc.alloc(u8, slice_len);
     for (text[0..slice_len], 0..) |c, i| {
         out[i] = if (c == '\n' or c == '\r') ' ' else c;
@@ -95,7 +79,8 @@ pub fn build(
     for (messages) |msg| {
         switch (slice.roleOf(msg)) {
             .user => {
-                const text = contentTextOf(msg);
+                const text = try slice.collectContentText(alloc, msg);
+                defer alloc.free(text);
                 if (text.len == 0) continue;
                 turns += 1;
                 const clipped = try flattenClip(alloc, text, options.user_chars);
@@ -105,12 +90,13 @@ pub fn build(
                     .kind = .turn,
                     .text = try std.fmt.allocPrint(alloc, "U: {s}{s}", .{
                         clipped,
-                        if (text.len > options.user_chars) "…" else "",
+                        if (clipped.len < text.len) "…" else "",
                     }),
                 });
             },
             .assistant => {
-                const text = contentTextOf(msg);
+                const text = try slice.collectContentText(alloc, msg);
+                defer alloc.free(text);
                 if (text.len > 0) {
                     const clipped = try flattenClip(alloc, text, options.assistant_chars);
                     defer alloc.free(clipped);
@@ -118,7 +104,7 @@ pub fn build(
                         .kind = .reply,
                         .text = try std.fmt.allocPrint(alloc, "A: {s}{s}", .{
                             clipped,
-                            if (text.len > options.assistant_chars) "…" else "",
+                            if (clipped.len < text.len) "…" else "",
                         }),
                     });
                 }
@@ -151,7 +137,8 @@ pub fn build(
                 }
             },
             .tool => {
-                const text = contentTextOf(msg);
+                const text = try slice.collectContentText(alloc, msg);
+                defer alloc.free(text);
                 if (text.len == 0) continue;
                 const clipped = try flattenClip(alloc, text, options.result_chars);
                 defer alloc.free(clipped);
@@ -159,7 +146,7 @@ pub fn build(
                     .kind = .result,
                     .text = try std.fmt.allocPrint(alloc, "-> {s}{s}", .{
                         clipped,
-                        if (text.len > options.result_chars) "…" else "",
+                        if (clipped.len < text.len) "…" else "",
                     }),
                 });
             },

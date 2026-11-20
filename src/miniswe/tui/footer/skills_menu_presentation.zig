@@ -76,7 +76,7 @@ const SkillsMenuLayout = struct {
 
         const first_item_row = header_rows + roomy_top_gap_rows;
         const item_stride = title_rows + description_rows + item_gap_rows;
-        const item_budget = (row_budget - first_item_row +| item_gap_rows) / item_stride;
+        const item_budget = (row_budget -| first_item_row +| item_gap_rows) / item_stride;
         const visible_items: u16 = @intCast(@min(match_count, @max(item_budget, 1)));
         return .{
             .match_count = match_count,
@@ -84,7 +84,7 @@ const SkillsMenuLayout = struct {
             .visible_items = visible_items,
             .first_item_row = first_item_row,
             .item_stride = item_stride,
-            .row_count = first_item_row + visible_items * item_stride - item_gap_rows,
+            .row_count = first_item_row + visible_items * item_stride -| item_gap_rows,
         };
     }
 
@@ -119,7 +119,7 @@ const SkillsMenuLayout = struct {
         }
 
         const first_item_row = header_rows + roomy_top_gap_rows;
-        const visible_items: u16 = @intCast(@min(match_count, row_budget - first_item_row));
+        const visible_items: u16 = @intCast(@min(match_count, row_budget -| first_item_row));
         return .{
             .match_count = match_count,
             .selected = selected,
@@ -397,7 +397,7 @@ fn composeSkillTitleRow(
     else if (inline_name_width) |name_col|
         name_col
     else
-        content_width - prefix_width - scope_width - 2;
+        content_width -| prefix_width -| scope_width -| 2;
 
     // Selection by brightness: bold bright white when selected, dim gray
     // otherwise, applied to the whole row (name and scope). No marker glyph.
@@ -409,7 +409,7 @@ fn composeSkillTitleRow(
         const scope_start = if (inline_name_width) |name_col|
             prefix_width + name_col + picker_presentation.inline_picker_column_gap_width
         else
-            content_width - scope_width;
+            content_width -| scope_width;
         try row_text.appendSpacesToColumn(alloc, &row, scope_start);
         try row.appendSlice(alloc, scope);
     }

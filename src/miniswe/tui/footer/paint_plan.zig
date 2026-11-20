@@ -6,6 +6,11 @@
 //! fx se reescriben a ../ (el espejo funde ui/ y core/ bajo tui/); los
 //! módulos-arnés fx resuelven contra sus TALLADOS (ver esos archivos); el
 //! resto es byte-idéntico.
+//!
+//! Edición de Thrifty (2026-11-13, cola de mensajes): con
+//! `ctx.queue_panel` puesto, `pushSteeringRows` delega en
+//! `pushQueuePanelRows` (panel de `queue_panel.zig`). Sin él pinta las filas
+//! sueltas de fx, igual que antes.
 const std = @import("std");
 const question_state = @import("../agent/question_prompt.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -36,6 +41,7 @@ const mcp_host_menu_presentation = @import("mcp_host_menu_presentation.zig");
 const resume_menu_presentation = @import("resume_menu_presentation.zig");
 const fork_menu_presentation = @import("fork_menu_presentation.zig");
 const question_ui = @import("question_ui.zig");
+const queue_panel = @import("queue_panel.zig");
 const render_input = @import("render_input.zig");
 const row_text = @import("row_text.zig");
 const vt_emulator = @import("../terminal/engine.zig");
@@ -581,6 +587,8 @@ fn pushSteeringRows(
         !plan.footer.banner_active or
         plan.footer.banner_rows == 0) return;
 
+    if (ctx.queue_panel) |view| return pushQueuePanelRows(alloc, frame, plan, ctx, view, width);
+
     const gap_rows: u16 = @intFromBool(plan.footer.banner_rows > 1);
     const steering_row_budget = plan.footer.banner_rows -| gap_rows;
     var visible_start = ctx.steering_messages.len;
@@ -637,6 +645,45 @@ fn pushSteeringRows(
             plan.footer.banner +| painted,
             &gap,
         );
+    }
+}
+
+/// Thrifty: la cola como panel (título, mensajes numerados y teclas), con
+/// una fila en blanco antes del composer cuando hay lugar.
+fn pushQueuePanelRows(
+    alloc: Allocator,
+    frame: *footer_viewport.ComposedFooterFrame,
+    plan: PaintPlan,
+    ctx: render_input.RenderContext,
+    view: queue_panel.View,
+    width: u16,
+) !void {
+    const total = plan.footer.banner_rows;
+    // Aire: una fila abajo (separa del composer) y, si sobra lugar, una
+    // arriba (separa de la fila de actividad). En una terminal baja la de
+    // arriba es la primera que se pierde.
+    const bottom_gap: u16 = @intFromBool(total > 1);
+    const wanted = queue_panel.contentRows(ctx.steering_messages, width);
+    const top_gap: u16 = @intFromBool(total - bottom_gap > wanted);
+    var panel = try queue_panel.composeRows(alloc, ctx.steering_messages, view, width, total - bottom_gap - top_gap);
+    defer panel.deinit(alloc);
+
+    var painted: u16 = 0;
+    if (top_gap > 0) {
+        var blank: std.ArrayList(u8) = .empty;
+        try pushFooterBandRow(alloc, frame, plan, plan.footer.banner, &blank);
+        painted = 1;
+    }
+    for (panel.rows.items) |*row| {
+        if (painted >= total) break;
+        try pushFooterBandRow(alloc, frame, plan, plan.footer.banner +| painted, row);
+        painted +|= 1;
+    }
+    // Lo que no se usó (y la separación del composer) se pinta en blanco:
+    // si no, queda en pantalla lo del frame anterior.
+    while (painted < total) : (painted +|= 1) {
+        var blank: std.ArrayList(u8) = .empty;
+        try pushFooterBandRow(alloc, frame, plan, plan.footer.banner +| painted, &blank);
     }
 }
 
@@ -708,13 +755,18 @@ pub fn composeFooterFrame(
         }
 
         if (approval_active) {
+            var prepared_approval = try approval_ui.prepareInlineApprovalPanel(
+                alloc,
+                input.approval.?,
+                shell.layout.cols,
+                shell.layout.rows,
+            );
+            defer prepared_approval.deinit(alloc);
             var approval_row_index: u16 = 0;
             while (approval_row_index < input.picker_rows) : (approval_row_index += 1) {
-                var approval_row = try approval_ui.composeInlineApprovalPanelRow(
+                var approval_row = try approval_ui.composePreparedInlineApprovalPanelRow(
                     alloc,
-                    input.approval.?,
-                    shell.layout.cols,
-                    shell.layout.rows,
+                    prepared_approval,
                     approval_row_index,
                 );
                 try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + approval_row_index, &approval_row);
@@ -734,26 +786,34 @@ pub fn composeFooterFrame(
                 try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + menu_row_index, &menu_row);
             }
         } else if (input.picker_kind == .settings and ctx.settings_menu.active) {
+            const prepared_settings = settings_menu_presentation.prepareSettingsMenu(
+                ctx.settings_menu,
+                shell.layout.cols,
+                input.picker_rows,
+            );
             var menu_row_index: u16 = 0;
             while (menu_row_index < input.picker_rows) : (menu_row_index += 1) {
-                var menu_row = try settings_menu_presentation.composeSettingsMenuRow(
+                var menu_row = try settings_menu_presentation.composePreparedSettingsMenuRow(
                     alloc,
-                    ctx.settings_menu,
+                    prepared_settings,
                     menu_row_index,
-                    shell.layout.cols,
-                    input.picker_rows,
                 );
                 try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + menu_row_index, &menu_row);
             }
         } else if (input.picker_kind == .mcp and ctx.mcp_host_menu.active()) {
+            var prepared_mcp_host = mcp_host_menu_presentation.prepareMcpHostMenu(
+                alloc,
+                ctx.mcp_host_menu,
+                shell.layout.cols,
+                input.picker_rows,
+            );
+            defer prepared_mcp_host.deinit();
             var menu_row_index: u16 = 0;
             while (menu_row_index < input.picker_rows) : (menu_row_index += 1) {
-                var menu_row = try mcp_host_menu_presentation.composeRow(
+                var menu_row = try mcp_host_menu_presentation.composePreparedRow(
                     alloc,
-                    ctx.mcp_host_menu,
+                    &prepared_mcp_host,
                     menu_row_index,
-                    shell.layout.cols,
-                    input.picker_rows,
                 );
                 try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + menu_row_index, &menu_row);
             }
@@ -770,50 +830,62 @@ pub fn composeFooterFrame(
                 try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + menu_row_index, &menu_row);
             }
         } else if (input.picker_kind == .help and ctx.help_menu.active) {
+            const prepared_help = help_menu_presentation.prepareHelpMenu(
+                ctx.help_menu,
+                shell.layout.cols,
+                input.picker_rows,
+            );
             var menu_row_index: u16 = 0;
             while (menu_row_index < input.picker_rows) : (menu_row_index += 1) {
-                var menu_row = try help_menu_presentation.composeHelpMenuRow(
+                var menu_row = try help_menu_presentation.composePreparedHelpMenuRow(
                     alloc,
-                    ctx.help_menu,
+                    prepared_help,
                     menu_row_index,
-                    shell.layout.cols,
-                    input.picker_rows,
                 );
                 try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + menu_row_index, &menu_row);
             }
         } else if (input.picker_kind == .sessions and ctx.session_menu.active) {
+            const prepared_sessions = resume_menu_presentation.prepareSessionMenu(
+                ctx.session_menu,
+                shell.layout.cols,
+                input.picker_rows,
+            );
             var menu_row_index: u16 = 0;
             while (menu_row_index < input.picker_rows) : (menu_row_index += 1) {
-                var menu_row = try resume_menu_presentation.composeSessionMenuRow(
+                var menu_row = try resume_menu_presentation.composePreparedSessionMenuRow(
                     alloc,
-                    ctx.session_menu,
+                    prepared_sessions,
                     menu_row_index,
-                    shell.layout.cols,
-                    input.picker_rows,
                 );
                 try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + menu_row_index, &menu_row);
             }
         } else if (input.picker_kind == .fork and ctx.fork_menu.active()) {
+            const prepared_fork = fork_menu_presentation.prepareForkMenu(
+                ctx.fork_menu,
+                shell.layout.cols,
+                input.picker_rows,
+            );
             var menu_row_index: u16 = 0;
             while (menu_row_index < input.picker_rows) : (menu_row_index += 1) {
-                var menu_row = try fork_menu_presentation.composeForkMenuRow(
+                var menu_row = try fork_menu_presentation.composePreparedForkMenuRow(
                     alloc,
-                    ctx.fork_menu,
+                    prepared_fork,
                     menu_row_index,
-                    shell.layout.cols,
-                    input.picker_rows,
                 );
                 try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + menu_row_index, &menu_row);
             }
         } else if (input.picker_kind == .models and ctx.model_menu.active) {
+            const prepared_models = model_menu_presentation.prepareModelMenu(
+                ctx.model_menu,
+                shell.layout.cols,
+                input.picker_rows,
+            );
             var menu_row_index: u16 = 0;
             while (menu_row_index < input.picker_rows) : (menu_row_index += 1) {
-                var menu_row = try model_menu_presentation.composeModelMenuRow(
+                var menu_row = try model_menu_presentation.composePreparedModelMenuRow(
                     alloc,
-                    ctx.model_menu,
+                    prepared_models,
                     menu_row_index,
-                    shell.layout.cols,
-                    input.picker_rows,
                 );
                 try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + menu_row_index, &menu_row);
             }

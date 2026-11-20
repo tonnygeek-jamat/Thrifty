@@ -543,19 +543,27 @@ pub fn orientationWorth(text: []const u8) bool {
 /// las sesiones reales "Analysis only, do not edit anything" y "walk me
 /// through the flow" iban a semble.
 const meta_phrases = [_][]const u8{
-    "do not edit anything", "do not edit", "don't edit anything", "don't edit", "dont edit", "analysis only",
-    "only analysis", "no edites nada", "no edites", "solo análisis", "solo analisis", "sin editar nada",
-    "sin editar", "walk me through", "point me to", "with file and line references", "file and line references",
-    "show me", "tell me", "explain to me", "help me understand", "i want to understand", "i want to know",
-    "muéstrame", "dime", "explícame", "ayúdame a entender", "quiero entender", "quiero saber",
+    "do not edit anything",     "do not edit",     "don't edit anything", "don't edit",      "dont edit",          "analysis only",
+    "only analysis",            "no edites nada",  "no edites",
+    "solo análisis",
+    "solo analisis",            "sin editar nada", "sin editar",          "walk me through", "point me to",        "with file and line references",
+    "file and line references", "show me",         "tell me",             "explain to me",   "help me understand", "i want to understand",
+    "i want to know",
+    "muéstrame",
+    "dime",
+    "explícame",
+    "ayúdame a entender",
+    "quiero entender",          "quiero saber",
 };
 
 /// Palabras sueltas de encargo (discurso con el modelo), nunca vocabulario
 /// de código: "edit", "trace", "help", "look", "point", "reference" sí lo
 /// son (edit_radius, --help, lookup…) y se quedan.
 const meta_words = [_][]const u8{
-    "please",  "explain", "understand", "describe", "anything", "por",   "favor",
-    "explica", "quiero",  "entender",   "analiza",  "cuéntame", "cuentame",
+    "please",   "explain", "understand", "describe", "anything", "por", "favor",
+    "explica",  "quiero",  "entender",   "analiza",
+    "cuéntame",
+    "cuentame",
 };
 
 /// Quita los giros de encargo (dejando un espacio) para que las palabras

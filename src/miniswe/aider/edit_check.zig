@@ -676,7 +676,10 @@ const TempInput = struct {
 fn runChecker(a: Allocator, envp: []const ?[*:0]const u8, input: TempInput, cmd: []const u8, merge_stderr: bool, timeout_ms: u32, abort: ?*const std.atomic.Value(bool)) !?procrun.SessionResult {
     if (abort) |flag| if (flag.load(.acquire)) return null;
     const script = try std.fmt.allocPrint(a, "exec {s} < " ++ input_name, .{cmd});
-    const res = procrun.runSessionAbortable(a, &[_][]const u8{ "/bin/sh", "-c", script }, input.dir, envp, timeoutSeconds(timeout_ms), merge_stderr, abort) catch |err| switch (err) {
+    const res = procrun.runSessionAbortableOpts(a, &[_][]const u8{ "/bin/sh", "-c", script }, input.dir, envp, timeoutSeconds(timeout_ms), merge_stderr, .{
+        .abort = abort,
+        .role = .background,
+    }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -684,9 +687,20 @@ fn runChecker(a: Allocator, envp: []const ?[*:0]const u8, input: TempInput, cmd:
     return res;
 }
 
+const JsMode = enum { commonjs, module };
+
 /// `zig ast-check` y `python3` con salida: 0 → sin errores; 1 con errores
 /// entendidos → esos; otra cosa → null.
-fn checkWithProcess(a: Allocator, lang: Lang, envp: []const ?[*:0]const u8, input: TempInput, content: []const u8, opts: RunOptions) !?[]Issue {
+fn checkWithProcess(
+    a: Allocator,
+    lang: Lang,
+    envp: []const ?[*:0]const u8,
+    input: TempInput,
+    content: []const u8,
+    opts: RunOptions,
+    preferred_js: ?JsMode,
+    detected_js: ?*?JsMode,
+) !?[]Issue {
     const timeout_ms = opts.timeout_ms;
     const abort = opts.abort;
     switch (lang) {
@@ -710,8 +724,16 @@ fn checkWithProcess(a: Allocator, lang: Lang, envp: []const ?[*:0]const u8, inpu
         .javascript => {
             // Flow (`// @flow`): node no entiende las anotaciones de tipo.
             if (hasFlowPragma(content)) return null;
+            if (preferred_js == .module) {
+                if (detected_js) |slot| slot.* = .module;
+                return notJsxError((try nodeCheck(a, envp, input, "module", timeout_ms, abort)) orelse return null);
+            }
             const cjs = (try nodeCheck(a, envp, input, "commonjs", timeout_ms, abort)) orelse return null;
-            if (cjs.len == 0 or !isEsmOnlyError(cjs[0].message)) return notJsxError(cjs);
+            if (cjs.len == 0 or !isEsmOnlyError(cjs[0].message)) {
+                if (detected_js) |slot| slot.* = .commonjs;
+                return notJsxError(cjs);
+            }
+            if (detected_js) |slot| slot.* = .module;
             return notJsxError((try nodeCheck(a, envp, input, "module", timeout_ms, abort)) orelse return null);
         },
         .json => unreachable,
@@ -752,6 +774,17 @@ pub fn runCheck(a: Allocator, lang: Lang, content: []const u8, timeout_ms: u32) 
 /// `max_check_bytes`. JSON corre en proceso. Lo devuelto vive en `a`
 /// (freeIssues); lo de procrun va en un arena interno.
 pub fn runCheckWith(a: Allocator, lang: Lang, content: []const u8, opts: RunOptions) !?[]Issue {
+    return runCheckInternal(a, lang, content, opts, null, null);
+}
+
+fn runCheckInternal(
+    a: Allocator,
+    lang: Lang,
+    content: []const u8,
+    opts: RunOptions,
+    preferred_js: ?JsMode,
+    detected_js: ?*?JsMode,
+) !?[]Issue {
     if (content.len > max_check_bytes) return null;
     if (lang == .json) return try checkJson(a, content);
     var arena_state = std.heap.ArenaAllocator.init(a);
@@ -760,7 +793,7 @@ pub fn runCheckWith(a: Allocator, lang: Lang, content: []const u8, opts: RunOpti
     const envp = opts.envp orelse try checkerEnv(arena);
     const input = (try TempInput.create(arena, opts.work_dir, content)) orelse return null;
     defer input.destroy(arena);
-    const issues = (try checkWithProcess(arena, lang, envp, input, content, opts)) orelse return null;
+    const issues = (try checkWithProcess(arena, lang, envp, input, content, opts, preferred_js, detected_js)) orelse return null;
     return try dupeIssues(a, issues);
 }
 
@@ -797,7 +830,11 @@ pub fn checkEdit(a: Allocator, path: []const u8, before: ?[]const u8, after: []c
 
 pub fn checkEditWith(a: Allocator, path: []const u8, before: ?[]const u8, after: []const u8, opts: RunOptions) !?[]Issue {
     const lang = langFor(path) orelse return null;
-    const after_issues = (try runCheckWith(a, lang, after, opts)) orelse return null;
+    if (before) |base| {
+        if (std.mem.eql(u8, base, after)) return try a.alloc(Issue, 0);
+    }
+    var detected_js: ?JsMode = null;
+    const after_issues = (try runCheckInternal(a, lang, after, opts, null, &detected_js)) orelse return null;
     if (after_issues.len == 0) return after_issues;
     // Un comentario en un .json que no es JSON estricto (package.json…)
     // puede ser JSONC de su lector: no se sabe (null).
@@ -807,8 +844,7 @@ pub fn checkEditWith(a: Allocator, path: []const u8, before: ?[]const u8, after:
     }
     const base = before orelse return after_issues;
     defer freeIssues(a, after_issues);
-    if (std.mem.eql(u8, base, after)) return try a.alloc(Issue, 0);
-    const before_issues = (try runCheckWith(a, lang, base, opts)) orelse return null;
+    const before_issues = (try runCheckInternal(a, lang, base, opts, detected_js, null)) orelse return null;
     defer freeIssues(a, before_issues);
     const fresh = try newIssues(a, before_issues, after_issues);
     if (before_issues.len == 0) return fresh;

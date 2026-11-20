@@ -61,17 +61,14 @@ pub fn pathDoesNotExistText(alloc: std.mem.Allocator, path: []const u8) ![]const
     return std.fmt.allocPrint(alloc, "Error: Path '{s}' does not exist", .{path});
 }
 
-fn collectTrajFiles(alloc: std.mem.Allocator, dir_path: []const u8, out: *std.ArrayList([]const u8)) !void {
-    var threaded = std.Io.Threaded.init(alloc, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
+fn collectTrajFiles(alloc: std.mem.Allocator, io: std.Io, dir_path: []const u8, out: *std.ArrayList([]const u8)) !void {
     var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return;
     defer dir.close(io);
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
         const full = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ dir_path, entry.name });
         switch (entry.kind) {
-            .directory => try collectTrajFiles(alloc, full, out),
+            .directory => try collectTrajFiles(alloc, io, full, out),
             .file => {
                 if (std.mem.endsWith(u8, entry.name, ".traj.json")) {
                     try out.append(alloc, full);
@@ -95,8 +92,10 @@ pub fn discoverTrajectoryFiles(alloc: std.mem.Allocator, path: []const u8) ![]co
         try out.append(alloc, path);
         return out.items;
     }
-    // directorio: recursivo
-    try collectTrajFiles(alloc, path, &out);
+    // directorio: recursivo con una única instancia Io.Threaded
+    var threaded = std.Io.Threaded.init(alloc, .{});
+    defer threaded.deinit();
+    try collectTrajFiles(alloc, threaded.io(), path, &out);
     if (out.items.len == 0) return error.NoTrajectoryFiles;
     std.mem.sort([]const u8, out.items, {}, pathLessThan);
     return out.items;
@@ -130,11 +129,13 @@ pub const Session = struct {
     }
 
     fn loadCurrent(self: *Session) !void {
+        self.messages = &.{};
+        self.steps = &.{};
+        self.i_step = 0;
         if (self.files.len == 0) return;
         const loaded = try loadTrajectory(self.alloc, self.files[self.i_traj]);
         self.messages = loaded.messages;
         self.steps = loaded.steps;
-        self.i_step = 0;
     }
 
     fn trajName(self: *Session) []const u8 {
@@ -147,8 +148,8 @@ pub const Session = struct {
             self.io.write(self.io.ctx, "(sin pasos)\n");
             return;
         }
-        var buf: [512]u8 = undefined;
-        const header = std.fmt.bufPrint(&buf, "=== {s} Step {d}/{d} ===\n", .{ self.trajName(), self.i_step + 1, self.steps.len }) catch return;
+        const header = std.fmt.allocPrint(self.alloc, "=== {s} Step {d}/{d} ===\n", .{ self.trajName(), self.i_step + 1, self.steps.len }) catch return;
+        defer self.alloc.free(header);
         self.io.write(self.io.ctx, header);
         for (self.steps[self.i_step]) |m| {
             if (m != .object) continue;
@@ -158,18 +159,20 @@ pub const Session = struct {
                     if (ev == .object) {
                         if (ev.object.get("reasoning")) |rv| {
                             if (rv == .string and rv.string.len > 0) {
-                                var rbuf: [640]u8 = undefined;
-                                const rline = std.fmt.bufPrint(&rbuf, "Reasoning: {s}\n", .{rv.string}) catch "";
-                                self.io.write(self.io.ctx, rline);
+                                if (std.fmt.allocPrint(self.alloc, "Reasoning: {s}\n", .{rv.string})) |rline| {
+                                    defer self.alloc.free(rline);
+                                    self.io.write(self.io.ctx, rline);
+                                } else |_| {}
                             }
                         }
                     }
                 }
             }
             const content = content_string.getContentString(self.alloc, m) catch "";
-            var mbuf: [1024]u8 = undefined;
-            const mline = std.fmt.bufPrint(&mbuf, "[{s}] {s}\n", .{ role, content }) catch "";
-            self.io.write(self.io.ctx, mline);
+            if (std.fmt.allocPrint(self.alloc, "[{s}] {s}\n", .{ role, content })) |mline| {
+                defer self.alloc.free(mline);
+                self.io.write(self.io.ctx, mline);
+            } else |_| {}
         }
     }
 

@@ -343,11 +343,18 @@ pub fn spawnPty(
         (std.Io.File{ .handle = master, .flags = .{ .nonblocking = false } }).close(io);
         return error.PtsnameFailed;
     };
-    const slave = try std.posix.openatZ(std.posix.AT.FDCWD, slave_name, .{
+    const slave = std.posix.openatZ(std.posix.AT.FDCWD, slave_name, .{
         .ACCMODE = .RDWR,
         .NOCTTY = true,
         .CLOEXEC = true,
-    }, 0);
+    }, 0) catch |err| {
+        (std.Io.File{ .handle = master, .flags = .{ .nonblocking = false } }).close(io);
+        return err;
+    };
+    errdefer {
+        (std.Io.File{ .handle = slave, .flags = .{ .nonblocking = false } }).close(io);
+        (std.Io.File{ .handle = master, .flags = .{ .nonblocking = false } }).close(io);
+    }
     var ws: std.posix.winsize = .{ .row = rows, .col = cols, .xpixel = 0, .ypixel = 0 };
     _ = std.c.ioctl(master, pty_tiocswinsz, &ws);
     const slave_file = std.Io.File{ .handle = slave, .flags = .{ .nonblocking = false } };
@@ -364,17 +371,21 @@ pub fn spawnPty(
 
 fn runChildImpl(alloc: std.mem.Allocator, argv: []const []const u8, env: ?*EnvMap, stdin_data: ?[]const u8) !ChildResult {
     var threaded = std.Io.Threaded.init(alloc, .{});
+    defer threaded.deinit();
     const io = threaded.io();
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
     const out_f = try tmp.dir.createFile(io, "out.txt", .{});
+    defer out_f.close(io);
     const err_f = try tmp.dir.createFile(io, "err.txt", .{});
+    defer err_f.close(io);
 
     const term = if (stdin_data) |data| term: {
         try tmp.dir.writeFile(io, .{ .sub_path = "in.txt", .data = data });
         const in_f = try tmp.dir.openFile(io, "in.txt", .{});
+        defer in_f.close(io);
         var child = try std.process.spawn(io, .{
             .argv = argv,
             .environ_map = env,

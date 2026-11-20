@@ -298,3 +298,52 @@ test "una entrada por debajo de 1000 tokens no se lee como '0k'" {
     try std.testing.expect(try footerContains(alloc, app, "800/200k <1%"));
     try std.testing.expect(!try footerContains(alloc, app, "0k/"));
 }
+
+test "Gemini: STOP en mayúsculas, <thought>, grounding y SAFETY sin quemar reintentos" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // 1) finish_reason="STOP" + <thought> + thought_signature + groundingMetadata
+    const gem_resp =
+        \\{"id":"g1","object":"chat.completion","created":1,"model":"gemini-4-hydrogen",
+        \\ "choices":[{"index":0,"message":{"role":"assistant",
+        \\   "content":"<thought>buscando dato</thought>Gemini 4 Hydrogen salió en noviembre.",
+        \\   "extra_content":{"google":{"thought_signature":"sig_final"}}},
+        \\   "groundingMetadata":{"groundingChunks":[{"web":{"uri":"https://ai.google.dev/gemini","title":"Gemini Docs"}}]},
+        \\   "finish_reason":"STOP"}],
+        \\ "usage":{"prompt_tokens":8192,"completion_tokens":120,"prompt_tokens_details":{"cached_tokens":6000}}}
+    ;
+    var app = try runTurn(alloc, gem_resp, .{ .cwd = "/tmp" });
+    defer app.deinit();
+
+    // Cierre conversacional en 1 paso, sin reintentos FormatError.
+    try std.testing.expectEqual(@as(usize, 1), app.steps_used);
+    try std.testing.expect(!app.turn_failed);
+    const transcript = try app.transcriptTextForTesting(alloc);
+    try std.testing.expect(std.mem.indexOf(u8, transcript, "Gemini 4 Hydrogen salió en noviembre.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, transcript, "Sources") != null);
+    try std.testing.expect(std.mem.indexOf(u8, transcript, "https://ai.google.dev/gemini") != null);
+
+    // Historial: msg.content NO mutado con los enlaces (preserva prefijo cacheado),
+    // <thought> separado a reasoning_content, y thought_signature conservado.
+    const last_msg = app.messages.items[app.messages.items.len - 1];
+    try std.testing.expectEqualStrings("assistant", helpers.str(last_msg.object.get("role").?));
+    try std.testing.expectEqualStrings("Gemini 4 Hydrogen salió en noviembre.", helpers.str(last_msg.object.get("content").?));
+    try std.testing.expect(std.mem.indexOf(u8, helpers.str(last_msg.object.get("content").?), "Sources") == null);
+    try std.testing.expectEqualStrings("buscando dato", helpers.str(last_msg.object.get("reasoning_content").?));
+    try std.testing.expectEqualStrings("sig_final", helpers.str(last_msg.object.get("extra_content").?.object.get("google").?.object.get("thought_signature").?));
+    try std.testing.expect(try footerContains(alloc, app, "cached 6k 73%"));
+
+    // 2) finish_reason="SAFETY": corta el turno limpio en 1 paso sin gastar format_error_limit.
+    const safety_resp =
+        \\{"id":"g2","object":"chat.completion","created":1,"model":"gemini-4-hydrogen",
+        \\ "choices":[{"index":0,"message":{"role":"assistant","content":null},"finish_reason":"SAFETY"}],
+        \\ "usage":{"prompt_tokens":1000,"completion_tokens":0}}
+    ;
+    var safety_app = try runTurn(alloc, safety_resp, .{ .cwd = "/tmp", .format_error_limit = 3 });
+    defer safety_app.deinit();
+    try std.testing.expectEqual(@as(usize, 1), safety_app.steps_used);
+    const safety_t = try safety_app.transcriptTextForTesting(alloc);
+    try std.testing.expect(std.mem.indexOf(u8, safety_t, "respuesta interrumpida por filtro del proveedor (finish_reason: SAFETY)") != null);
+}

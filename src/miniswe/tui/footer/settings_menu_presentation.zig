@@ -78,6 +78,34 @@ pub fn visibleModelItemsForBudget(
     return visible;
 }
 
+pub const PreparedSettingsMenu = struct {
+    projection: SettingsMenuProjection,
+    layout: Layout,
+    width: u16,
+    value_col: usize,
+};
+
+pub fn prepareSettingsMenu(
+    projection: SettingsMenuProjection,
+    width: u16,
+    row_count: u16,
+) PreparedSettingsMenu {
+    const layout = if (width > 0 and row_count > 0)
+        buildBrowseLayout(projection, width, row_count)
+    else
+        Layout{};
+    const value_col = if (width > 0 and layout.match_count > 0)
+        valueColumn(projection, width)
+    else
+        0;
+    return .{
+        .projection = projection,
+        .layout = layout,
+        .width = width,
+        .value_col = value_col,
+    };
+}
+
 pub fn composeSettingsMenuRow(
     alloc: Allocator,
     projection: SettingsMenuProjection,
@@ -85,20 +113,33 @@ pub fn composeSettingsMenuRow(
     width: u16,
     row_count: u16,
 ) !std.ArrayList(u8) {
-    const empty: std.ArrayList(u8) = .empty;
-    if (width == 0 or row_index >= row_count) return empty;
+    return composePreparedSettingsMenuRow(
+        alloc,
+        prepareSettingsMenu(projection, width, row_count),
+        row_index,
+    );
+}
 
-    const layout = buildBrowseLayout(projection, width, row_count);
+pub fn composePreparedSettingsMenuRow(
+    alloc: Allocator,
+    prepared: PreparedSettingsMenu,
+    row_index: u16,
+) !std.ArrayList(u8) {
+    const empty: std.ArrayList(u8) = .empty;
+    const width = prepared.width;
+    const layout = prepared.layout;
+    if (width == 0 or row_index >= layout.row_count) return empty;
+
+    const projection = prepared.projection;
     if (row_index < layout.body_start_row) {
         if (row_index == 0) return composeBrowseHeader(alloc, projection, width);
         return empty;
     }
     if (layout.match_count == 0) return composeEmptyRow(alloc, width);
-    const value_col = valueColumn(projection, width);
     return switch (browseBodyRowAt(projection, layout, row_index - layout.body_start_row)) {
         .none => empty,
-        .item => |body| composeItemRow(alloc, projection.snapshot, body.item, body.selected, width, value_col),
-        .model => |display_index| composeModelRow(alloc, projection, display_index, width, value_col),
+        .item => |body| composeItemRow(alloc, projection.snapshot, body.item, body.selected, width, prepared.value_col),
+        .model => |display_index| composeModelRow(alloc, projection, display_index, width, prepared.value_col),
     };
 }
 
@@ -154,7 +195,7 @@ fn measureBrowseBody(projection: SettingsMenuProjection, width: u16, first_item:
         const required: u16 = 1;
         if (result.rows + required > row_budget) break;
         const model_rows: u16 = if (item.id == .model)
-            @min(inlineModelRowCount(projection), row_budget - result.rows - required)
+            @min(inlineModelRowCount(projection), row_budget -| result.rows -| required)
         else
             0;
         result.rows += required + model_rows;

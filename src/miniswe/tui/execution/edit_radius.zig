@@ -83,9 +83,9 @@ fn keywordDefinition(line: []const u8) ?[]const u8 {
 const member_modifiers = [_][]const u8{ "public", "private", "protected", "static", "async", "override", "abstract", "readonly", "get", "set", "declare", "export", "default" };
 /// Lo que parece `nombre(...) {` pero es control de flujo o una llamada.
 const not_methods = [_][]const u8{
-    "if",     "for",      "while", "switch", "catch", "return", "function", "new",   "await", "typeof",
-    "else",   "do",       "try",   "constructor", "super", "this", "with", "yield", "throw", "delete",
-    "void",   "elif",     "except", "match", "loop",  "unless", "until",  "foreach", "using", "lock",
+    "if",   "for",  "while",  "switch",      "catch", "return", "function", "new",     "await", "typeof",
+    "else", "do",   "try",    "constructor", "super", "this",   "with",     "yield",   "throw", "delete",
+    "void", "elif", "except", "match",       "loop",  "unless", "until",    "foreach", "using", "lock",
 };
 /// Ligaduras de una arrow (`const f = () =>`).
 const binding_words = [_][]const u8{ "const", "let", "var" };
@@ -353,9 +353,9 @@ pub fn definitionNameFor(line: []const u8, lang: Lang) ?[]const u8 {
 }
 
 const kotlin_modifiers = [_][]const u8{
-    "public",   "private", "protected", "internal", "open",     "override", "abstract", "final",
-    "suspend",  "inline",  "operator",  "infix",    "tailrec",  "external", "actual",   "expect",
-    "noinline", "crossinline", "data",  "const",    "lateinit",
+    "public",   "private",     "protected", "internal", "open",     "override", "abstract", "final",
+    "suspend",  "inline",      "operator",  "infix",    "tailrec",  "external", "actual",   "expect",
+    "noinline", "crossinline", "data",      "const",    "lateinit",
 };
 
 /// Kotlin: `[modificadores] fun [<T>] [Receptor.]nombre(`.
@@ -409,15 +409,15 @@ fn rubyName(line: []const u8) ?[]const u8 {
 /// Palabras que preceden a una llamada o a control de flujo, nunca a una
 /// definición tipada.
 const typed_not_before = [_][]const u8{
-    "return", "new",    "throw", "else",  "case",   "delete", "goto",  "co_return", "co_await", "await",
-    "yield",  "typeof", "sizeof", "using", "lock",  "assert", "print", "echo",
+    "return", "new",    "throw",  "else",  "case", "delete", "goto",  "co_return", "co_await", "await",
+    "yield",  "typeof", "sizeof", "using", "lock", "assert", "print", "echo",
 };
 /// Modificadores de Java/C#/C++/ObjC: no son el tipo de retorno.
 const typed_modifiers = [_][]const u8{
-    "public",   "private",  "protected", "internal", "static",   "final",     "abstract", "synchronized",
-    "native",   "virtual",  "override",  "sealed",   "async",    "extern",    "inline",   "constexpr",
-    "explicit", "friend",   "unsafe",    "partial",  "readonly", "volatile",  "transient", "strictfp",
-    "default",  "new",      "consteval", "constinit", "__declspec", "template",
+    "public",   "private", "protected", "internal",  "static",     "final",    "abstract",  "synchronized",
+    "native",   "virtual", "override",  "sealed",    "async",      "extern",   "inline",    "constexpr",
+    "explicit", "friend",  "unsafe",    "partial",   "readonly",   "volatile", "transient", "strictfp",
+    "default",  "new",     "consteval", "constinit", "__declspec", "template",
 };
 const control_names = [_][]const u8{ "if", "for", "while", "switch", "catch", "foreach", "using", "lock", "sizeof", "return", "elif", "until", "with", "fixed", "checked", "unchecked", "nameof", "typeof", "decltype", "alignof", "static_assert", "defined" };
 
@@ -848,7 +848,7 @@ pub fn summarizeExitChange(alloc: Allocator, def: Definition, json_text: []const
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     try out.print(alloc, "This edit changed what {s} returns or throws ({s}:{d}) without changing its signature. {d} direct caller{s} handle{s} its result: ", .{
-        def.name,                  def.path, def.line, direct.items.len,
+        def.name,                               def.path,                               def.line, direct.items.len,
         if (direct.items.len == 1) "" else "s", if (direct.items.len == 1) "s" else "",
     });
     for (direct.items[0..@min(direct.items.len, max_indirect_listed)], 0..) |d, k| {
@@ -985,8 +985,8 @@ pub fn indirectNote(alloc: Allocator, def: Definition, direct_json: []const u8, 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     try out.print(alloc, "One level further, {d} more symbol{s} in {d} file{s} call those dependents: ", .{
-        extra.items.len,           if (extra.items.len == 1) "" else "s",
-        files.items.len,           if (files.items.len == 1) "" else "s",
+        extra.items.len, if (extra.items.len == 1) "" else "s",
+        files.items.len, if (files.items.len == 1) "" else "s",
     });
     for (extra.items[0..@min(extra.items.len, max_indirect_listed)], 0..) |e, k| {
         if (k > 0) try out.appendSlice(alloc, ", ");
@@ -1104,7 +1104,7 @@ pub fn summarizeWithChanges(alloc: Allocator, def: Definition, json_text: []cons
                 if (std.mem.eql(u8, g.file, file) and !g.updated_in_this_command) break g;
             } else blk: {
                 try groups.append(a, .{ .file = file, .updated_in_this_command = false, .names = .empty });
-                    old_group_count += 1;
+                old_group_count += 1;
                 break :blk &groups.items[groups.items.len - 1];
             };
             if (group.names.items.len > 0) try group.names.appendSlice(a, ", ");

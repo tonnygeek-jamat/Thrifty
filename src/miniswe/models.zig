@@ -52,6 +52,10 @@ pub const ModelStats = struct {
         // La firma conserva el allocator (contrato de los callers); el texto
         // ya no se asigna con él.
         _ = alloc;
+        var threaded: std.Io.Threaded = .init_single_threaded;
+        const io = threaded.io();
+        stats_mutex.lockUncancelable(io);
+        defer stats_mutex.unlock(io);
         self.total_cost += amount;
         self.total_calls += 1;
         const over_cost = self.cost_limit > 0 and self.total_cost > self.cost_limit;
@@ -63,18 +67,31 @@ pub const ModelStats = struct {
     }
 
     pub fn cost(self: *const ModelStats) f64 {
+        var threaded: std.Io.Threaded = .init_single_threaded;
+        const io = threaded.io();
+        stats_mutex.lockUncancelable(io);
+        defer stats_mutex.unlock(io);
         return self.total_cost;
     }
 
     pub fn nCalls(self: *const ModelStats) u64 {
+        var threaded: std.Io.Threaded = .init_single_threaded;
+        const io = threaded.io();
+        stats_mutex.lockUncancelable(io);
+        defer stats_mutex.unlock(io);
         return self.total_calls;
     }
 
     pub fn lastErrorText(self: *const ModelStats) []const u8 {
+        var threaded: std.Io.Threaded = .init_single_threaded;
+        const io = threaded.io();
+        stats_mutex.lockUncancelable(io);
+        defer stats_mutex.unlock(io);
         return self.last_error.get();
     }
 };
 
+var stats_mutex: std.Io.Mutex = .init;
 var global_stats: ModelStats = .{};
 
 pub fn globalStats() *ModelStats {
@@ -82,6 +99,10 @@ pub fn globalStats() *ModelStats {
 }
 
 pub fn resetGlobalStatsForTests() void {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    const io = threaded.io();
+    stats_mutex.lockUncancelable(io);
+    defer stats_mutex.unlock(io);
     global_stats = .{};
 }
 
@@ -155,11 +176,31 @@ pub fn resolveModelClass(name: []const u8) error{UnknownModelClass}!ModelClassKi
     return error.UnknownModelClass;
 }
 
+/// Returns whether the configured `model_class` routes to `LitellmModel`,
+/// which is currently the only backend wiring the `Grepy` tool schema and
+/// bash-search veto.
+pub fn supportsGrepyTool(config: ?*const Value) bool {
+    var class_str: []const u8 = "";
+    if (config) |cfg| {
+        if (cfg.* == .object) {
+            if (cfg.object.get("model_class")) |c| {
+                if (c == .string) class_str = c.string;
+            }
+        }
+    }
+    const kind = resolveModelClass(class_str) catch return false;
+    return kind == .litellm;
+}
+
 pub fn isAnthropicModelName(name: []const u8) bool {
     var buf: [128]u8 = undefined;
     if (name.len > buf.len) return false;
     const lower = std.ascii.lowerString(&buf, name);
-    const needles = [_][]const u8{ "anthropic", "sonnet", "opus", "claude" };
+    // Las cuatro del original (minisweagent) más las familias que el
+    // catálogo también ofrece sin el prefijo `claude-` (alias `fable-5-2`,
+    // `fable-5.1`…): sin reconocerlas, esas sesiones viajaban sin puntos de
+    // cache y sin el aviso de cache vencido.
+    const needles = [_][]const u8{ "anthropic", "sonnet", "opus", "claude", "fable", "haiku", "mythos" };
     for (needles) |n| {
         if (std.mem.indexOf(u8, lower, n) != null) return true;
     }
@@ -388,8 +429,11 @@ pub fn getModel(
                 .model_kwargs = kv.object.get("model_kwargs") orelse Value{ .object = std.json.ObjectMap.empty },
                 .cost_tracking = litellm.strOf(kv.object.get("cost_tracking")),
                 .litellm_model_registry = if (kv.object.get("litellm_model_registry")) |r| (if (r == .string) r.string else null) else null,
+                .set_cache_control = if (kv.object.get("set_cache_control")) |s| (if (s == .string) s.string else null) else null,
                 .action_regex = if (litellm.strOf(kv.object.get("action_regex")).len > 0) litellm.strOf(kv.object.get("action_regex")) else litellm.TEXTBASED_DEFAULT_ACTION_REGEX,
                 .format_error_template = if (litellm.strOf(kv.object.get("format_error_template")).len > 0) litellm.strOf(kv.object.get("format_error_template")) else actions_text.DEFAULT_FORMAT_ERROR_TEMPLATE,
+                .observation_template = if (litellm.strOf(kv.object.get("observation_template")).len > 0) litellm.strOf(kv.object.get("observation_template")) else litellm.DEFAULT_OBSERVATION_TEMPLATE,
+                .multimodal_regex = litellm.strOf(kv.object.get("multimodal_regex")),
             }, env, runtime);
             return .{ .litellm_textbased = m };
         },
@@ -398,6 +442,9 @@ pub fn getModel(
                 .model_name = model_name,
                 .model_kwargs = kv.object.get("model_kwargs") orelse Value{ .object = std.json.ObjectMap.empty },
                 .cost_tracking = litellm.strOf(kv.object.get("cost_tracking")),
+                .format_error_template = if (litellm.strOf(kv.object.get("format_error_template")).len > 0) litellm.strOf(kv.object.get("format_error_template")) else litellm.DEFAULT_FORMAT_ERROR_TEMPLATE,
+                .observation_template = if (litellm.strOf(kv.object.get("observation_template")).len > 0) litellm.strOf(kv.object.get("observation_template")) else litellm.DEFAULT_OBSERVATION_TEMPLATE,
+                .multimodal_regex = litellm.strOf(kv.object.get("multimodal_regex")),
             }, env, runtime);
             return .{ .litellm_response = m };
         },
@@ -415,8 +462,11 @@ pub fn getModel(
                 .spec_name = spec_name,
                 .model_name = model_name,
                 .model_kwargs = kv.object.get("model_kwargs") orelse Value{ .object = std.json.ObjectMap.empty },
+                .cost_tracking = litellm.strOf(kv.object.get("cost_tracking")),
                 .provider = if (kv.object.get("provider")) |p| (if (p == .string) p.string else null) else null,
                 .litellm_model_name_override = if (kv.object.get("litellm_model_name_override")) |o| (if (o == .string) o.string else null) else null,
+                .format_error_template = if (litellm.strOf(kv.object.get("format_error_template")).len > 0) litellm.strOf(kv.object.get("format_error_template")) else litellm.DEFAULT_FORMAT_ERROR_TEMPLATE,
+                .action_regex = if (litellm.strOf(kv.object.get("action_regex")).len > 0) litellm.strOf(kv.object.get("action_regex")) else null,
                 .multitask = opts.multitask,
             }, env, runtime);
             return .{ .provider = m };

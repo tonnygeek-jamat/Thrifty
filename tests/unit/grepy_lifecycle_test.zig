@@ -591,3 +591,83 @@ test "PLAN_CONCEPT 1.4 (#19): con la huella igual y todos los motores listos no 
     const ix2 = try indexer.Indexer.init(a, &rt, .{ .root = "/repo", .use_semble = true }, .{}, 7);
     try testing.expect(ix2.allEnginesReady());
 }
+
+test "reparaciones Grepy lifecycle: codegraph no_symbols apaga use_codegraph para no ciclar init/uninit" {
+    if (@import("builtin").os.tag != .macos and @import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const helpers = @import("test_helpers");
+    const cwd_abs = try std.process.currentPathAlloc(std.Io.Threaded.global_single_threaded.io(), a);
+    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/tmp/{s}/proj", .{ cwd_abs, tmp.sub_path[0..] });
+    const bin_dir = try std.fmt.allocPrint(a, "{s}/.zig-cache/tmp/{s}/bin", .{ cwd_abs, tmp.sub_path[0..] });
+    try miniswe.fsutil.makeDirPath(a, root);
+    try miniswe.fsutil.makeDirPath(a, bin_dir);
+    try helpers.writeFile(a, try std.fmt.allocPrint(a, "{s}/a.yaml", .{root}), "k: v\n");
+    const cg_bin = try std.fmt.allocPrint(a, "{s}/codegraph", .{bin_dir});
+    try helpers.writeFile(a, cg_bin,
+        \\#!/bin/sh
+        \\echo "cg $*" >> "$CG_TRACE"
+        \\case "$1" in
+        \\  init) mkdir -p .codegraph ;;
+        \\  uninit) rm -rf .codegraph ;;
+        \\  status) printf '%s\n' '{"initialized":true,"fileCount":1,"nodeCount":0,"pendingChanges":{"added":0,"modified":0,"removed":0},"index":{"state":"complete","pendingRefs":0}}' ;;
+        \\esac
+        \\exit 0
+    );
+    _ = try helpers.runChild(a, &.{ "chmod", "+x", cg_bin }, null);
+    const trace = try std.fmt.allocPrint(a, "{s}/.zig-cache/tmp/{s}/cg.log", .{ cwd_abs, tmp.sub_path[0..] });
+    const host_path = if (std.c.getenv("PATH")) |pp| std.mem.span(pp) else return error.SkipZigTest;
+    var env = try helpers.makeEnv(a, &.{
+        .{ "PATH", try std.fmt.allocPrint(a, "{s}:{s}", .{ bin_dir, host_path }) },
+        .{ "CG_TRACE", trace },
+    });
+    defer env.deinit();
+    var envp: std.ArrayList(?[*:0]const u8) = .empty;
+    var it = env.iterator();
+    while (it.next()) |e| {
+        const kv = try std.fmt.allocPrintSentinel(a, "{s}={s}", .{ e.key_ptr.*, e.value_ptr.* }, 0);
+        try envp.append(a, kv.ptr);
+    }
+    try envp.append(a, null);
+
+    var rt = try runtime.Runtime.init(testing.allocator, root, "");
+    defer rt.deinit();
+    var plan: indexer.Plan = .{};
+    plan.add(.codegraph_init);
+    var ix = try indexer.Indexer.init(a, &rt, .{
+        .root = root,
+        .use_codegraph = true,
+        .lock_path = try std.fmt.allocPrint(a, "{s}/.zig-cache/tmp/{s}/grepy.lock", .{ cwd_abs, tmp.sub_path[0..] }),
+    }, plan, 1);
+    ix.envp = envp.items;
+    try ix.start();
+    defer ix.stop();
+    var timer = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    var waited: usize = 0;
+    while (ix.setup.use_codegraph and waited < 5000) : (waited += 50) {
+        std.Io.sleep(timer.io(), std.Io.Duration.fromMilliseconds(50), .awake) catch {};
+    }
+    try testing.expect(!ix.setup.use_codegraph);
+    try testing.expect(!rt.isReady(.codegraph));
+    try testing.expect(ix.allEnginesReady());
+    // Un kick posterior ya no vuelve a ejecutar `codegraph init`.
+    ix.kick();
+    std.Io.sleep(timer.io(), std.Io.Duration.fromMilliseconds(300), .awake) catch {};
+    const calls = try miniswe.fsutil.readFileAlloc(a, trace);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, calls, "init -y"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, calls, "uninit -f"));
+}
+
+test "reparaciones Grepy state: codegraphMatchesRoot detecta índice de carpeta ancestra" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const status_parent = "{\"initialized\":true,\"projectPath\":\"/repo/parent\",\"fileCount\":33,\"nodeCount\":677}";
+    try testing.expect(state.codegraphMatchesRoot(a, status_parent, "/repo/parent"));
+    try testing.expect(state.codegraphMatchesRoot(a, status_parent, "/repo/parent/"));
+    try testing.expect(!state.codegraphMatchesRoot(a, status_parent, "/repo/parent/nested_proj"));
+    try testing.expect(state.codegraphMatchesRoot(a, "{\"initialized\":true,\"fileCount\":9}", "/repo/parent/nested_proj"));
+}

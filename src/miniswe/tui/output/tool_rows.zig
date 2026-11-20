@@ -20,6 +20,7 @@
 const std = @import("std");
 const diff = @import("diff.zig");
 const display_width = @import("../shared/display_width.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const code_highlight = @import("../agent/presentation/code_highlight.zig");
 const languages = @import("../agent/presentation/code_highlight_languages.zig");
 
@@ -41,9 +42,6 @@ pub const diff_rows_max: usize = 16;
 /// Primeras filas de un archivo nuevo.
 pub const write_rows_max: usize = 8;
 pub const diff_context: usize = 3;
-/// Tope de la matriz LCS (filas × columnas) tras recortar prefijo y sufijo
-/// comunes; más allá, el tramo cambiado se pinta como reemplazo completo.
-const max_lcs_cells: usize = 4_000_000;
 
 pub const Outcome = enum { ok, failed, timed_out, interrupted };
 pub const Kind = enum { command, search };
@@ -444,7 +442,7 @@ pub fn renderFileChangePlain(alloc: Allocator, change: FileChange) ![]u8 {
                 .add => " + ",
                 .remove => " - ",
             });
-            try out.appendSlice(alloc, line.text);
+            try appendSanitizedLine(alloc, &out, line.text);
             try out.append(alloc, '\n');
         },
     };
@@ -461,9 +459,8 @@ pub fn countStats(lines: []const DiffLine) Stats {
     return stats;
 }
 
-/// Diff por líneas. Recorta prefijo y sufijo comunes (una edición suele ser
-/// local) y corre el LCS de fx (diff.compute) solo sobre el tramo del medio.
-/// Los `text` apuntan a `before`/`after`; el llamador libera el slice.
+/// Diff por líneas (Myers O((N+M)D) acotado en diff.zig). Los `text`
+/// apuntan a `before`/`after`; el llamador libera el slice.
 pub fn lineDiff(alloc: Allocator, before: []const u8, after: []const u8) ![]DiffLine {
     var old_lines: std.ArrayList([]const u8) = .empty;
     defer old_lines.deinit(alloc);
@@ -471,80 +468,7 @@ pub fn lineDiff(alloc: Allocator, before: []const u8, after: []const u8) ![]Diff
     defer new_lines.deinit(alloc);
     try splitLines(alloc, &old_lines, before);
     try splitLines(alloc, &new_lines, after);
-    const old = old_lines.items;
-    const new = new_lines.items;
-
-    var prefix: usize = 0;
-    while (prefix < old.len and prefix < new.len and std.mem.eql(u8, old[prefix], new[prefix])) prefix += 1;
-    var suffix: usize = 0;
-    while (suffix < old.len - prefix and suffix < new.len - prefix and
-        std.mem.eql(u8, old[old.len - 1 - suffix], new[new.len - 1 - suffix])) suffix += 1;
-
-    var result: std.ArrayList(DiffLine) = .empty;
-    errdefer result.deinit(alloc);
-    for (0..prefix) |i| try result.append(alloc, .{ .op = .equal, .old_num = num(i), .new_num = num(i), .text = old[i] });
-
-    const mid_old = old[prefix .. old.len - suffix];
-    const mid_new = new[prefix .. new.len - suffix];
-    if (mid_old.len * mid_new.len <= max_lcs_cells) {
-        try appendLcs(alloc, &result, mid_old, mid_new, prefix);
-    } else {
-        for (mid_old, 0..) |text, i| try result.append(alloc, .{ .op = .remove, .old_num = num(prefix + i), .text = text });
-        for (mid_new, 0..) |text, i| try result.append(alloc, .{ .op = .add, .new_num = num(prefix + i), .text = text });
-    }
-
-    for (0..suffix) |k| {
-        const oi = old.len - suffix + k;
-        const ni = new.len - suffix + k;
-        try result.append(alloc, .{ .op = .equal, .old_num = num(oi), .new_num = num(ni), .text = old[oi] });
-    }
-    return result.toOwnedSlice(alloc);
-}
-
-/// Misma tabla LCS que diff.compute de fx, sobre líneas ya partidas.
-fn appendLcs(
-    alloc: Allocator,
-    result: *std.ArrayList(DiffLine),
-    old: []const []const u8,
-    new: []const []const u8,
-    offset: usize,
-) !void {
-    const stride = new.len + 1;
-    const table = try alloc.alloc(u32, (old.len + 1) * stride);
-    defer alloc.free(table);
-    @memset(table, 0);
-    var oi: usize = old.len;
-    while (oi > 0) : (oi -= 1) {
-        var ni: usize = new.len;
-        while (ni > 0) : (ni -= 1) {
-            // table[i][j] = LCS de old[i-1..] y new[j-1..] (de atrás hacia
-            // delante, para poder emitir en orden al recorrerla).
-            const here = (oi - 1) * stride + (ni - 1);
-            table[here] = if (std.mem.eql(u8, old[oi - 1], new[ni - 1]))
-                table[oi * stride + ni] + 1
-            else
-                @max(table[oi * stride + (ni - 1)], table[(oi - 1) * stride + ni]);
-        }
-    }
-    var i: usize = 0;
-    var j: usize = 0;
-    while (i < old.len or j < new.len) {
-        if (i < old.len and j < new.len and std.mem.eql(u8, old[i], new[j])) {
-            try result.append(alloc, .{ .op = .equal, .old_num = num(offset + i), .new_num = num(offset + j), .text = old[i] });
-            i += 1;
-            j += 1;
-        } else if (i < old.len and (j == new.len or table[(i + 1) * stride + j] >= table[i * stride + j + 1])) {
-            try result.append(alloc, .{ .op = .remove, .old_num = num(offset + i), .text = old[i] });
-            i += 1;
-        } else {
-            try result.append(alloc, .{ .op = .add, .new_num = num(offset + j), .text = new[j] });
-            j += 1;
-        }
-    }
-}
-
-fn num(index: usize) u32 {
-    return @intCast(@min(index + 1, std.math.maxInt(u32)));
+    return diff.diffLineSlices(alloc, old_lines.items, new_lines.items);
 }
 
 fn splitLines(alloc: Allocator, lines: *std.ArrayList([]const u8), text: []const u8) !void {
@@ -714,7 +638,11 @@ fn appendClipped(alloc: Allocator, out: *std.ArrayList(u8), styled: []const u8, 
         try out.appendSlice(alloc, styled);
         return;
     }
-    try out.appendSlice(alloc, display_width.prefixByWidthIgnoringAnsi(styled, width - 1));
+    const prefix = display_width.prefixByWidthIgnoringAnsi(styled, width - 1);
+    try out.appendSlice(alloc, prefix);
+    if (display_width.hasOpenOsc8(prefix)) {
+        try out.appendSlice(alloc, "\x1b]8;;\x1b\\");
+    }
     try out.appendSlice(alloc, pal.faint);
     try out.appendSlice(alloc, "…");
 }
@@ -746,8 +674,8 @@ fn appendSanitizedLine(alloc: Allocator, out: *std.ArrayList(u8), text: []const 
 pub fn sanitizeLine(alloc: Allocator, text: []const u8) ![]u8 {
     var visible = text;
     if (std.mem.lastIndexOfScalar(u8, std.mem.trimEnd(u8, visible, "\r"), '\r')) |cr| visible = visible[cr + 1 ..];
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(alloc);
+    var clean: std.ArrayList(u8) = .empty;
+    defer clean.deinit(alloc);
     var i: usize = 0;
     while (i < visible.len) {
         const b = visible[i];
@@ -756,13 +684,19 @@ pub fn sanitizeLine(alloc: Allocator, text: []const u8) ![]u8 {
             continue;
         }
         if (b == '\t') {
-            try out.appendSlice(alloc, "    ");
-        } else if (b >= 0x20 and b != 0x7f) {
-            try out.append(alloc, b);
+            try clean.appendSlice(alloc, "    ");
+            i += 1;
+            continue;
         }
+        if (b < 0x20 or b == 0x7f) {
+            i += 1;
+            continue;
+        }
+        try clean.append(alloc, b);
         i += 1;
     }
-    return out.toOwnedSlice(alloc);
+    const safe = try text_utils.encodeTerminalSafe(alloc, clean.items, clean.items.len *| 12 + 16);
+    return safe.bytes;
 }
 
 fn expandTabs(alloc: Allocator, text: []const u8) ![]u8 {

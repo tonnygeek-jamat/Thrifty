@@ -295,8 +295,8 @@ pub fn slashCompletionPickerCount(ctx: RenderContext, modal_active: bool, show_m
     return picker_presentation.mixedSlashCompletionCount(ctx.slash_registry, prefix, ctx.skills_menu.items);
 }
 
-fn slashRawAnchor(input_items: []const u8, prefix: []const u8) ?usize {
-    const slash_anchor = command_specs.argCompletionAnchor(prefix);
+fn slashRawAnchor(registry: command_specs.SlashRegistry, input_items: []const u8, prefix: []const u8) ?usize {
+    const slash_anchor = command_specs.argCompletionAnchorFor(registry, prefix);
     if (slash_anchor == 0 or prefix.len > input_items.len or slash_anchor > prefix.len) return null;
     const leading_ws = input_items.len - prefix.len;
     return leading_ws + slash_anchor;
@@ -371,7 +371,7 @@ pub fn measureRawInputGeometryPreparedWithProvider(
     else if (show_file_query)
         ctx.file_completion_anchor
     else
-        slashRawAnchor(ctx.input.edit_state.input.items, slash_prefix);
+        slashRawAnchor(ctx.slash_registry, ctx.input.edit_state.input.items, slash_prefix);
 
     const summary = visual_layout.summarize(.{
         .input = display_input,

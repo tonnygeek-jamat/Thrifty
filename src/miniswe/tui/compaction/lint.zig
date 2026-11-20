@@ -18,16 +18,18 @@ pub const Verdict = struct {
     }
 };
 
-fn isHandleByte(byte: u8) bool {
-    return (byte >= '0' and byte <= '9') or (byte == 'M') or (byte == 'T') or
-        (byte == 'm') or (byte == 't');
+fn isWordChar(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or byte == '_';
 }
 
 /// Recolecta los handles `M<dígitos>` / `T<dígitos>` citados en el texto.
 /// Un handle debe aparecer como palabra: `MAX3` no cuenta como `M3`.
 pub fn citedHandles(alloc: std.mem.Allocator, text: []const u8) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
-    errdefer out.deinit(alloc);
+    errdefer {
+        for (out.items) |h| alloc.free(h);
+        out.deinit(alloc);
+    }
     var index: usize = 0;
     while (index < text.len) {
         const byte = text[index];
@@ -36,8 +38,8 @@ pub fn citedHandles(alloc: std.mem.Allocator, text: []const u8) ![]const []const
             index += 1;
             continue;
         }
-        // Frontera izquierda: no puede venir pegado a otra letra/número.
-        const left_ok = index == 0 or !isHandleByte(text[index - 1]);
+        // Frontera izquierda: no puede venir pegado a otra letra/número/_.
+        const left_ok = index == 0 or !isWordChar(text[index - 1]);
         if (!left_ok) {
             index += 1;
             continue;
@@ -49,13 +51,14 @@ pub fn citedHandles(alloc: std.mem.Allocator, text: []const u8) ![]const []const
             index += 1;
             continue;
         }
-        // Frontera derecha: no puede seguir una letra (`M3a` no es un handle).
-        const right_ok = end >= text.len or !std.ascii.isAlphabetic(text[end]);
+        // Frontera derecha: no puede seguir letra, número ni '_' (`M3a`, `M3_foo`).
+        const right_ok = end >= text.len or !isWordChar(text[end]);
         if (right_ok) {
             const handle = try std.fmt.allocPrint(alloc, "{c}{s}", .{
                 std.ascii.toUpper(byte),
                 digits,
             });
+            errdefer alloc.free(handle);
             var seen = false;
             for (out.items) |existing| {
                 if (std.mem.eql(u8, existing, handle)) {
@@ -63,7 +66,11 @@ pub fn citedHandles(alloc: std.mem.Allocator, text: []const u8) ![]const []const
                     break;
                 }
             }
-            if (!seen) try out.append(alloc, handle);
+            if (seen) {
+                alloc.free(handle);
+            } else {
+                try out.append(alloc, handle);
+            }
         }
         index = end;
     }

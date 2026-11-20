@@ -630,3 +630,165 @@ justificación. Esta firma NO ratifica cambios anteriores: esos siguen
   - Sin dependientes directos no hay consulta extra.
 - **Autorización:** orden directa del 2026-11-01: «HAZ LOS PENDIENTES no
   quiero nada pendiente».
+
+## #58 — la compactación sigue la regla del usuario y no se atasca (2026-11-11)
+
+> Numeración: en esta rama el registro llegaba al #49. Los #50–#56 viven en
+> `fix/auditoria-2026-11-03` y el #57 era el de la primera versión de esta
+> misma regla (2026-11-04), que quedó sin confirmar en un worktree que ya no
+> existe. Se salta a #58 para no chocar al juntar ramas.
+
+- **Motivo:** sesión real `fvq5rr77` (Fable 5.2, 1M). La automática y
+  `/compact` contestaban «compactar: no hay frontera de turno o paso válida
+  para recortar» antes de cada request mientras el contexto subía de 406K a
+  667K. Dos causas:
+  - `slice.plan` exigía un mensaje del usuario en el tramo a descartar. Tras
+    un corte a mitad de turno ese tramo son puros pasos (223 mensajes).
+  - El disparo usaba tokens del proveedor y lo que se conserva (200K) se
+    aplicaba en caracteres/4. Con Fable 5.2 (×1.89) eran ~380K reales: la
+    pasada ×2 anunció «474k → 194k» y el siguiente request midió 367 388.
+- **Regla (del usuario, 2026-11-04):** «esta función debe ser abstracta, no
+  importa qué modelo… cuenta la orden manual o llegar a los 400k, el modelo
+  no debe tener nada que ver» y «debo ser capaz de compactar manualmente a la
+  hora que yo quiera siempre y cuando se rebasen los 50k». Con el límite real
+  aprendido: automática al 80% de ese límite.
+
+### Contratos cambiados
+
+- **`tests/unit/compaction_test.zig`**
+  - Cabecera: describe la regla nueva.
+  - «presupuesto: 300K y 250K compactan en 200K» → «con un límite real
+    conocido compacta al 80%, con tope en 400K»: `thresholdFor(300_000)` pasa
+    de 200K a 240K (desaparece el tope de 200K para ventanas medianas);
+    250K sigue en 200K.
+  - «presupuesto: sin ventana conocida no hay compactación» → «sin límite real
+    conocido compacta en 400K, sea cual sea el modelo»: `thresholdFor(null)`
+    pasa de `null` a 400K y `thresholdFor(32_000)` de `null` a 25.6K.
+  - `thresholdFor` devuelve `usize` (siempre hay umbral) y su argumento es el
+    límite REAL conocido, no la ventana del catálogo.
+- **`tests/integration/compaction_app_test.zig`**
+  - «#/compact sin ventana conocida avisa y no toca el historial» (esperaba
+    «ventana de contexto desconocida») → dos contratos: «#/compact sin ventana
+    conocida compacta igual: el modelo no cuenta» y «#/compact por debajo de
+    50K avisa con la regla y no toca el historial».
+- **`tests/e2e/tui_compact_test.zig`**
+  - `MINI_CONFIG`: `context_window: 64000` → `100000`, y el payload pasa de
+    `prompt_tokens` 42000 a 60000. La orden manual ahora pide rebasar 50K; con
+    60K medidos y un límite de 100K (automática en 80K) el escenario sigue
+    probando sólo `/compact`. Las aserciones de los dos escenarios no cambian.
+  - `runScenario` delega en `runScenarioWith` (opciones para los escenarios
+    nuevos); los dos tests de siempre lo llaman igual.
+- **`tests/integration/cache_meter_test.zig`**, test «/compact: el resumen
+  entra al badge y a /usage, y -c lo restaura con el mismo N y $»
+  - El proveedor falso medía 13K en los dos turnos: por debajo de los 50K de
+    la orden manual. Los dos mensajes pasan del prefijo `charla ` a
+    `CONTEXTO-GRANDE `, para el que el servidor gana una rama nueva que mide
+    60K (las ramas de siempre no cambian), y la app del test pasa de un
+    límite de 64K a 1M (con 64K la automática entraría sola a los 51.2K).
+  - Las aserciones del resumen (×1, ↑25k, cached 24k 96%, 3 calls, mismo N y
+    $ al restaurar) no cambian.
+
+### Contratos nuevos (aditivos)
+
+- unit: corte en un tramo sin mensajes del usuario, corte en paso completo,
+  cabeza política sola, `choose` (último paso completo si nada cabe), escala
+  proveedor→estimación, constantes de la orden manual, resumen de respaldo
+  que conserva el anterior.
+- integration: `/compact` a 100K con ventana de 1M, aviso veraz sin
+  «frontera», 400K con cualquier modelo, la ventana del catálogo no adelanta
+  el umbral, 80% del límite que dio el proveedor, dos pasadas dentro del
+  mismo turno, la forma exacta de `fvq5rr77`, escala ×1.9, automática sin
+  avisos cuando no hay qué recortar (ni en el transcript ni en el footer),
+  un proveedor que cuenta menos que la estimación, recompactar sin modelo.
+- e2e: la regla de la orden manual sin ventana conocida, y un turno de 26
+  pasos que compacta dos veces (con el binario anterior: «no hay frontera»
+  7 veces y 79.7K enviados contra un límite de 64K).
+
+- **Autorización:** «Autorizo, con registro», respuesta directa del usuario
+  del 2026-11-04 ~10:00 CST sobre esta regla, y orden directa del 2026-11-11:
+  «arregla eso la compactación tanto manual como automática debe funcionar de
+  inmediato cuando se requiera según su regla como cualquier otro arnés».
+
+## #59 — lo que se envía durante el turno queda en cola a la vista (2026-11-13)
+
+- **Motivo:** un mensaje enviado mientras el turno trabajaba desaparecía del
+  composer y no volvía a verse hasta que entraba a la conversación. La cola
+  existía (`steering_queue`) pero el footer la recibía con
+  `banner_active = false`: nunca se pintó. Además entraba a media tarea: con
+  un comando corriendo, en el siguiente paso; con el modelo pensando, cortando
+  la respuesta en curso. No había forma de ver lo encolado, cambiarlo ni
+  quitarlo sin cortar el turno con Esc.
+- **Regla (del usuario, 2026-11-13):** «los prompts que envíe mientras el
+  harness está trabajando se miren visualmente como encolados, listos para
+  procesarse en el momento oportuno después de [que] termine la task actual»,
+  con «formas de cancelarlos mientras no se envíen o modificarlos».
+  - Enter con el turno en vuelo **encola**: el mensaje espera en el panel
+    «En cola» sobre el composer y sale al cerrar el turno, un mensaje por
+    turno y en su orden, como un prompt cualquiera.
+  - ↑ con el composer vacío sube a la cola; ↑↓ eligen; Enter sube el elegido
+    al composer (y Enter lo devuelve a su lugar); Backspace o Supr lo quitan;
+    Esc vuelve al composer sin cortar el turno.
+  - **«Enviar ya»** (Enter con el composer vacío) es el steering de antes,
+    ahora a pedido: lo encolado para el modelo entra en el siguiente paso,
+    envuelto en `<user_steering>`, y si el modelo está pensando se le corta
+    esa respuesta y se vuelve a pedir con el mensaje.
+  - Si el turno no termina (error del proveedor, límite de pasos, oferta de
+    compactar cancelada), lo encolado vuelve al composer en vez de mandarse
+    solo. Esc sigue devolviéndolo al composer, como antes.
+
+### Contratos cambiados
+
+En todos, el único cambio es la tecla que pide el steering: donde se tecleaba
+`mensaje⏎` ahora se teclea `mensaje⏎⏎` (encolar y «enviar ya»). Las
+aserciones no cambian: el steering a pedido se comporta como el de antes.
+
+- **`tests/unit/tui_interrupt_test.zig`**
+  - Cabecera: describe la cola y «enviar ya».
+  - «steering: el mensaje entra en el boundary de herramientas y el turno
+    sigue»: `"usa python mejor\r"` → `"usa python mejor\r\r"`.
+  - «steering mientras el modelo piensa: corta la respuesta y la vuelve a
+    pedir con el mensaje (fx)»: igual.
+- **`tests/integration/tui_composer_turno_test.zig`**, «el composer en turno
+  edita y su Enter viaja como steering real»: `"uno\x1b\rdos\x01X\r"` →
+  `"uno\x1b\rdos\x01X\r\r"`.
+- **`tests/integration/tui_live_steps_test.zig`**, «steer con el request en
+  vuelo: se corta y se vuelve a pedir con el mensaje»: `"mejor en rust\r"` →
+  `"mejor en rust\r\r"`.
+- **`tests/integration/stream_abort_test.zig`**, «steering con el stream a
+  medias corta y vuelve a pedir con el mensaje»: igual. (Sin el segundo Enter
+  el servidor del contrato se queda 30 s en silencio y el test no termina.)
+- **`tests/integration/aider_test.zig`**, casos o, p y q (steering que saca o
+  pone el modo de solo análisis): el texto del `SteerHook` gana el segundo
+  `\r`; el hook queda documentado.
+- **`tests/e2e/tui_composer_turno_test.zig`**, «e2e: el composer activo edita
+  y Enter viaja como steering»: `"uno\x1b\rdos\x01X\r"` →
+  `"uno\x1b\rdos\x01X\r\r"`.
+
+### Contratos nuevos (aditivos)
+
+- **unit `prompt-queue`** (35): el panel (título con la cuenta y cuándo
+  salen, mensajes numerados, dos filas por mensaje con `…`, bytes de control
+  como texto, ningún ancho de 3 a 200 se pasa, teclas que se acortan, ventana
+  «6 de 9», el elegido siempre a la vista, terminal baja); las teclas durante
+  el turno (↑↓, Enter, Backspace, Supr, Esc, Ctrl+C, escribir, borrador en el
+  composer); «enviar ya»; un comando `/` ya completo se encola con Enter;
+  `/help`.
+- **integration `prompt-queue`** (11), con HTTP y bash reales: lo encolado
+  espera al cierre del turno y sale tal cual; no corta al modelo; varios en
+  orden, uno por turno; editar y quitar; «enviar ya» con un comando corriendo
+  y con el modelo pensando; un comando `/` no se adelanta; turno fallido,
+  límite de pasos y Esc devuelven la cola al composer; la cola sigue a la
+  vista durante el turno encolado.
+- **integration `tui-auto-retry`** (+2): un mensaje encolado durante la espera
+  del reintento no la corta; «enviar ya» sí.
+- **e2e `prompt-queue`** (4), binario real en un PTY con la pantalla
+  reproducida en `test_vt`: el panel entre la fila de actividad y el composer,
+  quitar, editar y salida al cerrar el turno; «enviar ya»; el modelo pensando
+  no se corta; Esc devuelve lo encolado al composer.
+
+- **Autorización:** orden directa del usuario del 2026-11-13 («…trabaja en
+  ello») y, a la pregunta de cuándo debe salir un mensaje de la cola —cuya
+  opción recomendada decía «Al terminar toda la tarea… Cambia lo de hoy, que
+  los mete a media tarea»—, su respuesta: «haz lo recomendado pero quiero que
+  visualmente se vean encolados ya sea al terminar cola o tarea tú ahí ve qué
+  conviene».

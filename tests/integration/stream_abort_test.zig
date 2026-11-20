@@ -222,7 +222,8 @@ test "steering con el stream a medias corta y vuelve a pedir con el mensaje" {
     try fx.init(alloc, &tmp, "21712");
     defer fx.deinit();
 
-    var hook = TypeAfterPreview{ .app = fx.app, .sink = &fx.sink, .bytes = "mejor en rust\r" };
+    // Enter encola; el segundo, con el composer vacío, es «enviar ya» (#59).
+    var hook = TypeAfterPreview{ .app = fx.app, .sink = &fx.sink, .bytes = "mejor en rust\r\r" };
     fx.app.opts.cancel_hook = TypeAfterPreview.poll;
     fx.app.opts.cancel_ctx = &hook;
     const start = nowMs();

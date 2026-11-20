@@ -1,58 +1,60 @@
 //! Presupuesto de compactación: CUÁNDO compactar y CUÁNTO conservar.
 //!
-//! La decisión es explícita en tokens, no un porcentaje suelto de la ventana
-//! (TOKEN_SAVING_NOTES de fx, plan item 5): un modelo de 1M no debe esperar a
-//! 800K para recortar. La regla es
+//! La regla es del usuario y no depende del modelo (2026-11-04, reafirmada el
+//! 2026-11-11 y ajustada a 500K el 2026-11-16: «la compactación sólo debe
+//! ser manual, o automática rebasando los 500k de contexto»):
 //!
-//!     compactar_en = min(tope_del_escalón, 80% de la ventana)
+//! - `/compact` trabaja siempre que el contexto rebase 50K y deja ~20K
+//!   literales.
+//! - La automática corre al rebasar 500K, con cualquier modelo, y deja 250K
+//!   (o 200K cuando el límite real conocido es 1M).
+//! - Sólo un límite REAL conocido la adelanta: el que el usuario fijó a mano
+//!   (`MSWEA_CONTEXT_WINDOW`, `model.context_window`) o el que dio el
+//!   proveedor al rechazar un request por tamaño. Entonces corre al 80% de
+//!   ese límite. La ventana que declara el catálogo NO cuenta.
 //!
-//! con tope 400K para ventanas de 1M o más y 200K para el resto. Así:
+//!     sin límite real -> 500K      límite 1M   -> 500K
+//!     límite 300K     -> 240K      límite 64K  -> 51.2K
 //!
-//!     1M   -> 400K      300K -> 200K      250K -> 200K
-//!     200K -> 160K      128K -> 102K
-//!
-//! Sin ventana conocida no hay umbral y no se compacta: el statusline sigue
-//! publicando sólo lo usado, sin denominador inventado.
+//! Todo lo anterior va en tokens DEL PROVEEDOR. El corte se camina sobre la
+//! estimación de caracteres/4, así que lo que se conserva se convierte con
+//! `Correction.toEstimate` antes de planear (un proveedor que cuenta 1.9× —
+//! Fable 5.2 — conservaba 380K reales creyendo conservar 200K).
 const std = @import("std");
 
-/// Ventana a partir de la cual aplica el tope grande.
-pub const big_window_tokens: usize = 1_000_000;
-/// Tope de compactación para ventanas de 1M o más.
-pub const big_threshold_tokens: usize = 400_000;
-/// Tope de compactación para el resto de ventanas.
-pub const small_threshold_tokens: usize = 200_000;
-/// Compartir de la ventana para modelos cuyo 80% es menor que el tope.
-pub const window_percent: usize = 80;
-/// Por debajo de esto la ventana es demasiado chica para compactar con sentido.
-pub const min_threshold_tokens: usize = 32_000;
+/// Punto de la compactación automática, con cualquier modelo.
+pub const auto_threshold_tokens: usize = 500_000;
+/// Con un límite real conocido, la automática corre a este porcentaje de él.
+pub const limit_percent: usize = 80;
+/// `/compact` trabaja a partir de este contexto.
+pub const manual_min_context_tokens: usize = 50_000;
+/// Lo que `/compact` conserva literal (como pi: `keepRecentTokens`).
+pub const manual_keep_tokens: usize = 20_000;
 /// Piso de lo que se conserva intacto tras compactar.
 pub const min_keep_tokens: usize = 8_000;
 /// Presupuesto de entrada del turno de resumen (lo que se le manda al modelo).
 pub const default_summary_input_tokens: usize = 30_000;
 
-/// Token en el que arranca la compactación automática, o null si no aplica.
-pub fn thresholdFor(context_window: ?usize) ?usize {
-    const window = context_window orelse return null;
-    if (window == 0) return null;
-    const cap: usize = if (window >= big_window_tokens)
-        big_threshold_tokens
-    else
-        small_threshold_tokens;
-    const percent_limit = window / 100 * window_percent;
-    const threshold = @min(cap, percent_limit);
-    if (threshold < min_threshold_tokens) return null;
-    return threshold;
+/// Token en el que arranca la compactación automática. `real_limit` es el
+/// límite real conocido (config explícita o rechazo del proveedor), nunca la
+/// ventana del catálogo; `null` o 0 = no se conoce.
+pub fn thresholdFor(real_limit: ?usize) usize {
+    const limit = real_limit orelse return auto_threshold_tokens;
+    if (limit == 0) return auto_threshold_tokens;
+    const percent_limit = if (limit >= 100) limit / 100 * limit_percent else limit * limit_percent / 100;
+    return @max(@min(auto_threshold_tokens, percent_limit), 1);
 }
 
-/// Tokens que se conservan literales después de compactar: 20% de la ventana,
-/// y nunca más de la mitad del punto de compactación (fx: `after_percent` 20
-/// acotado por `threshold / 2`). Compactar profundo de una vez evita romper el
-/// cache del proveedor cada pocos turnos.
-pub fn keepBudgetFor(context_window: usize, threshold: usize) usize {
-    if (context_window == 0) return min_keep_tokens;
-    const twenty = context_window / 5;
+/// Tokens que la automática conserva literales: 20% del límite real y nunca
+/// más de la mitad del punto de compactación (fx: `after_percent` 20 acotado
+/// por `threshold / 2`). Sin límite real conocido es esa mitad: 250K de 500K.
+/// Compactar profundo de una vez evita romper el cache del proveedor cada
+/// pocos turnos.
+pub fn keepBudgetFor(real_limit: ?usize, threshold: usize) usize {
     const half = threshold / 2;
-    return @max(@min(twenty, half), min_keep_tokens);
+    const limit = real_limit orelse 0;
+    if (limit == 0) return @max(half, min_keep_tokens);
+    return @max(@min(limit / 5, half), min_keep_tokens);
 }
 
 /// Estimación conservadora de tokens para un texto: caracteres / 4, con piso
@@ -166,38 +168,55 @@ pub const Correction = struct {
         const scaled = @as(u128, tokens) * self.measured / self.estimated;
         return std.math.cast(usize, scaled) orelse std.math.maxInt(usize);
     }
+
+    /// El camino inverso: `tokens` del proveedor llevados a la escala de la
+    /// estimación. Los presupuestos de la regla (conservar 200K, conservar
+    /// 20K) están en tokens del proveedor y el corte se camina en estimados.
+    pub fn toEstimate(self: Correction, tokens: usize) usize {
+        if (!self.active()) return tokens;
+        const scaled = @as(u128, tokens) * self.estimated / self.measured;
+        return std.math.cast(usize, scaled) orelse std.math.maxInt(usize);
+    }
 };
 
-test "umbral: 1M compacta en 400K (no en el 80% de la ventana)" {
-    try std.testing.expectEqual(@as(?usize, 400_000), thresholdFor(1_000_000));
-    try std.testing.expectEqual(@as(?usize, 400_000), thresholdFor(2_000_000));
+test "umbral: sin límite real conocido son 500K con cualquier modelo" {
+    try std.testing.expectEqual(@as(usize, 500_000), thresholdFor(null));
+    try std.testing.expectEqual(@as(usize, 500_000), thresholdFor(0));
 }
 
-test "umbral: ventanas medianas compactan en 200K" {
-    try std.testing.expectEqual(@as(?usize, 200_000), thresholdFor(300_000));
-    try std.testing.expectEqual(@as(?usize, 200_000), thresholdFor(250_000));
-    try std.testing.expectEqual(@as(?usize, 200_000), thresholdFor(262_144));
+test "umbral: un límite real de 1M o más también compacta en 500K" {
+    try std.testing.expectEqual(@as(usize, 500_000), thresholdFor(1_000_000));
+    try std.testing.expectEqual(@as(usize, 500_000), thresholdFor(2_000_000));
+    try std.testing.expectEqual(@as(usize, 500_000), thresholdFor(625_000));
 }
 
-test "umbral: ventanas chicas usan el 80% de su ventana" {
-    try std.testing.expectEqual(@as(?usize, 160_000), thresholdFor(200_000));
-    try std.testing.expectEqual(@as(?usize, 102_400), thresholdFor(128_000));
+test "umbral: un límite real menor adelanta la compactación al 80%" {
+    try std.testing.expectEqual(@as(usize, 400_000), thresholdFor(500_000));
+    try std.testing.expectEqual(@as(usize, 240_000), thresholdFor(300_000));
+    try std.testing.expectEqual(@as(usize, 200_000), thresholdFor(250_000));
+    try std.testing.expectEqual(@as(usize, 209_680), thresholdFor(262_144));
+    try std.testing.expectEqual(@as(usize, 160_000), thresholdFor(200_000));
+    try std.testing.expectEqual(@as(usize, 102_400), thresholdFor(128_000));
+    try std.testing.expectEqual(@as(usize, 25_600), thresholdFor(32_000));
 }
 
-test "umbral: sin ventana o ventana ridícula no compacta" {
-    try std.testing.expectEqual(@as(?usize, null), thresholdFor(null));
-    try std.testing.expectEqual(@as(?usize, null), thresholdFor(0));
-    try std.testing.expectEqual(@as(?usize, null), thresholdFor(32_000));
-    try std.testing.expectEqual(@as(?usize, null), thresholdFor(1_000));
+test "umbral: un límite ridículo no da un umbral de cero" {
+    try std.testing.expectEqual(@as(usize, 40), thresholdFor(50));
+    try std.testing.expectEqual(@as(usize, 1), thresholdFor(1));
 }
 
-test "conservar: 20% de la ventana acotado a la mitad del umbral" {
-    // 1M: min(200K, 200K) = 200K.
-    try std.testing.expectEqual(@as(usize, 200_000), keepBudgetFor(1_000_000, 400_000));
+test "conservar: 20% del límite real acotado a la mitad del umbral" {
+    // 1M: min(200K, 250K) = 200K.
+    try std.testing.expectEqual(@as(usize, 200_000), keepBudgetFor(1_000_000, 500_000));
     // 250K: min(50K, 100K) = 50K.
     try std.testing.expectEqual(@as(usize, 50_000), keepBudgetFor(250_000, 200_000));
     // 128K: min(25.6K, 51.2K) = 25.6K.
     try std.testing.expectEqual(@as(usize, 25_600), keepBudgetFor(128_000, 102_400));
+}
+
+test "conservar: sin límite real es la mitad del umbral" {
+    try std.testing.expectEqual(@as(usize, 250_000), keepBudgetFor(null, 500_000));
+    try std.testing.expectEqual(@as(usize, 250_000), keepBudgetFor(0, 500_000));
 }
 
 test "conservar: nunca por debajo del piso" {
@@ -212,6 +231,14 @@ test "corrección: lleva la estimación a la escala del proveedor" {
     const inactive = Correction{};
     try std.testing.expect(!inactive.active());
     try std.testing.expectEqual(@as(usize, 123), inactive.apply(123));
+}
+
+test "corrección: lleva tokens del proveedor a la escala de la estimación" {
+    const correction = Correction{ .estimated = 1000, .measured = 2000 };
+    try std.testing.expectEqual(@as(usize, 500), correction.toEstimate(1000));
+    // Ida y vuelta: lo que se conserva vuelve a pesar lo mismo en el proveedor.
+    try std.testing.expectEqual(@as(usize, 200_000), correction.apply(correction.toEstimate(200_000)));
+    try std.testing.expectEqual(@as(usize, 123), (Correction{}).toEstimate(123));
 }
 
 test "estimación: texto y mensajes" {

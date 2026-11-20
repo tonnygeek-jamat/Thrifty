@@ -415,15 +415,18 @@ pub const Dashboard = struct {
         }
         const bearer = self.gpa.dupe(u8, c.bearer) catch return self.dropSessionLocked(.no_gateway_sign_in);
         const team_copy: ?[]u8 = if (c.team) |t| (self.gpa.dupe(u8, t) catch {
+            std.crypto.secureZero(u8, bearer);
             self.gpa.free(bearer);
             return self.dropSessionLocked(.no_gateway_sign_in);
         }) else null;
         const label = self.gpa.dupe(u8, c.label) catch {
+            std.crypto.secureZero(u8, bearer);
             self.gpa.free(bearer);
             if (team_copy) |t| self.gpa.free(t);
             return self.dropSessionLocked(.no_gateway_sign_in);
         };
         const account_copy: ?[]u8 = if (c.account_id) |a| (self.gpa.dupe(u8, a) catch {
+            std.crypto.secureZero(u8, bearer);
             self.gpa.free(bearer);
             if (team_copy) |t| self.gpa.free(t);
             self.gpa.free(label);
@@ -714,7 +717,9 @@ fn collect(run: *Run) error{Stop}!cache.Entry {
         // The budget line is extra: a failure here keeps the usage numbers.
         if (fetchBudget(run)) |budget| {
             if (budget) |value| fetched.budget = .{ .at_ms = job.started_ms, .value = value };
-        } else |_| {}
+        } else |_| {
+            if (run.stop == .cancelled) return error.Stop;
+        }
     }
     return fetched;
 }
@@ -757,8 +762,16 @@ fn fetchCodex(run: *Run) error{Stop}!codex.Usage {
     var value = owned.usage;
     // The activity and breakdown are extra: a failure keeps the limits, and
     // the cache keeps what it already has.
-    if (fetchProfile(run)) |profile| value.profile = profile else |_| {}
-    if (fetchBreakdown(run)) |breakdown| value.breakdown = breakdown else |_| {}
+    if (fetchProfile(run)) |profile| {
+        value.profile = profile;
+    } else |_| {
+        if (run.stop == .cancelled) return error.Stop;
+    }
+    if (fetchBreakdown(run)) |breakdown| {
+        value.breakdown = breakdown;
+    } else |_| {
+        if (run.stop == .cancelled) return error.Stop;
+    }
     return value;
 }
 
@@ -817,7 +830,11 @@ fn fetchGrok(run: *Run) error{Stop}!grok.Usage {
     var value = owned.usage;
     // The plan's name is extra: a failure keeps the billing, and the cache
     // keeps the name it already has.
-    if (fetchGrokSettings(run)) |settings| value.settings = settings else |_| {}
+    if (fetchGrokSettings(run)) |settings| {
+        value.settings = settings;
+    } else |_| {
+        if (run.stop == .cancelled) return error.Stop;
+    }
     return value;
 }
 

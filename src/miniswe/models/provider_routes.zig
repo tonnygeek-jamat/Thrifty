@@ -18,6 +18,7 @@ pub const Kind = enum {
     catalog_cliproxy,
     catalog_zai,
     catalog_kimi,
+    catalog_deepseek,
     /// Prefijo con tabla propia (zai/, gemini/, openrouter/, openai/…).
     prefix,
     /// Sin prefijo conocido: OPENAI_API_BASE o api.openai.com, sin exigir
@@ -67,7 +68,8 @@ const PrefixRoute = struct {
 const prefix_routes = [_]PrefixRoute{
     .{ .prefix = "openrouter/", .base_env = "OPENROUTER_API_BASE", .default_base = "https://openrouter.ai/api/v1", .key_env = "OPENROUTER_API_KEY", .auth = .bearer, .require_key = true, .label = "OpenRouter" },
     .{ .prefix = "gemini/", .base_env = "GEMINI_API_BASE", .default_base = "https://generativelanguage.googleapis.com/v1beta/openai", .key_env = "GEMINI_API_KEY", .auth = .bearer, .require_key = true, .label = "Gemini" },
-    .{ .prefix = "deepseek/", .base_env = "DEEPSEEK_API_BASE", .default_base = "https://api.deepseek.com/v1", .key_env = "DEEPSEEK_API_KEY", .auth = .bearer, .require_key = true, .label = "DeepSeek" },
+    .{ .prefix = "deepseek/", .base_env = "DEEPSEEK_API_BASE", .default_base = model_registry.deepseek_default_base, .key_env = "DEEPSEEK_API_KEY", .auth = .bearer, .require_key = true, .label = "DeepSeek" },
+    .{ .prefix = "deepseek-", .base_env = "DEEPSEEK_API_BASE", .default_base = model_registry.deepseek_default_base, .key_env = "DEEPSEEK_API_KEY", .auth = .bearer, .require_key = true, .label = "DeepSeek" },
     .{ .prefix = "groq/", .base_env = "GROQ_API_BASE", .default_base = "https://api.groq.com/openai/v1", .key_env = "GROQ_API_KEY", .auth = .bearer, .require_key = true, .label = "Groq" },
     .{ .prefix = "mistral/", .base_env = "MISTRAL_API_BASE", .default_base = "https://api.mistral.ai/v1", .key_env = "MISTRAL_API_KEY", .auth = .bearer, .require_key = true, .label = "Mistral" },
     .{ .prefix = "xai/", .base_env = "XAI_API_BASE", .default_base = "https://api.x.ai/v1", .key_env = "XAI_API_KEY", .auth = .bearer, .require_key = true, .label = "xAI" },
@@ -82,31 +84,54 @@ const prefix_routes = [_]PrefixRoute{
 /// query sugiere la clase correcta o la forma openai/<id>.
 const unroutable_prefixes = [_][]const u8{ "azure/", "google/", "portkey/", "requesty/" };
 
-/// Resuelve la ruta de `model_name`. El orden es el de siempre: catálogo
-/// primero (model_registry.find, también sin prefijo o con cuenta/), luego
-/// prefijos con tabla, luego el fallback OpenAI para el resto (compatibilidad
-/// con «test/registry-model» y cía.).
+fn fromCatalog(entry: model_registry.Entry, env: *const EnvMap) Resolved {
+    switch (entry.route) {
+        .cliproxy => {
+            const base = env.get("CLIPROXY_API_BASE");
+            return .{
+                .kind = .catalog_cliproxy,
+                .base = base orelse model_registry.cliproxy_default_base,
+                .base_overridden = base != null,
+                .key_env = "",
+                .key = "",
+                .auth = .none,
+                .require_key = false,
+                .label = "el gateway local",
+            };
+        },
+        .zai => return direct(.catalog_zai, env, "ZAI_API_BASE", model_registry.zai_default_base, "GLM_API_KEY", "z.ai", false),
+        // Decisión del dueño (opción A): Kimi sin KIMI_API_KEY corta
+        // ANTES de enviar; la clave de OpenAI ya no puede acabar en
+        // api.kimi.com por un fallback heredado de Maka.
+        .kimi => return direct(.catalog_kimi, env, "KIMI_API_BASE", model_registry.kimi_default_base, "KIMI_API_KEY", "Kimi", true),
+        .deepseek => return direct(.catalog_deepseek, env, "DEEPSEEK_API_BASE", model_registry.deepseek_default_base, "DEEPSEEK_API_KEY", "DeepSeek", true),
+    }
+}
+
+fn routePrefixMatchesCatalog(model_name: []const u8, entry: model_registry.Entry) bool {
+    const slash = std.mem.indexOfScalar(u8, model_name, '/') orelse return false;
+    const prefix = model_name[0..slash];
+    return switch (entry.route) {
+        .zai => std.ascii.eqlIgnoreCase(prefix, "zai"),
+        .kimi => std.ascii.eqlIgnoreCase(prefix, "kimi"),
+        .deepseek => std.ascii.eqlIgnoreCase(prefix, "deepseek"),
+        .cliproxy => std.ascii.eqlIgnoreCase(prefix, "cliproxy"),
+    };
+}
+
+/// Resuelve la ruta de `model_name`: id exacto/cuenta del catálogo ->
+/// prefijo directo del propio catálogo (zai/, kimi/, deepseek/) ->
+/// prefijos conocidos (openrouter/, anthropic/, openai/...) -> sin ruta
+/// (azure/, google/, ...) -> búsqueda bare en catálogo -> fallback OpenAI.
 pub fn resolve(model_name: []const u8, env: *const EnvMap) Resolved {
-    if (model_registry.find(model_name)) |entry| {
-        switch (entry.route) {
-            .cliproxy => {
-                const base = env.get("CLIPROXY_API_BASE");
-                return .{
-                    .kind = .catalog_cliproxy,
-                    .base = base orelse model_registry.cliproxy_default_base,
-                    .base_overridden = base != null,
-                    .key_env = "",
-                    .key = "",
-                    .auth = .none,
-                    .require_key = false,
-                    .label = "el gateway local",
-                };
-            },
-            .zai => return direct(.catalog_zai, env, "ZAI_API_BASE", model_registry.zai_default_base, "GLM_API_KEY", "z.ai", false),
-            // Decisión del dueño (opción A): Kimi sin KIMI_API_KEY corta
-            // ANTES de enviar; la clave de OpenAI ya no puede acabar en
-            // api.kimi.com por un fallback heredado de Maka.
-            .kimi => return direct(.catalog_kimi, env, "KIMI_API_BASE", model_registry.kimi_default_base, "KIMI_API_KEY", "Kimi", true),
+    if (model_registry.findExactOrAccount(model_name)) |entry| {
+        return fromCatalog(entry, env);
+    }
+    if (std.mem.indexOfScalar(u8, model_name, '/') != null) {
+        if (model_registry.find(model_name)) |entry| {
+            if (routePrefixMatchesCatalog(model_name, entry)) {
+                return fromCatalog(entry, env);
+            }
         }
     }
     for (prefix_routes) |r| {
@@ -138,6 +163,9 @@ pub fn resolve(model_name: []const u8, env: *const EnvMap) Resolved {
             };
         }
     }
+    if (model_registry.find(model_name)) |entry| {
+        return fromCatalog(entry, env);
+    }
     const base = env.get("OPENAI_API_BASE");
     return .{
         .kind = .openai_fallback,
@@ -163,6 +191,51 @@ fn direct(kind: Kind, env: *const EnvMap, base_env: []const u8, default_base: []
         .require_key = require_key,
         .label = label,
     };
+}
+
+fn isLoopbackUrl(url: []const u8) bool {
+    const uri = std.Uri.parse(url) catch return false;
+    if (!std.ascii.eqlIgnoreCase(uri.scheme, "http")) return false;
+    const raw_host = switch (uri.host orelse return false) {
+        .raw => |h| h,
+        .percent_encoded => |h| h,
+    };
+    const host = if (raw_host.len >= 2 and raw_host[0] == '[' and raw_host[raw_host.len - 1] == ']')
+        raw_host[1 .. raw_host.len - 1]
+    else
+        raw_host;
+    if (std.ascii.eqlIgnoreCase(host, "localhost") or std.ascii.eqlIgnoreCase(host, "::1")) return true;
+    const suffix = ".localhost";
+    if (host.len > suffix.len and std.ascii.eqlIgnoreCase(host[host.len - suffix.len ..], suffix)) return true;
+    var octets: [4]u8 = undefined;
+    var count: usize = 0;
+    var parts = std.mem.splitScalar(u8, host, '.');
+    while (parts.next()) |part| {
+        if (count == octets.len) return false;
+        octets[count] = std.fmt.parseInt(u8, part, 10) catch return false;
+        count += 1;
+    }
+    return count == 4 and octets[0] == 127;
+}
+
+/// ¿La petición va realmente hacia CLIProxyAPI (por catálogo o por base)?
+/// Cubre tanto modelos catalogados (incluidos sufijos `(xhigh)`) como
+/// modelos custom/no listados servidos vía `CLIPROXY_API_BASE` o `:18317`.
+pub fn isCliproxy(resolved: Resolved, custom_base: ?[]const u8, env: *const EnvMap) bool {
+    const raw = custom_base orelse resolved.base;
+    const effective = std.mem.trimEnd(u8, raw, "/");
+    const default_base = std.mem.trimEnd(u8, model_registry.cliproxy_default_base, "/");
+    if (std.mem.eql(u8, effective, default_base)) return true;
+    if (env.get("CLIPROXY_API_BASE")) |env_raw| {
+        const env_trimmed = std.mem.trim(u8, env_raw, " \t\r\n");
+        if (env_trimmed.len > 0) {
+            const env_base = std.mem.trimEnd(u8, env_trimmed, "/");
+            if (std.mem.eql(u8, effective, env_base)) return true;
+        }
+    }
+    if (resolved.kind != .catalog_cliproxy) return false;
+    if (custom_base == null) return true;
+    return isLoopbackUrl(effective);
 }
 
 /// ¿El nombre tiene adónde ir (catálogo o prefijo conocido)? Un id sin

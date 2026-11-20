@@ -24,7 +24,7 @@ fn indentWidth(width: u16) u16 {
 }
 
 fn promptLayout(prompt: []const u8, width: u16) render_input.SteeringMessageLayout {
-    return render_input.steering_message_layout(prompt, width - indentWidth(width), false, max_prompt_lines);
+    return render_input.steering_message_layout(prompt, width -| indentWidth(width), false, max_prompt_lines);
 }
 
 /// The menu's lines, every prompt's in order, and where the selected one sits.
@@ -59,6 +59,29 @@ pub fn windowStart(projection: ForkMenuProjection, width: u16, row_budget: u16) 
     return start;
 }
 
+pub const PreparedForkMenu = struct {
+    projection: ForkMenuProjection,
+    width: u16,
+    row_budget: u16,
+    window_start: usize,
+};
+
+pub fn prepareForkMenu(
+    projection: ForkMenuProjection,
+    width: u16,
+    row_budget: u16,
+) PreparedForkMenu {
+    return .{
+        .projection = projection,
+        .width = width,
+        .row_budget = row_budget,
+        .window_start = if (width > 0 and row_budget > 0)
+            windowStart(projection, width, row_budget)
+        else
+            0,
+    };
+}
+
 pub fn composeForkMenuRow(
     alloc: Allocator,
     projection: ForkMenuProjection,
@@ -66,10 +89,20 @@ pub fn composeForkMenuRow(
     width: u16,
     row_budget: u16,
 ) !std.ArrayList(u8) {
+    return composePreparedForkMenuRow(alloc, prepareForkMenu(projection, width, row_budget), row_index);
+}
+
+pub fn composePreparedForkMenuRow(
+    alloc: Allocator,
+    prepared: PreparedForkMenu,
+    row_index: u16,
+) !std.ArrayList(u8) {
     var row: std.ArrayList(u8) = .empty;
     errdefer row.deinit(alloc);
-    if (width == 0 or row_index >= row_budget) return row;
-    const line = windowStart(projection, width, row_budget) + row_index;
+    const width = prepared.width;
+    if (width == 0 or row_index >= prepared.row_budget) return row;
+    const projection = prepared.projection;
+    const line = prepared.window_start + row_index;
     var first: usize = 0;
     for (projection.points, 0..) |point, index| {
         const layout = promptLayout(point.prompt, width);

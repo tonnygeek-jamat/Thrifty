@@ -570,10 +570,82 @@ const SecretSpan = struct {
     kind: []const u8,
 };
 
-const TerminalSafeToken = struct {
+pub const TerminalSafeToken = struct {
     source_len: usize,
     bytes: []const u8,
 };
+
+pub fn sanitizeTextWithCursor(
+    alloc: std.mem.Allocator,
+    raw: []const u8,
+    cursor: usize,
+) error{OutOfMemory}!struct { bytes: []const u8, cursor: usize, owned: bool } {
+    const clamped_cursor = @min(cursor, raw.len);
+    if (isTerminalSafe(raw)) {
+        return .{ .bytes = raw, .cursor = clamped_cursor, .owned = false };
+    }
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var mapped_cursor: ?usize = null;
+    var index: usize = 0;
+    while (index < raw.len) {
+        if (mapped_cursor == null and index >= clamped_cursor) {
+            mapped_cursor = out.items.len;
+        }
+        var token_buf: [12]u8 = undefined;
+        const token = terminalSafeToken(raw, index, &token_buf);
+        try out.appendSlice(alloc, token.bytes);
+        index += token.source_len;
+    }
+    const final_cursor = mapped_cursor orelse out.items.len;
+    return .{ .bytes = try out.toOwnedSlice(alloc), .cursor = final_cursor, .owned = true };
+}
+
+pub fn writeTerminalSafePreservingZwj(writer: *std.Io.Writer, raw: []const u8) !void {
+    var index: usize = 0;
+    while (index < raw.len) {
+        var buf: [12]u8 = undefined;
+        const byte = raw[index];
+        if (byte < 0x20 or byte == 0x7f) {
+            try writer.writeAll(writeByteEscape(&buf, byte));
+            index += 1;
+            continue;
+        }
+        if (byte < 0x80) {
+            try writer.writeByte(byte);
+            index += 1;
+            continue;
+        }
+        const seq_len = std.unicode.utf8ByteSequenceLength(byte) catch {
+            try writer.writeAll(writeByteEscape(&buf, byte));
+            index += 1;
+            continue;
+        };
+        if (index + seq_len > raw.len) {
+            try writer.writeAll(writeByteEscape(&buf, byte));
+            index += 1;
+            continue;
+        }
+        const seq = raw[index .. index + seq_len];
+        const cp = display_width.decodeUtf8Sequence(seq) catch {
+            try writer.writeAll(writeByteEscape(&buf, byte));
+            index += 1;
+            continue;
+        };
+        if (cp != 0x200c and cp != 0x200d and isNonPrintingCodepoint(cp)) {
+            try writer.writeAll(writeCodepointEscape(&buf, cp));
+        } else {
+            try writer.writeAll(seq);
+        }
+        index += seq_len;
+    }
+}
+
+pub fn isUnsafeControlOrBidi(cp: u21) bool {
+    if (cp == 0x200c or cp == 0x200d or cp == '\n') return false;
+    if (cp < 0x20 or cp == 0x7f) return true;
+    return isNonPrintingCodepoint(cp);
+}
 
 fn terminalSafeToken(raw: []const u8, index: usize, buf: *[12]u8) TerminalSafeToken {
     const byte = raw[index];

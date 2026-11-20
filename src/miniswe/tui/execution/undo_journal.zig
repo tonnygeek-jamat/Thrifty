@@ -64,6 +64,11 @@ pub const Journal = struct {
         self.current.clearRetainingCapacity();
     }
 
+    pub fn beginTurnWith(self: *Journal, alloc: Allocator) void {
+        for (self.current.items) |change| change.deinit(alloc);
+        self.current.clearRetainingCapacity();
+    }
+
     /// Fusiona las ediciones de un comando. La primera foto `before` y la
     /// última foto `after` describen el efecto neto del turno.
     pub fn record(self: *Journal, alloc: Allocator, changes: []const @import("edit_watch.zig").Change) !void {
@@ -76,13 +81,20 @@ pub const Journal = struct {
                 }
             }
             if (existing) |item| {
+                const new_after = if (change.after) |text| try alloc.dupe(u8, text) else null;
                 if (item.after) |old| alloc.free(old);
-                item.after = if (change.after) |text| try alloc.dupe(u8, text) else null;
+                item.after = new_after;
             } else {
+                const path = try alloc.dupe(u8, change.path);
+                errdefer alloc.free(path);
+                const before = if (change.before) |text| try alloc.dupe(u8, text) else null;
+                errdefer if (before) |text| alloc.free(text);
+                const after = if (change.after) |text| try alloc.dupe(u8, text) else null;
+                errdefer if (after) |text| alloc.free(text);
                 try self.current.append(alloc, .{
-                    .path = try alloc.dupe(u8, change.path),
-                    .before = if (change.before) |text| try alloc.dupe(u8, text) else null,
-                    .after = if (change.after) |text| try alloc.dupe(u8, text) else null,
+                    .path = path,
+                    .before = before,
+                    .after = after,
                 });
             }
         }
@@ -139,7 +151,14 @@ pub const Journal = struct {
         for (turn.changes) |change| {
             const full = try fullPath(alloc, cwd, change.path);
             defer alloc.free(full);
-            const current = readCurrent(alloc, full) catch null;
+            const current = readCurrent(alloc, full) catch {
+                try reports.append(alloc, .{
+                    .action = .skipped,
+                    .path = try alloc.dupe(u8, change.path),
+                    .reason = try alloc.dupe(u8, "could not read file"),
+                });
+                continue;
+            };
             defer if (current) |text| alloc.free(text);
             const same = if (change.after) |expected|
                 (if (current) |text| std.mem.eql(u8, text, expected) else false)

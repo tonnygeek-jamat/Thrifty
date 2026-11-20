@@ -20,6 +20,7 @@
 const std = @import("std");
 const shell_lex = @import("tui/execution/shell_lex.zig");
 const edit_radius = @import("tui/execution/edit_radius.zig");
+const utf8safe = @import("utf8safe.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -455,6 +456,10 @@ pub fn lineHash(text: []const u8) u64 {
 /// llamada contra el historial (una compactación o un rewind la sacan del
 /// contexto) antes de omitir nada.
 pub const Ledger = struct {
+    pub const max_files: usize = 512;
+    pub const max_lines_per_file: usize = 4_096;
+    pub const max_calls: usize = 2_048;
+
     const Entry = struct { hash: u64, call: u32 };
     const PerFile = std.AutoHashMapUnmanaged(u32, Entry);
     files: std.StringHashMapUnmanaged(PerFile) = .empty,
@@ -482,28 +487,45 @@ pub const Ledger = struct {
         self.deinit(alloc);
     }
 
-    /// Índice de la llamada (la registra si es nueva).
+    /// Índice de la llamada (la registra si es nueva). Si supera `max_calls`
+    /// devuelve el centinela `maxInt(u32)` para dejar de deduplicar sin crecer sin límite.
     pub fn callIndex(self: *Ledger, alloc: Allocator, call_id: []const u8) !u32 {
         for (self.calls.items, 0..) |c, i| {
             if (std.mem.eql(u8, c, call_id)) return @intCast(i);
         }
-        try self.calls.append(alloc, try alloc.dupe(u8, call_id));
+        if (self.calls.items.len >= max_calls) return std.math.maxInt(u32);
+        const duped = try alloc.dupe(u8, call_id);
+        errdefer alloc.free(duped);
+        try self.calls.append(alloc, duped);
         return @intCast(self.calls.items.len - 1);
     }
 
     pub fn record(self: *Ledger, alloc: Allocator, path: []const u8, line: u32, text: []const u8, call: u32) !void {
-        const gop = try self.files.getOrPut(alloc, path);
-        if (!gop.found_existing) {
-            gop.key_ptr.* = try alloc.dupe(u8, path);
-            gop.value_ptr.* = .empty;
+        if (call == std.math.maxInt(u32)) return;
+        if (self.files.getPtr(path)) |per| {
+            if (per.count() >= max_lines_per_file and !per.contains(line)) return;
+            try per.put(alloc, line, .{ .hash = lineHash(text), .call = call });
+            return;
         }
-        try gop.value_ptr.put(alloc, line, .{ .hash = lineHash(text), .call = call });
+        if (self.files.count() >= max_files) return;
+        const key = try alloc.dupe(u8, path);
+        errdefer alloc.free(key);
+        var per: PerFile = .empty;
+        errdefer per.deinit(alloc);
+        try per.put(alloc, line, .{ .hash = lineHash(text), .call = call });
+        try self.files.put(alloc, key, per);
     }
 
     pub fn recordMap(self: *Ledger, alloc: Allocator, path: []const u8, call: u32) !void {
-        const gop = try self.maps.getOrPut(alloc, path);
-        if (!gop.found_existing) gop.key_ptr.* = try alloc.dupe(u8, path);
-        gop.value_ptr.* = call;
+        if (call == std.math.maxInt(u32)) return;
+        if (self.maps.getPtr(path)) |slot| {
+            slot.* = call;
+            return;
+        }
+        if (self.maps.count() >= max_files) return;
+        const key = try alloc.dupe(u8, path);
+        errdefer alloc.free(key);
+        try self.maps.put(alloc, key, call);
     }
 
     /// La línea está en el contexto con ESTE texto (y su llamada sigue ahí).
@@ -559,12 +581,12 @@ pub const FileMap = struct {
 
 fn shortKind(kind: []const u8) ?[]const u8 {
     const table = [_][2][]const u8{
-        .{ "function", "fn" },      .{ "method", "method" },     .{ "class", "class" },
-        .{ "struct", "struct" },    .{ "enum", "enum" },         .{ "interface", "interface" },
-        .{ "trait", "trait" },      .{ "type_alias", "type" },   .{ "variable", "var" },
-        .{ "constant", "const" },   .{ "namespace", "namespace" }, .{ "module", "mod" },
-        .{ "protocol", "protocol" }, .{ "component", "component" }, .{ "impl", "impl" },
-        .{ "extension", "extension" }, .{ "object", "object" },   .{ "union", "union" },
+        .{ "function", "fn" },         .{ "method", "method" },       .{ "class", "class" },
+        .{ "struct", "struct" },       .{ "enum", "enum" },           .{ "interface", "interface" },
+        .{ "trait", "trait" },         .{ "type_alias", "type" },     .{ "variable", "var" },
+        .{ "constant", "const" },      .{ "namespace", "namespace" }, .{ "module", "mod" },
+        .{ "protocol", "protocol" },   .{ "component", "component" }, .{ "impl", "impl" },
+        .{ "extension", "extension" }, .{ "object", "object" },       .{ "union", "union" },
         .{ "test", "test" },
     };
     for (table) |row| {
@@ -667,6 +689,9 @@ pub fn parseCbmSymbols(alloc: Allocator, text: []const u8) !?FileMap {
         const label = head[0..sp];
         const name = std.mem.trim(u8, head[sp + 1 ..], " \"");
         if (std.mem.eql(u8, label, "File") or start == 0) continue;
+        // cbm incluye un nodo `Module` para el propio archivo (p. ej. `src/a.rs`);
+        // solo aportan los módulos internos (`mod tests`).
+        if (std.mem.eql(u8, label, "Module") and std.mem.indexOfAny(u8, name, "/\\.") != null) continue;
         const k = shortKind(label) orelse continue;
         try syms.append(alloc, .{ .line = start, .end = end, .kind = k, .name = name });
     }
@@ -756,7 +781,7 @@ fn typeDefinition(line: []const u8) ?struct { kind: []const u8, name: []const u8
 fn signatureOf(line: []const u8) []const u8 {
     var t = std.mem.trim(u8, line, " \t\r");
     if (std.mem.lastIndexOfScalar(u8, t, '{')) |b| t = std.mem.trimEnd(u8, t[0..b], " ");
-    if (t.len > 110) t = t[0..110];
+    if (t.len > 110) t = t[0..utf8safe.backwardBoundary(t, 110)];
     return t;
 }
 
@@ -848,9 +873,9 @@ pub fn fileMapFor(alloc: Allocator, engine: []const u8, engine_text: []const u8,
 pub fn nativeMapSupported(path: []const u8) bool {
     const e = extOf(path);
     const known = [_][]const u8{
-        ".zig", ".rs",  ".go",   ".py",  ".ts",    ".tsx", ".js",   ".jsx",  ".mjs", ".cjs", ".mts", ".cts", ".vue", ".svelte",
-        ".kt",  ".kts", ".java", ".cs",  ".swift", ".rb",  ".c",    ".h",    ".cc",  ".cpp", ".hpp", ".m",   ".mm",  ".php",
-        ".scala", ".dart", ".lua", ".md", ".mdx",  ".yml", ".yaml", ".toml",
+        ".zig",   ".rs",   ".go",   ".py", ".ts",    ".tsx", ".js",   ".jsx",  ".mjs", ".cjs", ".mts", ".cts", ".vue", ".svelte",
+        ".kt",    ".kts",  ".java", ".cs", ".swift", ".rb",  ".c",    ".h",    ".cc",  ".cpp", ".hpp", ".m",   ".mm",  ".php",
+        ".scala", ".dart", ".lua",  ".md", ".mdx",   ".yml", ".yaml", ".toml",
     };
     for (known) |k| if (std.mem.eql(u8, e, k)) return true;
     return false;
@@ -1234,8 +1259,46 @@ pub fn nodeShownLines(alloc: Allocator, text: []const u8) ![]const GrepyLine {
     var out: std.ArrayList(GrepyLine) = .empty;
     var path: []const u8 = "";
     var in_code = false;
+    var cbm_path: []const u8 = "";
+    var cbm_ln: ?u32 = null;
+    var cbm_outline = false;
+    var in_cbm = false;
     var it = std.mem.splitScalar(u8, text, '\n');
-    while (it.next()) |l| {
+    while (it.next()) |raw| {
+        const l = std.mem.trimEnd(u8, raw, "\r");
+        if (in_cbm) {
+            if (l.len == 0 or !std.mem.startsWith(u8, l, "  ")) {
+                in_cbm = false;
+            } else {
+                const body0 = l[2..];
+                const ln = cbm_ln.?;
+                // Si el arnés numeró el snippet (`  40\t...`), quitar el prefijo
+                // para guardar la línea exacta de archivo en el ledger.
+                const body = if (std.mem.indexOfScalar(u8, body0, '\t')) |tab|
+                    (if ((parseU32(body0[0..tab]) orelse 0) == ln) body0[tab + 1 ..] else body0)
+                else
+                    body0;
+                try out.append(alloc, .{ .path = cbm_path, .line = ln, .text = body });
+                cbm_ln = ln + 1;
+                continue;
+            }
+        }
+        if (std.mem.startsWith(u8, l, "file_path: ")) {
+            cbm_path = std.mem.trim(u8, l["file_path: ".len..], " ");
+            continue;
+        }
+        if (std.mem.startsWith(u8, l, "start_line: ")) {
+            cbm_ln = parseU32(std.mem.trim(u8, l["start_line: ".len..], " "));
+            continue;
+        }
+        if (std.mem.startsWith(u8, l, "source_mode: ")) {
+            cbm_outline = std.mem.indexOf(u8, l, "outline") != null;
+            continue;
+        }
+        if (std.mem.eql(u8, l, "source: |") and !cbm_outline and cbm_path.len > 0 and cbm_ln != null) {
+            in_cbm = true;
+            continue;
+        }
         if (std.mem.startsWith(u8, l, "**Location:** ")) {
             const loc = l["**Location:** ".len..];
             const c = std.mem.lastIndexOfScalar(u8, loc, ':') orelse continue;
@@ -1265,15 +1328,32 @@ pub fn dedupeNodeSource(alloc: Allocator, text: []const u8, base: []const u8, le
         const key = try std.fs.path.resolve(alloc, &.{ base, l.path });
         if (!ledger.seen(key, l.line, l.text, valid)) return null;
     }
-    // El bloque es todo lo que hay entre la valla de apertura y la de cierre.
-    const open = std.mem.indexOf(u8, text, "\n```") orelse return null;
-    const body_start = (std.mem.indexOfScalarPos(u8, text, open + 1, '\n') orelse return null) + 1;
-    const close = std.mem.indexOfPos(u8, text, body_start, "```") orelse return null;
+    // 1) Bloque markdown de codegraph (``` ... ```).
+    if (std.mem.indexOf(u8, text, "\n```")) |open| {
+        const body_start = (std.mem.indexOfScalarPos(u8, text, open + 1, '\n') orelse return null) + 1;
+        const close = std.mem.indexOfPos(u8, text, body_start, "```") orelse return null;
+        var out: std.ArrayList(u8) = .empty;
+        try out.appendSlice(alloc, text[0 .. open + 1]);
+        try out.print(alloc, "[source lines {d}-{d} of {s} unchanged since you read them above; not repeated]\n", .{ lines[0].line, lines[lines.len - 1].line, lines[0].path });
+        const after_close = std.mem.indexOfScalarPos(u8, text, close, '\n') orelse text.len;
+        if (after_close < text.len) try out.appendSlice(alloc, text[after_close + 1 ..]);
+        return out.items;
+    }
+    // 2) Bloque YAML `source: |` de cbm get_code_snippet.
+    const hdr = std.mem.indexOf(u8, text, "\nsource: |\n") orelse return null;
+    const body_start = hdr + "\nsource: |\n".len;
+    var pos = body_start;
+    while (pos < text.len) {
+        const nl = std.mem.indexOfScalarPos(u8, text, pos, '\n') orelse text.len;
+        const l = std.mem.trimEnd(u8, text[pos..nl], "\r");
+        if (l.len == 0 or !std.mem.startsWith(u8, l, "  ")) break;
+        pos = if (nl < text.len) nl + 1 else text.len;
+    }
+    if (pos == body_start) return null;
     var out: std.ArrayList(u8) = .empty;
-    try out.appendSlice(alloc, text[0 .. open + 1]);
-    try out.print(alloc, "[source lines {d}-{d} of {s} unchanged since you read them above; not repeated]\n", .{ lines[0].line, lines[lines.len - 1].line, lines[0].path });
-    const after_close = std.mem.indexOfScalarPos(u8, text, close, '\n') orelse text.len;
-    if (after_close < text.len) try out.appendSlice(alloc, text[after_close + 1 ..]);
+    try out.appendSlice(alloc, text[0..body_start]);
+    try out.print(alloc, "  [source lines {d}-{d} of {s} unchanged since you read them above; not repeated]\n", .{ lines[0].line, lines[lines.len - 1].line, lines[0].path });
+    if (pos < text.len) try out.appendSlice(alloc, text[pos..]);
     return out.items;
 }
 
@@ -1393,14 +1473,33 @@ pub fn looksLikeFilePath(q0: []const u8) bool {
     if (std.mem.indexOf(u8, q, "::") != null) return false;
     if (q[0] == '-') return false;
     const base = std.fs.path.basename(q);
+    if (isExtensionlessFile(base)) return true;
     const ext = extOf(base);
     if (ext.len == 0) return false;
     if (!nativeMapSupported(base) and !codeExtension(ext)) return false;
     return true;
 }
 
+fn isExtensionlessFile(base: []const u8) bool {
+    if (std.mem.startsWith(u8, base, ".env")) return true;
+    const known = [_][]const u8{
+        "Makefile",      "GNUmakefile",   "Dockerfile", "Containerfile", "Rakefile",
+        "Gemfile",       "Procfile",      "Justfile",   "Jenkinsfile",   "Vagrantfile",
+        "Tiltfile",      "Brewfile",      "Podfile",    "Fastfile",      "Caddyfile",
+        "CODEOWNERS",    "LICENSE",       "CHANGELOG",  ".gitignore",    ".dockerignore",
+        ".editorconfig", ".sembleignore",
+    };
+    for (known) |k| if (std.mem.eql(u8, base, k)) return true;
+    return false;
+}
+
 fn codeExtension(ext: []const u8) bool {
-    const more = [_][]const u8{ ".json", ".sql", ".sh", ".css", ".scss", ".html", ".xml", ".gradle", ".proto", ".graphql", ".ex", ".exs", ".erl", ".hs", ".ml", ".clj", ".r", ".jl", ".nim", ".v", ".sol" };
+    const more = [_][]const u8{
+        ".json",  ".sql",     ".sh",    ".css", ".scss", ".html",   ".xml",    ".gradle",
+        ".proto", ".graphql", ".ex",    ".exs", ".erl",  ".hs",     ".ml",     ".clj",
+        ".r",     ".jl",      ".nim",   ".v",   ".sol",  ".txt",    ".conf",   ".cfg",
+        ".ini",   ".env",     ".cmake", ".nix", ".tf",   ".tfvars", ".prisma", ".astro",
+    };
     for (more) |m| if (std.mem.eql(u8, ext, m)) return true;
     return false;
 }

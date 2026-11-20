@@ -39,17 +39,14 @@ pub fn tailRows(alloc: std.mem.Allocator, text: []const u8, truncated: bool, wid
 }
 
 fn withEllipsis(alloc: std.mem.Allocator, row: []const u8, width: usize) ![]const u8 {
-    var end = row.len;
-    while (end > 0 and display_width.visibleWidth(row[0..end]) + 1 > width) {
-        end -= 1;
-        while (end > 0 and (row[end] & 0xC0) == 0x80) end -= 1;
-    }
-    return std.mem.concat(alloc, u8, &.{ "…", std.mem.trimEnd(u8, row[0..end], " ") });
+    const prefix = display_width.prefixByWidth(row, width -| 1);
+    return std.mem.concat(alloc, u8, &.{ "…", std.mem.trimEnd(u8, prefix, " ") });
 }
 
 /// Una línea del razonamiento, lista para pintarse en una sola fila lógica.
 fn cleanLine(alloc: std.mem.Allocator, raw: []const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
     var i: usize = 0;
     while (i < raw.len) {
         const b = raw[i];
@@ -93,6 +90,7 @@ fn cleanLine(alloc: std.mem.Allocator, raw: []const u8) ![]const u8 {
     }
     // Espacios colapsados.
     var collapsed: std.ArrayList(u8) = .empty;
+    errdefer collapsed.deinit(alloc);
     var prev_space = true;
     for (std.mem.trim(u8, line, " ")) |c| {
         if (c == ' ') {
@@ -101,34 +99,56 @@ fn cleanLine(alloc: std.mem.Allocator, raw: []const u8) ![]const u8 {
         } else prev_space = false;
         try collapsed.append(alloc, c);
     }
-    return std.mem.trimEnd(u8, collapsed.items, " ");
+    while (collapsed.items.len > 0 and collapsed.items[collapsed.items.len - 1] == ' ') {
+        collapsed.items.len -= 1;
+    }
+    return collapsed.toOwnedSlice(alloc);
 }
 
 /// Corte por palabra: cada fila mide como mucho `width` columnas visibles.
 fn wrapInto(alloc: std.mem.Allocator, rows: *std.ArrayList([]const u8), line: []const u8, width: usize) !void {
     var row_start: usize = 0;
+    var row_width: usize = 0;
     var last_space: ?usize = null;
+    var after_space_width: usize = 0;
     var i: usize = 0;
     while (i < line.len) {
-        const n = std.unicode.utf8ByteSequenceLength(line[i]) catch 1;
-        const next = @min(i + n, line.len);
-        if (line[i] == ' ') last_space = i;
-        if (display_width.visibleWidth(line[row_start..next]) > width) {
+        const unit = display_width.displayUnitAt(line, i);
+        if (unit.byte_len == 0) break;
+        const next = i + unit.byte_len;
+        const is_space = unit.byte_len == 1 and line[i] == ' ';
+        if (is_space) {
+            last_space = i;
+            after_space_width = 0;
+        }
+        if (row_width + unit.cell_width > width) {
             if (last_space) |sp| {
                 if (sp > row_start) {
                     try rows.append(alloc, line[row_start..sp]);
                     row_start = sp + 1;
                     last_space = null;
+                    if (sp == i) {
+                        i = next;
+                        row_width = 0;
+                        after_space_width = 0;
+                    } else {
+                        row_width = after_space_width;
+                        after_space_width = 0;
+                    }
                     continue;
                 }
             }
             if (i > row_start) {
                 try rows.append(alloc, line[row_start..i]);
                 row_start = i;
+                row_width = 0;
                 last_space = null;
+                after_space_width = 0;
                 continue;
             }
         }
+        row_width += unit.cell_width;
+        if (!is_space and last_space != null) after_space_width += unit.cell_width;
         i = next;
     }
     if (row_start < line.len) try rows.append(alloc, line[row_start..]);

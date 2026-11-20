@@ -18,6 +18,7 @@ const exceptions = @import("../exceptions.zig");
 const retry_mod = @import("retry.zig");
 const response_guard = @import("response_guard.zig");
 const models_mod = @import("../models.zig");
+const utf8safe = @import("../utf8safe.zig");
 
 pub const AuthStyle = enum { bearer };
 
@@ -171,8 +172,10 @@ pub fn portkeyClientConfig(alloc: std.mem.Allocator, config: Value, env: *EnvMap
         .api_key = env.get("PORTKEY_API_KEY") orelse "",
     };
     if (env.get("PORTKEY_VIRTUAL_KEY")) |vk| {
-        out.virtual_key = vk;
-        return out;
+        if (vk.len > 0) {
+            out.virtual_key = vk;
+            return out;
+        }
     }
     if (config == .object) {
         if (config.object.get("provider")) |p| {
@@ -223,11 +226,10 @@ pub const ProviderModel = struct {
 
     pub fn init(alloc: std.mem.Allocator, opts: Options, env: ?*const EnvMap, runtime: litellm.Runtime) !*ProviderModel {
         const spec = try specFor(opts.spec_name);
-        const env_copy = if (env) |e| e.* else EnvMap.init(alloc);
+        const env_copy = if (env) |e| try e.clone(alloc) else EnvMap.init(alloc);
         if (spec.requires_key_at_init) {
-            if (env_copy.get(spec.auth_env) == null) {
-                return error.ValueError;
-            }
+            const key = env_copy.get(spec.auth_env) orelse return error.ValueError;
+            if (key.len == 0) return error.ValueError;
         }
         const self = try alloc.create(ProviderModel);
         self.* = .{
@@ -439,19 +441,26 @@ pub const ProviderModel = struct {
             if (req.cancel) |c| if (c.load(.acquire)) return error.Aborted;
             if (self.runtime.transport.call(self.runtime.transport.ctx, alloc, req)) |resp| {
                 if (resp.status == 200) return resp;
+                const safe_body = try utf8safe.sanitizeDupe(alloc, resp.body);
+                defer alloc.free(safe_body);
+                const api_err = if (resp.status == 400 and litellm.bodyMentionsContextOverflow(resp.body))
+                    litellm.ApiError.context_window_exceeded_error
+                else
+                    litellm.classifyHttpError(resp.status);
+                const zig_err = litellm.apiErrorToZig(api_err);
                 if (resp.status == 429) {
+                    if (litellm.isZaiQuotaExhausted(resp.body)) {
+                        self.provider_error.print("HTTP 429: {s}", .{safe_body});
+                        return error.RateLimitError;
+                    }
                     self.provider_error.set("Rate limit exceeded");
                 } else {
-                    self.provider_error.print("HTTP {d}: {s}", .{ resp.status, resp.body });
+                    self.provider_error.print("HTTP {d}: {s}", .{ resp.status, safe_body });
                 }
-                const zig_err: anyerror = switch (resp.status) {
-                    401 => error.AuthenticationError,
-                    429 => error.RateLimitError,
-                    408 => error.TimeoutError,
-                    else => error.InternalServerError,
-                };
-                if (isAbortError(self.opts.spec_name, zig_err)) {
-                    if (zig_err == error.AuthenticationError) {
+                const abort_auth = api_err == .authentication_error and isAbortError(self.opts.spec_name, zig_err);
+                const abort_non_retryable = api_err != .authentication_error and (isAbortError(self.opts.spec_name, zig_err) or litellm.isAbortError(api_err));
+                if (abort_auth or abort_non_retryable) {
+                    if (api_err == .authentication_error) {
                         const spec = try specFor(self.opts.spec_name);
                         self.auth_error.print("Authentication failed. You can permanently set your API key with `mini-extra config set {s} YOUR_KEY`.", .{spec.auth_env});
                     }
@@ -465,7 +474,18 @@ pub const ProviderModel = struct {
                 switch (d) {
                     .abort => |e| return e,
                     .give_up => |e| return e,
-                    .retry_wait_s => |w| self.runtime.waitRetry(w, req.cancel),
+                    .retry_wait_s => |w| {
+                        var wait = w;
+                        if ((resp.status == 429 or resp.status == 503 or resp.status == 529) and resp.retry_after_s != null) {
+                            const ra = resp.retry_after_s.?;
+                            if (ra > litellm.max_retry_after_s) {
+                                self.provider_error.print("HTTP {d} (Retry-After {d}s): {s}", .{ resp.status, ra, safe_body });
+                                return error.RateLimitError;
+                            }
+                            wait = @max(wait, @as(f64, @floatFromInt(ra)));
+                        }
+                        self.runtime.waitRetry(wait, req.cancel);
+                    },
                 }
             } else |err| {
                 if (err == error.Aborted) return error.Aborted;
@@ -539,7 +559,10 @@ pub const ProviderModel = struct {
         }
         if (self.opts.model_kwargs == .object) {
             var it = self.opts.model_kwargs.object.iterator();
-            while (it.next()) |e| try body.put(alloc, e.key_ptr.*, e.value_ptr.*);
+            while (it.next()) |e| {
+                if (litellm.isLitellmInternalParam(e.key_ptr.*)) continue;
+                try body.put(alloc, e.key_ptr.*, e.value_ptr.*);
+            }
         }
         const body_str = try template.tojson(alloc, .{ .object = body });
 
@@ -597,6 +620,7 @@ pub const ProviderModel = struct {
                     try extra.put(alloc, "actions", .{ .array = arr });
                     try extra.put(alloc, "cost", .{ .float = cost });
                     try extra.put(alloc, "timestamp", .{ .float = fsutil.nowF64() });
+                    try litellm.putUsageTokens(alloc, &extra, if (parsed == .object) parsed.object.get("usage") else null);
                     var out = try serialize_mod.deepCopy(alloc, parsed);
                     try out.object.put(alloc, "extra", .{ .object = extra });
                     return out;
@@ -649,6 +673,7 @@ pub const ProviderModel = struct {
                     try extra.put(alloc, "cost", .{ .float = cost });
                     try extra.put(alloc, "response", parsed);
                     try extra.put(alloc, "timestamp", .{ .float = fsutil.nowF64() });
+                    try litellm.putUsageTokens(alloc, &extra, if (parsed == .object) parsed.object.get("usage") else null);
                     var out: std.json.ObjectMap = .empty;
                     try out.put(alloc, "role", .{ .string = "assistant" });
                     try out.put(alloc, "content", .{ .string = try alloc.dupe(u8, content) });
@@ -686,6 +711,7 @@ pub const ProviderModel = struct {
                 try extra.put(alloc, "cost", .{ .float = cost });
                 try extra.put(alloc, "response", parsed);
                 try extra.put(alloc, "timestamp", .{ .float = fsutil.nowF64() });
+                try litellm.putUsageTokens(alloc, &extra, if (parsed == .object) parsed.object.get("usage") else null);
                 var out: std.json.ObjectMap = .empty;
                 try out.put(alloc, "role", .{ .string = "assistant" });
                 if (message == .object) {
@@ -699,13 +725,14 @@ pub const ProviderModel = struct {
     }
 
     pub fn formatObservationMessages(self: *const ProviderModel, alloc: std.mem.Allocator, message: Value, outputs: []const Value, template_vars: ?Value) ![]Value {
+        const tpl = litellm.templateOverride(template_vars) orelse litellm.DEFAULT_OBSERVATION_TEMPLATE;
         if (self.spec.response_api) {
-            return actions_toolcall_response.formatToolcallObservationMessages(alloc, litellm.actionsOf(message), outputs, "{{ error }}", template_vars, "");
+            return actions_toolcall_response.formatToolcallObservationMessages(alloc, litellm.actionsOf(message), outputs, tpl, template_vars, "");
         }
         if (self.spec.default_action_regex != null) {
-            return actions_text.formatObservationMessages(alloc, outputs, litellm.DEFAULT_OBSERVATION_TEMPLATE, template_vars, "");
+            return actions_text.formatObservationMessages(alloc, outputs, tpl, template_vars, "");
         }
-        return actions_toolcall.formatToolcallObservationMessages(alloc, litellm.actionsOf(message), outputs, litellm.DEFAULT_OBSERVATION_TEMPLATE, template_vars, "");
+        return actions_toolcall.formatToolcallObservationMessages(alloc, litellm.actionsOf(message), outputs, tpl, template_vars, "");
     }
 
     pub fn getTemplateVars(self: *const ProviderModel, alloc: std.mem.Allocator) !Value {

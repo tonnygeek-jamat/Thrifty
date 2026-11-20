@@ -19,6 +19,7 @@ const std = @import("std");
 const budget = @import("budget.zig");
 const slice = @import("slice.zig");
 const ledger_mod = @import("ledger.zig");
+const utf8safe = @import("../../utf8safe.zig");
 
 /// Instrucción fija del turno de resumen. Deliberadamente corta: el resumen es
 /// una llamada facturada, no una segunda conversación.
@@ -117,24 +118,6 @@ pub const BuildOptions = struct {
     call_chars: usize = 120,
 };
 
-fn contentTextOf(msg: std.json.Value) []const u8 {
-    if (msg != .object) return "";
-    const content = msg.object.get("content") orelse return "";
-    return switch (content) {
-        .string => |s| s,
-        .array => |a| blk: {
-            // Multimodal: se usa el primer bloque de texto.
-            for (a.items) |part| {
-                if (part != .object) continue;
-                const t = part.object.get("text") orelse continue;
-                if (t == .string) break :blk t.string;
-            }
-            break :blk "";
-        },
-        else => "",
-    };
-}
-
 fn toolCallSummary(msg: std.json.Value, max_chars: usize, out: *std.ArrayList(u8), alloc: std.mem.Allocator) !void {
     if (msg != .object) return;
     const calls_value = msg.object.get("tool_calls") orelse return;
@@ -152,7 +135,7 @@ fn toolCallSummary(msg: std.json.Value, max_chars: usize, out: *std.ArrayList(u8
         try out.appendSlice(alloc, name.string);
         if (fn_obj.object.get("arguments")) |args| {
             if (args == .string and args.string.len > 0) {
-                const clipped = args.string[0..@min(args.string.len, max_chars)];
+                const clipped = clip(args.string, max_chars);
                 try out.appendSlice(alloc, " ");
                 try out.appendSlice(alloc, clipped);
                 if (clipped.len < args.string.len) try out.appendSlice(alloc, "…");
@@ -164,7 +147,21 @@ fn toolCallSummary(msg: std.json.Value, max_chars: usize, out: *std.ArrayList(u8
 
 fn clip(text: []const u8, limit: usize) []const u8 {
     if (text.len <= limit) return text;
-    return text[0..limit];
+    return text[0..utf8safe.backwardBoundary(text, limit)];
+}
+
+fn tailSliceWithMarker(alloc: std.mem.Allocator, trimmed: []const u8, max_input_tokens: usize) ![]const u8 {
+    const max_chars = max_input_tokens *| 4;
+    if (trimmed.len <= max_chars) return trimmed;
+    const head = earlier_omitted_marker;
+    if (max_chars <= head.len) return alloc.dupe(u8, clip(head, max_chars));
+    const raw_keep_from = trimmed.len - (max_chars - head.len);
+    const keep_from = utf8safe.forwardBoundary(trimmed, raw_keep_from);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.appendSlice(alloc, head);
+    try out.appendSlice(alloc, trimmed[keep_from..]);
+    return out.toOwnedSlice(alloc);
 }
 
 /// Transcripción comprimida del tramo que se va a compactar.
@@ -182,19 +179,23 @@ pub fn buildTranscript(
     for (messages) |msg| {
         switch (slice.roleOf(msg)) {
             .user => {
-                const text = contentTextOf(msg);
+                const text = try slice.collectContentText(alloc, msg);
+                defer alloc.free(text);
                 if (text.len == 0) continue;
+                const clipped = clip(text, options.user_chars);
                 try out.appendSlice(alloc, "U: ");
-                try out.appendSlice(alloc, clip(text, options.user_chars));
-                if (text.len > options.user_chars) try out.appendSlice(alloc, "…");
+                try out.appendSlice(alloc, clipped);
+                if (clipped.len < text.len) try out.appendSlice(alloc, "…");
                 try out.appendSlice(alloc, "\n");
             },
             .assistant => {
-                const text = contentTextOf(msg);
+                const text = try slice.collectContentText(alloc, msg);
+                defer alloc.free(text);
                 if (text.len > 0) {
+                    const clipped = clip(text, options.assistant_chars);
                     try out.appendSlice(alloc, "A: ");
-                    try out.appendSlice(alloc, clip(text, options.assistant_chars));
-                    if (text.len > options.assistant_chars) try out.appendSlice(alloc, "…");
+                    try out.appendSlice(alloc, clipped);
+                    if (clipped.len < text.len) try out.appendSlice(alloc, "…");
                     try out.appendSlice(alloc, "\n");
                 }
                 try toolCallSummary(msg, options.call_chars, &out, alloc);
@@ -206,17 +207,19 @@ pub fn buildTranscript(
                     try out.appendSlice(alloc, "\n");
                     continue;
                 }
-                const text = contentTextOf(msg);
+                const text = try slice.collectContentText(alloc, msg);
+                defer alloc.free(text);
                 if (text.len == 0) continue;
+                const clipped = clip(text, options.tool_chars);
                 try out.appendSlice(alloc, "  -> ");
-                try out.appendSlice(alloc, clip(text, options.tool_chars));
-                if (text.len > options.tool_chars) try out.appendSlice(alloc, "…");
+                try out.appendSlice(alloc, clipped);
+                if (clipped.len < text.len) try out.appendSlice(alloc, "…");
                 try out.appendSlice(alloc, "\n");
             },
             .other => {},
         }
     }
-    return out.items;
+    return out.toOwnedSlice(alloc);
 }
 
 /// Transcripción que respeta el presupuesto de entrada: primero completa,
@@ -234,15 +237,7 @@ pub fn buildBoundedTranscript(
 
     // Nada más que recortar sin perder cronología: se queda la cola, que es la
     // evidencia más reciente.
-    const max_chars = options.max_input_tokens * 4;
-    const head = earlier_omitted_marker;
-    if (trimmed.len <= max_chars) return trimmed;
-    const keep_from = trimmed.len - max_chars + head.len;
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(alloc);
-    try out.appendSlice(alloc, head);
-    try out.appendSlice(alloc, trimmed[keep_from..]);
-    return out.items;
+    return tailSliceWithMarker(alloc, trimmed, options.max_input_tokens);
 }
 
 /// Render del ledger CON handles (`M1`, `T3`): la transcripción que ve el
@@ -280,7 +275,7 @@ pub fn renderLedger(
             },
         }
     }
-    return out.items;
+    return out.toOwnedSlice(alloc);
 }
 
 /// Igual que `buildBoundedTranscript` pero con handles del ledger. Devuelve
@@ -304,14 +299,50 @@ pub fn buildBoundedHandledTranscript(
     if (budget.estimateTextTokens(trimmed) <= options.max_input_tokens) {
         return .{ .text = trimmed, .ledger = ledger };
     }
-    const max_chars = options.max_input_tokens * 4;
-    const head = earlier_omitted_marker;
-    if (trimmed.len <= max_chars) return .{ .text = trimmed, .ledger = ledger };
-    const keep_from = trimmed.len - max_chars + head.len;
-    var out: std.ArrayList(u8) = .empty;
-    try out.appendSlice(alloc, head);
-    try out.appendSlice(alloc, trimmed[keep_from..]);
-    return .{ .text = out.items, .ledger = ledger };
+    return .{ .text = try tailSliceWithMarker(alloc, trimmed, options.max_input_tokens), .ledger = ledger };
+}
+
+/// Recortes por mensaje, del más generoso al más corto.
+const ClipLevel = struct { user: usize, assistant: usize, call: usize, result: usize };
+
+/// La escalera de la transcripción ajustada. El último peldaño es el recorte
+/// de siempre (`BuildOptions` por defecto).
+const clip_ladder = [_]ClipLevel{
+    .{ .user = 8_000, .assistant = 8_000, .call = 2_000, .result = 4_000 },
+    .{ .user = 4_000, .assistant = 4_000, .call = 1_000, .result = 1_500 },
+    .{ .user = 2_000, .assistant = 2_000, .call = 400, .result = 600 },
+    .{ .user = 1_000, .assistant = 1_200, .call = 200, .result = 300 },
+};
+
+/// Transcripción con handles que APROVECHA el presupuesto: usa el recorte
+/// más generoso con el que el texto completo cabe en `max_input_tokens` y, si
+/// ninguno cabe, cae a `buildBoundedHandledTranscript` (recorte de siempre,
+/// luego sin salidas, luego la cola).
+///
+/// El recorte fijo de siempre (200 caracteres por resultado) dejaba un tramo
+/// de 40K tokens en menos de 2K: sobraba casi todo el presupuesto y el modelo
+/// resumía a ciegas. Desde que el resumen va por transcripción cada vez que
+/// el cache del proveedor no puede dar el prefijo literal, esa es la vista
+/// que el modelo tiene de casi todas las compactaciones.
+pub fn buildFittedHandledTranscript(
+    alloc: std.mem.Allocator,
+    messages: []const std.json.Value,
+    max_input_tokens: usize,
+) !struct { text: []const u8, ledger: ledger_mod.Ledger } {
+    for (clip_ladder) |level| {
+        const ledger = try ledger_mod.build(alloc, messages, .{
+            .user_chars = level.user,
+            .assistant_chars = level.assistant,
+            .call_chars = level.call,
+            .result_chars = level.result,
+        });
+        const full = try renderLedger(alloc, ledger, .{}, true);
+        if (budget.estimateTextTokens(full) <= max_input_tokens) {
+            return .{ .text = full, .ledger = ledger };
+        }
+    }
+    const bounded = try buildBoundedHandledTranscript(alloc, messages, .{ .max_input_tokens = max_input_tokens });
+    return .{ .text = bounded.text, .ledger = bounded.ledger };
 }
 
 pub fn unwrapUserText(text: []const u8) []const u8 {
@@ -336,12 +367,15 @@ pub fn deterministicDigest(alloc: std.mem.Allocator, messages: []const std.json.
     var requests: usize = 0;
     for (messages) |msg| {
         if (!slice.isRealUserTurn(msg)) continue;
-        const text = unwrapUserText(contentTextOf(msg));
+        const raw = try slice.collectContentText(alloc, msg);
+        defer alloc.free(raw);
+        const text = unwrapUserText(raw);
         if (text.len == 0) continue;
         requests += 1;
+        const clipped = clip(text, 160);
         try out.appendSlice(alloc, "- ");
-        try out.appendSlice(alloc, clip(text, 160));
-        if (text.len > 160) try out.appendSlice(alloc, "…");
+        try out.appendSlice(alloc, clipped);
+        if (clipped.len < text.len) try out.appendSlice(alloc, "…");
         try out.appendSlice(alloc, "\n");
         if (requests >= 12) {
             try out.appendSlice(alloc, "- (más peticiones omitidas)\n");
@@ -362,7 +396,25 @@ pub fn deterministicDigest(alloc: std.mem.Allocator, messages: []const std.json.
     var line_buf: [96]u8 = undefined;
     const line = std.fmt.bufPrint(&line_buf, "- {d} tool calls en {d} mensajes\n", .{ calls, messages.len }) catch "";
     try out.appendSlice(alloc, line);
-    return out.items;
+    return out.toOwnedSlice(alloc);
+}
+
+/// Encabezado del tramo que se agrega al resumen vigente cuando no hay modelo.
+pub const fallback_heading = "## Tramo posterior (resumen automático, sin modelo)\n";
+
+/// Resumen de respaldo de una pasada. Recompactar sin modelo NO puede tirar el
+/// resumen anterior: el digest de un tramo de puros pasos sólo cuenta tool
+/// calls, y con eso solo la sesión perdería de qué iba el trabajo. El resumen
+/// vigente se conserva y el digest del tramo nuevo entra debajo.
+pub fn fallbackSummary(
+    alloc: std.mem.Allocator,
+    previous: []const u8,
+    messages: []const std.json.Value,
+) ![]const u8 {
+    const digest = try deterministicDigest(alloc, messages);
+    const kept = std.mem.trim(u8, previous, " \t\r\n");
+    if (kept.len == 0) return digest;
+    return std.fmt.allocPrint(alloc, "{s}\n\n{s}{s}", .{ kept, fallback_heading, digest });
 }
 
 /// Quita cercas de código y espacios del resumen del modelo. Un resumen que

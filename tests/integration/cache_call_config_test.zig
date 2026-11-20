@@ -221,6 +221,95 @@ test "el resumen de compactación viaja con el effort y la clave de la conversac
     try testing.expect(std.mem.indexOf(u8, app.compaction_state.summary, "resumen del servidor") != null);
 }
 
+/// Envejece la última llamada medida: como si el usuario volviera `seconds`
+/// después.
+fn ageLastCall(alloc: std.mem.Allocator, app: *tui.app.ThriftyApp, seconds: f64) !void {
+    var i = app.messages.items.len;
+    while (i > 0) {
+        i -= 1;
+        const msg = &app.messages.items[i];
+        if (msg.* != .object) continue;
+        const extra = msg.object.getPtr("extra") orelse continue;
+        if (extra.* != .object or extra.object.get("prompt_tokens") == null) continue;
+        try extra.object.put(alloc, "timestamp", .{ .float = miniswe.fsutil.nowF64() - seconds });
+        return;
+    }
+    return error.NoMeasuredCall;
+}
+
+test "el resumen con el cache vivo reusa el prefijo y lleva sus puntos; con el cache vencido va la transcripción y sin puntos" {
+    if (!supports_shell) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var world = try World.init(alloc, &tmp, 18817);
+    defer world.deinit();
+
+    const filler = try alloc.alloc(u8, 30_000);
+    @memset(filler, 'x');
+
+    // ---- Cache vivo: la última llamada acaba de ocurrir ----
+    {
+        const app = try world.app(true);
+        defer app.deinit();
+        try submit(app, "hola");
+        // La conversación normal lleva puntos de cache (modelo de Anthropic).
+        const turn = try std.json.Stringify.valueAlloc(alloc, try world.last(), .{});
+        try testing.expect(std.mem.indexOf(u8, turn, "cache_control") != null);
+
+        try app.messages.append(alloc, try message(alloc, "user", filler));
+        try app.messages.append(alloc, try message(alloc, "assistant", filler));
+        try app.messages.append(alloc, try message(alloc, "user", "petición nueva"));
+        try testing.expect(try app.runCompaction(app.model, null));
+
+        const summary = try world.last();
+        const msgs = summary.object.get("messages").?.array.items;
+        try testing.expect(msgs.len >= 4);
+        try testing.expectEqualStrings("system", field(msgs[0], "role"));
+        try testing.expect(std.mem.startsWith(u8, try contentText(alloc, msgs[msgs.len - 1]), "Resume la conversación"));
+        // El prefijo viaja literal y con puntos: es la forma de leerlo del cache.
+        const body = try std.json.Stringify.valueAlloc(alloc, summary, .{});
+        try testing.expect(std.mem.indexOf(u8, body, "cache_control") != null);
+        try testing.expect(std.mem.indexOf(u8, body, "--- TRANSCRIPCI") == null);
+    }
+
+    // ---- Cache vencido: el usuario vuelve 20 minutos después ----
+    {
+        const app = try world.app(true);
+        defer app.deinit();
+        try submit(app, "hola");
+        try ageLastCall(alloc, app, 1_200);
+
+        try app.messages.append(alloc, try message(alloc, "user", filler));
+        try app.messages.append(alloc, try message(alloc, "assistant", filler));
+        try app.messages.append(alloc, try message(alloc, "user", "petición nueva"));
+        try testing.expect(try app.runCompaction(app.model, null));
+
+        const summary = try world.last();
+        const msgs = summary.object.get("messages").?.array.items;
+        // Un solo mensaje: la directiva con la transcripción recortada.
+        try testing.expectEqual(@as(usize, 1), msgs.len);
+        const text = try contentText(alloc, msgs[0]);
+        try testing.expect(std.mem.startsWith(u8, text, "Resume la conversación"));
+        try testing.expect(std.mem.indexOf(u8, text, "--- TRANSCRIPCI") != null);
+        // Sin puntos de cache: es un request de un solo uso y marcarlo hacía
+        // que el proveedor lo escribiera en cache para nadie.
+        const body = try std.json.Stringify.valueAlloc(alloc, summary, .{});
+        try testing.expect(std.mem.indexOf(u8, body, "cache_control") == null);
+        // Sigue siendo la misma config de llamada que la conversación.
+        try testing.expectEqualStrings("claude-opus-5-5", field(summary, "model"));
+        // El resumen del servidor entró igual.
+        try testing.expect(std.mem.indexOf(u8, app.compaction_state.summary, "resumen del servidor") != null);
+
+        // El request que sigue (la conversación) vuelve a llevar sus puntos.
+        try submit(app, "sigue");
+        const next = try std.json.Stringify.valueAlloc(alloc, try world.last(), .{});
+        try testing.expect(std.mem.indexOf(u8, next, "cache_control") != null);
+    }
+}
+
 test "la clave de prompt cache sigue a la sesión: restaurar la conserva, /clear la cambia" {
     if (!supports_shell) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);

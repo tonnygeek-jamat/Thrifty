@@ -1533,21 +1533,6 @@ test "el texto del modelo no puede emitir secuencias de terminal" {
     try testing.expectEqualStrings("a\\x1b]52;c;ssh\\x1b\\b\\x1b[2Jc", safe);
 }
 
-test "confirmCommandCardText genera tarjeta con borde ambar y botones de aprobacion" {
-    const thrifty = tui.thrifty_theme;
-    defer tui.render.applyTheme(tui.theme.palette.fx_dark, null);
-    tui.render.applyTheme(thrifty.builtin(false), null);
-
-    const card = try app_mod.ThriftyApp.confirmCommandCardText(testing.allocator, "rm -rf /tmp/x");
-    defer testing.allocator.free(card);
-    try testing.expect(std.mem.indexOf(u8, card, tui.render.warning_style) != null);
-    try testing.expect(std.mem.indexOf(u8, card, "⚠ Approve command?") != null);
-    try testing.expect(std.mem.indexOf(u8, card, "rm -rf /tmp/x") != null);
-    try testing.expect(std.mem.indexOf(u8, card, tui.render.approval_button_active_style) != null);
-    try testing.expect(std.mem.indexOf(u8, card, "[Enter/y] Yes") != null);
-    try testing.expect(std.mem.indexOf(u8, card, "[Esc/n] No") != null);
-}
-
 test "styleDetailOutput colorea diffs y errores sin romper el prefijo del gutter" {
     const thrifty = tui.thrifty_theme;
     defer tui.render.applyTheme(tui.theme.palette.fx_dark, null);
@@ -1620,4 +1605,149 @@ test "formatCompactCommandRow colorea el bullet segun resultado manteniendo text
     const int_plain = try stripSgr(testing.allocator, int_row);
     defer testing.allocator.free(int_plain);
     try testing.expectEqualStrings("● Ran sleep · interrupted\n", int_plain);
+}
+
+test "isGrepyEmptyOutput: rc=1 vacío o solo notas Grepy/concept es neutro; error real sigue rojo" {
+    try testing.expect(app_mod.ThriftyApp.isGrepyEmptyOutput(1, "  \n"));
+    try testing.expect(app_mod.ThriftyApp.isGrepyEmptyOutput(1, "[Grepy: the query is not a valid regex ...; searched it as literal text (fixed: true).]\n"));
+    try testing.expect(app_mod.ThriftyApp.isGrepyEmptyOutput(1, "[Grepy: concept (by meaning) suggests, best first:]\nsrc/a.ts:1-4\n"));
+    try testing.expect(!app_mod.ThriftyApp.isGrepyEmptyOutput(1, "symbol not found"));
+    try testing.expect(!app_mod.ThriftyApp.isGrepyEmptyOutput(2, "[Grepy: note]\n"));
+    try testing.expect(!app_mod.ThriftyApp.isGrepyEmptyOutput(0, ""));
+}
+
+test "formatLiveCommandTelemetry distingue streaming, trabajo silencioso con CPU e inactividad total" {
+    var b: [256]u8 = undefined;
+    var child_buf: [64]u8 = @splat(0);
+    @memcpy(child_buf[0.."gcloud.py logging".len], "gcloud.py logging");
+
+    // < 1s: sin ruido visual
+    const under_1s = app_mod.ThriftyApp.formatLiveCommandTelemetry(&b, .{
+        .active = true,
+        .started_ms = 10_000,
+        .last_output_ms = 10_000,
+        .last_cpu_ms = 10_000,
+    }, 10_500, 120);
+    try testing.expect(under_1s == null);
+
+    // Recibiendo salida reciente
+    const streaming = app_mod.ThriftyApp.formatLiveCommandTelemetry(&b, .{
+        .active = true,
+        .started_ms = 10_000,
+        .last_output_ms = 21_500,
+        .last_cpu_ms = 21_500,
+        .output_bytes = 2048,
+        .cpu_ns = 300_000_000,
+        .child_name_len = "gcloud.py logging".len,
+        .child_name_buf = child_buf,
+    }, 22_000, 120).?;
+    try testing.expectEqual(app_mod.ThriftyApp.LiveTelemetryTone.normal, streaming.tone);
+    try testing.expect(std.mem.indexOf(u8, streaming.text, "cmd 12s") != null);
+    try testing.expect(std.mem.indexOf(u8, streaming.text, "hijo: gcloud.py logging") != null);
+    try testing.expect(std.mem.indexOf(u8, streaming.text, "recibiendo salida") != null);
+    try testing.expect(std.mem.indexOf(u8, streaming.text, "2 KB") != null);
+
+    // Silencioso en stdout pero la CPU avanzó recientemente -> trabajando sin imprimir
+    const working_silent = app_mod.ThriftyApp.formatLiveCommandTelemetry(&b, .{
+        .active = true,
+        .started_ms = 10_000,
+        .last_output_ms = 12_000,
+        .last_cpu_ms = 485_000,
+        .output_bytes = 293,
+        .cpu_ns = 1_100_000_000,
+        .child_name_len = "gcloud.py logging".len,
+        .child_name_buf = child_buf,
+    }, 488_000, 140).?;
+    try testing.expectEqual(app_mod.ThriftyApp.LiveTelemetryTone.working_silent, working_silent.tone);
+    try testing.expect(std.mem.indexOf(u8, working_silent.text, "trabajando") != null);
+    try testing.expect(std.mem.indexOf(u8, working_silent.text, "CPU 1.1s") != null);
+    try testing.expect(std.mem.indexOf(u8, working_silent.text, "sin salida 7m56s") != null);
+
+    // Sin salida ni movimiento de CPU >= 15s -> advertencia clara de bloqueo/espera I/O
+    @memcpy(child_buf[0.."mysql".len], "mysql");
+    const stalled = app_mod.ThriftyApp.formatLiveCommandTelemetry(&b, .{
+        .active = true,
+        .started_ms = 10_000,
+        .last_output_ms = 10_000,
+        .last_cpu_ms = 10_000,
+        .output_bytes = 0,
+        .cpu_ns = 0,
+        .child_name_len = "mysql".len,
+        .child_name_buf = child_buf,
+    }, 100_000, 140).?;
+    try testing.expectEqual(app_mod.ThriftyApp.LiveTelemetryTone.stalled, stalled.tone);
+    try testing.expect(std.mem.indexOf(u8, stalled.text, "hijo: mysql") != null);
+    try testing.expect(std.mem.indexOf(u8, stalled.text, "sin salida ni CPU hace 1m30s") != null);
+}
+
+test "ctrl+o durante un comando en vuelo abre vista [LIVE] y Esc la cierra sin abortar" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var app = try app_mod.ThriftyApp.init(alloc, .{ .replies = &.{"r"} });
+    defer app.deinit();
+    try app.paintFrameForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const log_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/live.out", .{tmp.sub_path[0..]});
+    try helpers.writeFile(alloc, log_path, "linea-1\nlinea-2\n");
+
+    const now_ms = app_mod.ThriftyApp.nowMillisForTesting();
+    var path_buf: [96]u8 = @splat(0);
+    @memcpy(path_buf[0..log_path.len], log_path);
+    var child_buf: [64]u8 = @splat(0);
+    @memcpy(child_buf[0.."gcloud.py".len], "gcloud.py");
+
+    app.stream = .{
+        .active = true,
+        .turn_started_ms = now_ms - 5_000,
+        .phase = .running,
+    };
+    app.setActivityForTesting("gcloud logging read");
+    app.command_pending.store(true, .release);
+    app.live_command_text = "gcloud logging read --freshness=30d";
+    app.live_command_progress.setForTesting(.{
+        .active = true,
+        .pid = 4242,
+        .started_ms = now_ms - 5_000,
+        .last_output_ms = now_ms - 4_000,
+        .last_cpu_ms = now_ms - 1_000,
+        .output_bytes = 16,
+        .cpu_ns = 400_000_000,
+        .out_path_len = log_path.len,
+        .out_path_buf = path_buf,
+        .child_name_len = "gcloud.py".len,
+        .child_name_buf = child_buf,
+    });
+    defer {
+        app.command_pending.store(false, .release);
+        app.live_command_progress.reset();
+        app.live_command_text = "";
+    }
+
+    // Mientras corre, las filas bajo Running muestran la telemetría viva.
+    try app.paintFrameForTesting();
+    const running_plain = try stripSgr(alloc, app.frameBytes());
+    try testing.expect(std.mem.indexOf(u8, running_plain, "hijo: gcloud.py") != null);
+    try testing.expect(std.mem.indexOf(u8, running_plain, "linea-2") != null);
+
+    // ctrl+o durante ejecución abre la pantalla alterna con comando completo + salida viva.
+    app.handleTurnInput("\x0f");
+    try testing.expect(app.detail.open);
+    const live_plain = try stripSgr(alloc, app.frameBytes());
+    try testing.expect(std.mem.indexOf(u8, live_plain, "[LIVE") != null);
+    try testing.expect(std.mem.indexOf(u8, live_plain, "$ gcloud logging read --freshness=30d") != null);
+    try testing.expect(std.mem.indexOf(u8, live_plain, "linea-1") != null);
+
+    // Primer Esc cierra el visor sin cancelar el comando en vuelo.
+    app.handleTurnInput("\x1b");
+    try testing.expect(!app.detail.open);
+    try testing.expect(!app.cancel_requested);
+    try testing.expect(std.mem.indexOf(u8, app.lastDeltaBytesForTesting(), "\x1b[?1049l") != null);
+
+    // Segundo Esc (ya sin visor abierto) sí solicita cancelar el comando.
+    app.handleTurnInput("\x1b");
+    try testing.expect(app.cancel_requested);
 }

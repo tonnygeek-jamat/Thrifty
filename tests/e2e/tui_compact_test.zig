@@ -9,6 +9,12 @@
 //! 1. `/compact` manual sobre un historial grande.
 //! 2. El proveedor responde 413 (contexto desbordado): la app compacta en modo
 //!    emergencia y reintenta el turno en vez de morir.
+//! 3. La regla de la orden manual: por debajo de 50K `/compact` lo dice; por
+//!    encima compacta aunque no se conozca la ventana del modelo.
+//! 4. Un turno largo (26 pasos de herramienta, ningún mensaje nuevo del
+//!    usuario) cruza el umbral dos veces: la segunda pasada parte de un corte
+//!    a mitad de turno y tiene que compactar igual (sesión fvq5rr77: «no hay
+//!    frontera de turno o paso válida para recortar» en cada paso).
 const std = @import("std");
 const builtin = @import("builtin");
 const helpers = @import("test_helpers");
@@ -77,16 +83,106 @@ const SERVER_SCRIPT =
     \\http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
 ;
 
-/// Ventana chica para que el historial cruce el presupuesto con dos turnos.
+/// Límite explícito de 100K: la automática correría en 80K. Con los 60K que
+/// mide el proveedor sólo compacta la orden manual (que pide rebasar 50K).
 const MINI_CONFIG =
     \\agent:
     \\  system_template: "You are a helpful assistant."
     \\  step_limit: 8
     \\model:
     \\  cost_tracking: ignore_errors
+    \\  context_window: 100000
+    \\  model_kwargs:
+    \\    drop_params: true
+;
+
+/// Sin `context_window` y con un modelo que no está en el catálogo: la ventana
+/// es desconocida. La regla no depende de ella.
+const NO_WINDOW_CONFIG =
+    \\agent:
+    \\  system_template: "You are a helpful assistant."
+    \\  step_limit: 8
+    \\model:
+    \\  cost_tracking: ignore_errors
+    \\  model_kwargs:
+    \\    drop_params: true
+;
+
+/// Límite explícito de 64K (compacta en 51.2K, conserva 12.8K) y pasos de
+/// sobra para un turno largo.
+const LONG_TURN_CONFIG =
+    \\agent:
+    \\  system_template: "You are a helpful assistant."
+    \\  step_limit: 80
+    \\model:
+    \\  cost_tracking: ignore_errors
     \\  context_window: 64000
     \\  model_kwargs:
     \\    drop_params: true
+;
+
+/// Servidor de los escenarios de la regla. Dos modos:
+/// - `manual`: respuestas conversacionales; el proveedor mide 30K más en cada
+///   request (30K, 60K, 90K...).
+/// - `long`: un proveedor denso que cuenta el doble que caracteres/4 (como
+///   Fable 5.2) y pide `tool_steps` pasos de herramienta de ~8K caracteres
+///   antes de cerrar el turno.
+/// En ambos, la petición de resumen recibe un resumen corto. Cada request deja
+/// una línea JSON en el log: tokens medidos y si era un resumen.
+const RULE_SERVER_SCRIPT =
+    \\import http.server, json, sys
+    \\
+    \\port, log_path, mode, tool_steps = int(sys.argv[1]), sys.argv[2], sys.argv[3], int(sys.argv[4])
+    \\state = {"n": 0, "steps": 0}
+    \\BIG = "A" * 40000
+    \\
+    \\def reply(msg, finish, prompt_tokens):
+    \\    return {"id": "x", "object": "chat.completion", "created": 0, "model": "fake",
+    \\            "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
+    \\            "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 20}}
+    \\
+    \\class H(http.server.BaseHTTPRequestHandler):
+    \\    def log_message(self, *a):
+    \\        pass
+    \\    def do_GET(self):
+    \\        self.send_response(200)
+    \\        self.send_header("Content-Length", "2")
+    \\        self.end_headers()
+    \\        self.wfile.write(b"ok")
+    \\    def do_POST(self):
+    \\        raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+    \\        body = json.loads(raw)
+    \\        state["n"] += 1
+    \\        text = body["messages"][-1].get("content") or ""
+    \\        if not isinstance(text, str):
+    \\            text = json.dumps(text)
+    \\        summary = "Resume la conversaci" in text
+    \\        if mode == "manual":
+    \\            tokens = 30000 * state["n"]
+    \\            content = "## Objetivo\nRESUMEN-E2E" if summary else BIG + "FIN-DE-RESPUESTA"
+    \\            resp = reply({"role": "assistant", "content": content}, "stop", tokens)
+    \\        else:
+    \\            tokens = len(raw) // 2
+    \\            if summary:
+    \\                resp = reply({"role": "assistant", "content": "## Objetivo\nRESUMEN-E2E del turno largo"}, "stop", tokens)
+    \\            elif state["steps"] < tool_steps:
+    \\                state["steps"] += 1
+    \\                cmd = "head -c 8000 /dev/zero | tr '\\0' x; echo paso-%d" % state["steps"]
+    \\                call = {"id": "c%d" % state["steps"], "type": "function",
+    \\                        "function": {"name": "bash", "arguments": json.dumps({"command": cmd})}}
+    \\                resp = reply({"role": "assistant", "content": None, "tool_calls": [call]}, "tool_calls", tokens)
+    \\            else:
+    \\                resp = reply({"role": "assistant", "content": "FIN-TURNO-LARGO"}, "stop", tokens)
+    \\        with open(log_path, "a") as f:
+    \\            f.write(json.dumps({"n": state["n"], "prompt_tokens": tokens, "summary": summary}) + "\n")
+    \\        data = json.dumps(resp).encode()
+    \\        self.send_response(200)
+    \\        self.send_header("Content-Type", "application/json")
+    \\        self.send_header("Content-Length", str(len(data)))
+    \\        self.end_headers()
+    \\        self.wfile.write(data)
+    \\
+    \\http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
 ;
 
 /// Respuesta conversacional grande (~10K tokens): sin tool calls el turno
@@ -96,7 +192,7 @@ fn buildPayload(alloc: std.mem.Allocator) ![]const u8 {
     @memset(body, 'A');
     return std.fmt.allocPrint(
         alloc,
-        "{{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":0,\"model\":\"fake\"," ++ "\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{s}FIN-DE-RESPUESTA\"}}," ++ "\"finish_reason\":\"stop\"}}]," ++ "\"usage\":{{\"prompt_tokens\":42000,\"completion_tokens\":9000}}}}",
+        "{{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":0,\"model\":\"fake\"," ++ "\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{s}FIN-DE-RESPUESTA\"}}," ++ "\"finish_reason\":\"stop\"}}]," ++ "\"usage\":{{\"prompt_tokens\":60000,\"completion_tokens\":9000}}}}",
         .{body},
     );
 }
@@ -117,6 +213,18 @@ const ScenarioResult = struct {
     requests: []const u8,
 };
 
+/// Variantes de los escenarios de la regla (3 y 4). Sin `rule_mode` el
+/// escenario es el de siempre: payload fijo y `MINI_CONFIG`.
+const ScenarioOptions = struct {
+    config: []const u8 = MINI_CONFIG,
+    /// Modo de `RULE_SERVER_SCRIPT` (`manual` | `long`); null = `SERVER_SCRIPT`.
+    rule_mode: ?[]const u8 = null,
+    /// Pasos de herramienta que pide el servidor en modo `long`.
+    tool_steps: u32 = 0,
+    /// Espera máxima por paso tecleado.
+    step_timeout_s: i96 = 30,
+};
+
 /// Corre un escenario completo y devuelve todo lo que el terminal recibió.
 fn runScenario(
     alloc: std.mem.Allocator,
@@ -124,6 +232,17 @@ fn runScenario(
     port: u16,
     fail_on: u32,
     steps: []const Step,
+) !ScenarioResult {
+    return runScenarioWith(alloc, threaded, port, fail_on, steps, .{});
+}
+
+fn runScenarioWith(
+    alloc: std.mem.Allocator,
+    threaded: *std.Io.Threaded,
+    port: u16,
+    fail_on: u32,
+    steps: []const Step,
+    options: ScenarioOptions,
 ) !ScenarioResult {
     const io = threaded.io();
     var tmp = std.testing.tmpDir(.{});
@@ -133,15 +252,19 @@ fn runScenario(
     const payload_path = try std.fmt.allocPrint(alloc, "{s}/payload.json", .{dir});
     const requests_path = try std.fmt.allocPrint(alloc, "{s}/requests.log", .{dir});
     const config_path = try std.fmt.allocPrint(alloc, "{s}/mini.yaml", .{dir});
-    try helpers.writeFile(alloc, script_path, SERVER_SCRIPT);
+    try helpers.writeFile(alloc, script_path, if (options.rule_mode != null) RULE_SERVER_SCRIPT else SERVER_SCRIPT);
     try helpers.writeFile(alloc, payload_path, try buildPayload(alloc));
-    try helpers.writeFile(alloc, config_path, MINI_CONFIG);
+    try helpers.writeFile(alloc, config_path, options.config);
 
     const port_str = try std.fmt.allocPrint(alloc, "{d}", .{port});
     const fail_str = try std.fmt.allocPrint(alloc, "{d}", .{fail_on});
-    const srv_argv = [_][]const u8{ "python3", script_path, port_str, payload_path, requests_path, fail_str };
+    const steps_str = try std.fmt.allocPrint(alloc, "{d}", .{options.tool_steps});
+    const srv_argv: []const []const u8 = if (options.rule_mode) |mode|
+        &.{ "python3", script_path, port_str, requests_path, mode, steps_str }
+    else
+        &.{ "python3", script_path, port_str, payload_path, requests_path, fail_str };
     var server = try std.process.spawn(io, .{
-        .argv = &srv_argv,
+        .argv = srv_argv,
         .stdin = .ignore,
         .stdout = .ignore,
         .stderr = .ignore,
@@ -185,6 +308,13 @@ fn runScenario(
     try env.put("MSWEA_CONFIGURED", "true");
     try env.put("OPENAI_API_KEY", "fake-key");
     try env.put("OPENAI_API_BASE", base);
+    if (options.rule_mode != null) {
+        // Los escenarios de la regla no escriben en el historial real del
+        // dueño ni dependen de su buscador.
+        const repo = try std.process.currentPathAlloc(io, alloc);
+        try env.put("HOME", try std.fmt.allocPrint(alloc, "{s}/{s}", .{ repo, dir }));
+        try env.put("MSWEA_SEARCH_TOOL", "bash");
+    }
 
     const slave_file = std.Io.File{ .handle = slave_fd, .flags = .{ .nonblocking = false } };
     const argv = [_][]const u8{ "zig-out/bin/mini-tui", "--model", "openai/fake-compact" };
@@ -201,7 +331,7 @@ fn runScenario(
     var mark: usize = 0;
     for (steps) |step| {
         _ = c.write(master_fd, step.text.ptr, step.text.len);
-        const deadline = std.Io.Timestamp.now(io, .real).nanoseconds + 30_000_000_000;
+        const deadline = std.Io.Timestamp.now(io, .real).nanoseconds + options.step_timeout_s * std.time.ns_per_s;
         var found = false;
         while (std.Io.Timestamp.now(io, .real).nanoseconds < deadline) {
             var fds = [_]std.posix.pollfd{.{ .fd = master_fd, .events = std.posix.POLL.IN, .revents = 0 }};
@@ -283,4 +413,65 @@ test "e2e: un 413 del proveedor compacta y reintenta el turno" {
     }
     try std.testing.expect(std.mem.indexOf(u8, last, "--HTTP-200--") != null);
     try std.testing.expect(std.mem.indexOf(u8, last, "sigue") != null);
+}
+
+// ---------- La regla del usuario en el binario real ----------
+
+test "e2e: /compact dice la regla por debajo de 50K y compacta por encima sin conocer la ventana" {
+    if (!supports_pty) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+
+    const result = try runScenarioWith(alloc, &threaded, 18473, 0, &.{
+        // El proveedor midió 30K: la orden manual todavía no aplica.
+        .{ .text = "hola\r", .expect = "FIN-DE-RESPUESTA" },
+        .{ .text = "/compact\r", .expect = "a partir de 50K" },
+        // Segundo turno: 60K medidos. Ahora sí, y sin ventana conocida.
+        .{ .text = "sigue\r", .expect = "FIN-DE-RESPUESTA" },
+        .{ .text = "/compact\r", .expect = "compactado ×1" },
+    }, .{ .config = NO_WINDOW_CONFIG, .rule_mode = "manual" });
+    const captured = result.output;
+    try std.testing.expect(std.mem.indexOf(u8, captured, "ventana de contexto desconocida") == null);
+    try std.testing.expect(std.mem.indexOf(u8, captured, "no hay frontera") == null);
+    // El resumen lo escribió el modelo (la petición de resumen llegó al servidor).
+    try std.testing.expect(std.mem.indexOf(u8, result.requests, "\"summary\": true") != null);
+}
+
+test "e2e: un turno largo cruza el umbral dos veces y la segunda pasada no se atasca" {
+    if (!supports_pty) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+
+    const result = try runScenarioWith(alloc, &threaded, 18474, 0, &.{
+        .{ .text = "revisa todo\r", .expect = "FIN-TURNO-LARGO" },
+    }, .{ .config = LONG_TURN_CONFIG, .rule_mode = "long", .tool_steps = 26, .step_timeout_s = 240 });
+    const captured = result.output;
+    // Dos pasadas automáticas dentro del MISMO turno. La segunda arranca en un
+    // paso del asistente: lo que se envía ya no trae mensajes del usuario.
+    try std.testing.expect(std.mem.indexOf(u8, captured, "compactado ×2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, captured, "no hay frontera") == null);
+
+    // Lo que midió el proveedor en cada request: nunca se le mandó más que el
+    // límite (64K), y hubo al menos dos peticiones de resumen.
+    var max_tokens: i64 = 0;
+    var summaries: usize = 0;
+    var requests: usize = 0;
+    var lines = std.mem.splitScalar(u8, result.requests, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, line, .{});
+        const obj = parsed.value.object;
+        requests += 1;
+        max_tokens = @max(max_tokens, obj.get("prompt_tokens").?.integer);
+        if (obj.get("summary").?.bool) summaries += 1;
+    }
+    try std.testing.expect(requests >= 27);
+    try std.testing.expect(summaries >= 2);
+    try std.testing.expect(max_tokens < 64_000);
 }

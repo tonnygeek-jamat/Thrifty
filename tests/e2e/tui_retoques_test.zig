@@ -193,6 +193,7 @@ test "e2e: robot en el header, aire sobre Thinking y /q cierra el binario" {
 
     // Turno con herramienta; la respuesta final tarda 1 s: el label se
     // pinta debajo de la salida del comando.
+    const before_turn = captured.items.len;
     _ = c.write(master, "revisa\r", 7);
     try waitFor(alloc, io, master, &captured, "listo-final");
     const out_at = std.mem.indexOf(u8, captured.items, "salida-tool") orelse return error.NoToolOutput;
@@ -226,4 +227,18 @@ test "e2e: robot en el header, aire sobre Thinking y /q cierra el binario" {
     while (spins < 10) : (spins += 1) try pump(alloc, master, &captured, 20);
     try std.testing.expect(std.mem.indexOf(u8, captured.items, "todavía no está cableado") == null);
     try std.testing.expect(std.mem.indexOf(u8, captured.items, "guardada · para seguir") != null);
+
+    // Indicadores de ventana/pestaña en el binario real: OSC 9;4;3 y círculo
+    // animado en OSC 2 durante el turno, limpieza al terminar y al salir.
+    const turn_and_exit = captured.items[before_turn..];
+    try std.testing.expect(std.mem.indexOf(u8, turn_and_exit, "\x1b]9;4;3\x07") != null);
+    try std.testing.expect(std.mem.indexOf(u8, turn_and_exit, "\x1b]7501;state=working") != null);
+    var circle_hits: usize = 0;
+    for ([_][]const u8{ "\x1b]2;◐ revisa\x07", "\x1b]2;◓ revisa\x07", "\x1b]2;◑ revisa\x07", "\x1b]2;◒ revisa\x07" }) |needle| {
+        if (std.mem.indexOf(u8, turn_and_exit, needle) != null) circle_hits += 1;
+    }
+    try std.testing.expect(circle_hits >= 2);
+    try std.testing.expect(std.mem.indexOf(u8, turn_and_exit, "\x1b]9;4;0\x07") != null);
+    try std.testing.expect(std.mem.indexOf(u8, turn_and_exit, "\x1b]2;revisa\x07") != null);
+    try std.testing.expect(std.mem.indexOf(u8, turn_and_exit, "\x1b]2;\x07") != null);
 }

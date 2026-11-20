@@ -18,6 +18,7 @@ pub const GraphStatus = struct {
     initialized: bool = false,
     files: u64 = 0,
     nodes: u64 = 0,
+    project_path: []const u8 = "",
     /// "complete", "indexing"… ("" si la versión no lo reporta).
     state: []const u8 = "",
     pending_refs: u64 = 0,
@@ -52,6 +53,9 @@ pub fn parseStatusJson(alloc: Allocator, text: []const u8) ?GraphStatus {
     var s: GraphStatus = .{ .initialized = init_v.bool };
     s.files = uintField(o, "fileCount");
     s.nodes = uintField(o, "nodeCount");
+    if (o.get("projectPath")) |pp| if (pp == .string) {
+        s.project_path = pp.string;
+    };
     if (o.get("pendingChanges")) |pc| if (pc == .object) {
         s.pending_added = uintField(pc.object, "added");
         s.pending_modified = uintField(pc.object, "modified");
@@ -126,6 +130,18 @@ pub fn codegraphPending(alloc: Allocator, text: []const u8) u64 {
     return s.pending();
 }
 
+/// `codegraph status` sube por las carpetas padre buscando `.codegraph`: si el
+/// `projectPath` del JSON no coincide con `root`, el índice pertenece a una
+/// carpeta ancestra, no a este proyecto.
+pub fn codegraphMatchesRoot(alloc: Allocator, text: []const u8, root: []const u8) bool {
+    const s = parseStatusJson(alloc, text) orelse return true;
+    if (s.project_path.len == 0 or root.len == 0) return true;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const real_pp = std.Io.Dir.cwd().realPathFileAlloc(io, s.project_path, alloc) catch std.mem.trimEnd(u8, s.project_path, "/");
+    const real_root = std.Io.Dir.cwd().realPathFileAlloc(io, root, alloc) catch std.mem.trimEnd(u8, root, "/");
+    return std.mem.eql(u8, std.mem.trimEnd(u8, real_pp, "/"), std.mem.trimEnd(u8, real_root, "/"));
+}
+
 // ---------------------------------------------------------------------------
 // Claves y rutas.
 // ---------------------------------------------------------------------------
@@ -177,6 +193,7 @@ pub const FileStat = struct { size: u64 = 0, mtime_ns: i128 = 0 };
 /// ni escapes): `XY path\0` o, en renombres, `XY new\0old\0`.
 pub fn porcelainPathsZ(alloc: Allocator, porcelain: []const u8) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
+    errdefer out.deinit(alloc);
     var it = std.mem.splitScalar(u8, porcelain, 0);
     var skip_next = false;
     while (it.next()) |entry| {
@@ -189,11 +206,12 @@ pub fn porcelainPathsZ(alloc: Allocator, porcelain: []const u8) ![]const []const
         try out.append(alloc, entry[3..]);
         if (xy[0] == 'R' or xy[0] == 'C') skip_next = true;
     }
-    return out.items;
+    return out.toOwnedSlice(alloc);
 }
 
 pub fn porcelainPaths(alloc: Allocator, porcelain: []const u8) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
+    errdefer out.deinit(alloc);
     var it = std.mem.splitScalar(u8, porcelain, '\n');
     while (it.next()) |l| {
         if (l.len < 4) continue;
@@ -202,7 +220,7 @@ pub fn porcelainPaths(alloc: Allocator, porcelain: []const u8) ![]const []const 
         if (p.len >= 2 and p[0] == '"' and p[p.len - 1] == '"') p = p[1 .. p.len - 1];
         if (p.len > 0) try out.append(alloc, p);
     }
-    return out.items;
+    return out.toOwnedSlice(alloc);
 }
 
 pub const Stamp = struct {
@@ -252,9 +270,9 @@ pub const LangCounts = struct {
 
 /// Extensiones de código que concept sabe priorizar.
 pub const code_exts = [_][]const u8{
-    ".zig", ".rs",  ".ts",  ".tsx", ".js",    ".jsx",   ".mjs", ".cjs",  ".vue",  ".mts", ".cts",
-    ".py",  ".go",  ".java", ".kt", ".cs",    ".php",   ".rb",  ".swift", ".c",   ".h",   ".cc",
-    ".cpp", ".hpp", ".scala", ".dart", ".lua", ".svelte", ".ex",  ".exs",  ".clj",  ".hs",  ".ml",
+    ".zig", ".rs",  ".ts",    ".tsx",  ".js",  ".jsx",    ".mjs", ".cjs",   ".vue", ".mts", ".cts",
+    ".py",  ".go",  ".java",  ".kt",   ".cs",  ".php",    ".rb",  ".swift", ".c",   ".h",   ".cc",
+    ".cpp", ".hpp", ".scala", ".dart", ".lua", ".svelte", ".ex",  ".exs",   ".clj", ".hs",  ".ml",
 };
 
 /// La extensión con ≥ 60 % de los archivos versionados, o "".
@@ -318,6 +336,7 @@ pub fn firstBuildNotice(alloc: Allocator, files: u64, concept_semble: bool, grap
         .codegraph => if (files > 8000) "graph ~4-6 min" else if (files > 1500) "graph ~1 min" else "graph in seconds",
     };
     var parts: std.ArrayList(u8) = .empty;
+    defer parts.deinit(alloc);
     if (concept_eta.len > 0) try parts.appendSlice(alloc, concept_eta);
     if (graph_eta.len > 0) {
         if (parts.items.len > 0) try parts.appendSlice(alloc, ", ");

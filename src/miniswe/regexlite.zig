@@ -104,34 +104,42 @@ const Compiler = struct {
         return @intCast(self.insts.items.len - 1);
     }
 
+    fn relocateFrom(self: *Compiler, from: u32) void {
+        for (self.insts.items[from + 1 ..]) |*inst| {
+            switch (inst.*) {
+                .jmp => |*t| {
+                    if (t.* >= from) t.* += 1;
+                },
+                .split => |*s| {
+                    if (s.x >= from) s.x += 1;
+                    if (s.y >= from) s.y += 1;
+                },
+                else => {},
+            }
+        }
+    }
+
     /// alternación: rama ('|' rama)* — emite cadena de splits + jmp al final.
     fn parseAlt(self: *Compiler, pat: []const u8, i: *usize) RegexError!void {
         var jump_ends: std.ArrayList(u32) = .empty;
-        var first_split: u32 = 0;
-        var branches: usize = 0;
+        defer jump_ends.deinit(self.alloc);
         while (true) {
-            const next = try self.emit(.{ .split = .{ .x = 0, .y = 0 } });
-            if (branches == 0) first_split = next;
-            branches += 1;
-            self.insts.items[next].split.x = next + 1;
+            const branch_start: u32 = @intCast(self.insts.items.len);
             try self.parseSeq(pat, i);
-            const j = try self.emit(.{ .jmp = 0 });
-            try jump_ends.append(self.alloc, j);
             if (i.* < pat.len and pat[i.*] == '|') {
                 i.* += 1;
-                self.insts.items[next].split.y = @intCast(self.insts.items.len);
+                try self.insts.insert(self.alloc, branch_start, .{ .split = .{ .x = branch_start + 1, .y = 0 } });
+                self.relocateFrom(branch_start);
+                const j = try self.emit(.{ .jmp = 0 });
+                try jump_ends.append(self.alloc, j);
+                self.insts.items[branch_start].split.y = @intCast(self.insts.items.len);
                 continue;
             }
-            self.insts.items[next].split.y = @intCast(self.insts.items.len);
             break;
         }
         const end: u32 = @intCast(self.insts.items.len);
         for (jump_ends.items) |j| {
             self.insts.items[j] = .{ .jmp = end };
-        }
-        // una sola rama: el split inicial crearía una alternativa vacía espuria
-        if (branches == 1) {
-            self.insts.items[first_split] = .{ .jmp = first_split + 1 };
         }
     }
 
@@ -142,9 +150,11 @@ const Compiler = struct {
             const atom_start: u32 = @intCast(self.insts.items.len);
             if (c == '(') {
                 i.* += 1;
+                var capturing = true;
                 if (i.* < pat.len and pat[i.*] == '?') {
                     if (i.* + 1 < pat.len and pat[i.* + 1] == ':') {
                         i.* += 2;
+                        capturing = false;
                     } else {
                         // (?flags) inline
                         var j = i.* + 1;
@@ -170,13 +180,19 @@ const Compiler = struct {
                         return error.InvalidPattern;
                     }
                 }
-                self.n_groups += 1;
-                const gidx = self.n_groups;
-                _ = try self.emit(.{ .save = @intCast(gidx * 2) });
-                try self.parseAlt(pat, i);
-                if (i.* >= pat.len or pat[i.*] != ')') return error.InvalidPattern;
-                i.* += 1;
-                _ = try self.emit(.{ .save = @intCast(gidx * 2 + 1) });
+                if (capturing) {
+                    self.n_groups += 1;
+                    const gidx = self.n_groups;
+                    _ = try self.emit(.{ .save = @intCast(gidx * 2) });
+                    try self.parseAlt(pat, i);
+                    if (i.* >= pat.len or pat[i.*] != ')') return error.InvalidPattern;
+                    i.* += 1;
+                    _ = try self.emit(.{ .save = @intCast(gidx * 2 + 1) });
+                } else {
+                    try self.parseAlt(pat, i);
+                    if (i.* >= pat.len or pat[i.*] != ')') return error.InvalidPattern;
+                    i.* += 1;
+                }
             } else if (c == '[') {
                 const cls = try self.parseClass(pat, i);
                 _ = try self.emit(.{ .class = cls });
@@ -237,12 +253,13 @@ const Compiler = struct {
             i.* += 1;
         }
         var items: std.ArrayList(ClassItem) = .empty;
+        errdefer items.deinit(self.alloc);
         var first = true;
         while (i.* < pat.len) {
             const c = pat[i.*];
             if (c == ']' and !first) {
                 i.* += 1;
-                return .{ .negated = negated, .items = items.items };
+                return .{ .negated = negated, .items = try items.toOwnedSlice(self.alloc) };
             }
             first = false;
             var lo: u8 = undefined;
@@ -297,6 +314,7 @@ const Compiler = struct {
         switch (q) {
             '*' => {
                 try self.insts.insert(self.alloc, atom_start, .{ .split = .{ .x = 0, .y = 0 } });
+                self.relocateFrom(atom_start);
                 const end: u32 = @intCast(self.insts.items.len);
                 const after: u32 = end + 1;
                 const body: u32 = atom_start + 1;
@@ -316,6 +334,7 @@ const Compiler = struct {
             },
             '?' => {
                 try self.insts.insert(self.alloc, atom_start, .{ .split = .{ .x = 0, .y = 0 } });
+                self.relocateFrom(atom_start);
                 const end: u32 = @intCast(self.insts.items.len);
                 const after: u32 = end;
                 const body: u32 = atom_start + 1;
@@ -331,6 +350,7 @@ const Compiler = struct {
 
 pub fn compile(alloc: std.mem.Allocator, pattern: []const u8) RegexError!Program {
     var c = Compiler{ .alloc = alloc };
+    errdefer c.insts.deinit(alloc);
     var i: usize = 0;
     _ = try c.emit(.{ .save = 0 });
     try c.parseAlt(pattern, &i);
@@ -338,71 +358,180 @@ pub fn compile(alloc: std.mem.Allocator, pattern: []const u8) RegexError!Program
     _ = try c.emit(.{ .save = 1 });
     _ = try c.emit(.match);
     return .{
-        .insts = c.insts.items,
+        .insts = try c.insts.toOwnedSlice(alloc),
         .n_groups = c.n_groups,
         .icase = c.icase,
     };
 }
 
-fn run(prog: Program, subj: []const u8, pc_in: u32, sp_in: usize, slots: []?usize) bool {
-    var pc = pc_in;
+const Choice = struct { pc: u32, sp: usize, undo_len: usize };
+const Undo = struct { slot: u32, prev: ?usize };
+const SeenKey = struct { pc: u32, sp: usize };
+
+const VmScratch = struct {
+    choices: std.ArrayList(Choice) = .empty,
+    undos: std.ArrayList(Undo) = .empty,
+    seen_bits: []u8 = &.{},
+    seen_stride: usize = 0,
+    seen_map: std.AutoHashMapUnmanaged(SeenKey, void) = .empty,
+    use_map: bool = false,
+
+    fn deinit(self: *VmScratch, alloc: std.mem.Allocator) void {
+        self.choices.deinit(alloc);
+        self.undos.deinit(alloc);
+        if (self.seen_bits.len > 0) alloc.free(self.seen_bits);
+        self.seen_map.deinit(alloc);
+        self.* = .{};
+    }
+
+    fn resetAttempt(self: *VmScratch) void {
+        self.choices.clearRetainingCapacity();
+        self.undos.clearRetainingCapacity();
+    }
+
+    fn clearSeen(self: *VmScratch) void {
+        if (self.seen_bits.len > 0) @memset(self.seen_bits, 0);
+        self.seen_map.clearRetainingCapacity();
+    }
+
+    fn markSplitVisited(
+        self: *VmScratch,
+        alloc: std.mem.Allocator,
+        inst_count: usize,
+        subj_len: usize,
+        pc: u32,
+        sp: usize,
+    ) RegexError!bool {
+        if (!self.use_map and self.seen_bits.len == 0) {
+            const stride = subj_len + 1;
+            const total_bits = std.math.mul(usize, inst_count, stride) catch std.math.maxInt(usize);
+            if (total_bits <= 8 * 1024 * 1024) {
+                const byte_len = (total_bits + 7) / 8;
+                self.seen_bits = try alloc.alloc(u8, @max(byte_len, 1));
+                @memset(self.seen_bits, 0);
+                self.seen_stride = stride;
+            } else {
+                self.use_map = true;
+            }
+        }
+        if (!self.use_map) {
+            const bit_idx = @as(usize, pc) * self.seen_stride + sp;
+            const byte_idx = bit_idx >> 3;
+            const mask = @as(u8, 1) << @intCast(bit_idx & 7);
+            if ((self.seen_bits[byte_idx] & mask) != 0) return false;
+            self.seen_bits[byte_idx] |= mask;
+            return true;
+        }
+        const gop = try self.seen_map.getOrPut(alloc, .{ .pc = pc, .sp = sp });
+        return !gop.found_existing;
+    }
+};
+
+fn run(
+    alloc: std.mem.Allocator,
+    scratch: *VmScratch,
+    prog: Program,
+    subj: []const u8,
+    sp_in: usize,
+    slots: []?usize,
+) RegexError!bool {
+    scratch.resetAttempt();
+    var pc: u32 = 0;
     var sp = sp_in;
     while (true) {
+        var fail = false;
         switch (prog.insts[pc]) {
             .char => |ch| {
-                if (sp >= subj.len) return false;
-                const c = subj[sp];
-                const hit = if (prog.icase)
-                    (c == ch or std.ascii.toLower(c) == std.ascii.toLower(ch))
-                else
-                    c == ch;
-                if (!hit) return false;
-                sp += 1;
-                pc += 1;
+                if (sp >= subj.len) {
+                    fail = true;
+                } else {
+                    const c = subj[sp];
+                    const hit = if (prog.icase)
+                        (c == ch or std.ascii.toLower(c) == std.ascii.toLower(ch))
+                    else
+                        c == ch;
+                    if (!hit) {
+                        fail = true;
+                    } else {
+                        sp += 1;
+                        pc += 1;
+                    }
+                }
             },
             .any => {
-                if (sp >= subj.len) return false;
-                sp += 1;
-                pc += 1;
+                if (sp >= subj.len) {
+                    fail = true;
+                } else {
+                    sp += 1;
+                    pc += 1;
+                }
             },
             .class => |cls| {
-                if (sp >= subj.len) return false;
-                if (!cls.matches(subj[sp], prog.icase)) return false;
-                sp += 1;
-                pc += 1;
+                if (sp >= subj.len or !cls.matches(subj[sp], prog.icase)) {
+                    fail = true;
+                } else {
+                    sp += 1;
+                    pc += 1;
+                }
             },
             .assert_start => {
-                if (sp != 0) return false;
-                pc += 1;
+                if (sp != 0) {
+                    fail = true;
+                } else {
+                    pc += 1;
+                }
             },
             .assert_end => {
-                if (!(sp == subj.len or (sp + 1 == subj.len and subj[sp] == '\n'))) return false;
-                pc += 1;
+                if (!(sp == subj.len or (sp + 1 == subj.len and subj[sp] == '\n'))) {
+                    fail = true;
+                } else {
+                    pc += 1;
+                }
             },
             .jmp => |t| pc = t,
             .split => |s| {
-                if (run(prog, subj, s.x, sp, slots)) return true;
-                pc = s.y;
+                const fresh = try scratch.markSplitVisited(alloc, prog.insts.len, subj.len, pc, sp);
+                if (!fresh) {
+                    fail = true;
+                } else {
+                    try scratch.choices.append(alloc, .{
+                        .pc = s.y,
+                        .sp = sp,
+                        .undo_len = scratch.undos.items.len,
+                    });
+                    pc = s.x;
+                }
             },
             .save => |slot| {
-                const old = slots[slot];
+                try scratch.undos.append(alloc, .{ .slot = slot, .prev = slots[slot] });
                 slots[slot] = sp;
-                if (run(prog, subj, pc + 1, sp, slots)) return true;
-                slots[slot] = old;
-                return false;
+                pc += 1;
             },
             .match => return true,
+        }
+        if (fail) {
+            const choice = scratch.choices.pop() orelse return false;
+            while (scratch.undos.items.len > choice.undo_len) {
+                const u = scratch.undos.pop().?;
+                slots[u.slot] = u.prev;
+            }
+            pc = choice.pc;
+            sp = choice.sp;
         }
     }
 }
 
 pub fn findFirst(alloc: std.mem.Allocator, pattern: []const u8, subj: []const u8) RegexError!?Match {
-    const prog = try compile(alloc, pattern);
-    const slots = try alloc.alloc(?usize, prog.nSlots());
+    var scratch_arena = std.heap.ArenaAllocator.init(alloc);
+    defer scratch_arena.deinit();
+    const salloc = scratch_arena.allocator();
+    const prog = try compile(salloc, pattern);
+    const slots = try salloc.alloc(?usize, prog.nSlots());
+    var scratch = VmScratch{};
     var start: usize = 0;
     while (start <= subj.len) : (start += 1) {
         for (slots) |*s| s.* = null;
-        if (run(prog, subj, 0, start, slots)) {
+        if (try run(salloc, &scratch, prog, subj, start, slots)) {
             return try matchOf(alloc, prog, slots);
         }
     }
@@ -410,7 +539,8 @@ pub fn findFirst(alloc: std.mem.Allocator, pattern: []const u8, subj: []const u8
 }
 
 fn matchOf(alloc: std.mem.Allocator, prog: Program, slots: []?usize) RegexError!Match {
-    var groups = try alloc.alloc(?Span, prog.n_groups);
+    const groups = try alloc.alloc(?Span, prog.n_groups);
+    @memset(groups, null);
     for (0..prog.n_groups) |g| {
         if (slots[(g + 1) * 2]) |gs| {
             if (slots[(g + 1) * 2 + 1]) |ge| {
@@ -426,15 +556,24 @@ fn matchOf(alloc: std.mem.Allocator, prog: Program, slots: []?usize) RegexError!
 
 /// Matches no solapadas de izquierda a derecha (como re.finditer).
 pub fn findAll(alloc: std.mem.Allocator, pattern: []const u8, subj: []const u8) RegexError![]Match {
-    const prog = try compile(alloc, pattern);
-    const slots = try alloc.alloc(?usize, prog.nSlots());
+    var scratch_arena = std.heap.ArenaAllocator.init(alloc);
+    defer scratch_arena.deinit();
+    const salloc = scratch_arena.allocator();
+    const prog = try compile(salloc, pattern);
+    const slots = try salloc.alloc(?usize, prog.nSlots());
+    var scratch = VmScratch{};
     var out: std.ArrayList(Match) = .empty;
+    errdefer {
+        for (out.items) |m| alloc.free(m.groups);
+        out.deinit(alloc);
+    }
     var start: usize = 0;
     while (start <= subj.len) {
         for (slots) |*s| s.* = null;
-        if (run(prog, subj, 0, start, slots)) {
+        if (try run(salloc, &scratch, prog, subj, start, slots)) {
             const m = try matchOf(alloc, prog, slots);
             try out.append(alloc, m);
+            scratch.clearSeen();
             if (m.whole.end == m.whole.start) {
                 start = m.whole.end + 1;
             } else {
@@ -444,5 +583,50 @@ pub fn findAll(alloc: std.mem.Allocator, pattern: []const u8, subj: []const u8) 
         }
         start += 1;
     }
-    return out.items;
+    return try out.toOwnedSlice(alloc);
+}
+
+test "regexlite: alternación no matchea vacío, (a)? no cicla, (?:) no captura y sin stack overflow" {
+    const t = std.testing;
+    // Alternación a|b no debe matchear cadena vacía ni comando distinto.
+    try t.expect((try findFirst(t.allocator, "^ls|^git status", "rm -rf /")) == null);
+    if (try findFirst(t.allocator, "^ls|^git status", "git status -s")) |m| {
+        defer t.allocator.free(m.groups);
+        try t.expectEqual(@as(usize, 0), m.whole.start);
+        try t.expectEqual(@as(usize, 10), m.whole.end);
+    } else return error.TestUnexpectedResult;
+
+    // Grupo opcional y cuantificado: no entra en bucle y grupo no tomado vale null (no undefined).
+    if (try findFirst(t.allocator, "(a)?(b)", "b")) |m| {
+        defer t.allocator.free(m.groups);
+        try t.expectEqual(@as(usize, 2), m.groups.len);
+        try t.expect(m.groups[0] == null);
+        try t.expectEqual(@as(usize, 0), m.groups[1].?.start);
+        try t.expectEqual(@as(usize, 1), m.groups[1].?.end);
+    } else return error.TestUnexpectedResult;
+
+    // (a)* con alternación interna (a|b)* no cicla ni corrompe saltos.
+    if (try findFirst(t.allocator, "(a|b)*c", "abac")) |m| {
+        defer t.allocator.free(m.groups);
+        try t.expectEqual(@as(usize, 0), m.whole.start);
+        try t.expectEqual(@as(usize, 4), m.whole.end);
+    } else return error.TestUnexpectedResult;
+
+    // Grupo no capturante (?:...) no desplaza los índices de captura.
+    if (try findFirst(t.allocator, "(?:foo) (bar)", "foo bar")) |m| {
+        defer t.allocator.free(m.groups);
+        try t.expectEqual(@as(usize, 1), m.groups.len);
+        try t.expectEqual(@as(usize, 4), m.groups[0].?.start);
+        try t.expectEqual(@as(usize, 7), m.groups[0].?.end);
+    } else return error.TestUnexpectedResult;
+
+    // Ciclos anulables (a*)* y entradas grandes (200 KiB) con .* no desbordan pila ni cuelgan.
+    try t.expect((try findFirst(t.allocator, "(a*)*b", "aaaaaaaaaaaaaac")) == null);
+    const big = try t.allocator.alloc(u8, 200 * 1024);
+    defer t.allocator.free(big);
+    @memset(big, 'x');
+    if (try findFirst(t.allocator, ".*$", big)) |m| {
+        defer t.allocator.free(m.groups);
+        try t.expectEqual(big.len, m.whole.end);
+    } else return error.TestUnexpectedResult;
 }

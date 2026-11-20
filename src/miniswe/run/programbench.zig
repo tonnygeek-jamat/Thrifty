@@ -20,6 +20,12 @@ pub fn defaultOutputDirName(alloc: std.mem.Allocator) ![]const u8 {
     return std.fmt.allocPrint(alloc, "programbench_results_{d}", .{@as(u64, @intFromFloat(fsutil.nowF64()))});
 }
 
+fn isSafeInstanceId(id: []const u8) bool {
+    if (id.len == 0) return false;
+    if (std.mem.eql(u8, id, ".") or std.mem.eql(u8, id, "..")) return false;
+    return std.mem.indexOfAny(u8, id, "/\\\x00") == null;
+}
+
 pub fn skipExisting(alloc: std.mem.Allocator, instances: []const Value, output_dir: []const u8, redo_existing: bool) ![]Value {
     if (redo_existing) {
         var all = try alloc.alloc(Value, instances.len);
@@ -29,6 +35,7 @@ pub fn skipExisting(alloc: std.mem.Allocator, instances: []const Value, output_d
     var out: std.ArrayList(Value) = .empty;
     for (instances) |v| {
         const id = litellm.strOf(v.object.get("instance_id"));
+        if (!isSafeInstanceId(id)) continue;
         const path = try std.fmt.allocPrint(alloc, "{s}/{s}/submission.tar.gz", .{ output_dir, id });
         if (!fsutil.fileExists(alloc, path)) try out.append(alloc, v);
     }
@@ -41,15 +48,17 @@ pub fn copySubmissionGuardText(alloc: std.mem.Allocator) ![]const u8 {
 }
 
 pub fn copySubmission(alloc: std.mem.Allocator, env: environments.Environment, dest: []const u8) !void {
-    _ = dest;
     switch (env) {
         .docker => |d| {
             const cid = d.containerId() orelse return error.CopySubmissionRequiresDocker;
             if (cid.len == 0) return error.CopySubmissionRequiresDocker;
+            const src = try std.fmt.allocPrint(alloc, "{s}:/submission.tar.gz", .{cid});
+            defer alloc.free(src);
+            const res = try d.runner.call(d.runner.ctx, alloc, &.{ d.executable, "cp", src, dest }, d.opts.timeout);
+            if (res.returncode != 0) return error.SubmissionCopyFailed;
         },
         else => return error.CopySubmissionRequiresDocker,
     }
-    _ = alloc;
 }
 
 pub const ProgramBenchAgent = struct {
@@ -115,6 +124,7 @@ pub fn processInstance(
     env_map: ?*std.process.Environ.Map,
 ) !void {
     const iid = litellm.strOf(instance.object.get("instance_id"));
+    if (!isSafeInstanceId(iid)) return error.InvalidInstanceId;
     const instance_dir = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ output_dir, iid });
     fsutil.makeDirPath(alloc, instance_dir) catch {};
     const traj_path = try std.fmt.allocPrint(alloc, "{s}/{s}.traj.json", .{ instance_dir, iid });
@@ -217,6 +227,7 @@ fn finishInstance(
         const data = try ag.serialize(alloc);
         const merged = try @import("../serialize.zig").recursiveMerge(alloc, &[_]?Value{ data, .{ .object = extra } });
         var aw = std.Io.Writer.Allocating.init(alloc);
+        defer aw.deinit();
         try std.json.Stringify.value(merged, .{ .whitespace = .indent_2 }, &aw.writer);
         try fsutil.writeFile(alloc, traj_path, aw.written());
     }

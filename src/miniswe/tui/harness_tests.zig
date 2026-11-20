@@ -14,6 +14,8 @@ test {
     _ = @import("shell_runtime.zig");
     _ = @import("terminal/terminal.zig");
     _ = @import("terminal/engine.zig");
+    _ = @import("terminal/resize_model.zig");
+    _ = @import("terminal/resize_signal.zig");
     _ = @import("input/input_action.zig");
     _ = @import("input/escape_parser.zig");
     _ = @import("input/shortcuts.zig");
@@ -152,7 +154,6 @@ test {
     _ = @import("usage/grok.zig");
     _ = @import("usage/usage.zig");
     _ = @import("input/native_clear_probe.zig");
-    _ = @import("input/runtime.zig");
     _ = @import("input/ui_runtime.zig");
     _ = @import("resize_runtime.zig");
     _ = @import("footer/interaction_state.zig");

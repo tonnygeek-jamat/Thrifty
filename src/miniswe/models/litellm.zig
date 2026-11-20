@@ -75,6 +75,7 @@ var default_ctx: u8 = 0;
 const LiveReasoning = struct {
     tap: *exceptions.ReasoningTap,
     assembler: sse_stream.Assembler,
+    feed_err: ?anyerror = null,
 
     fn push(ctx: *anyopaque, text: []const u8) void {
         const self: *LiveReasoning = @ptrCast(@alignCast(ctx));
@@ -83,9 +84,11 @@ const LiveReasoning = struct {
 
     fn write(ctx: *anyopaque, bytes: []const u8) void {
         const self: *LiveReasoning = @ptrCast(@alignCast(ctx));
-        // Solo alimenta la vista previa: la respuesta se arma del cuerpo
-        // completo, así que un fallo aquí no la toca.
-        self.assembler.feed(bytes) catch {};
+        if (self.feed_err != null) return;
+        // Alimenta la vista previa al instante y evita reparsear en decodeResponse si no falló.
+        self.assembler.feed(bytes) catch |err| {
+            self.feed_err = err;
+        };
     }
 };
 
@@ -117,6 +120,15 @@ fn realCall(_: *anyopaque, alloc: std.mem.Allocator, req: Request) anyerror!Resp
         error.HttpTimeout => error.HttpDeadlineExceeded,
         else => err,
     };
+    if (req.reasoning != null) {
+        if (live.feed_err) |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+        } else if (res.status == 200 and sse_stream.looksLikeSse(res.body)) {
+            const assembled = try live.assembler.finish();
+            const body_json = try template.tojson(alloc, assembled);
+            return .{ .status = res.status, .body = body_json, .retry_after_s = res.retry_after_s };
+        }
+    }
     return .{ .status = res.status, .body = res.body, .retry_after_s = res.retry_after_s };
 }
 
@@ -288,11 +300,11 @@ pub const SleepFn = *const fn (ctx: ?*anyopaque, seconds: f64) void;
 
 fn realSleep(ctx: ?*anyopaque, seconds: f64) void {
     _ = ctx;
-    const alloc = std.heap.page_allocator;
-    var threaded = std.Io.Threaded.init(alloc, .{});
-    const io = threaded.io();
-    const ns: u64 = @intFromFloat(seconds * @as(f64, std.time.ns_per_s));
-    std.Io.sleep(io, std.Io.Duration.fromNanoseconds(@intCast(ns)), .awake) catch {};
+    if (!(seconds > 0)) return;
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    const max_ns: f64 = @floatFromInt(std.math.maxInt(i64));
+    const ns: i64 = @intFromFloat(@min(seconds * @as(f64, std.time.ns_per_s), max_ns));
+    std.Io.sleep(threaded.io(), std.Io.Duration.fromNanoseconds(ns), .awake) catch {};
 }
 
 pub const Runtime = struct {
@@ -305,9 +317,11 @@ pub const Runtime = struct {
     /// minuto ya no retiene el Esc). Los sleeps inyectados (tests) se
     /// respetan tal cual.
     pub fn waitRetry(self: *const Runtime, seconds: f64, cancel: ?*const std.atomic.Value(bool)) void {
-        const flag = cancel orelse return self.sleep_fn(self.sleep_ctx, seconds);
         if (self.sleep_fn != realSleep) return self.sleep_fn(self.sleep_ctx, seconds);
-        var left = seconds;
+        // Jitter de ±20% solo en esperas reales para evitar reintentos sincronizados.
+        const unit = @as(f64, @floatFromInt(fsutil.randomU32())) / @as(f64, @floatFromInt(std.math.maxInt(u32)));
+        var left = seconds * (0.8 + 0.4 * unit);
+        const flag = cancel orelse return self.sleep_fn(self.sleep_ctx, left);
         while (left > 0 and !flag.load(.acquire)) {
             const step = @min(left, 0.1);
             self.sleep_fn(self.sleep_ctx, step);
@@ -469,7 +483,13 @@ fn decodeResponse(alloc: std.mem.Allocator, response: Response) !Response {
     return out;
 }
 
-fn isLitellmInternalParam(name: []const u8) bool {
+fn isDeepSeekThinkingOffValue(val: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(val, "off") or
+        std.ascii.eqlIgnoreCase(val, "none") or
+        std.ascii.eqlIgnoreCase(val, "disabled");
+}
+
+pub fn isLitellmInternalParam(name: []const u8) bool {
     const internal = [_][]const u8{ "drop_params", "api_base", "api_key", "base_url", "custom_llm_provider", "num_retries", "max_retries", "timeout" };
     for (internal) |p| {
         if (std.mem.eql(u8, name, p)) return true;
@@ -513,7 +533,7 @@ pub fn apiModelName(model_name: []const u8) []const u8 {
 /// `cached_tokens` lo que sirvió el cache y `cache_miss_tokens` el miss que el
 /// proveedor declaró (piso del residual, regla de Maka). Sin estos campos el
 /// badge del footer no puede separar las bandas y publica `cached 0 0%`.
-fn putUsageTokens(alloc: std.mem.Allocator, extra: *std.json.ObjectMap, usage: ?Value) !void {
+pub fn putUsageTokens(alloc: std.mem.Allocator, extra: *std.json.ObjectMap, usage: ?Value) !void {
     // Respuesta sin `usage`: los ceros de siempre (la línea del turno no
     // cambia) pero marcados, para que el medidor no los tome como una
     // llamada medida ni el segmento ctx caiga a 0 (PLAN_PARIDAD_CACHE_DSH T7).
@@ -534,6 +554,29 @@ fn putUsageTokens(alloc: std.mem.Allocator, extra: *std.json.ObjectMap, usage: ?
 fn putCallMeta(alloc: std.mem.Allocator, extra: *std.json.ObjectMap, model_name: []const u8, model_kwargs: Value) !void {
     try extra.put(alloc, "model", .{ .string = model_name });
     try extra.put(alloc, "effort", .{ .string = modelKwargsString(model_kwargs, &.{"reasoning_effort"}) orelse "auto" });
+}
+
+fn firstGroundingMetadata(parsed: Value, first: Value, message: Value) ?Value {
+    for ([_]Value{ first, parsed, message }) |obj| {
+        if (obj != .object) continue;
+        if (obj.object.get("grounding_metadata") orelse obj.object.get("groundingMetadata")) |gm| {
+            if (gm != .null) return gm;
+        }
+    }
+    return null;
+}
+
+fn putGroundingExtra(alloc: std.mem.Allocator, extra: *std.json.ObjectMap, parsed: Value, first: Value, message: Value) !void {
+    if (message == .object) {
+        if (message.object.get("annotations")) |ann| {
+            if (ann == .array and ann.array.items.len > 0) {
+                try extra.put(alloc, "annotations", ann);
+            }
+        }
+    }
+    if (firstGroundingMetadata(parsed, first, message)) |gm| {
+        try extra.put(alloc, "grounding_metadata", gm);
+    }
 }
 
 pub fn providerBaseUrl(model_name: []const u8, env: *EnvMap) []const u8 {
@@ -633,28 +676,34 @@ pub const CostEntry = struct {
     cache_input_cost_per_token: ?f64 = null,
 };
 
-const CostRow = struct { name: []const u8, entry: CostEntry };
-
-var cost_table: std.ArrayList(CostRow) = .empty;
+var cost_mutex: std.Io.Mutex = .init;
+var cost_map: std.StringHashMapUnmanaged(CostEntry) = .empty;
 
 pub fn registerCosts(alloc: std.mem.Allocator, src: []const u8) !void {
-    const gpa = std.heap.page_allocator;
+    const smp = std.heap.smp_allocator;
     const parsed = try std.json.parseFromSliceLeaky(Value, alloc, src, .{});
     if (parsed != .array) return error.InvalidRegistry;
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    const io = threaded.io();
+    cost_mutex.lockUncancelable(io);
+    defer cost_mutex.unlock(io);
     for (parsed.array.items) |item| {
         if (item != .object) continue;
         const name = item.object.get("model_name") orelse continue;
         if (name != .string) continue;
         const in_tok = item.object.get("input_cost_per_token") orelse continue;
         const out_tok = item.object.get("output_cost_per_token") orelse continue;
-        try cost_table.append(gpa, .{
-            .name = try gpa.dupe(u8, name.string),
-            .entry = .{
-                .input_cost_per_token = num(in_tok),
-                .output_cost_per_token = num(out_tok),
-                .cache_input_cost_per_token = if (item.object.get("cache_input_cost_per_token")) |cached| num(cached) else null,
-            },
-        });
+        const entry: CostEntry = .{
+            .input_cost_per_token = num(in_tok),
+            .output_cost_per_token = num(out_tok),
+            .cache_input_cost_per_token = if (item.object.get("cache_input_cost_per_token")) |cached| num(cached) else null,
+        };
+        const gop = try cost_map.getOrPut(smp, name.string);
+        if (!gop.found_existing) {
+            errdefer _ = cost_map.remove(name.string);
+            gop.key_ptr.* = try smp.dupe(u8, name.string);
+        }
+        gop.value_ptr.* = entry;
     }
 }
 
@@ -677,16 +726,22 @@ fn num(v: Value) f64 {
 }
 
 pub fn registeredCostFor(name: []const u8) ?CostEntry {
-    for (cost_table.items) |row| {
-        if (std.mem.eql(u8, row.name, name)) return row.entry;
-    }
-    return null;
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    const io = threaded.io();
+    cost_mutex.lockUncancelable(io);
+    defer cost_mutex.unlock(io);
+    return cost_map.get(name);
 }
 
 pub fn clearRegisteredCostsForTests() void {
-    const gpa = std.heap.page_allocator;
-    for (cost_table.items) |row| gpa.free(row.name);
-    cost_table.clearRetainingCapacity();
+    const smp = std.heap.smp_allocator;
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    const io = threaded.io();
+    cost_mutex.lockUncancelable(io);
+    defer cost_mutex.unlock(io);
+    var it = cost_map.keyIterator();
+    while (it.next()) |key| smp.free(key.*);
+    cost_map.clearRetainingCapacity();
 }
 
 pub fn loadRegistryFile(alloc: std.mem.Allocator, path: []const u8) !void {
@@ -818,10 +873,13 @@ pub const LitellmModel = struct {
     /// El proveedor rechazó el streaming y el mismo request sin él salió
     /// bien: este modelo ya no lo pide (la vista previa queda en «Thinking»).
     stream_unsupported: bool = false,
+    /// El proxy rechazó `{"type": "web_search"}` junto a function tools: no
+    /// se vuelve a inyectar en este modelo durante la sesión.
+    web_search_unsupported: bool = false,
 
     pub fn init(alloc: std.mem.Allocator, opts: Options, env: ?*const EnvMap, runtime: Runtime) !*LitellmModel {
         const self = try alloc.create(LitellmModel);
-        const env_copy = if (env) |e| e.* else EnvMap.init(alloc);
+        const env_copy = if (env) |e| try e.clone(alloc) else EnvMap.init(alloc);
         self.* = .{
             .opts = .{
                 .model_name = try alloc.dupe(u8, opts.model_name),
@@ -889,7 +947,10 @@ pub const LitellmModel = struct {
             if (m != .object) continue;
             var copy = try serialize_mod.deepCopy(alloc, m);
             if (copy.object.getPtr("extra") != null) _ = copy.object.orderedRemove("extra");
-            if (!replay and copy.object.getPtr("reasoning_content") != null) _ = copy.object.orderedRemove("reasoning_content");
+            if (!replay) {
+                if (copy.object.getPtr("reasoning_content") != null) _ = copy.object.orderedRemove("reasoning_content");
+                if (copy.object.getPtr("reasoning") != null) _ = copy.object.orderedRemove("reasoning");
+            }
             try cleaned.append(alloc, copy);
         }
         var out: []Value = cleaned.items;
@@ -968,15 +1029,17 @@ pub const LitellmModel = struct {
                 // El 429 guarda su cuerpo como cualquier status: el literal
                 // «Rate limit exceeded» tiraba el mensaje real del proveedor
                 // (la cuota agotada de z.ai llegaba sin código).
-                self.provider_error.print("HTTP {d}: {s}", .{ resp.status, resp.body });
-                // Cuota agotada de z.ai (1113/1308): el 429 que la trae es
-                // definitivo; reintentar recarga la misma respuesta.
-                if (resp.status == 429 and quotaExhaustedCode(resp.body) != null) {
+                const safe_body = try utf8safe.sanitizeDupe(alloc, resp.body);
+                defer alloc.free(safe_body);
+                self.provider_error.print("HTTP {d}: {s}", .{ resp.status, safe_body });
+                // Cuota agotada de z.ai (1113/1308 o insufficient_quota): el 429
+                // que la trae es definitivo; reintentar recarga la misma respuesta.
+                if (resp.status == 429 and isZaiQuotaExhausted(resp.body)) {
                     return error.RateLimitError;
                 }
                 if (isAbortError(api_err)) {
                     if (api_err == .authentication_error) {
-                        self.auth_error.setWithSuffix("Authentication failed: ", resp.body, "." ++ AUTH_HINT);
+                        self.auth_error.setWithSuffix("Authentication failed: ", safe_body, "." ++ AUTH_HINT);
                     }
                     return apiErrorToZig(api_err);
                 }
@@ -990,12 +1053,12 @@ pub const LitellmModel = struct {
                     .give_up => |e| return e,
                     .retry_wait_s => |w| {
                         var wait = w;
-                        // Retry-After del 429/503: se respeta si es razonable;
+                        // Retry-After del 429/503/529: se respeta si es razonable;
                         // si pide más del tope, el turno corta ya.
-                        if ((resp.status == 429 or resp.status == 503) and resp.retry_after_s != null) {
+                        if ((resp.status == 429 or resp.status == 503 or resp.status == 529) and resp.retry_after_s != null) {
                             const ra = resp.retry_after_s.?;
                             if (ra > max_retry_after_s) {
-                                self.provider_error.print("HTTP {d} (Retry-After {d}s): {s}", .{ resp.status, ra, resp.body });
+                                self.provider_error.print("HTTP {d} (Retry-After {d}s): {s}", .{ resp.status, ra, safe_body });
                                 return error.RateLimitError;
                             }
                             wait = @max(wait, @as(f64, @floatFromInt(ra)));
@@ -1098,19 +1161,17 @@ pub const LitellmModel = struct {
         var msgs_arr = std.json.Array.init(alloc);
         for (prepared) |m| try msgs_arr.append(m);
         try body.put(alloc, "messages", .{ .array = msgs_arr });
+        const resolved_route = provider_routes.resolve(self.opts.model_name, &self.env);
+        const is_cliproxy = provider_routes.isCliproxy(resolved_route, custom_base, &self.env);
         // Gateway local (cliproxy): afinidad de sesión + clave de prompt cache.
         // Sin esto cada turno puede caer en una credencial distinta y el cache
         // del proveedor nunca pega (la config de cliproxy ata por
         // `prompt_cache_key` cuando no hay cabecera de sesión explícita).
-        if (self.opts.prompt_cache_key.len > 0) {
-            if (model_registry.find(self.opts.model_name)) |entry| {
-                if (entry.route == .cliproxy) {
-                    try body.put(alloc, "prompt_cache_key", .{ .string = self.opts.prompt_cache_key });
-                    var meta: std.json.ObjectMap = .empty;
-                    try meta.put(alloc, "session_id", .{ .string = self.opts.prompt_cache_key });
-                    try body.put(alloc, "metadata", .{ .object = meta });
-                }
-            }
+        if (self.opts.prompt_cache_key.len > 0 and is_cliproxy) {
+            try body.put(alloc, "prompt_cache_key", .{ .string = self.opts.prompt_cache_key });
+            var meta: std.json.ObjectMap = .empty;
+            try meta.put(alloc, "session_id", .{ .string = self.opts.prompt_cache_key });
+            try body.put(alloc, "metadata", .{ .object = meta });
         }
         var tools = std.json.Array.init(alloc);
         try tools.append(if (self.opts.describe_commands)
@@ -1120,15 +1181,45 @@ pub const LitellmModel = struct {
         if (self.opts.search_tool == .grepy) {
             try tools.append(try actions_toolcall.grepyTool(alloc));
         }
+        const add_native_web_search = is_cliproxy and
+            !self.web_search_unsupported and
+            !envFlagOff(self.env.get("THRIFTY_NATIVE_WEB_SEARCH")) and
+            model_registry.supportsNativeWebSearch(self.opts.model_name);
+        if (add_native_web_search) {
+            try tools.append(try actions_toolcall.webSearchTool(alloc));
+        }
         try body.put(alloc, "tools", .{ .array = tools });
         if (parallelToolCallsFor(self.opts.model_name, self.opts.multitask)) |parallel| {
             try body.put(alloc, "parallel_tool_calls", .{ .bool = parallel });
         }
         if (self.opts.model_kwargs == .object) {
+            const has_explicit_thinking = self.opts.model_kwargs.object.get("thinking") != null;
             var it = self.opts.model_kwargs.object.iterator();
             while (it.next()) |e| {
                 if (isLitellmInternalParam(e.key_ptr.*)) continue;
-                try body.put(alloc, e.key_ptr.*, e.value_ptr.*);
+                var val = e.value_ptr.*;
+                // El catálogo de CLIProxy usa `extra`, mientras que el endpoint
+                // directo OpenAI-compat de Google documenta `xhigh`.
+                if (!is_cliproxy and
+                    model_registry.isGeminiModelName(self.opts.model_name) and
+                    std.mem.eql(u8, e.key_ptr.*, "reasoning_effort") and
+                    val == .string and
+                    std.ascii.eqlIgnoreCase(val.string, "extra"))
+                {
+                    val = .{ .string = "xhigh" };
+                } else if (model_registry.isDeepSeekModelName(self.opts.model_name) and
+                    std.mem.eql(u8, e.key_ptr.*, "reasoning_effort") and
+                    val == .string and
+                    isDeepSeekThinkingOffValue(val.string))
+                {
+                    if (!has_explicit_thinking) {
+                        var thinking: std.json.ObjectMap = .empty;
+                        try thinking.put(alloc, "type", .{ .string = "disabled" });
+                        try body.put(alloc, "thinking", .{ .object = thinking });
+                    }
+                    continue;
+                }
+                try body.put(alloc, e.key_ptr.*, val);
             }
         }
         const base = custom_base orelse providerBaseUrl(self.opts.model_name, &self.env);
@@ -1136,14 +1227,40 @@ pub const LitellmModel = struct {
         var auth = try authHeaders(alloc, self.opts.model_name, &self.env);
         if (custom_key) |key| {
             var custom_auth: std.ArrayList(Header) = .empty;
-            const bearer = try std.fmt.allocPrint(alloc, "Bearer {s}", .{key});
-            try custom_auth.append(alloc, .{ .name = "authorization", .value = bearer });
+            switch (resolved_route.auth) {
+                .x_api_key => {
+                    try custom_auth.append(alloc, .{ .name = "x-api-key", .value = try alloc.dupe(u8, key) });
+                    try custom_auth.append(alloc, .{ .name = "anthropic-version", .value = "2023-06-01" });
+                },
+                .none, .bearer => {
+                    const bearer = try std.fmt.allocPrint(alloc, "Bearer {s}", .{key});
+                    try custom_auth.append(alloc, .{ .name = "authorization", .value = bearer });
+                },
+            }
             auth = custom_auth.items;
         }
         const req = Request{ .url = url, .headers = auth, .body = "", .cancel = &ib.abort, .timeout_s = self.timeout_s, .total_timeout_s = self.total_timeout_s, .retry = @constCast(&ib.retry), .keep_alive = keepAliveFrom(&self.env) };
         const tap = streamTapFor(ib, self.opts.model_kwargs, self.stream_unsupported);
 
-        const response = try self.sendChat(alloc, &body, req, tap);
+        const response = self.sendChat(alloc, &body, req, tap) catch |err| blk: {
+            if (!add_native_web_search or (err != error.BadRequestError and err != error.UnsupportedParamsError)) {
+                return err;
+            }
+            if (body.getPtr("tools")) |tp| {
+                if (tp.* == .array and tp.array.items.len > 0) {
+                    var filtered = std.json.Array.init(alloc);
+                    for (tp.array.items) |t_item| {
+                        const t_kind = if (t_item == .object) t_item.object.get("type") else null;
+                        if (t_kind != null and t_kind.? == .string and std.mem.eql(u8, t_kind.?.string, "web_search")) continue;
+                        try filtered.append(t_item);
+                    }
+                    tp.* = .{ .array = filtered };
+                }
+            }
+            const retried = try self.sendChat(alloc, &body, req, streamTapFor(ib, self.opts.model_kwargs, self.stream_unsupported));
+            self.web_search_unsupported = true;
+            break :blk retried;
+        };
 
         // debug: volcar el response crudo si la env lo pide
         if (self.env.get("MSWEA_DEBUG_RESPONSE_FILE")) |dbg_path| {
@@ -1157,6 +1274,15 @@ pub const LitellmModel = struct {
             if (try response_guard.parseErrorText(alloc, response.body, e)) |text| self.provider_error.set(text);
             return e;
         };
+        if (parsed.object.get("error")) |err_v| {
+            if (err_v != .null and parsed.object.get("choices") == null) {
+                const safe_body = try utf8safe.sanitizeDupe(alloc, response.body);
+                defer alloc.free(safe_body);
+                self.provider_error.print("HTTP 200: {s}", .{safe_body});
+                if (isZaiQuotaExhausted(response.body)) return error.RateLimitError;
+                return error.InternalServerError;
+            }
+        }
         const cost = try self.calculateCost(alloc, parsed);
         try models_mod.globalStats().add(alloc, cost);
 
@@ -1177,7 +1303,7 @@ pub const LitellmModel = struct {
         // Con un runtime de Grepy (la TUI), los comandos salen con lo que el
         // proyecto tiene listo ahora (motor de concept, raíz, shaping) y el
         // veto conoce la raíz para sus exenciones.
-        const grepy_rt: ?*grepy_runtime.Runtime = if (self.opts.search_tool == .grepy) grepy_runtime.current else null;
+        const grepy_rt: ?*grepy_runtime.Runtime = if (self.opts.search_tool == .grepy) grepy_runtime.getCurrent() else null;
         const parsed_actions = try actions_toolcall.parseToolcallActionsWith(alloc, calls, self.opts.format_error_template, if (kwargs.count() > 0) Value{ .object = kwargs } else null, .{
             .forbid_bash_search = self.opts.search_tool == .grepy,
             .grepy = if (grepy_rt) |r| r.buildOptions() else null,
@@ -1185,6 +1311,23 @@ pub const LitellmModel = struct {
             // Solo la TUI (con runtime) atiende acciones `rejected`.
             .partial_veto = grepy_rt != null,
         });
+        const has_explicit_reasoning = if (message == .object) blk: {
+            const rc = message.object.get("reasoning_content") orelse message.object.get("reasoning");
+            break :blk rc != null and rc.? == .string and rc.?.string.len > 0;
+        } else false;
+        var normalized_content: ?Value = if (message == .object) message.object.get("content") else null;
+        var split_thought: ?[]const u8 = null;
+        if (!has_explicit_reasoning) {
+            if (normalized_content) |c| {
+                if (c == .string) {
+                    const split = sse_stream.splitLeadingThoughtTag(c.string);
+                    split_thought = split.thought;
+                    if (split.thought != null or split.content.ptr != c.string.ptr) {
+                        normalized_content = .{ .string = split.content };
+                    }
+                }
+            }
+        }
         switch (parsed_actions) {
             .format_error => |fe| {
                 var fe_obj = fe.object;
@@ -1196,11 +1339,21 @@ pub const LitellmModel = struct {
                 // tool calls, y los tokens del turno, para que la carcasa
                 // muestre la respuesta real en vez del template de error.
                 // Aditivo: el contrato del formato no cambia.
-                if (message == .object) {
-                    if (message.object.get("content")) |c| {
-                        if (c == .string) try extra.put(alloc, "raw_content", c);
+                if (normalized_content) |c| {
+                    if (c == .string) try extra.put(alloc, "raw_content", c);
+                }
+                if (split_thought) |t| {
+                    try extra.put(alloc, "reasoning_content", .{ .string = t });
+                } else if (message == .object) {
+                    if (message.object.get("reasoning_content") orelse message.object.get("reasoning")) |rc| {
+                        if (rc == .string and rc.string.len > 0) try extra.put(alloc, "reasoning_content", rc);
                     }
                 }
+                if (message == .object) {
+                    if (message.object.get("extra_content")) |ec| try extra.put(alloc, "extra_content", ec);
+                    if (message.object.get("thought_signature")) |ts| try extra.put(alloc, "thought_signature", ts);
+                }
+                try putGroundingExtra(alloc, &extra, parsed, first, message);
                 const usage_fe = if (parsed == .object) parsed.object.get("usage") else null;
                 try putUsageTokens(alloc, &extra, usage_fe);
                 // El cierre conversacional sale de aquí: sin la hora no se
@@ -1221,6 +1374,7 @@ pub const LitellmModel = struct {
                 try extra.put(alloc, "actions", .{ .array = arr });
                 try extra.put(alloc, "cost", .{ .float = cost });
                 try extra.put(alloc, "response", parsed);
+                try putGroundingExtra(alloc, &extra, parsed, first, message);
                 try extra.put(alloc, "timestamp", .{ .float = fsutil.nowF64() });
                 // Thrifty UX (post-entrega 4): tokens del turno para la
                 // línea resumen "Ns (↑a ↓b)" del transcript.
@@ -1229,10 +1383,19 @@ pub const LitellmModel = struct {
                 try putCallMeta(alloc, &extra, self.opts.model_name, self.opts.model_kwargs);
                 var out: std.json.ObjectMap = .empty;
                 try out.put(alloc, "role", .{ .string = "assistant" });
+                if (normalized_content) |c| try out.put(alloc, "content", c);
                 if (message == .object) {
-                    if (message.object.get("content")) |c| try out.put(alloc, "content", c);
                     if (message.object.get("tool_calls")) |tc| try out.put(alloc, "tool_calls", tc);
-                    if (message.object.get("reasoning_content")) |rc| try out.put(alloc, "reasoning_content", rc);
+                    if (message.object.get("reasoning_content")) |rc| {
+                        try out.put(alloc, "reasoning_content", rc);
+                    } else if (split_thought) |t| {
+                        try out.put(alloc, "reasoning_content", .{ .string = t });
+                    }
+                    if (message.object.get("reasoning")) |r| try out.put(alloc, "reasoning", r);
+                    if (message.object.get("extra_content")) |ec| try out.put(alloc, "extra_content", ec);
+                    if (message.object.get("thought_signature")) |ts| try out.put(alloc, "thought_signature", ts);
+                } else if (split_thought) |t| {
+                    try out.put(alloc, "reasoning_content", .{ .string = t });
                 }
                 try out.put(alloc, "extra", .{ .object = extra });
                 return .{ .object = out };
@@ -1307,6 +1470,7 @@ pub const TextbasedOptions = struct {
     model_kwargs: Value = .{ .object = std.json.ObjectMap.empty },
     cost_tracking: []const u8 = "",
     litellm_model_registry: ?[]const u8 = null,
+    set_cache_control: ?[]const u8 = null,
     action_regex: []const u8 = TEXTBASED_DEFAULT_ACTION_REGEX,
     format_error_template: []const u8 = actions_text.DEFAULT_FORMAT_ERROR_TEMPLATE,
     observation_template: []const u8 = DEFAULT_OBSERVATION_TEMPLATE,
@@ -1326,6 +1490,7 @@ pub const LitellmTextbasedModel = struct {
             .model_kwargs = opts.model_kwargs,
             .cost_tracking = opts.cost_tracking,
             .litellm_model_registry = opts.litellm_model_registry,
+            .set_cache_control = opts.set_cache_control,
             .format_error_template = opts.format_error_template,
             .observation_template = opts.observation_template,
             .multimodal_regex = opts.multimodal_regex,
@@ -1346,7 +1511,10 @@ pub const LitellmTextbasedModel = struct {
         // DELTA textbased: SIN tools
         if (self.inner.opts.model_kwargs == .object) {
             var it = self.inner.opts.model_kwargs.object.iterator();
-            while (it.next()) |e| try body.put(alloc, e.key_ptr.*, e.value_ptr.*);
+            while (it.next()) |e| {
+                if (isLitellmInternalParam(e.key_ptr.*)) continue;
+                try body.put(alloc, e.key_ptr.*, e.value_ptr.*);
+            }
         }
         const base = providerBaseUrl(self.inner.opts.model_name, &self.inner.env);
         const url = try chatCompletionsUrl(alloc, base);
@@ -1360,6 +1528,15 @@ pub const LitellmTextbasedModel = struct {
             if (try response_guard.parseErrorText(alloc, response.body, e)) |text| self.inner.provider_error.set(text);
             return e;
         };
+        if (parsed.object.get("error")) |err_v| {
+            if (err_v != .null and parsed.object.get("choices") == null) {
+                const safe_body = try utf8safe.sanitizeDupe(alloc, response.body);
+                defer alloc.free(safe_body);
+                self.inner.provider_error.print("HTTP 200: {s}", .{safe_body});
+                if (isZaiQuotaExhausted(response.body)) return error.RateLimitError;
+                return error.InternalServerError;
+            }
+        }
         const cost = try self.inner.calculateCost(alloc, parsed);
         try models_mod.globalStats().add(alloc, cost);
 

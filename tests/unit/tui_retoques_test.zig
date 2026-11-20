@@ -585,3 +585,120 @@ test "extractRecentTailLines respeta sobrescritura con CR y preserva orden crono
     try testing.expectEqualStrings("100%", lines[0]);
     try testing.expectEqualStrings("tercera", lines[1]);
 }
+
+test "indicadores de terminal (OSC 9;4, OSC 7501 y OSC 2 con círculo animado) siguen ciclo activo/bloqueado/reposo/salida" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const app = try app_mod.ThriftyApp.init(a, .{
+        .rows = 24,
+        .cols = 80,
+        .cwd = "/tmp/proyecto-prueba",
+    });
+    defer app.deinit();
+
+    // Arranque en reposo: título base sin spinner ni barra activa.
+    try commitOnce(app);
+    const boot_delta = app.lastDeltaBytesForTesting();
+    try testing.expect(std.mem.indexOf(u8, boot_delta, "\x1b]2;thrifty · proyecto-prueba\x07") != null);
+    try testing.expect(std.mem.indexOf(u8, boot_delta, tui.render.osc_progress_indeterminate) == null);
+
+    // Segundo tick en reposo: 0 bytes (anti-flicker).
+    try commitOnce(app);
+    try testing.expectEqual(@as(usize, 0), app.lastDeltaBytesForTesting().len);
+
+    // Proceso activo: emite barra superior (OSC 9;4;3), estado working (OSC 7501)
+    // y círculo rotando en el título (◐ ◓ ◑ ◒).
+    app.thinking = true;
+    try app.syncTerminalChromeAtForTesting(0);
+    const t0 = app.lastDeltaBytesForTesting();
+    try testing.expect(std.mem.indexOf(u8, t0, tui.render.osc_progress_indeterminate) != null);
+    try testing.expect(std.mem.indexOf(u8, t0, tui.render.osc_program_status_working) != null);
+    try testing.expect(std.mem.indexOf(u8, t0, "\x1b]2;◐ thrifty · proyecto-prueba\x07") != null);
+
+    try app.syncTerminalChromeAtForTesting(160);
+    const t1 = app.lastDeltaBytesForTesting();
+    try testing.expect(std.mem.indexOf(u8, t1, tui.render.osc_progress_indeterminate) == null);
+    try testing.expect(std.mem.indexOf(u8, t1, "\x1b]2;◓ thrifty · proyecto-prueba\x07") != null);
+
+    try app.syncTerminalChromeAtForTesting(320);
+    try testing.expect(std.mem.indexOf(u8, app.lastDeltaBytesForTesting(), "\x1b]2;◑ thrifty · proyecto-prueba\x07") != null);
+
+    try app.syncTerminalChromeAtForTesting(480);
+    try testing.expect(std.mem.indexOf(u8, app.lastDeltaBytesForTesting(), "\x1b]2;◒ thrifty · proyecto-prueba\x07") != null);
+
+    // Keepalive a los 4 s para evitar el timeout de Ghostty (~15 s).
+    try app.syncTerminalChromeAtForTesting(4_000);
+    try testing.expect(std.mem.indexOf(u8, app.lastDeltaBytesForTesting(), tui.render.osc_progress_indeterminate) != null);
+
+    // En espera de aprobación: estado blocked + barra en pausa sin spinner girando.
+    app.awaiting_approval = true;
+    try app.syncTerminalChromeAtForTesting(4_160);
+    const blocked = app.lastDeltaBytesForTesting();
+    try testing.expect(std.mem.indexOf(u8, blocked, tui.render.osc_progress_paused) != null);
+    try testing.expect(std.mem.indexOf(u8, blocked, tui.render.osc_program_status_blocked) != null);
+    try testing.expect(std.mem.indexOf(u8, blocked, "\x1b]2;thrifty · proyecto-prueba\x07") != null);
+
+    // Al responder la aprobación, vuelve al modo activo.
+    app.awaiting_approval = false;
+    try app.syncTerminalChromeAtForTesting(4_320);
+    const resumed = app.lastDeltaBytesForTesting();
+    try testing.expect(std.mem.indexOf(u8, resumed, tui.render.osc_progress_indeterminate) != null);
+    try testing.expect(std.mem.indexOf(u8, resumed, tui.render.osc_program_status_working) != null);
+
+    // Al cerrar el proceso: limpia barra (OSC 9;4;0), estado idle (OSC 7501) y título limpio.
+    app.thinking = false;
+    try app.syncTerminalChromeAtForTesting(4_480);
+    const done = app.lastDeltaBytesForTesting();
+    try testing.expect(std.mem.indexOf(u8, done, tui.render.osc_progress_clear) != null);
+    try testing.expect(std.mem.indexOf(u8, done, tui.render.osc_program_status_idle) != null);
+    try testing.expect(std.mem.indexOf(u8, done, "\x1b]2;thrifty · proyecto-prueba\x07") != null);
+
+    // Siguiente tick en reposo: 0 bytes.
+    try app.syncTerminalChromeAtForTesting(4_640);
+    try testing.expectEqual(@as(usize, 0), app.lastDeltaBytesForTesting().len);
+
+    // Al salir: limpieza completa.
+    app.prepareInlineExit();
+    const exit_wire = app.lastDeltaBytesForTesting();
+    try testing.expect(std.mem.indexOf(u8, exit_wire, tui.render.osc_progress_clear) != null);
+    try testing.expect(std.mem.indexOf(u8, exit_wire, tui.render.osc_program_status_clear) != null);
+    try testing.expect(std.mem.indexOf(u8, exit_wire, tui.render.osc_title_clear) != null);
+}
+
+test "un turno real con submitText enciende y apaga barra y título de sesión en el wire" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const Wire = struct {
+        alloc: std.mem.Allocator,
+        bytes: std.ArrayList(u8) = .empty,
+        fn write(ctx: *anyopaque, data: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.bytes.appendSlice(self.alloc, data) catch {};
+        }
+    };
+    var wire: Wire = .{ .alloc = a };
+    const app = try app_mod.ThriftyApp.init(a, .{
+        .replies = &.{"listo"},
+        .rows = 24,
+        .cols = 80,
+        .frame_sink = .{ .ctx = &wire, .write = Wire.write },
+    });
+    defer app.deinit();
+
+    try commitOnce(app);
+    const before = wire.bytes.items.len;
+    try typeText(app, "Vinculación Smart Bebbia");
+    try app.ingestByte('\r');
+    const turn_wire = wire.bytes.items[before..];
+
+    const start_pos = std.mem.indexOf(u8, turn_wire, tui.render.osc_progress_indeterminate) orelse return error.MissingStartBar;
+    const end_pos = std.mem.lastIndexOf(u8, turn_wire, tui.render.osc_progress_clear) orelse return error.MissingClearBar;
+    try testing.expect(start_pos < end_pos);
+    try testing.expect(std.mem.indexOf(u8, turn_wire, tui.render.osc_program_status_working) != null);
+    try testing.expect(std.mem.indexOf(u8, turn_wire, tui.render.osc_program_status_idle) != null);
+    try testing.expect(std.mem.indexOf(u8, turn_wire[end_pos..], "\x1b]2;Vinculación Smart Bebbia\x07") != null);
+}

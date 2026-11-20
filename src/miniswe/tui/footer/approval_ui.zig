@@ -158,6 +158,87 @@ pub fn inlineApprovalPanelRowsForCommand(
     return generic_rows - 2 + projection.rows;
 }
 
+pub const PreparedInlineApprovalPanel = struct {
+    approval: ApprovalProjection,
+    width: u16,
+    generic_rows: u16,
+    encoded_label: text_utils.EncodedText,
+    inline_command: ?InlineCommandProjection,
+
+    pub fn deinit(self: *PreparedInlineApprovalPanel, alloc: Allocator) void {
+        self.encoded_label.deinit(alloc);
+        if (self.inline_command) |*proj| proj.deinit(alloc);
+    }
+};
+
+pub fn prepareInlineApprovalPanel(
+    alloc: Allocator,
+    approval: ApprovalProjection,
+    width: u16,
+    terminal_rows: u16,
+) !PreparedInlineApprovalPanel {
+    const generic_rows = approvalPanelRowsForTerminalRows(terminal_rows);
+    const request = approval.request;
+    var encoded_label = try text_utils.encodeTerminalSafe(
+        alloc,
+        request.label,
+        diff_mod.max_request_projection_bytes,
+    );
+    errdefer encoded_label.deinit(alloc);
+    const inline_command = try projectInlineCommand(alloc, request.label, request.command, width);
+    return .{
+        .approval = approval,
+        .width = width,
+        .generic_rows = generic_rows,
+        .encoded_label = encoded_label,
+        .inline_command = inline_command,
+    };
+}
+
+pub fn composePreparedInlineApprovalPanelRow(
+    alloc: Allocator,
+    prepared: PreparedInlineApprovalPanel,
+    row_index: u16,
+) !std.ArrayList(u8) {
+    if (prepared.inline_command) |projection| {
+        const action_row = approvalActionRowStart(prepared.generic_rows);
+        if (row_index < action_row) {
+            return composeApprovalPanelRowWithLabel(
+                alloc,
+                prepared.approval,
+                prepared.encoded_label.bytes,
+                prepared.width,
+                row_index,
+                prepared.generic_rows,
+            );
+        }
+        if (row_index < action_row + projection.rows) {
+            return composeInlineCommandRow(
+                alloc,
+                projection.encoded.bytes,
+                prepared.width,
+                row_index - action_row,
+            );
+        }
+        return composeApprovalPanelRowWithLabel(
+            alloc,
+            prepared.approval,
+            prepared.encoded_label.bytes,
+            prepared.width,
+            row_index - projection.rows + 1,
+            prepared.generic_rows,
+        );
+    }
+    return composeApprovalPanelRowWithLabel(
+        alloc,
+        prepared.approval,
+        prepared.encoded_label.bytes,
+        prepared.width,
+        row_index,
+        prepared.generic_rows,
+    );
+}
+
 pub fn composeInlineApprovalPanelRow(
     alloc: Allocator,
     approval: ApprovalProjection,
@@ -165,37 +246,9 @@ pub fn composeInlineApprovalPanelRow(
     terminal_rows: u16,
     row_index: u16,
 ) !std.ArrayList(u8) {
-    const generic_rows = approvalPanelRowsForTerminalRows(terminal_rows);
-    const request = approval.request;
-    var projection = (try projectInlineCommand(alloc, request.label, request.command, width)) orelse
-        return composeApprovalPanelRow(
-            alloc,
-            approval,
-            width,
-            row_index,
-            generic_rows,
-        );
-    defer projection.deinit(alloc);
-
-    const action_row = approvalActionRowStart(generic_rows);
-    if (row_index < action_row) {
-        return composeApprovalPanelRow(alloc, approval, width, row_index, generic_rows);
-    }
-    if (row_index < action_row + projection.rows) {
-        return composeInlineCommandRow(
-            alloc,
-            projection.encoded.bytes,
-            width,
-            row_index - action_row,
-        );
-    }
-    return composeApprovalPanelRow(
-        alloc,
-        approval,
-        width,
-        row_index - projection.rows + 1,
-        generic_rows,
-    );
+    var prepared = try prepareInlineApprovalPanel(alloc, approval, width, terminal_rows);
+    defer prepared.deinit(alloc);
+    return composePreparedInlineApprovalPanelRow(alloc, prepared, row_index);
 }
 
 fn approvalPanelRowsForTerminalRows(terminal_rows: u16) u16 {
@@ -1155,6 +1208,9 @@ fn composeFileApprovalChoiceRowWithBlocked(
     const label_width = display_width.visibleWidthIgnoringAnsi(label.items);
     if (label_width <= remaining) {
         try row.appendSlice(alloc, label.items);
+    } else if (std.mem.indexOfScalar(u8, label.items, 0x1b) != null) {
+        const clip_w: u16 = @intCast(@min(remaining, std.math.maxInt(u16)));
+        try row_text.appendClipped(alloc, &row, label.items, clip_w);
     } else {
         _ = try appendTerminalSafeClipped(
             alloc,
@@ -1215,8 +1271,10 @@ fn appendFileApprovalChoiceLabel(
                     "workspace file access for this session",
                 ),
                 .external_tree => |root_tail| {
+                    var encoded_tail = try text_utils.encodeTerminalSafe(alloc, root_tail, diff_mod.max_encoded_path_bytes);
+                    defer encoded_tail.deinit(alloc);
                     try out.appendSlice(alloc, "file changes under ");
-                    try out.appendSlice(alloc, root_tail);
+                    try out.appendSlice(alloc, encoded_tail.bytes);
                     try out.appendSlice(alloc, " for this session");
                 },
             }
@@ -1246,12 +1304,14 @@ fn appendFileApprovalAmendmentLabel(
             0 => {
                 try out.appendSlice(alloc, fileApprovalVerb(request));
                 try out.appendSlice(alloc, " once, ");
-                try appendApprovalPlaceholder(alloc, out, "and tell tx what to do next");
+                const used = display_width.visibleWidth(out.items);
+                try appendApprovalPlaceholder(alloc, out, "and tell tx what to do next", max_width -| used);
             },
             2 => {
                 try appendFileApprovalDenialLabel(alloc, out, request);
                 try out.appendSlice(alloc, ", ");
-                try appendApprovalPlaceholder(alloc, out, "and tell tx what to do differently");
+                const used = display_width.visibleWidth(out.items);
+                try appendApprovalPlaceholder(alloc, out, "and tell tx what to do differently", max_width -| used);
             },
             else => {},
         }
@@ -1296,9 +1356,11 @@ fn appendApprovalDraftToList(
     cursor: usize,
     max_width: usize,
 ) !void {
+    const safe = try text_utils.sanitizeTextWithCursor(alloc, draft, cursor);
+    defer if (safe.owned) alloc.free(safe.bytes);
     var writer = std.Io.Writer.Allocating.fromArrayList(alloc, out);
     errdefer out.* = writer.toArrayList();
-    try writeApprovalDraft(&writer.writer, draft, cursor, max_width);
+    try writeApprovalDraft(&writer.writer, safe.bytes, safe.cursor, max_width);
     out.* = writer.toArrayList();
 }
 
@@ -1306,9 +1368,11 @@ fn appendApprovalPlaceholder(
     alloc: Allocator,
     out: *std.ArrayList(u8),
     placeholder: []const u8,
+    max_width: usize,
 ) !void {
     var writer = std.Io.Writer.Allocating.fromArrayList(alloc, out);
-    try writeApprovalPlaceholder(&writer.writer, placeholder);
+    errdefer out.* = writer.toArrayList();
+    try writeApprovalPlaceholder(&writer.writer, placeholder, max_width);
     out.* = writer.toArrayList();
 }
 
@@ -1419,6 +1483,23 @@ fn appendSpaces(
 }
 
 pub fn composeApprovalPanelRow(alloc: Allocator, approval: ApprovalProjection, width: u16, row_index: u16, row_count: u16) !std.ArrayList(u8) {
+    var label = try text_utils.encodeTerminalSafe(
+        alloc,
+        approval.request.label,
+        diff_mod.max_request_projection_bytes,
+    );
+    defer label.deinit(alloc);
+    return composeApprovalPanelRowWithLabel(alloc, approval, label.bytes, width, row_index, row_count);
+}
+
+fn composeApprovalPanelRowWithLabel(
+    alloc: Allocator,
+    approval: ApprovalProjection,
+    safe_label: []const u8,
+    width: u16,
+    row_index: u16,
+    row_count: u16,
+) !std.ArrayList(u8) {
     if (approvalChoiceIndexForPanelRow(row_index, row_count)) |choice| {
         if (approval.amendmentChoice() == choice) {
             return composeApprovalAmendmentPanelRow(alloc, approval, choice, width);
@@ -1426,15 +1507,8 @@ pub fn composeApprovalPanelRow(alloc: Allocator, approval: ApprovalProjection, w
     }
 
     var buf: [row_text.max_top_row_len]u8 = undefined;
-    const raw_label = approval.request.label;
-    var label = try text_utils.encodeTerminalSafe(
-        alloc,
-        raw_label,
-        diff_mod.max_request_projection_bytes,
-    );
-    defer label.deinit(alloc);
     if (row_index == 0) {
-        return composeApprovalHeaderRow(alloc, approval, label.bytes, width);
+        return composeApprovalHeaderRow(alloc, approval, safe_label, width);
     }
     if (approvalActionRowIndex(row_index, row_count)) {
         var preview = if (approval.request.tool_arguments_preview) |raw_preview|
@@ -1450,7 +1524,7 @@ pub fn composeApprovalPanelRow(alloc: Allocator, approval: ApprovalProjection, w
         defer action_line.deinit();
         try writeApprovalActionLine(
             &action_line.writer,
-            label.bytes,
+            safe_label,
             if (preview) |value| value.bytes else null,
             width,
         );
@@ -1478,7 +1552,7 @@ pub fn composeApprovalPanelRow(alloc: Allocator, approval: ApprovalProjection, w
     const line = buildApprovalPanelLineWithLabel(
         buf[0..],
         approval,
-        label.bytes,
+        safe_label,
         row_index,
         row_count,
         width,
@@ -1578,16 +1652,19 @@ fn composeApprovalAmendmentPanelRow(
     const draft = approval.draftForChoice(choice);
     const choice_prefix = approvalChoicePrefix(choice);
     try raw.writer.writeAll(choice_prefix);
+    const input_width = @as(usize, width) -|
+        (display_width.visibleWidth("  ❯ ") +
+            display_width.visibleWidth(choice_prefix));
     if (draft.len == 0) {
-        try writeApprovalPlaceholder(&raw.writer, approvalAmendmentPlaceholder(choice));
+        try writeApprovalPlaceholder(&raw.writer, approvalAmendmentPlaceholder(choice), input_width);
     } else {
+        const safe = try text_utils.sanitizeTextWithCursor(alloc, draft, approval.draftCursorForChoice(choice));
+        defer if (safe.owned) alloc.free(safe.bytes);
         try writeApprovalDraft(
             &raw.writer,
-            draft,
-            approval.draftCursorForChoice(choice),
-            @as(usize, width) -|
-                (display_width.visibleWidth("  ❯ ") +
-                    display_width.visibleWidth(choice_prefix)),
+            safe.bytes,
+            safe.cursor,
+            input_width,
         );
     }
     try raw.writer.writeAll(ui_render.reset_style);
@@ -1666,30 +1743,34 @@ fn writeApprovalDraft(
     const window = approvalDraftWindow(draft, cursor, max_width);
     if (!window.cursor_visible) return;
 
-    try writer.writeAll(window.before);
+    try text_utils.writeTerminalSafePreservingZwj(writer, window.before);
     try writer.writeAll("\x1b[7m");
     if (window.cursor_unit.len > 0) {
-        try writer.writeAll(window.cursor_unit);
+        try text_utils.writeTerminalSafePreservingZwj(writer, window.cursor_unit);
     } else {
         try writer.writeByte(' ');
     }
     try writer.writeAll(ui_render.reset_style);
     if (window.after.len > 0) {
         try writer.writeAll(ui_render.tag_style);
-        try writer.writeAll(window.after);
+        try text_utils.writeTerminalSafePreservingZwj(writer, window.after);
     }
 }
 
-fn writeApprovalPlaceholder(writer: *std.Io.Writer, placeholder: []const u8) !void {
-    if (placeholder.len == 0) return;
+fn writeApprovalPlaceholder(writer: *std.Io.Writer, placeholder: []const u8, max_width: usize) !void {
+    if (placeholder.len == 0 or max_width == 0) return;
+    const clipped = display_width.prefixByWidth(placeholder, max_width);
+    if (clipped.len == 0) return;
+    const first_len = @min(display_width.displayUnitAt(clipped, 0).byte_len, clipped.len);
+    if (first_len == 0) return;
     try writer.writeAll(ui_render.reset_style);
     try writer.writeAll(ui_render.statusline_style);
     try writer.writeAll("\x1b[7m");
-    try writer.writeByte(placeholder[0]);
+    try writer.writeAll(clipped[0..first_len]);
     try writer.writeAll(ui_render.reset_style);
-    if (placeholder.len > 1) {
+    if (clipped.len > first_len) {
         try writer.writeAll(ui_render.statusline_style);
-        try writer.writeAll(placeholder[1..]);
+        try writer.writeAll(clipped[first_len..]);
     }
 }
 

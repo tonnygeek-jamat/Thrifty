@@ -306,11 +306,11 @@ const Lexer = struct {
         return .{ .text = try buf.toOwnedSlice(self.alloc), .quoted = quoted };
     }
 
-    /// `${…}` tal cual (sin anidar sustituciones de comandos).
+    /// `${…}` tal cual (sin anidar sustituciones de comandos ni asignaciones `${VAR=...}`).
     fn copyBraced(self: *Lexer, buf: *std.ArrayList(u8)) LexError!void {
         const close = std.mem.indexOfScalarPos(u8, self.src, self.i + 2, '}') orelse return error.Unsupported;
         const inner = self.src[self.i .. close + 1];
-        if (std.mem.indexOfAny(u8, inner, "`") != null or std.mem.indexOf(u8, inner, "$(") != null) return error.Unsupported;
+        if (std.mem.indexOfAny(u8, inner, "`=") != null or std.mem.indexOf(u8, inner, "$(") != null) return error.Unsupported;
         try buf.appendSlice(self.alloc, inner);
         self.i = close + 1;
     }

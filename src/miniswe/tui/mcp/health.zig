@@ -280,6 +280,16 @@ pub fn publishCandidateForDecision(decision: StartupDecision) bool {
     return decision != .blocked;
 }
 
+fn writeTerminalSafeBounded(alloc: Allocator, writer: *std.Io.Writer, raw: []const u8, limit: usize) !void {
+    var encoded = try text_utils.encodeTerminalSafe(alloc, raw, limit);
+    defer encoded.deinit(alloc);
+    try writer.writeAll(encoded.bytes);
+}
+
+fn safeStr(alloc: Allocator, raw: []const u8, limit: usize) !text_utils.EncodedText {
+    return text_utils.encodeTerminalSafe(alloc, raw, limit);
+}
+
 pub fn render(alloc: Allocator, snapshot: Snapshot) ![]u8 {
     if (snapshot.servers.len == 0 and snapshot.configuration_issues.len == 0) {
         return alloc.dupe(u8, "No MCP servers configured.\n");
@@ -292,11 +302,14 @@ pub fn render(alloc: Allocator, snapshot: Snapshot) ![]u8 {
             if (snapshot.servers.len == 1) "server" else "servers",
         });
     }
+
     for (snapshot.servers) |server| {
+        var cfg_name = try safeStr(alloc, server.configured_name, 128);
+        defer cfg_name.deinit(alloc);
         try out.writer.print(
             "  {s} source={s} scope={s} policy={s} transport={s} state={s} auth={s} status={s}\n",
             .{
-                server.configured_name,
+                cfg_name.bytes,
                 @tagName(server.source),
                 @tagName(server.scope),
                 if (server.required) "required" else "optional",
@@ -309,12 +322,18 @@ pub fn render(alloc: Allocator, snapshot: Snapshot) ![]u8 {
         if (server.workspace_admission) |admission| {
             try out.writer.print("    admission={s}\n", .{@tagName(admission)});
         }
+        var neg_name = try safeStr(alloc, server.negotiated_name orelse "unavailable", 128);
+        defer neg_name.deinit(alloc);
+        var neg_ver = try safeStr(alloc, server.negotiated_version orelse "unavailable", 128);
+        defer neg_ver.deinit(alloc);
+        var proto_ver = try safeStr(alloc, server.protocol_version orelse "unavailable", 128);
+        defer proto_ver.deinit(alloc);
         try out.writer.print(
             "    negotiated_name={s} negotiated_version={s} protocol={s}\n",
             .{
-                server.negotiated_name orelse "unavailable",
-                server.negotiated_version orelse "unavailable",
-                server.protocol_version orelse "unavailable",
+                neg_name.bytes,
+                neg_ver.bytes,
+                proto_ver.bytes,
             },
         );
         try out.writer.writeAll("    tools=");
@@ -336,12 +355,18 @@ pub fn render(alloc: Allocator, snapshot: Snapshot) ![]u8 {
             .{if (server.last_successful_discovery_ms == null) "pending" else "completed"},
         );
         try out.writer.writeByte('\n');
-        if (server.failure) |failure| try out.writer.print("    failure={s}\n", .{failure});
+        if (server.failure) |failure| {
+            try out.writer.writeAll("    failure=");
+            try writeTerminalSafeBounded(alloc, &out.writer, failure, 512);
+            try out.writer.writeByte('\n');
+        }
     }
     if (snapshot.configuration_issues.len > 0) {
         try out.writer.writeAll("Project MCP configuration errors:\n");
         for (snapshot.configuration_issues) |issue| {
-            try out.writer.print("  {s}\n", .{issue.message});
+            try out.writer.writeAll("  ");
+            try writeTerminalSafeBounded(alloc, &out.writer, issue.message, 512);
+            try out.writer.writeByte('\n');
         }
     }
     return out.toOwnedSlice();
@@ -405,7 +430,9 @@ pub fn renderSummary(alloc: Allocator, snapshot: Snapshot) ![]u8 {
         },
     );
     if (first_auth_server) |name| {
-        try out.writer.print(" Run /mcp auth {s} --open.", .{name});
+        try out.writer.writeAll(" Run /mcp auth ");
+        try writeTerminalSafeBounded(alloc, &out.writer, name, 128);
+        try out.writer.writeAll(" --open.");
     }
     if (pending_count > 0) {
         try out.writer.writeAll(" Pending approval: ");

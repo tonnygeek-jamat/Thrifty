@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 const debug_trace = @import("../shared/debug_trace.zig");
 const display_width = @import("../shared/display_width.zig");
 const shared_theme = @import("../shared/theme.zig");
+const thrifty_theme = @import("../shared/thrifty_theme.zig");
 const types = @import("../shared/types.zig");
 const HistoryTurn = types.HistoryTurn;
 const FinishedPrompt = types.FinishedPrompt;
@@ -203,16 +204,22 @@ pub const AssistantPacer = struct {
     pub fn pause(_: *AssistantPacer, _: i128) void {}
 
     pub fn rethemeInlineCode(self: *AssistantPacer, light: bool) void {
-        const from = shared_theme.builtin(!light).inline_code_open;
-        const to = shared_theme.builtin(light).inline_code_open;
-        // The rewrite is in place, so both builtin opens must be the same length.
+        const from_fx = shared_theme.builtin(!light).inline_code_open;
+        const to_fx = shared_theme.builtin(light).inline_code_open;
+        const from_th = thrifty_theme.builtin(!light).inline_code_open;
+        const to_th = thrifty_theme.builtin(light).inline_code_open;
+        // Both opens are rewritten in place, so each pair must match byte length.
         comptime std.debug.assert(shared_theme.fx_dark.inline_code_open.len == shared_theme.fx_light.inline_code_open.len);
+        comptime std.debug.assert(thrifty_theme.thrifty_dark.inline_code_open.len == thrifty_theme.thrifty_light.inline_code_open.len);
 
         var index: usize = 0;
-        while (index + from.len <= self.pending.items.len) {
-            if (std.mem.startsWith(u8, self.pending.items[index..], from)) {
-                @memcpy(self.pending.items[index..][0..to.len], to);
-                index += to.len;
+        while (index < self.pending.items.len) {
+            if (index + from_fx.len <= self.pending.items.len and std.mem.startsWith(u8, self.pending.items[index..], from_fx)) {
+                @memcpy(self.pending.items[index..][0..to_fx.len], to_fx);
+                index += to_fx.len;
+            } else if (index + from_th.len <= self.pending.items.len and std.mem.startsWith(u8, self.pending.items[index..], from_th)) {
+                @memcpy(self.pending.items[index..][0..to_th.len], to_th);
+                index += to_th.len;
             } else {
                 index += 1;
             }

@@ -22,6 +22,18 @@ pub fn parseMode(s: ?[]const u8) error{InvalidCacheControlMode}!?Mode {
 /// llevan el mismo TTL.
 threadlocal var marker_ttl: ?[]const u8 = null;
 
+/// Apaga los puntos de cache de los requests que este hilo arme a partir de
+/// ahora (y quita los que los mensajes ya traigan). Es para peticiones de un
+/// solo uso —el resumen de una compactación que va como transcripción—: un
+/// punto en ellas hace que el proveedor ESCRIBA en cache (más caro que la
+/// entrada normal) un prefijo que nadie vuelve a pedir. Quien lo apaga lo
+/// vuelve a encender al terminar su request.
+threadlocal var markers_off: bool = false;
+
+pub fn setMarkersOff(off: bool) void {
+    markers_off = off;
+}
+
 fn ephemeral(alloc: std.mem.Allocator) std.mem.Allocator.Error!Value {
     var o: std.json.ObjectMap = .empty;
     try o.put(alloc, "type", .{ .string = "ephemeral" });
@@ -74,15 +86,25 @@ fn clearCacheControl(alloc: std.mem.Allocator, entry: *Value) std.mem.Allocator.
     if (entry.* == .object) {
         const content_ptr = entry.object.getPtr("content");
         if (content_ptr) |cp| {
-            if (cp.* == .array and cp.array.items.len > 0) {
-                if (cp.array.items[0] == .object) {
-                    _ = cp.array.items[0].object.orderedRemove("cache_control");
+            if (cp.* == .array) {
+                for (cp.array.items) |*item| {
+                    if (item.* == .object) {
+                        _ = item.object.orderedRemove("cache_control");
+                    }
                 }
             }
         }
         _ = entry.object.orderedRemove("cache_control");
     }
     _ = alloc;
+}
+
+fn isEmptyTextBlock(item: Value) bool {
+    if (item != .object) return false;
+    const t_kind = item.object.get("type") orelse return false;
+    if (t_kind != .string or !std.mem.eql(u8, t_kind.string, "text")) return false;
+    const text = item.object.get("text") orelse return true;
+    return text == .string and text.string.len == 0;
 }
 
 fn isSystemEntry(entry: Value) bool {
@@ -109,36 +131,53 @@ fn contentText(entry: Value) ?[]const u8 {
 
 fn setCacheControlOnEntry(alloc: std.mem.Allocator, entry: *Value) std.mem.Allocator.Error!void {
     if (entry.* != .object) return;
+    const role = entry.object.get("role");
+    const is_tool = role != null and role.? == .string and std.mem.eql(u8, role.?.string, "tool");
     const content = entry.object.get("content") orelse {
         try entry.object.put(alloc, "cache_control", try ephemeral(alloc));
         return;
     };
+    if (is_tool) {
+        if (content == .array) {
+            const cp = entry.object.getPtr("content").?;
+            for (cp.array.items) |*item| {
+                if (item.* == .object) {
+                    _ = item.object.orderedRemove("cache_control");
+                }
+            }
+        }
+        try entry.object.put(alloc, "cache_control", try ephemeral(alloc));
+        return;
+    }
     if (content == .null) {
         try entry.object.put(alloc, "cache_control", try ephemeral(alloc));
         return;
     }
     if (content != .array) {
+        const text = contentText(entry.*) orelse "";
+        if (text.len == 0) {
+            try entry.object.put(alloc, "cache_control", try ephemeral(alloc));
+            return;
+        }
         var block: std.json.ObjectMap = .empty;
         try block.put(alloc, "type", .{ .string = "text" });
-        try block.put(alloc, "text", .{ .string = try alloc.dupe(u8, contentText(entry.*) orelse "") });
+        try block.put(alloc, "text", .{ .string = try alloc.dupe(u8, text) });
         try block.put(alloc, "cache_control", try ephemeral(alloc));
         var arr = std.json.Array.init(alloc);
         try arr.append(.{ .object = block });
         try entry.object.put(alloc, "content", .{ .array = arr });
-    } else {
-        const cp = entry.object.getPtr("content").?;
-        if (cp.array.items.len > 0 and cp.array.items[0] == .object) {
-            try cp.array.items[0].object.put(alloc, "cache_control", try ephemeral(alloc));
+        return;
+    }
+    const cp = entry.object.getPtr("content").?;
+    var i: usize = cp.array.items.len;
+    while (i > 0) {
+        i -= 1;
+        if (cp.array.items[i] == .object and !isEmptyTextBlock(cp.array.items[i])) {
+            try cp.array.items[i].object.put(alloc, "cache_control", try ephemeral(alloc));
+            return;
         }
     }
-    const role = entry.object.get("role");
-    if (role != null and role.? == .string and std.mem.eql(u8, role.?.string, "tool")) {
-        const cp = entry.object.getPtr("content").?;
-        if (cp.array.items.len > 0 and cp.array.items[0] == .object) {
-            _ = cp.array.items[0].object.orderedRemove("cache_control");
-        }
-        try entry.object.put(alloc, "cache_control", try ephemeral(alloc));
-    }
+    try entry.object.put(alloc, "cache_control", try ephemeral(alloc));
 }
 
 /// `setCacheControl` con TTL explícito en los marcadores (null = 5 min).
@@ -164,6 +203,14 @@ pub fn setCacheControl(
         var out = try alloc.alloc(Value, messages.len);
         for (messages, 0..) |m, i| out[i] = m;
         return out;
+    }
+    if (markers_off) {
+        var clean = try alloc.alloc(Value, messages.len);
+        for (messages, 0..) |m, i| {
+            clean[i] = try serialize.deepCopy(alloc, m);
+            try clearCacheControl(alloc, &clean[i]);
+        }
+        return clean;
     }
     var out: std.ArrayList(Value) = .empty;
     var i: usize = messages.len;

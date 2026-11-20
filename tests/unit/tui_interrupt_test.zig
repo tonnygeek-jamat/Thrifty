@@ -3,9 +3,12 @@
 //! Esc (un solo toque, como pi) cancela YA: corta el comando en curso, cierra
 //! el turno y deja el historial válido (cada tool_call con su resultado) para
 //! seguir conversando. Lo que estaba en la cola vuelve al composer (pi/maka).
-//! Enter con el turno en vuelo es STEERING: el mensaje entra al historial en
-//! el siguiente boundary de herramientas, antes del próximo request, sin
-//! saltarse comandos (pi, maka y fx coinciden), envuelto en <user_steering>.
+//! Enter con el turno en vuelo ENCOLA el mensaje (contrato prompt-queue,
+//! registro #59): espera a la vista y sale al cerrar el turno. Un segundo
+//! Enter con el composer vacío es «enviar ya», el STEERING de siempre: el
+//! mensaje entra al historial en el siguiente boundary de herramientas, antes
+//! del próximo request, sin saltarse comandos (pi, maka y fx coinciden),
+//! envuelto en <user_steering>.
 const std = @import("std");
 const tui = @import("miniswe").tui;
 const app_mod = tui.app;
@@ -204,7 +207,7 @@ test "steering: el mensaje entra en el boundary de herramientas y el turno sigue
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    var hook = TypeWhileRunning{ .bytes = "usa python mejor\r" };
+    var hook = TypeWhileRunning{ .bytes = "usa python mejor\r\r" };
     var app = try app_mod.ThriftyApp.init(alloc, .{
         .reply_values = &.{
             try toolcallReplyMulti(alloc, &.{ "sleep 1; echo paso1", "echo paso1b" }),
@@ -320,7 +323,7 @@ test "steering mientras el modelo piensa: corta la respuesta y la vuelve a pedir
         .model_name = "openai/gpt-test",
         .cost_tracking = "ignore_errors",
     }, null, .{ .transport = .{ .ctx = &tt, .call = ThinkingTransport.call } });
-    var hook = TypeWhileThinking{ .transport = &tt, .bytes = "usa python mejor\r" };
+    var hook = TypeWhileThinking{ .transport = &tt, .bytes = "usa python mejor\r\r" };
     var app = try app_mod.ThriftyApp.init(alloc, .{
         .model = .{ .litellm = m },
         .env = .{ .local = try root.environments.local.LocalEnvironment.init(alloc, .{}) },

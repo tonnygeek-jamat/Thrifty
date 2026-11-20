@@ -1127,3 +1127,59 @@ test "politica-reintentos: el POST lee Retry-After de la cabecera y el GET sigue
     try testing.expectEqual(@as(u16, 200), redir.status);
     try testing.expectEqualStrings("ok", redir.body);
 }
+
+test "ruteo DeepSeek directo: bare/prefijado usa DEEPSEEK_API_KEY y off envia thinking disabled" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const msgs = try userMessages(a);
+    var ib = exceptions.InterruptBuffer{};
+
+    // Sin DEEPSEEK_API_KEY (ni aunque exista OPENAI_API_BASE), deepseek-flash y deepseek-v4.1-flash
+    // van al endpoint de DeepSeek y cortan nombrando DEEPSEEK_API_KEY antes de tocar la red.
+    var no_ds_key = try helpers.makeEnv(a, &.{
+        .{ "OPENAI_API_KEY", "sk-openai" },
+        .{ "OPENAI_API_BASE", "https://api.kimi.com/coding/v1" },
+    });
+    for ([_][]const u8{ "deepseek-flash", "deepseek-v4.1-flash", "deepseek/deepseek-flash" }) |name| {
+        const r = routes.resolve(name, &no_ds_key);
+        try testing.expectEqualStrings(models.model_registry.deepseek_default_base, r.base);
+        try testing.expectEqualStrings("DEEPSEEK_API_KEY", r.key_env);
+        try testing.expect(routes.isKnownName(name));
+
+        var ft = SeqTransport{ .steps = &.{.{ .status = 200, .body = VALID_CHAT }} };
+        const m = try litellm.LitellmModel.init(a, .{ .model_name = name, .cost_tracking = "ignore_errors", .search_tool = .bash }, &no_ds_key, ft.runtime());
+        try testing.expectError(error.MissingApiKey, m.query(a, msgs, &ib));
+        try testing.expectEqual(@as(usize, 0), ft.calls);
+        try testing.expectEqualStrings("falta DEEPSEEK_API_KEY para DeepSeek", m.lastProviderErrorText());
+    }
+
+    // Con DEEPSEEK_API_KEY y /effort off → envía thinking: {"type":"disabled"} sin reasoning_effort:"off".
+    var ds_env = try helpers.makeEnv(a, &.{.{ "DEEPSEEK_API_KEY", "ds-key" }});
+    var ft_off = SeqTransport{ .steps = &.{.{ .status = 200, .body = VALID_CHAT }} };
+    const off_kwargs = try helpers.parseJson(a, "{\"reasoning_effort\":\"off\"}");
+    const m_off = try litellm.LitellmModel.init(a, .{
+        .model_name = "deepseek-flash",
+        .model_kwargs = off_kwargs,
+        .cost_tracking = "ignore_errors",
+        .search_tool = .bash,
+    }, &ds_env, ft_off.runtime());
+    _ = try m_off.query(a, msgs, &ib);
+    try testing.expectEqual(@as(usize, 1), ft_off.calls);
+    try testing.expectEqualStrings(models.model_registry.deepseek_default_base ++ "/chat/completions", ft_off.last.?.url);
+    try testing.expect(std.mem.indexOf(u8, ft_off.last.?.body, "\"thinking\": {\"type\": \"disabled\"}") != null);
+    try testing.expect(std.mem.indexOf(u8, ft_off.last.?.body, "\"reasoning_effort\"") == null);
+
+    // Con effort high → envía reasoning_effort:"high" sin thinking disabled.
+    var ft_high = SeqTransport{ .steps = &.{.{ .status = 200, .body = VALID_CHAT }} };
+    const high_kwargs = try helpers.parseJson(a, "{\"reasoning_effort\":\"high\"}");
+    const m_high = try litellm.LitellmModel.init(a, .{
+        .model_name = "deepseek/deepseek-flash",
+        .model_kwargs = high_kwargs,
+        .cost_tracking = "ignore_errors",
+        .search_tool = .bash,
+    }, &ds_env, ft_high.runtime());
+    _ = try m_high.query(a, msgs, &ib);
+    try testing.expect(std.mem.indexOf(u8, ft_high.last.?.body, "\"reasoning_effort\": \"high\"") != null);
+    try testing.expect(std.mem.indexOf(u8, ft_high.last.?.body, "\"thinking\"") == null);
+}

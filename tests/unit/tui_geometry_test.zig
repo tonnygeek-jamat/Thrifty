@@ -637,3 +637,60 @@ test "terminal <= 4 filas muestra aviso y recupera al agrandar" {
     try testing.expect(std.mem.indexOf(u8, app.lastDeltaBytesForTesting(), "\x1b[H\x1b[J") != null);
     try testing.expect(std.mem.indexOf(u8, app.lastDeltaBytesForTesting(), "\x1b[6;1H") != null);
 }
+
+test "el composer no recorta a 4 renglones cuando el transcript llega a content_bottom" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var app = try app_mod.ThriftyApp.init(alloc, .{
+        .rows = 24,
+        .cols = 80,
+        .cwd = "/tmp/proyecto-prueba",
+    });
+    defer app.deinit();
+
+    // Avanza el transcript más allá de content_bottom (24 - 4 = 20) para que
+    // shell.cursor_row quede clavado en content_bottom como tras un turno real.
+    var i: usize = 0;
+    while (i < 30) : (i += 1) {
+        try app.shell.writeTranscript(alloc, &app.metrics, "respuesta\n", true);
+    }
+    try commitOnce(app);
+
+    // 8 renglones sin picker ni cola: antes footer_extra_rows quedaba null y
+    // pushFooterBandRow tiraba de la línea 5 en adelante + la statusline.
+    for (1..9) |n| {
+        const line = try std.fmt.allocPrint(alloc, "p{d}", .{n});
+        try typeText(app, line);
+        if (n < 8) try typeText(app, "\x1b\r");
+    }
+
+    const planner = app.footerPlannerInput();
+    try testing.expectEqual(@as(?u16, 7), planner.footer_extra_rows);
+    try testing.expectEqual(@as(u16, 8), planner.total_lines);
+
+    var footer = try app.renderFooter();
+    defer footer.deinit(alloc);
+    // 1 top_divider + 8 filas de input + 1 bottom_divider + 1 statusline = 11.
+    try testing.expectEqual(@as(usize, 11), footer.rows.items.len);
+    for (1..9) |n| {
+        const expected = try std.fmt.allocPrint(alloc, "p{d}", .{n});
+        var found = false;
+        for (footer.rows.items) |r| {
+            if (std.mem.indexOf(u8, r.text.items, expected) != null) {
+                found = true;
+                break;
+            }
+        }
+        try testing.expect(found);
+    }
+
+    try commitOnce(app);
+    const frame = app.frameBytes();
+    for (1..9) |n| {
+        const expected = try std.fmt.allocPrint(alloc, "p{d}", .{n});
+        try testing.expect(std.mem.indexOf(u8, frame, expected) != null);
+    }
+    try testing.expect(std.mem.indexOf(u8, frame, "proyecto-prueba") != null);
+    try testing.expect(std.mem.indexOf(u8, frame, "\x1b[22;5H") != null);
+}

@@ -11,6 +11,8 @@
 //! - Esc durante la espera cancela («reintento automático cancelado») y el
 //!   turno siguiente funciona;
 //! - agotada la ventana, el turno se cierra diciendo cuántos reintentos hubo.
+//! - (cola de mensajes, 2026-11-13) un mensaje encolado durante la espera no
+//!   la corta: sale al cerrar el turno; «enviar ya» sí la corta.
 const std = @import("std");
 const builtin = @import("builtin");
 const helpers = @import("test_helpers");
@@ -292,4 +294,96 @@ test "con la ventana apagada (0) el turno se cierra como antes" {
     try testing.expect(has(text, "API: TimeoutError (sin respuesta en 1s) — el turno se cerró; reintenta"));
     try testing.expect(!has(text, "reintento automático"));
     try testing.expectEqual(@as(usize, 2), try fx.server.posts(alloc));
+}
+
+/// Teclea `bytes` en cuanto empieza la espera de un reintento automático.
+const TypeDuringWait = struct {
+    app: *tui.app.ThriftyApp = undefined,
+    io: std.Io,
+    bytes: []const u8,
+    typed_at_ms: i64 = 0,
+
+    fn poll(ctx: *anyopaque) bool {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        if (self.typed_at_ms != 0 or self.app.auto_retry_until_ms == 0) return false;
+        self.typed_at_ms = nowMs(self.io);
+        self.app.handleTurnInput(self.bytes);
+        return false;
+    }
+};
+
+fn commitOnce(app: *tui.app.ThriftyApp) !void {
+    var should_exit = false;
+    const cb = app.callbacks(&should_exit);
+    try cb.commit_frame(cb.ctx);
+}
+
+test "un mensaje encolado durante la espera del reintento no la corta y sale al cerrar el turno" {
+    if (!supports_shell) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var threaded = std.Io.Threaded.init(alloc, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var fx = try Fixture.init(alloc, io, &tmp, 21865, 2);
+    defer fx.deinit();
+    // Espera base de 4 s.
+    const app = try fx.app(600, 4, null);
+    defer app.deinit();
+    var hook = TypeDuringWait{ .app = app, .io = io, .bytes = "después revisa el log\r" };
+    app.opts.cancel_hook = TypeDuringWait.poll;
+    app.opts.cancel_ctx = &hook;
+
+    try submit(app, "hola");
+    try testing.expect(hook.typed_at_ms != 0);
+    // La espera corrió entera aunque había un mensaje en cola.
+    try testing.expect(nowMs(io) - hook.typed_at_ms >= 3_500);
+    const text = try app.transcriptTextForTesting(alloc);
+    try testing.expect(has(text, "reintento automático 1 en 4s"));
+    try testing.expect(has(text, "respuesta-tras-timeout"));
+    try testing.expect(!has(text, "después revisa el log"));
+    try testing.expectEqual(@as(usize, 3), try fx.server.posts(alloc));
+    try testing.expectEqual(@as(usize, 1), app.steeringCountForTesting());
+
+    // Al cerrar el turno, el mensaje sale como un prompt nuevo.
+    try commitOnce(app);
+    try testing.expectEqual(@as(usize, 0), app.steeringCountForTesting());
+    try testing.expectEqual(@as(usize, 4), try fx.server.posts(alloc));
+    try testing.expect(has(try app.transcriptTextForTesting(alloc), "después revisa el log"));
+}
+
+test "«enviar ya» durante la espera del reintento la corta" {
+    if (!supports_shell) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var threaded = std.Io.Threaded.init(alloc, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var fx = try Fixture.init(alloc, io, &tmp, 21866, 2);
+    defer fx.deinit();
+    // Espera base de 30 s: sin el corte, el test tardaría medio minuto.
+    const app = try fx.app(600, 30, null);
+    defer app.deinit();
+    var hook = TypeDuringWait{ .app = app, .io = io, .bytes = "mejor prueba otra cosa\r\r" };
+    app.opts.cancel_hook = TypeDuringWait.poll;
+    app.opts.cancel_ctx = &hook;
+
+    try submit(app, "hola");
+    try testing.expect(hook.typed_at_ms != 0);
+    try testing.expect(nowMs(io) - hook.typed_at_ms < 10_000);
+    const text = try app.transcriptTextForTesting(alloc);
+    try testing.expect(has(text, "reintento automático 1 en 30s"));
+    try testing.expect(has(text, "mejor prueba otra cosa"));
+    try testing.expect(has(text, "respuesta-tras-timeout"));
+    try testing.expect(!has(text, "el turno se cerró"));
+    try testing.expectEqual(@as(usize, 3), try fx.server.posts(alloc));
+    try testing.expectEqual(@as(usize, 0), app.steeringCountForTesting());
 }

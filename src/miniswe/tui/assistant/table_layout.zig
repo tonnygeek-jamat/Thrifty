@@ -692,6 +692,58 @@ pub fn hardWrapStyled(arena: Allocator, text: []const u8, width: usize) ![]const
     return out.items;
 }
 
+/// Como `hardWrapStyled`, para una línea de COMANDO: el corte cae en el
+/// último espacio que cabe, esté donde esté (un argumento o una URL no se
+/// parten si podían pasar enteros al renglón siguiente). El espacio se queda
+/// al final del renglón que termina: no se pierde ni se agrega ningún
+/// carácter. Sin espacios donde cortar, justo después del último separador
+/// (`/ _ - . :`) de la segunda mitad; y si tampoco, en el ancho.
+pub fn commandWrapStyled(arena: Allocator, text: []const u8, width: usize) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var state: StyleState = .{};
+    var rest = text;
+    while (true) {
+        var piece = display_width.prefixByWidthIgnoringAnsi(rest, @max(width, 1));
+        if (!hasContent(piece)) piece = firstUnit(rest);
+        if (piece.len < rest.len and hasContent(rest[piece.len..])) {
+            if (lastBreakableSpace(piece)) |space| {
+                piece = piece[0 .. space + 1];
+            } else if (lastSeparatorEnd(piece)) |end| {
+                if (display_width.visibleWidthIgnoringAnsi(piece[0..end]) * 2 >= width) piece = piece[0..end];
+            }
+        }
+        // Los escapes que siguen pegados al corte van con este renglón.
+        var end = piece.len;
+        while (end < rest.len and rest[end] == 0x1b) end = display_width.ansiSequenceEnd(rest, end);
+        piece = rest[0..end];
+        try out.append(arena, try styledLine(arena, &state, piece, piece));
+        rest = rest[piece.len..];
+        if (!hasContent(rest)) break;
+    }
+    return out.items;
+}
+
+/// Posición del último espacio de `text` que tiene una palabra delante (la
+/// sangría del principio no es lugar de corte) y no cae dentro de un escape.
+fn lastBreakableSpace(text: []const u8) ?usize {
+    var found: ?usize = null;
+    var seen_word = false;
+    var i: usize = 0;
+    while (i < text.len) {
+        if (text[i] == 0x1b) {
+            i = @max(display_width.ansiSequenceEnd(text, i), i + 1);
+            continue;
+        }
+        if (text[i] == ' ') {
+            if (seen_word) found = i;
+        } else {
+            seen_word = true;
+        }
+        i += 1;
+    }
+    return found;
+}
+
 /// Si a `text` le queda algo que no sea una secuencia de escape (se mira
 /// solo hasta el primer byte de texto).
 fn hasContent(text: []const u8) bool {

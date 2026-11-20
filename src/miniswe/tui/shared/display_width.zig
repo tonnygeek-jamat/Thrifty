@@ -209,7 +209,8 @@ pub noinline fn suffixByWidth(text: []const u8, max_width: usize) []const u8 {
     var i: usize = 0;
     while (i < text.len and remaining > max_width) {
         const unit = displayUnitAt(text, i);
-        remaining -= unit.cell_width;
+        if (unit.byte_len == 0) break;
+        remaining -|= unit.cell_width;
         i += unit.byte_len;
     }
     return text[i..];
@@ -232,7 +233,8 @@ pub noinline fn suffixByWidthIgnoringAnsi(text: []const u8, max_width: usize) []
             continue;
         }
         const unit = displayUnitAt(text, i);
-        remaining -= unit.cell_width;
+        if (unit.byte_len == 0) break;
+        remaining -|= unit.cell_width;
         i += unit.byte_len;
     }
     return text[i..];
@@ -362,6 +364,52 @@ pub noinline fn ansiSequenceEnd(text: []const u8, index: usize) usize {
     return @min(index + 2, text.len);
 }
 
+pub const AnsiState = struct {
+    sgr: bool = false,
+    osc8: bool = false,
+};
+
+pub fn isSgrReset(seq: []const u8) bool {
+    return std.mem.eql(u8, seq, "\x1b[0m") or std.mem.eql(u8, seq, "\x1b[m");
+}
+
+pub fn osc8Opens(seq: []const u8) ?bool {
+    if (!std.mem.startsWith(u8, seq, "\x1b]8;")) return null;
+    const second_semi = std.mem.findScalarPos(u8, seq, 4, ';') orelse return null;
+    const url_start = second_semi + 1;
+    const url_end = if (std.mem.endsWith(u8, seq, "\x1b\\"))
+        seq.len - 2
+    else if (std.mem.endsWith(u8, seq, "\x07"))
+        seq.len - 1
+    else
+        seq.len;
+    return url_end > url_start;
+}
+
+pub fn scanAnsiState(bytes: []const u8) AnsiState {
+    var state: AnsiState = .{};
+    var i: usize = 0;
+    while (i < bytes.len) {
+        if (bytes[i] == 0x1b) {
+            const end = ansiSequenceEnd(bytes, i);
+            const seq = bytes[i..end];
+            if (seq.len >= 3 and seq[1] == '[' and seq[seq.len - 1] == 'm') {
+                state.sgr = !isSgrReset(seq);
+            } else if (osc8Opens(seq)) |opens| {
+                state.osc8 = opens;
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    return state;
+}
+
+pub fn hasOpenOsc8(bytes: []const u8) bool {
+    return scanAnsiState(bytes).osc8;
+}
+
 pub noinline fn previousRuneStart(text: []const u8, end: usize) usize {
     if (end == 0) return 0;
     var i = end - 1;
@@ -406,11 +454,37 @@ pub noinline fn trimBreakWhitespace(text: []const u8) []const u8 {
 
 fn isCombining(codepoint: u21) bool {
     return (codepoint >= 0x0300 and codepoint <= 0x036f) or
+        (codepoint >= 0x0591 and codepoint <= 0x05bd) or
+        codepoint == 0x05bf or
+        (codepoint >= 0x05c1 and codepoint <= 0x05c2) or
+        (codepoint >= 0x05c4 and codepoint <= 0x05c5) or
+        codepoint == 0x05c7 or
+        (codepoint >= 0x0610 and codepoint <= 0x061a) or
+        (codepoint >= 0x064b and codepoint <= 0x065f) or
+        codepoint == 0x0670 or
+        (codepoint >= 0x06d6 and codepoint <= 0x06dc) or
+        (codepoint >= 0x06df and codepoint <= 0x06e4) or
+        (codepoint >= 0x06e7 and codepoint <= 0x06e8) or
+        (codepoint >= 0x06ea and codepoint <= 0x06ed) or
+        (codepoint >= 0x0900 and codepoint <= 0x0902) or
+        codepoint == 0x093a or
+        codepoint == 0x093c or
+        (codepoint >= 0x0941 and codepoint <= 0x0948) or
+        codepoint == 0x094d or
+        (codepoint >= 0x0951 and codepoint <= 0x0957) or
+        (codepoint >= 0x0962 and codepoint <= 0x0963) or
+        codepoint == 0x0e31 or
+        (codepoint >= 0x0e34 and codepoint <= 0x0e3a) or
+        (codepoint >= 0x0e47 and codepoint <= 0x0e4e) or
+        codepoint == 0x0eb1 or
+        (codepoint >= 0x0eb4 and codepoint <= 0x0ebc) or
+        (codepoint >= 0x0ec8 and codepoint <= 0x0ecd) or
         (codepoint >= 0x1ab0 and codepoint <= 0x1aff) or
         (codepoint >= 0x1dc0 and codepoint <= 0x1dff) or
         (codepoint >= 0x20d0 and codepoint <= 0x20ff) or
-        (codepoint >= 0xfe20 and codepoint <= 0xfe2f) or
-        (codepoint >= 0xfe00 and codepoint <= 0xfe0f);
+        (codepoint >= 0x3099 and codepoint <= 0x309a) or
+        (codepoint >= 0xfe00 and codepoint <= 0xfe0f) or
+        (codepoint >= 0xfe20 and codepoint <= 0xfe2f);
 }
 
 fn isZeroWidthContinuation(codepoint: u21) bool {

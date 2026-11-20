@@ -62,7 +62,11 @@ pub fn highlight(
             continue;
         }
         if (blockCommentEnd(source, index, profile.block_comment)) |end| {
-            try appendStyled(alloc, &styled, palette.comment_style, source[index..end], base);
+            var segs = std.mem.splitScalar(u8, source[index..end], '\n');
+            while (segs.next()) |seg| {
+                if (seg.len > 0) try appendStyled(alloc, &styled, palette.comment_style, seg, base);
+                if (segs.peek() != null) try styled.append(alloc, '\n');
+            }
             command_position = false;
             index = end;
             continue;
@@ -71,6 +75,18 @@ pub fn highlight(
             try appendStyled(alloc, &styled, palette.comment_style, source[index..end], base);
             command_position = false;
             index = end;
+            continue;
+        }
+        if (byte == '\'' and profile.char_single_quotes) {
+            if (charLiteralEnd(source, index)) |end| {
+                try appendStyled(alloc, &styled, palette.string_style, source[index..end], base);
+                command_position = false;
+                index = end;
+                continue;
+            }
+            try styled.append(alloc, byte);
+            command_position = false;
+            index += 1;
             continue;
         }
         if (isQuote(byte, profile.quotes)) {
@@ -83,6 +99,32 @@ pub fn highlight(
             command_position = false;
             index = end;
             continue;
+        }
+        if (std.mem.eql(u8, profile.label, "zig")) {
+            if (byte == '@' and index + 1 < source.len) {
+                if (source[index + 1] == '"') {
+                    const end = quotedEnd(source, index + 1);
+                    try appendStyled(alloc, &styled, palette.keyword_style, source[index..end], base);
+                    command_position = false;
+                    index = end;
+                    continue;
+                } else if (isIdentifierStart(source[index + 1])) {
+                    const end = identifierEnd(source, index + 1);
+                    try appendStyled(alloc, &styled, palette.keyword_style, source[index..end], base);
+                    command_position = false;
+                    index = end;
+                    continue;
+                }
+            }
+            if (byte == '\\' and index + 1 < source.len and source[index + 1] == '\\' and
+                onlySpacesBeforeOnLine(source, index))
+            {
+                const end = lineEnd(source, index);
+                try appendStyled(alloc, &styled, palette.string_style, source[index..end], base);
+                command_position = false;
+                index = end;
+                continue;
+            }
         }
         if (isNumberStart(source, index)) {
             const end = numberEnd(source, index);
@@ -215,12 +257,19 @@ fn tildeStart(source: []const u8, index: usize, operators: []const u8) bool {
 /// Double-quoted spans interpolate in shell: `$name`, `${name}`, and `$(`
 /// take the keyword color while the rest keeps the string color.
 fn appendDoubleQuoted(alloc: Allocator, out: *std.ArrayList(u8), palette: Palette, text: []const u8, base: ?[]const u8) !void {
-    const inner_end = text.len - 1;
+    const has_closing = text.len >= 2 and text[text.len - 1] == '"';
+    const inner_end = if (has_closing) text.len - 1 else text.len;
     // The opening quote rides the first text chunk so the pair stays one span.
     var chunk_start: usize = 0;
     var i: usize = 1;
     while (i < inner_end) {
-        if (text[i] == '$' and (i == 0 or text[i - 1] != '\\')) {
+        var escapes: usize = 0;
+        var k = i;
+        while (k > 1 and text[k - 1] == '\\') {
+            escapes += 1;
+            k -= 1;
+        }
+        if (text[i] == '$' and escapes % 2 == 0) {
             var var_end: ?usize = null;
             if (i + 1 < inner_end and text[i + 1] == '(') {
                 var_end = i + 2;
@@ -237,8 +286,7 @@ fn appendDoubleQuoted(alloc: Allocator, out: *std.ArrayList(u8), palette: Palett
         }
         i += 1;
     }
-    if (chunk_start < inner_end) try appendStyled(alloc, out, palette.string_style, text[chunk_start..inner_end], base);
-    try appendStyled(alloc, out, palette.string_style, text[inner_end..], base);
+    if (chunk_start < text.len) try appendStyled(alloc, out, palette.string_style, text[chunk_start..], base);
 }
 
 fn appendStyled(alloc: Allocator, out: *std.ArrayList(u8), style: []const u8, text: []const u8, base: ?[]const u8) !void {
@@ -322,12 +370,43 @@ fn isQuote(byte: u8, quotes: []const u8) bool {
     return std.mem.findScalar(u8, quotes, byte) != null;
 }
 
+fn onlySpacesBeforeOnLine(source: []const u8, index: usize) bool {
+    var i = index;
+    while (i > 0) {
+        i -= 1;
+        if (source[i] == '\n') return true;
+        if (source[i] != ' ' and source[i] != '\t') return false;
+    }
+    return true;
+}
+
+fn charLiteralEnd(source: []const u8, start: usize) ?usize {
+    if (start + 1 >= source.len) return null;
+    const first = source[start + 1];
+    if (first == '\'' or first == '\n') return null;
+    if (first == '\\') {
+        if (start + 2 >= source.len or source[start + 2] == '\n') return null;
+        var i = start + 3;
+        const limit = @min(source.len, start + 13);
+        while (i < limit) : (i += 1) {
+            if (source[i] == '\n') return null;
+            if (source[i] == '\'') return i + 1;
+        }
+        return null;
+    }
+    const n = std.unicode.utf8ByteSequenceLength(first) catch return null;
+    if (start + 1 + n >= source.len) return null;
+    if (source[start + 1 + n] == '\'') return start + 1 + n + 1;
+    return null;
+}
+
 fn quotedEnd(source: []const u8, start: usize) usize {
     const quote = source[start];
     var index = start + 1;
     while (index < source.len) : (index += 1) {
         if (source[index] == '\n') return index;
         if (source[index] == '\\' and index + 1 < source.len) {
+            if (source[index + 1] == '\n') return index + 1;
             index += 1;
             continue;
         }

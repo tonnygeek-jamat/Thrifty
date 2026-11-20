@@ -91,12 +91,14 @@ pub fn walk(alloc: std.mem.Allocator, root: []const u8, max_files: usize) !Resul
     }
 
     const paths = try alloc.alloc([]u8, found.items.len);
+    var initialized: usize = 0;
     errdefer {
-        for (paths) |path| alloc.free(path);
+        for (paths[0..initialized]) |path| alloc.free(path);
         alloc.free(paths);
     }
     for (found.items, paths) |source, *destination| {
         destination.* = try alloc.dupe(u8, source);
+        initialized += 1;
     }
     return .{ .paths = paths, .truncated = truncated };
 }

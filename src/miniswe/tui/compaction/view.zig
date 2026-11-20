@@ -33,6 +33,45 @@ fn contentTextOf(msg: std.json.Value) ?[]const u8 {
     return content.string;
 }
 
+fn userMessageWithSummary(
+    alloc: std.mem.Allocator,
+    block: []const u8,
+    first: std.json.Value,
+) !?std.json.Value {
+    if (slice.roleOf(first) != .user or first != .object) return null;
+    const content = first.object.get("content") orelse return null;
+    switch (content) {
+        .string => |s| {
+            const merged = try std.fmt.allocPrint(alloc, "{s}\n\n{s}", .{ block, s });
+            return try userMessage(alloc, merged);
+        },
+        .array => |orig_arr| {
+            var text_part: std.json.ObjectMap = .empty;
+            errdefer text_part.deinit(alloc);
+            try text_part.put(alloc, "type", .{ .string = "text" });
+            try text_part.put(alloc, "text", .{ .string = block });
+
+            var new_arr = std.json.Array.init(alloc);
+            errdefer new_arr.deinit();
+            try new_arr.ensureTotalCapacity(1 + orig_arr.items.len);
+            try new_arr.append(.{ .object = text_part });
+            try new_arr.appendSlice(orig_arr.items);
+
+            var obj: std.json.ObjectMap = .empty;
+            errdefer obj.deinit(alloc);
+            var it = first.object.iterator();
+            while (it.next()) |entry| {
+                if (std.mem.eql(u8, entry.key_ptr.*, "role") or std.mem.eql(u8, entry.key_ptr.*, "content")) continue;
+                try obj.put(alloc, entry.key_ptr.*, entry.value_ptr.*);
+            }
+            try obj.put(alloc, "role", .{ .string = "user" });
+            try obj.put(alloc, "content", .{ .array = new_arr });
+            return .{ .object = obj };
+        },
+        else => return null,
+    }
+}
+
 fn userMessage(alloc: std.mem.Allocator, text: []const u8) !std.json.Value {
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "role", .{ .string = "user" });
@@ -78,18 +117,12 @@ pub fn buildQueryView(
         return out;
     }
 
-    const first = messages[cut];
-    const mergeable = slice.roleOf(first) == .user and contentTextOf(first) != null;
-    const tail_start = cut + @as(usize, if (mergeable) 1 else 0);
+    const merged_first = try userMessageWithSummary(alloc, block, messages[cut]);
+    const tail_start = cut + @as(usize, if (merged_first != null) 1 else 0);
 
     const out = try alloc.alloc(std.json.Value, head + 1 + messages.len - tail_start);
     @memcpy(out[0..head], messages[0..head]);
-    if (mergeable) {
-        const merged = try std.fmt.allocPrint(alloc, "{s}\n\n{s}", .{ block, contentTextOf(first).? });
-        out[head] = try userMessage(alloc, merged);
-    } else {
-        out[head] = try userMessage(alloc, block);
-    }
+    out[head] = merged_first orelse try userMessage(alloc, block);
     @memcpy(out[head + 1 ..], messages[tail_start..]);
     return out;
 }

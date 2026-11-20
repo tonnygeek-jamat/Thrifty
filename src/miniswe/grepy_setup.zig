@@ -336,9 +336,11 @@ fn daemonAlive(alloc: Allocator, root: []const u8) bool {
         if (v != .object) return false;
         const p = v.object.get("pid") orelse return false;
         if (p != .integer) return false;
-        break :blk @intCast(p.integer);
+        break :blk std.math.cast(std.c.pid_t, p.integer) orelse return false;
     };
-    return std.c.kill(pid, @fromBackingInt(@intCast(0))) == 0;
+    if (pid <= 0) return false;
+    if (std.c.kill(pid, @fromBackingInt(@intCast(0))) == 0) return true;
+    return std.c.errno(-1) == .PERM;
 }
 
 pub const Started = struct {
@@ -522,8 +524,13 @@ pub fn start(alloc: Allocator, opts: StartOptions) !Started {
         // Un lock de codegraph con pid muerto (lo mataron) no es otro escritor.
         const busy = has_cg_dir and (grepy_indexer.codegraphLockAlive(alloc, root) or daemonAlive(alloc, root));
         const st = run(alloc, envp, root, "codegraph status --json", 20);
-        probed = grepy_state.codegraphHealth(alloc, st.output, busy);
-        cg_pending = grepy_state.codegraphPending(alloc, st.output);
+        if (has_cg_dir or grepy_state.codegraphMatchesRoot(alloc, st.output, root)) {
+            probed = grepy_state.codegraphHealth(alloc, st.output, busy);
+            cg_pending = grepy_state.codegraphPending(alloc, st.output);
+        } else {
+            probed = .missing;
+            cg_pending = 0;
+        }
     }
     const cg_known = if (probed) |h| (h != .missing and h != .unreadable) else false;
     if (cg_installed and !home_or_root and (counts.cg_code > 0 or has_cg_dir or cg_known)) {
@@ -539,19 +546,14 @@ pub fn start(alloc: Allocator, opts: StartOptions) !Started {
             .missing, .corrupt => {},
         }
         // Carpeta de solo lectura: no hay dónde construir el grafo.
-        if (cg_health.? == .missing) {
-            const probe = try std.fmt.allocPrint(alloc, "{s}/.thrifty-grepy-write-test", .{root});
-            if (fsutil.writeFile(alloc, probe, "ok")) |_| {
-                fsutil.deleteFile(alloc, probe) catch {};
-            } else |_| {
-                setup.use_codegraph = false;
-                cg_health = null;
-            }
+        if (cg_health.? == .missing and !fsutil.dirWritable(root)) {
+            setup.use_codegraph = false;
+            cg_health = null;
         }
     }
     const cg_symbols = rt.isReady(.codegraph) or (setup.use_codegraph and cg_health != null and cg_health.? == .missing);
-    rt.graph_primary = grepy_state.primaryGraph(counts, cg_symbols, setup.use_cbm);
-    if (!setup.use_codegraph and !setup.use_cbm) rt.graph_primary = .none;
+    rt.setGraphPrimary(grepy_state.primaryGraph(counts, cg_symbols, setup.use_cbm));
+    if (!setup.use_codegraph and !setup.use_cbm) rt.setGraphPrimary(.none);
 
     // Rebuild en sombra: solo vale la pena (y solo se mide la memoria) con
     // muchos pendientes.
@@ -583,7 +585,7 @@ pub fn start(alloc: Allocator, opts: StartOptions) !Started {
     if (plan.len > 0) ensureGitExcludes(alloc, root);
     const small = counts.total <= blocking_build_max_files;
     if (first_run and plan.len > 0) {
-        if (!small) std.debug.print("{s}\n", .{try grepy_state.firstBuildNotice(alloc, counts.total, opts.semble_ok, rt.graph_primary)});
+        if (!small) std.debug.print("{s}\n", .{try grepy_state.firstBuildNotice(alloc, counts.total, opts.semble_ok, rt.graphPrimary())});
     } else if (cg_health) |h| switch (h) {
         .stale => std.debug.print("Grepy: the code graph has {d} changed files since its last index; refreshing in the background.\n", .{cg_pending}),
         .partial => std.debug.print("Grepy: the last code graph build was interrupted; repairing it in the background.\n", .{}),
@@ -599,7 +601,7 @@ pub fn start(alloc: Allocator, opts: StartOptions) !Started {
         std.debug.print("Grepy: building the {s} in the background ({d} files); it is used when it finishes.\n", .{ what, counts.total });
     };
 
-    grepy_runtime.current = rt;
+    grepy_runtime.setCurrent(rt);
     // Repo chico: lo que falta (un motor sin índice) se construye antes de
     // abrir la TUI, unos segundos con aviso y tiempo; lo viejo se refresca
     // después en segundo plano.

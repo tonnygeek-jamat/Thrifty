@@ -713,7 +713,7 @@ pub fn slashMenuLayout(
     input_extra: u16,
     banner_rows: u16,
 ) ?SlashMenuLayout {
-    if (command_specs.argCompletionAnchor(prefix) != 0) return null;
+    if (command_specs.argCompletionAnchorFor(registry, prefix) != 0) return null;
     const command_count = command_specs.slashCompletionCount(registry, prefix);
     const result_count = mixedSlashCompletionCount(registry, prefix, skills);
     return slashMenuLayoutForCounts(
@@ -735,7 +735,7 @@ pub fn preparedSlashMenuLayout(
     input_extra: u16,
     banner_rows: u16,
 ) ?SlashMenuLayout {
-    if (command_specs.argCompletionAnchor(prepared.prefix) != 0) return null;
+    if (command_specs.argCompletionAnchorFor(prepared.registry, prepared.prefix) != 0) return null;
     return slashMenuLayoutForCounts(
         prepared.commandCount(),
         prepared.resultCount(),
@@ -1144,7 +1144,7 @@ pub fn prepareSlashMenu(
     };
     errdefer prepared.deinit(alloc);
 
-    if (command_specs.argCompletionAnchor(prefix) != 0 or
+    if (command_specs.argCompletionAnchorFor(registry, prefix) != 0 or
         prefix.len == 0 or prefix[0] != '/' or skills.len == 0)
     {
         return prepared;
@@ -1164,7 +1164,7 @@ pub fn prepareSlashMenu(
 
 pub fn mixedSlashCompletionCount(registry: command_specs.SlashRegistry, prefix: []const u8, skills: []const skill_runtime.Skill) usize {
     const command_count = command_specs.slashCompletionCount(registry, prefix);
-    if (command_specs.argCompletionAnchor(prefix) != 0) return command_count;
+    if (command_specs.argCompletionAnchorFor(registry, prefix) != 0) return command_count;
     if (prefix.len == 0 or prefix[0] != '/') return command_count;
     return command_count + skill_runtime.skillMenuFilterQueryCount(skills, .all, prefix[1..]);
 }
@@ -1208,7 +1208,7 @@ pub fn mixedSlashCompletionCommandColumnWidth(
 fn mixedSlashCompletionEntry(registry: command_specs.SlashRegistry, prefix: []const u8, skills: []const skill_runtime.Skill, n: usize) ?MixedSlashCompletionEntry {
     const command_count = command_specs.slashCompletionCount(registry, prefix);
     if (n < command_count) return .{ .command = n };
-    if (command_specs.argCompletionAnchor(prefix) != 0) return null;
+    if (command_specs.argCompletionAnchorFor(registry, prefix) != 0) return null;
     if (prefix.len == 0 or prefix[0] != '/') return null;
     const skill = skill_runtime.skillMenuSkillAtQuery(skills, .all, prefix[1..], n - command_count) orelse return null;
     return .{ .skill = skill };

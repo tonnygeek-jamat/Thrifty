@@ -72,6 +72,7 @@ pub const Db = struct {
     }
 
     pub fn prepare(self: Db, sql: []const u8) Error!Stmt {
+        if (sql.len > std.math.maxInt(c_int)) return error.SqlitePrepare;
         var stmt: ?*c.Statement = null;
         if (c.sqlite3_prepare_v2(self.handle, sql.ptr, @intCast(sql.len), &stmt, null) != ok) return error.SqlitePrepare;
         return .{ .handle = stmt orelse return error.SqlitePrepare };
@@ -81,6 +82,10 @@ pub const Db = struct {
     /// terminales que guardan a la vez se turnan en vez de chocar a medias.
     pub fn begin(self: Db) Error!void {
         try self.exec("BEGIN IMMEDIATE");
+    }
+
+    pub fn beginDeferred(self: Db) Error!void {
+        try self.exec("BEGIN DEFERRED");
     }
 
     pub fn commit(self: Db) Error!void {
@@ -116,6 +121,7 @@ pub const Stmt = struct {
 
     /// Los índices de bind empiezan en 1, como en SQL (`?1`, `?2`...).
     pub fn bindText(self: *Stmt, index: u16, text: []const u8) Error!void {
+        if (text.len > std.math.maxInt(c_int)) return error.SqliteBind;
         // Un slice vacío puede traer un puntero inválido: SQLite recibe uno
         // estable con largo 0 (texto vacío, no NULL).
         const ptr: [*]const u8 = if (text.len == 0) "" else text.ptr;
@@ -153,7 +159,8 @@ pub const Stmt = struct {
     /// Texto prestado: vale hasta el siguiente step/reset/deinit.
     pub fn columnText(self: *Stmt, index: u16) []const u8 {
         const ptr = c.sqlite3_column_text(self.handle, index) orelse return "";
-        const len: usize = @intCast(c.sqlite3_column_bytes(self.handle, index));
+        const raw_len = c.sqlite3_column_bytes(self.handle, index);
+        const len: usize = @intCast(@max(raw_len, 0));
         return ptr[0..len];
     }
 

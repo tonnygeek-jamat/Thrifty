@@ -186,3 +186,28 @@ test "I4: usage ausente o vacío deja todo en cero" {
     try std.testing.expectEqual(@as(u64, 0), empty.completion);
     try expectInvariants(empty);
 }
+
+test "Gemini usageMetadata y cachedContentTokenCount en chat-completions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Formato nativo usageMetadata de Google Gemini.
+    const native = try norm(a,
+        \\{"promptTokenCount":12000,"cachedContentTokenCount":8192,"candidatesTokenCount":300,"thoughtsTokenCount":200,"totalTokenCount":12500}
+    );
+    try std.testing.expectEqual(@as(u64, 12000), native.prompt);
+    try std.testing.expectEqual(@as(u64, 8192), native.cached);
+    try std.testing.expectEqual(@as(u64, 500), native.completion);
+    try std.testing.expectEqual(@as(u64, 3808), native.uncached());
+    try expectInvariants(native);
+
+    // Dialectos híbridos que reenvían `cachedContentTokenCount` dentro de `usage`.
+    const hybrid = try norm(a,
+        \\{"prompt_tokens":16384,"completion_tokens":800,"prompt_tokens_details":{"cachedContentTokenCount":12288}}
+    );
+    try std.testing.expectEqual(@as(u64, 16384), hybrid.prompt);
+    try std.testing.expectEqual(@as(u64, 12288), hybrid.cached);
+    try std.testing.expectEqual(@as(u64, 4096), hybrid.uncached());
+    try expectInvariants(hybrid);
+}

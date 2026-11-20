@@ -21,8 +21,10 @@ const models = @import("../../models.zig");
 /// vacía no usa {{ error }}: así no arrastra el texto fijo del parser
 /// («Every response MUST include at least one tool call»).
 pub const default_template =
-    \\{%- if finish_reason is defined and (finish_reason == "length" or (finish_reason == "tool_calls" and not has_tool_calls)) -%}
+    \\{%- if finish_reason is defined and (finish_reason == "length" or finish_reason == "MAX_TOKENS" or finish_reason == "max_tokens" or (finish_reason == "tool_calls" and not has_tool_calls)) -%}
     \\Your previous reply was cut off by the output token limit (finish_reason={{ finish_reason }}). Reply again more concisely: call a tool if you still need one, or give your final answer as plain text.
+    \\{%- elif finish_reason is defined and (finish_reason == "MALFORMED_FUNCTION_CALL" or finish_reason == "malformed_function_call") -%}
+    \\Your previous tool call was malformed (finish_reason={{ finish_reason }}). Emit valid JSON matching one of the provided tool schemas, or answer the user directly in plain text.
     \\{%- elif has_tool_calls -%}
     \\Your tool call could not be run:
     \\

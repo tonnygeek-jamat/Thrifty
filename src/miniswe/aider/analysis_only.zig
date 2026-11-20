@@ -152,7 +152,18 @@ pub const veto_output = "Not run: the user asked for analysis only in this turn,
 /// macOS) cuenta como afuera.
 pub fn insideProject(path: []const u8) bool {
     if (path.len == 0 or std.fs.path.isAbsolute(path)) return false;
-    return !(std.mem.eql(u8, path, "..") or std.mem.startsWith(u8, path, "../"));
+    var depth: isize = 0;
+    var it = std.mem.tokenizeScalar(u8, path, '/');
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, ".")) continue;
+        if (std.mem.eql(u8, seg, "..")) {
+            depth -= 1;
+            if (depth < 0) return false;
+        } else {
+            depth += 1;
+        }
+    }
+    return true;
 }
 
 // =====================================================================
@@ -1308,21 +1319,40 @@ fn assignmentName(word: []const u8) ?[]const u8 {
 /// rg o el paginador): fuera. El resto (RUST_BACKTRACE, CI, MSWEA_*…) vale.
 fn envNameAllowed(name: []const u8) bool {
     const denied = [_][]const u8{
-        "PATH",      "PAGER",          "GIT_PAGER",       "MANPAGER",            "LESSOPEN",     "LESSCLOSE",           "EDITOR",        "VISUAL",
-        "SHELL",     "HOME",           "XDG_CONFIG_HOME", "BASH_ENV",            "ENV",          "IFS",                 "SHELLOPTS",     "BASHOPTS",
-        "PS4",       "PROMPT_COMMAND", "CDPATH",          "RIPGREP_CONFIG_PATH", "GREP_OPTIONS",
+        "PATH",           "PAGER",     "GIT_PAGER",      "MANPAGER",                "LESSOPEN",            "LESSCLOSE",    "EDITOR",              "VISUAL",
+        "SHELL",          "MAKESHELL", "HOME",           "XDG_CONFIG_HOME",         "BASH_ENV",            "ENV",          "IFS",                 "SHELLOPTS",
+        "BASHOPTS",       "PS4",       "PROMPT_COMMAND", "CDPATH",                  "RIPGREP_CONFIG_PATH", "GREP_OPTIONS",
         // Revisión 2026-11-01 (F3-runner-write-flags): opciones de los
         // corredores por el entorno (PYTEST_ADDOPTS=--basetemp=src), el
         // programa que corren (RUSTC_WRAPPER, GH_PAGER, NODE_OPTIONS
         // --require, CC) o dónde escriben (TMPDIR para tmp_path).
-        "PYTHONPYCACHEPREFIX", "PYTHONSTARTUP", "NODE_OPTIONS",
-        "GH_PAGER",  "GH_BROWSER",     "GH_EDITOR",       "BROWSER",             "RUSTC",        "RUSTDOC",             "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
-        "RUSTFLAGS", "RUSTDOCFLAGS",   "GOFLAGS",         "GOTOOLCHAIN",         "GOENV",        "CC",                  "CXX",           "LD",
-        "MAKEFLAGS", "MFLAGS",         "MAKEFILES",       "TMPDIR",
+        "PYTHONPYCACHEPREFIX", "PYTHONSTARTUP",
+        "PYTHONUSERBASE", "PERL5OPT",  "RUBYOPT",        "NODE_OPTIONS",            "GH_PAGER",            "GH_BROWSER",   "GH_EDITOR",           "BROWSER",
+        "RUSTC",          "RUSTDOC",   "RUSTC_WRAPPER",  "RUSTC_WORKSPACE_WRAPPER", "RUSTFLAGS",           "RUSTDOCFLAGS", "GOFLAGS",             "GOTOOLCHAIN",
+        "GOENV",          "CC",        "CXX",            "LD",                      "MAKEFLAGS",           "MFLAGS",       "MAKEFILES",           "GNUMAKEFLAGS",
+        "TMPDIR",
     };
     if (inList(name, &denied)) return false;
-    const prefixes = [_][]const u8{ "LD_", "DYLD_", "GIT_", "PYTEST_", "CARGO_", "npm_config_", "NPM_CONFIG_", "YARN_", "ZIG_", "CGO_" };
+    const prefixes = [_][]const u8{ "LD_", "DYLD_", "GIT_", "PYTEST_", "CARGO_", "npm_config_", "NPM_CONFIG_", "YARN_", "ZIG_", "CGO_", "BASH_FUNC_" };
     for (prefixes) |p| if (std.mem.startsWith(u8, name, p)) return false;
+    return true;
+}
+
+fn pythonPathValueAllowed(val: []const u8) bool {
+    if (val.len == 0) return false;
+    var it = std.mem.splitScalar(u8, val, ':');
+    while (it.next()) |seg| {
+        if (!insideProject(seg)) return false;
+    }
+    return true;
+}
+
+fn envAssignmentAllowed(word: []const u8) bool {
+    const name = assignmentName(word) orelse return false;
+    if (!envNameAllowed(name)) return false;
+    if (std.mem.eql(u8, name, "PYTHONPATH")) {
+        return pythonPathValueAllowed(word[name.len + 1 ..]);
+    }
     return true;
 }
 
@@ -1371,8 +1401,8 @@ fn wordsAllowed(a: Allocator, words_in: []const shell_lex.Word) bool {
     if (readOnlyWords(a, w)) return true;
     const had_assignments = assignmentName(first) != null;
     while (w.len > 0) {
-        const name = assignmentName(w[0].text) orelse break;
-        if (!envNameAllowed(name)) return false;
+        if (assignmentName(w[0].text) == null) break;
+        if (!envAssignmentAllowed(w[0].text)) return false;
         w = w[1..];
     }
     if (w.len == 0) return true;
@@ -1516,8 +1546,8 @@ fn envAllowed(a: Allocator, args: []const shell_lex.Word) bool {
         }
         // -S parte cadenas en comandos, -C cambia de directorio, -P la ruta…
         if (t.len > 0 and t[0] == '-') return false;
-        if (assignmentName(t)) |name| {
-            if (!envNameAllowed(name)) return false;
+        if (assignmentName(t) != null) {
+            if (!envAssignmentAllowed(t)) return false;
             i += 1;
             continue;
         }
@@ -1588,10 +1618,13 @@ fn exportAllowed(args: []const shell_lex.Word) bool {
         const t = arg.text;
         if (std.mem.eql(u8, t, "-p")) continue;
         if (t.len > 0 and t[0] == '-') return false;
-        const name = assignmentName(t) orelse t;
-        if (name.len == 0) return false;
-        for (name) |c| if (!(std.ascii.isAlphanumeric(c) or c == '_')) return false;
-        if (!envNameAllowed(name)) return false;
+        if (assignmentName(t) != null) {
+            if (!envAssignmentAllowed(t)) return false;
+            continue;
+        }
+        if (t.len == 0) return false;
+        for (t) |c| if (!(std.ascii.isAlphanumeric(c) or c == '_')) return false;
+        if (!envNameAllowed(t) or std.mem.eql(u8, t, "PYTHONPATH")) return false;
     }
     return true;
 }
@@ -1652,8 +1685,15 @@ fn cargoAllowed(args: []const shell_lex.Word) bool {
             std.mem.startsWith(u8, t, "--color="))
         {
             i += 1;
-        } else if (std.mem.eql(u8, t, "--color") or std.mem.eql(u8, t, "-C")) {
+        } else if (std.mem.eql(u8, t, "--color")) {
             i += 2;
+        } else if (std.mem.eql(u8, t, "-C")) {
+            if (i + 1 >= args.len or !insideProject(args[i + 1].text)) return false;
+            i += 2;
+        } else if (std.mem.startsWith(u8, t, "-C") and t.len > 2) {
+            const dir = if (t[2] == '=') t[3..] else t[2..];
+            if (!insideProject(dir)) return false;
+            i += 1;
         } else break;
     }
     if (i >= args.len) return false;
@@ -1716,7 +1756,10 @@ fn stepWrites(name: []const u8) bool {
 
 fn goAllowed(args: []const shell_lex.Word) bool {
     var i: usize = 0;
-    if (args.len >= 2 and std.mem.eql(u8, args[0].text, "-C")) i = 2;
+    if (args.len >= 1 and std.mem.eql(u8, args[0].text, "-C")) {
+        if (args.len < 2 or !insideProject(args[1].text)) return false;
+        i = 2;
+    }
     if (i >= args.len) return false;
     const sub = args[i].text;
     const rest = args[i + 1 ..];
@@ -1761,14 +1804,27 @@ fn scriptNameAllowed(name: []const u8) bool {
 }
 
 fn pmAllowed(bin: []const u8, args: []const shell_lex.Word) bool {
-    const value_opts = [_][]const u8{ "--prefix", "-w", "--workspace", "-C", "--dir", "--filter", "-F", "--cwd", "--loglevel" };
+    const dir_opts = [_][]const u8{ "--prefix", "-C", "--dir", "--cwd" };
+    const value_opts = [_][]const u8{ "-w", "--workspace", "--filter", "-F", "--loglevel" };
     const flag_opts = [_][]const u8{ "-s", "--silent", "-q", "--quiet", "-r", "--recursive", "--workspace-root", "--if-present", "--no-color" };
     var i: usize = 0;
     while (i < args.len) {
         const t = args[i].text;
-        if (inList(t, &value_opts)) {
+        if (inList(t, &dir_opts)) {
+            if (i + 1 >= args.len or !insideProject(args[i + 1].text)) return false;
             i += 2;
-        } else if ((std.mem.startsWith(u8, t, "--") and std.mem.findScalar(u8, t, '=') != null) or inList(t, &flag_opts)) {
+        } else if (inList(t, &value_opts)) {
+            i += 2;
+        } else if (std.mem.startsWith(u8, t, "-C") and t.len > 2) {
+            const dir = if (t[2] == '=') t[3..] else t[2..];
+            if (!insideProject(dir)) return false;
+            i += 1;
+        } else if (std.mem.startsWith(u8, t, "--") and std.mem.findScalar(u8, t, '=') != null) {
+            const eq = std.mem.findScalar(u8, t, '=').?;
+            const k = t[0..eq];
+            if (inList(k, &.{ "--prefix", "--dir", "--cwd" }) and !insideProject(t[eq + 1 ..])) return false;
+            i += 1;
+        } else if (inList(t, &flag_opts)) {
             i += 1;
         } else if (std.mem.eql(u8, bin, "yarn") and std.mem.eql(u8, t, "workspace") and i + 1 < args.len) {
             i += 2;
@@ -1860,7 +1916,7 @@ fn pythonAllowed(args: []const shell_lex.Word) bool {
     const rest = args[i + 2 ..];
     if (std.mem.eql(u8, module, "pytest")) return pytestAllowed(rest);
     if (inList(module, &.{ "mypy", "flake8", "pylint", "pyright" })) return pyLinterAllowed(module, rest);
-    if (inList(module, &.{ "unittest", "py_compile", "pyflakes", "pycodestyle" })) return true;
+    if (inList(module, &.{ "unittest", "pyflakes", "pycodestyle" })) return true;
     if (std.mem.eql(u8, module, "ruff")) return ruffAllowed(rest);
     if (std.mem.eql(u8, module, "black")) return hasAnyArg(rest, &.{ "--check", "--diff" });
     if (std.mem.eql(u8, module, "pip")) return pipAllowed(rest);
@@ -1931,7 +1987,26 @@ fn makeAllowed(args: []const shell_lex.Word) bool {
     while (i < args.len) {
         const t = args[i].text;
         if (inList(t, &.{ "-C", "-f", "--directory", "--file", "--makefile" })) {
+            if (i + 1 >= args.len or !insideProject(args[i + 1].text)) return false;
             i += 2;
+            continue;
+        }
+        if (std.mem.startsWith(u8, t, "-C") and t.len > 2) {
+            const p = if (t[2] == '=') t[3..] else t[2..];
+            if (!insideProject(p)) return false;
+            i += 1;
+            continue;
+        }
+        if (std.mem.startsWith(u8, t, "-f") and t.len > 2) {
+            const p = if (t[2] == '=') t[3..] else t[2..];
+            if (!insideProject(p)) return false;
+            i += 1;
+            continue;
+        }
+        if (std.mem.startsWith(u8, t, "--directory=") or std.mem.startsWith(u8, t, "--file=") or std.mem.startsWith(u8, t, "--makefile=")) {
+            const eq = std.mem.findScalar(u8, t, '=').?;
+            if (!insideProject(t[eq + 1 ..])) return false;
+            i += 1;
             continue;
         }
         if (std.mem.eql(u8, t, "-j")) {
@@ -1941,16 +2016,16 @@ fn makeAllowed(args: []const shell_lex.Word) bool {
         }
         if (t.len > 0 and t[0] == '-') {
             const flags = [_][]const u8{ "-k", "-s", "--silent", "--quiet", "-B", "--always-make", "--keep-going", "-w", "--no-print-directory" };
-            if (inList(t, &flags) or std.mem.startsWith(u8, t, "-j") or std.mem.startsWith(u8, t, "-C") or
-                std.mem.startsWith(u8, t, "--directory=") or std.mem.startsWith(u8, t, "--jobs"))
+            if (inList(t, &flags) or std.mem.startsWith(u8, t, "-j") or
+                std.mem.startsWith(u8, t, "--jobs"))
             {
                 i += 1;
                 continue;
             }
             return false;
         }
-        if (assignmentName(t)) |name| {
-            if (!envNameAllowed(name)) return false;
+        if (assignmentName(t) != null) {
+            if (!envAssignmentAllowed(t)) return false;
             i += 1;
             continue;
         }

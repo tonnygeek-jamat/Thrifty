@@ -233,7 +233,8 @@ test "e2e: el composer activo edita y Enter viaja como steering" {
 
     const run = try runScenario(alloc, &threaded, &tmp, 20428, &.{
         .{ .text = "COMPOSER-TURNO\r", .expect = "Thinking", .within_ms = 3_000 },
-        .{ .text = "uno\x1b\rdos\x01X\r", .expect = "FIN-STEER-BINARIO", .within_ms = 15_000 },
+        // Enter encola; el segundo, con el composer vacío, es «enviar ya» (#59).
+        .{ .text = "uno\x1b\rdos\x01X\r\r", .expect = "FIN-STEER-BINARIO", .within_ms = 15_000 },
     });
     const sent = try helpers.readFileAlloc(alloc, try std.fmt.allocPrint(alloc, "{s}/bodies.jsonl", .{run.dir}));
     try std.testing.expect(std.mem.indexOf(u8, sent, "<user_steering>") != null);

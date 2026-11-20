@@ -107,11 +107,13 @@ pub const BubblewrapEnvironment = struct {
 
     pub fn init(alloc: std.mem.Allocator, opts: Options) !*BubblewrapEnvironment {
         const self = try alloc.create(BubblewrapEnvironment);
-        // working dir temporal por entorno (tempfile de upstream)
+        // working dir temporal aleatorio por entorno
         const tmp = tmpdirFromEnviron(alloc);
-        const suffix = fsutil.nowF64();
-        const u: u64 = @intFromFloat(@abs(suffix * 1000.0));
-        const working = try std.fmt.allocPrint(alloc, "{s}/minisweagent-{x}", .{ std.mem.trimEnd(u8, tmp, "/"), u });
+        var bytes: [6]u8 = undefined;
+        fsutil.randomBytes(&bytes);
+        var hex: [12]u8 = undefined;
+        _ = std.fmt.bufPrint(&hex, "{x}", .{&bytes}) catch unreachable;
+        const working = try std.fmt.allocPrint(alloc, "{s}/minisweagent-{s}", .{ std.mem.trimEnd(u8, tmp, "/"), hex });
         fsutil.makeDirPath(alloc, working) catch {};
         self.* = .{ .opts = opts, .working_dir = working };
         return self;
@@ -126,12 +128,13 @@ pub const BubblewrapEnvironment = struct {
         ib: *const exceptions.InterruptBuffer,
     ) !Value {
         _ = extra_env;
+        if (command_msg != .object) return error.InvalidCommand;
         const command = litellm.strOf(command_msg.object.get("command"));
         const eff_cwd = if (cwd.len > 0) cwd else if (self.opts.cwd.len > 0) self.opts.cwd else self.working_dir;
         const argv = try buildCommand(alloc, self.opts, eff_cwd, command);
         // entorno del proceso: el sandbox setea el suyo via --setenv
         const envp = try @import("local.zig").buildEnvp(alloc, .{ .object = std.json.ObjectMap.empty }, null);
-        const res = try procrun.runSession(alloc, argv, eff_cwd, envp, self.opts.timeout, false);
+        const res = try procrun.runSession(alloc, argv, eff_cwd, envp, self.opts.timeout, true);
         var o: std.json.ObjectMap = .empty;
         if (res.timed_out) {
             return try procrun.timeoutDict(alloc, command, self.opts.timeout, res.output);
@@ -140,7 +143,7 @@ pub const BubblewrapEnvironment = struct {
         try o.put(alloc, "returncode", .{ .integer = res.returncode });
         try o.put(alloc, "exception_info", .{ .string = "" });
         const out = Value{ .object = o };
-        if (try checkFinished(alloc, out, ib)) return error.Submitted;
+        _ = try checkFinished(alloc, out, ib);
         return out;
     }
 
@@ -183,8 +186,20 @@ pub const BubblewrapEnvironment = struct {
     }
 
     pub fn cleanup(self: *BubblewrapEnvironment, alloc: std.mem.Allocator) void {
-        _ = self;
         _ = alloc;
+        if (self.working_dir.len == 0 or std.mem.eql(u8, self.working_dir, "/")) return;
+        var threaded: std.Io.Threaded = .init_single_threaded;
+        const io = threaded.io();
+        if (std.fs.path.isAbsolute(self.working_dir)) {
+            const parent = std.fs.path.dirname(self.working_dir) orelse return;
+            const base = std.fs.path.basename(self.working_dir);
+            if (base.len == 0) return;
+            var dir = std.Io.Dir.openDirAbsolute(io, parent, .{}) catch return;
+            defer dir.close(io);
+            dir.deleteTree(io, base) catch {};
+        } else {
+            std.Io.Dir.cwd().deleteTree(io, self.working_dir) catch {};
+        }
     }
 
     pub fn interface(self: *BubblewrapEnvironment) @import("../environments.zig").Environment {

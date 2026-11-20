@@ -38,16 +38,16 @@ pub fn imageForInstance(alloc: std.mem.Allocator, instance: Value) ![]const u8 {
         }
     }
     const id = litellm.strOf(instance.object.get("instance_id"));
-    const mangled = try alloc.dupe(u8, id);
     // __ -> _1776_
     var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
     var i: usize = 0;
-    while (i < mangled.len) {
-        if (i + 2 <= mangled.len and mangled[i] == '_' and mangled[i + 1] == '_') {
+    while (i < id.len) {
+        if (i + 2 <= id.len and id[i] == '_' and id[i + 1] == '_') {
             try out.appendSlice(alloc, "_1776_");
             i += 2;
         } else {
-            try out.append(alloc, mangled[i]);
+            try out.append(alloc, id[i]);
             i += 1;
         }
     }
@@ -257,8 +257,15 @@ fn readPreds(alloc: std.mem.Allocator, path: []const u8) !std.json.ObjectMap {
     return data.object;
 }
 
+fn isSafeInstanceId(id: []const u8) bool {
+    if (id.len == 0) return false;
+    if (std.mem.eql(u8, id, ".") or std.mem.eql(u8, id, "..")) return false;
+    return std.mem.indexOfAny(u8, id, "/\\\x00") == null;
+}
+
 fn writeJsonIndent2(alloc: std.mem.Allocator, path: []const u8, v: Value) !void {
     var aw = std.Io.Writer.Allocating.init(alloc);
+    defer aw.deinit();
     try std.json.Stringify.value(v, .{ .whitespace = .indent_2 }, &aw.writer);
     try fsutil.writeFile(alloc, path, aw.written());
 }
@@ -336,6 +343,7 @@ pub fn processInstance(
     env_map: ?*EnvMap,
 ) !void {
     const instance_id = litellm.strOf(instance.object.get("instance_id"));
+    if (!isSafeInstanceId(instance_id)) return error.InvalidInstanceId;
     const instance_dir = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ output_dir, instance_id });
     fsutil.makeDirPath(alloc, instance_dir) catch {};
     const preds_path = try std.fmt.allocPrint(alloc, "{s}/preds.json", .{output_dir});
@@ -366,7 +374,12 @@ pub fn processInstance(
             return;
         }
     }
-    const ag = outcome.agent.?;
+    const ag = outcome.agent orelse {
+        const status_name = if (outcome.err) |e| @errorName(e) else "UnknownError";
+        updatePredsFile(alloc, preds_path, instance_id, model_name, "") catch {};
+        mgr.instanceFinished(alloc, instance_id, status_name) catch {};
+        return;
+    };
     const info = outcome.info orelse empty_obj;
     const exit_status = litellm.strOf(info.object.get("exit_status"));
     const result = litellm.strOf(info.object.get("submission"));

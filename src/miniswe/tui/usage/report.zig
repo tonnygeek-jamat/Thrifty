@@ -220,7 +220,24 @@ pub fn reportPath(buf: []u8, scope: Scope, first: i64, last: i64) ![]const u8 {
 pub fn budgetPath(buf: []u8, team_id: []const u8, day: i64) ![]const u8 {
     var d: [10]u8 = undefined;
     const date = formatDay(&d, day);
-    return std.mem.print(buf, "/ai-gateway/usage-report?teamId={s}&scope=user&start={s}&end={s}", .{ team_id, date, date });
+    const prefix = try std.mem.print(buf, "/ai-gateway/usage-report?teamId=", .{});
+    var pos = prefix.len;
+    for (team_id) |c| {
+        if (std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.' or c == '~') {
+            if (pos >= buf.len) return error.NoSpaceLeft;
+            buf[pos] = c;
+            pos += 1;
+        } else {
+            const hex = "0123456789ABCDEF";
+            if (pos + 3 > buf.len) return error.NoSpaceLeft;
+            buf[pos] = '%';
+            buf[pos + 1] = hex[c >> 4];
+            buf[pos + 2] = hex[c & 0xF];
+            pos += 3;
+        }
+    }
+    const suffix = try std.mem.print(buf[pos..], "&scope=user&start={s}&end={s}", .{ date, date });
+    return buf[0 .. pos + suffix.len];
 }
 
 pub const ParseError = error{ InvalidResponse, OutOfMemory };

@@ -652,3 +652,176 @@ test "quota 429: solo los codigos de cuota abortan, no cualquier 1113 en el body
     try std.testing.expect(!litellm.isZaiQuotaExhausted("{\"id\":\"request-1113\",\"error\":{\"code\":1302}}"));
     try std.testing.expect(!litellm.isZaiQuotaExhausted("{\"error\":{\"message\":\"rate limit\"}}"));
 }
+
+fn bodyHasWebSearchTool(body: std.json.Value) bool {
+    const tools = body.object.get("tools") orelse return false;
+    if (tools != .array) return false;
+    for (tools.array.items) |t| {
+        if (t != .object) continue;
+        const kind = t.object.get("type") orelse continue;
+        if (kind == .string and std.mem.eql(u8, kind.string, "web_search")) return true;
+    }
+    return false;
+}
+
+test "Gemini: web_search nativo en CLIProxy 3+/4, exclusión en gemini/ directo y fallback 400" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const user_msgs = try helpers.parseJson(a, "[{\"role\":\"user\",\"content\":\"busca en la web\"}]");
+
+    // 1) gemini-4-hydrogen por CLIProxy: inyecta {"type":"web_search"} y envía prompt_cache_key.
+    var fr_proxy = FakeTransport{
+        .bodies = .empty,
+        .statuses = &.{200},
+        .responses = &.{RESP_WITH_TOOLCALL},
+    };
+    const m_proxy = try litellm.LitellmModel.init(a, .{
+        .model_name = "gemini-4-hydrogen(xhigh)",
+        .cost_tracking = "ignore_errors",
+        .prompt_cache_key = "thrifty-gem4",
+    }, null, .{ .transport = fr_proxy.transport(), .sleep_fn = noopSleep });
+    var ib = exceptions.InterruptBuffer{};
+    _ = try m_proxy.query(a, user_msgs.array.items, &ib);
+    const b_proxy = try helpers.parseJson(a, fr_proxy.bodies.items[0]);
+    try std.testing.expect(bodyHasWebSearchTool(b_proxy));
+    try std.testing.expectEqualStrings("thrifty-gem4", helpers.str(b_proxy.object.get("prompt_cache_key").?));
+
+    // 2) Opt-out THRIFTY_NATIVE_WEB_SEARCH=0 lo omite.
+    var env_off = try helpers.makeEnv(a, &.{.{ "THRIFTY_NATIVE_WEB_SEARCH", "0" }});
+    var fr_off = FakeTransport{ .bodies = .empty, .statuses = &.{200}, .responses = &.{RESP_WITH_TOOLCALL} };
+    const m_off = try litellm.LitellmModel.init(a, .{
+        .model_name = "gemini-4-hydrogen",
+        .cost_tracking = "ignore_errors",
+    }, &env_off, .{ .transport = fr_off.transport(), .sleep_fn = noopSleep });
+    _ = try m_off.query(a, user_msgs.array.items, &ib);
+    try std.testing.expect(!bodyHasWebSearchTool(try helpers.parseJson(a, fr_off.bodies.items[0])));
+
+    // 3) Gemini 2.5 (< 3) por CLIProxy no inyecta web_search.
+    var fr_25 = FakeTransport{ .bodies = .empty, .statuses = &.{200}, .responses = &.{RESP_WITH_TOOLCALL} };
+    const m_25 = try litellm.LitellmModel.init(a, .{
+        .model_name = "gemini-2.5-flash",
+        .cost_tracking = "ignore_errors",
+    }, null, .{ .transport = fr_25.transport(), .sleep_fn = noopSleep });
+    _ = try m_25.query(a, user_msgs.array.items, &ib);
+    try std.testing.expect(!bodyHasWebSearchTool(try helpers.parseJson(a, fr_25.bodies.items[0])));
+
+    // 4) Ruta directa gemini/ (modelo fuera del catálogo CLIProxy o base Google explícita):
+    // sin web_search y traduce reasoning_effort="extra" -> "xhigh".
+    var env_direct = try helpers.makeEnv(a, &.{.{ "GEMINI_API_KEY", "gem-k" }});
+    var fr_direct = FakeTransport{ .bodies = .empty, .statuses = &.{ 200, 200 }, .responses = &.{ RESP_WITH_TOOLCALL, RESP_WITH_TOOLCALL } };
+    const m_direct = try litellm.LitellmModel.init(a, .{
+        .model_name = "gemini/gemini-4-pro-direct",
+        .cost_tracking = "ignore_errors",
+        .model_kwargs = try helpers.parseJson(a, "{\"reasoning_effort\":\"extra\"}"),
+    }, &env_direct, .{ .transport = fr_direct.transport(), .sleep_fn = noopSleep });
+    _ = try m_direct.query(a, user_msgs.array.items, &ib);
+    const b_direct = try helpers.parseJson(a, fr_direct.bodies.items[0]);
+    try std.testing.expect(!bodyHasWebSearchTool(b_direct));
+    try std.testing.expectEqualStrings("xhigh", helpers.str(b_direct.object.get("reasoning_effort").?));
+
+    const m_direct_base = try litellm.LitellmModel.init(a, .{
+        .model_name = "gemini-4-hydrogen",
+        .cost_tracking = "ignore_errors",
+        .model_kwargs = try helpers.parseJson(a, "{\"api_base\":\"https://generativelanguage.googleapis.com/v1beta/openai\",\"api_key\":\"gem-k\",\"reasoning_effort\":\"extra\"}"),
+    }, &env_direct, .{ .transport = fr_direct.transport(), .sleep_fn = noopSleep });
+    _ = try m_direct_base.query(a, user_msgs.array.items, &ib);
+    const b_direct_base = try helpers.parseJson(a, fr_direct.bodies.items[1]);
+    try std.testing.expect(!bodyHasWebSearchTool(b_direct_base));
+    try std.testing.expectEqualStrings("xhigh", helpers.str(b_direct_base.object.get("reasoning_effort").?));
+
+    // 5) Modelo Gemini custom/no catalogado en CLIPROXY_API_BASE recibe prompt_cache_key + web_search.
+    var env_clip = try helpers.makeEnv(a, &.{.{ "CLIPROXY_API_BASE", "http://127.0.0.1:18317/v1" }});
+    var fr_custom = FakeTransport{ .bodies = .empty, .statuses = &.{200}, .responses = &.{RESP_WITH_TOOLCALL} };
+    const m_custom = try litellm.LitellmModel.init(a, .{
+        .model_name = "gemini-5-exp",
+        .cost_tracking = "ignore_errors",
+        .prompt_cache_key = "thrifty-exp",
+        .model_kwargs = try helpers.parseJson(a, "{\"api_base\":\"http://127.0.0.1:18317/v1\",\"api_key\":\"k\"}"),
+    }, &env_clip, .{ .transport = fr_custom.transport(), .sleep_fn = noopSleep });
+    _ = try m_custom.query(a, user_msgs.array.items, &ib);
+    const b_custom = try helpers.parseJson(a, fr_custom.bodies.items[0]);
+    try std.testing.expect(bodyHasWebSearchTool(b_custom));
+    try std.testing.expectEqualStrings("thrifty-exp", helpers.str(b_custom.object.get("prompt_cache_key").?));
+
+    // 6) Fallback 400 si el gateway rechaza web_search: reintenta sin él y queda latched.
+    var fr_400 = FakeTransport{
+        .bodies = .empty,
+        .statuses = &.{ 400, 200, 200 },
+        .responses = &.{ "{\"error\":{\"message\":\"Tool use with function calling is unsupported\"}}", RESP_WITH_TOOLCALL, RESP_WITH_TOOLCALL },
+    };
+    const m_400 = try litellm.LitellmModel.init(a, .{
+        .model_name = "gemini-4-hydrogen",
+        .cost_tracking = "ignore_errors",
+    }, null, .{ .transport = fr_400.transport(), .sleep_fn = noopSleep });
+    _ = try m_400.query(a, user_msgs.array.items, &ib);
+    try std.testing.expectEqual(@as(usize, 2), fr_400.calls);
+    try std.testing.expect(bodyHasWebSearchTool(try helpers.parseJson(a, fr_400.bodies.items[0])));
+    try std.testing.expect(!bodyHasWebSearchTool(try helpers.parseJson(a, fr_400.bodies.items[1])));
+    try std.testing.expect(m_400.web_search_unsupported);
+    // Siguiente llamada ya omite web_search sin volver a sufrir 400.
+    _ = try m_400.query(a, user_msgs.array.items, &ib);
+    try std.testing.expectEqual(@as(usize, 3), fr_400.calls);
+    try std.testing.expect(!bodyHasWebSearchTool(try helpers.parseJson(a, fr_400.bodies.items[2])));
+}
+
+test "Gemini: thought_signature en SSE y no-stream + <thought> y grounding separado de mensajes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const user_msgs = try helpers.parseJson(a, "[{\"role\":\"user\",\"content\":\"explica y busca\"}]");
+
+    // 1) SSE con thought_signature en chunk trailing sin `function`, reasoning y groundingMetadata.
+    const sse_resp =
+        "data: {\"id\":\"s1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gemini-4-hydrogen\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"<thought>paso interno</thought>Voy a correr bash\",\"extra_content\":{\"google\":{\"thought_signature\":\"msg_sig_1\"}}}}]}\n\n" ++
+        "data: {\"id\":\"s1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gemini-4-hydrogen\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_g1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\": \\\"echo hi\\\"}\"}}]}}]}\n\n" ++
+        "data: {\"id\":\"s1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gemini-4-hydrogen\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"extra_content\":{\"google\":{\"thought_signature\":\"tc_sig_9\"}}}]},\"groundingMetadata\":{\"groundingChunks\":[{\"web\":{\"uri\":\"https://ai.google.dev/\",\"title\":\"Google AI\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":5000,\"completion_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":4096}}}\n\n" ++
+        "data: [DONE]\n\n";
+
+    var fr_sse = FakeTransport{
+        .bodies = .empty,
+        .statuses = &.{200},
+        .responses = &.{sse_resp},
+    };
+    const m_sse = try litellm.LitellmModel.init(a, .{
+        .model_name = "gemini-4-hydrogen",
+        .cost_tracking = "ignore_errors",
+        .replay_reasoning = false,
+    }, null, .{ .transport = fr_sse.transport(), .sleep_fn = noopSleep });
+    var ib = exceptions.InterruptBuffer{};
+    const reply = try m_sse.query(a, user_msgs.array.items, &ib);
+
+    // <thought> separado, thought_signature preservado en mensaje y en tool_calls[0].
+    try std.testing.expectEqualStrings("Voy a correr bash", helpers.str(reply.object.get("content").?));
+    try std.testing.expectEqualStrings("paso interno", helpers.str(reply.object.get("reasoning_content").?));
+    try std.testing.expectEqualStrings("msg_sig_1", helpers.str(reply.object.get("extra_content").?.object.get("google").?.object.get("thought_signature").?));
+    const tc0 = reply.object.get("tool_calls").?.array.items[0];
+    try std.testing.expectEqualStrings("tc_sig_9", helpers.str(tc0.object.get("extra_content").?.object.get("google").?.object.get("thought_signature").?));
+    // grounding_metadata vive en `extra`, no contamina la raíz del mensaje reenviado.
+    try std.testing.expect(reply.object.get("grounding_metadata") == null);
+    try std.testing.expect(reply.object.get("extra").?.object.get("grounding_metadata") != null);
+
+    // Round-trip hacia el siguiente request: reasoning_content se omite si replay=false, pero thought_signature sigue intacto.
+    const next_msgs = [_]std.json.Value{ user_msgs.array.items[0], reply };
+    const wire = try m_sse.prepareMessagesForApi(a, &next_msgs);
+    const wire_asst = wire[1].object;
+    try std.testing.expect(wire_asst.get("extra") == null);
+    try std.testing.expect(wire_asst.get("reasoning_content") == null);
+    try std.testing.expectEqualStrings("msg_sig_1", helpers.str(wire_asst.get("extra_content").?.object.get("google").?.object.get("thought_signature").?));
+    try std.testing.expectEqualStrings("tc_sig_9", helpers.str(wire_asst.get("tool_calls").?.array.items[0].object.get("extra_content").?.object.get("google").?.object.get("thought_signature").?));
+}
+
+test "supportsGrepyTool: solo litellm (o sin model_class) expone el tool Grepy" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lit_default = try helpers.parseJson(a, "{}");
+    const lit_explicit = try helpers.parseJson(a, "{\"model_class\":\"litellm\"}");
+    try std.testing.expect(miniswe.models.supportsGrepyTool(null));
+    try std.testing.expect(miniswe.models.supportsGrepyTool(&lit_default));
+    try std.testing.expect(miniswe.models.supportsGrepyTool(&lit_explicit));
+    for ([_][]const u8{ "openrouter", "openrouter_textbased", "openrouter_response", "litellm_response", "litellm_textbased", "portkey", "portkey_response", "requesty", "bogus" }) |mc| {
+        const cfg = try helpers.parseJson(a, try std.fmt.allocPrint(a, "{{\"model_class\":\"{s}\"}}", .{mc}));
+        try std.testing.expect(!miniswe.models.supportsGrepyTool(&cfg));
+    }
+}

@@ -51,6 +51,34 @@ pub fn visibleNavigationItemsForBudget(
     return @max(buildLayout(projection, width, row_budget).visible_items, 1);
 }
 
+pub const PreparedHelpMenu = struct {
+    projection: HelpMenuProjection,
+    layout: Layout,
+    width: u16,
+    description_col: usize,
+};
+
+pub fn prepareHelpMenu(
+    projection: HelpMenuProjection,
+    width: u16,
+    row_count: u16,
+) PreparedHelpMenu {
+    const layout = if (width > 0 and row_count > 0)
+        buildLayout(projection, width, row_count)
+    else
+        Layout{};
+    const description_col = if (width > 0 and layout.match_count > 0)
+        descriptionColumn(projection, width)
+    else
+        0;
+    return .{
+        .projection = projection,
+        .layout = layout,
+        .width = width,
+        .description_col = description_col,
+    };
+}
+
 pub fn composeHelpMenuRow(
     alloc: Allocator,
     projection: HelpMenuProjection,
@@ -58,20 +86,33 @@ pub fn composeHelpMenuRow(
     width: u16,
     row_count: u16,
 ) !std.ArrayList(u8) {
-    const empty: std.ArrayList(u8) = .empty;
-    if (width == 0 or row_index >= row_count) return empty;
+    return composePreparedHelpMenuRow(
+        alloc,
+        prepareHelpMenu(projection, width, row_count),
+        row_index,
+    );
+}
 
-    const layout = buildLayout(projection, width, row_count);
+pub fn composePreparedHelpMenuRow(
+    alloc: Allocator,
+    prepared: PreparedHelpMenu,
+    row_index: u16,
+) !std.ArrayList(u8) {
+    const empty: std.ArrayList(u8) = .empty;
+    const width = prepared.width;
+    const layout = prepared.layout;
+    if (width == 0 or row_index >= layout.row_count) return empty;
+
+    const projection = prepared.projection;
     if (row_index < layout.body_start_row) {
         if (row_index == 0) return composeHeaderRow(alloc, projection, width);
         return empty;
     }
     if (layout.match_count == 0) return composeEmptyRow(alloc, width);
 
-    const description_col = descriptionColumn(projection, width);
     return switch (bodyRowAt(projection, layout, row_index - layout.body_start_row)) {
         .none => empty,
-        .item => |item| composeCommandRow(alloc, item.spec.*, item.selected, width, description_col),
+        .item => |item| composeCommandRow(alloc, item.spec.*, item.selected, width, prepared.description_col),
     };
 }
 
