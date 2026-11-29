@@ -16,7 +16,9 @@ const grepy = @import("grepy.zig");
 const grepy_state = @import("grepy_state.zig");
 const grepy_runtime = @import("grepy_runtime.zig");
 const grepy_setup = @import("grepy_setup.zig");
+const grepy_semble_daemon = @import("grepy_semble_daemon.zig");
 const procrun = @import("procrun.zig");
+const io_mod = @import("tui/shared/io.zig");
 const fsutil = @import("fsutil.zig");
 
 const Allocator = std.mem.Allocator;
@@ -471,11 +473,21 @@ pub const Indexer = struct {
                 self.rt.semble_offline.store(true, .release);
                 if (self.setup.semble.hf_home.len > 0) {
                     if (grepy_setup.sembleModelOkPath(a, self.setup.semble.hf_home)) |mark| {
-                        fsutil.writeFile(a, mark, "ok\n") catch {};
+                        const tag = if (self.setup.semble.model.len > 0)
+                            try std.fmt.allocPrint(a, "{s}\n", .{self.setup.semble.model})
+                        else
+                            "ok\n";
+                        fsutil.writeFile(a, mark, tag) catch {};
                     } else |_| {}
                 }
                 self.rt.setReady(.semble, true);
                 writeStamp(a, self.setup.semble_stamp_path, fp_before);
+                if (self.setup.semble.sock_path.len > 0) {
+                    grepy_semble_daemon.notifyInvalidate(a, self.setup.semble.sock_path, self.setup.root);
+                    var warm_s = self.setup.semble;
+                    warm_s.offline = true;
+                    grepy_semble_daemon.spawnBackground(a, self.envp, warm_s);
+                }
                 return .ok;
             },
             .zg_index => {
@@ -609,6 +621,7 @@ pub fn sembleWarmCommand(alloc: Allocator, s: Setup, offline: bool) ![]const u8 
     try out.appendSlice(alloc, "nice -n 10 env");
     if (s.semble.cache_dir.len > 0) try out.print(alloc, " SEMBLE_CACHE_LOCATION={s}", .{try shq(alloc, s.semble.cache_dir)});
     if (s.semble.hf_home.len > 0) try out.print(alloc, " HF_HOME={s}", .{try shq(alloc, s.semble.hf_home)});
+    if (s.semble.model.len > 0) try out.print(alloc, " SEMBLE_MODEL_NAME={s}", .{try shq(alloc, s.semble.model)});
     if (offline) try out.appendSlice(alloc, " HF_HUB_OFFLINE=1");
     try out.appendSlice(alloc, " HF_HUB_DISABLE_TELEMETRY=1 TOKENIZERS_PARALLELISM=false ");
     try out.appendSlice(alloc, try shq(alloc, s.semble.bin));
@@ -712,17 +725,22 @@ pub fn workingTreeFingerprint(alloc: Allocator, root: []const u8, envp: []const 
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    var threaded = std.Io.Threaded.init(a, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
-    const top = try procrun.runSession(a, &[_][]const u8{ "/bin/sh", "-c", "git rev-parse --show-toplevel 2>/dev/null" }, root, envp, 10, false);
-    if (top.returncode != 0) return nonGitFingerprint(a, io, root, envp);
-    const toplevel = std.mem.trim(u8, top.output, " \r\n");
-    // Sin commits (repo recién creado) HEAD no existe: la huella sigue.
-    const head = try procrun.runSession(a, &[_][]const u8{ "/bin/sh", "-c", "git rev-parse HEAD 2>/dev/null || echo no-head" }, root, envp, 10, false);
-    const st = try procrun.runSession(a, &[_][]const u8{ "/bin/sh", "-c", "git --no-optional-locks status --porcelain -z -uall -- . 2>/dev/null" }, root, envp, 30, false);
-    if (st.returncode != 0 or st.timed_out) return 0;
-    const paths = try grepy_state.porcelainPathsZ(a, st.output);
+    const io = io_mod.getIo();
+    const combined_cmd =
+        "top=$(git rev-parse --show-toplevel 2>/dev/null) || exit 11; " ++
+        "head=$(git rev-parse HEAD 2>/dev/null || printf 'no-head'); " ++
+        "printf '%s\\0%s\\0' \"$top\" \"$head\"; " ++
+        "exec git --no-optional-locks status --porcelain -z -uall -- . 2>/dev/null";
+    const combined = try procrun.runSession(a, &[_][]const u8{ "/bin/sh", "-c", combined_cmd }, root, envp, 30, false);
+    if (combined.returncode == 11) return nonGitFingerprint(a, io, root, envp);
+    if (combined.returncode != 0 or combined.timed_out) return 0;
+    const nul1 = std.mem.indexOfScalar(u8, combined.output, 0) orelse return 0;
+    const toplevel = std.mem.trim(u8, combined.output[0..nul1], " \r\n");
+    const rest1 = combined.output[nul1 + 1 ..];
+    const nul2 = std.mem.indexOfScalar(u8, rest1, 0) orelse return 0;
+    const head_str = std.mem.trim(u8, rest1[0..nul2], " \r\n");
+    const st_output = rest1[nul2 + 1 ..];
+    const paths = try grepy_state.porcelainPathsZ(a, st_output);
     var stats: std.ArrayList(grepy_state.FileStat) = .empty;
     for (paths[0..@min(paths.len, 4000)]) |p| {
         const full = try std.fmt.allocPrint(a, "{s}/{s}", .{ toplevel, p });
@@ -732,7 +750,7 @@ pub fn workingTreeFingerprint(alloc: Allocator, root: []const u8, envp: []const 
         };
         try stats.append(a, .{ .size = s.size, .mtime_ns = s.mtime.toNanoseconds() });
     }
-    const fp = grepy_state.fingerprint(std.mem.trim(u8, head.output, " \r\n"), st.output, stats.items);
+    const fp = grepy_state.fingerprint(head_str, st_output, stats.items);
     return if (fp == 0) 1 else fp;
 }
 

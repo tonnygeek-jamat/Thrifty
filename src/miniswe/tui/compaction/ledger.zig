@@ -109,31 +109,58 @@ pub fn build(
                     });
                 }
                 const calls_value = if (msg == .object) msg.object.get("tool_calls") else null;
-                const tool_calls = switch (calls_value orelse continue) {
-                    .array => |a| a,
-                    else => continue,
-                };
-                for (tool_calls.items) |call| {
-                    if (call != .object) continue;
-                    const fn_obj = call.object.get("function") orelse continue;
-                    if (fn_obj != .object) continue;
-                    const name = fn_obj.object.get("name") orelse continue;
-                    if (name != .string) continue;
-                    var args_text: []const u8 = "";
-                    var free_args = false;
-                    if (fn_obj.object.get("arguments")) |args| {
-                        if (args == .string) {
-                            args_text = try flattenClip(alloc, args.string, options.call_chars);
-                            free_args = true;
+                if (calls_value) |cv| {
+                    if (cv == .array) {
+                        for (cv.array.items) |call| {
+                            if (call != .object) continue;
+                            const fn_obj = call.object.get("function") orelse continue;
+                            if (fn_obj != .object) continue;
+                            const name = fn_obj.object.get("name") orelse continue;
+                            if (name != .string) continue;
+                            var args_text: []const u8 = "";
+                            var free_args = false;
+                            if (fn_obj.object.get("arguments")) |args| {
+                                if (args == .string) {
+                                    args_text = try flattenClip(alloc, args.string, options.call_chars);
+                                    free_args = true;
+                                }
+                            }
+                            defer if (free_args) alloc.free(args_text);
+                            calls += 1;
+                            try entries.append(alloc, .{
+                                .handle = try std.fmt.allocPrint(alloc, "T{d}", .{calls}),
+                                .kind = .call,
+                                .text = try std.fmt.allocPrint(alloc, "{s} {s}", .{ name.string, args_text }),
+                            });
                         }
                     }
-                    defer if (free_args) alloc.free(args_text);
-                    calls += 1;
-                    try entries.append(alloc, .{
-                        .handle = try std.fmt.allocPrint(alloc, "T{d}", .{calls}),
-                        .kind = .call,
-                        .text = try std.fmt.allocPrint(alloc, "{s} {s}", .{ name.string, args_text }),
-                    });
+                }
+                const resp_output = if (msg == .object) msg.object.get("output") else null;
+                if (resp_output) |ro| {
+                    if (ro == .array) {
+                        for (ro.array.items) |item| {
+                            if (item != .object) continue;
+                            const kind = item.object.get("type") orelse continue;
+                            if (kind != .string or !std.mem.eql(u8, kind.string, "function_call")) continue;
+                            const name = item.object.get("name") orelse continue;
+                            if (name != .string) continue;
+                            var args_text: []const u8 = "";
+                            var free_args = false;
+                            if (item.object.get("arguments")) |args| {
+                                if (args == .string) {
+                                    args_text = try flattenClip(alloc, args.string, options.call_chars);
+                                    free_args = true;
+                                }
+                            }
+                            defer if (free_args) alloc.free(args_text);
+                            calls += 1;
+                            try entries.append(alloc, .{
+                                .handle = try std.fmt.allocPrint(alloc, "T{d}", .{calls}),
+                                .kind = .call,
+                                .text = try std.fmt.allocPrint(alloc, "{s} {s}", .{ name.string, args_text }),
+                            });
+                        }
+                    }
                 }
             },
             .tool => {

@@ -370,3 +370,175 @@ test "sin session_cache_key manda la clave del proceso, como antes" {
     try submit(app, "otra");
     try testing.expectEqualStrings("clave-del-proceso", field(try world.last(), "prompt_cache_key"));
 }
+
+const VERTEX_CACHE_SERVER_SCRIPT =
+    \\import http.server, json, sys
+    \\port, log = int(sys.argv[1]), sys.argv[2]
+    \\seq = {"n": 0}
+    \\class H(http.server.BaseHTTPRequestHandler):
+    \\    def log_message(self, *a): pass
+    \\    def do_GET(self):
+    \\        self.send_response(200); self.send_header("Content-Length", "2"); self.end_headers(); self.wfile.write(b"ok")
+    \\    def do_DELETE(self):
+    \\        with open(log, "a") as f: f.write(json.dumps({"method": "DELETE", "path": self.path}) + "\n")
+    \\        self.send_response(200); self.send_header("Content-Length", "2"); self.end_headers(); self.wfile.write(b"{}")
+    \\    def do_PATCH(self):
+    \\        raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+    \\        with open(log, "a") as f: f.write(json.dumps({"method": "PATCH", "path": self.path, "body": json.loads(raw)}) + "\n")
+    \\        self.send_response(200); self.send_header("Content-Length", "2"); self.end_headers(); self.wfile.write(b"{}")
+    \\    def do_POST(self):
+    \\        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+    \\        if self.path.endswith("/cachedContents"):
+    \\            seq["n"] += 1
+    \\            name = f"projects/p1/locations/global/cachedContents/vtx-{seq['n']}"
+    \\            with open(log, "a") as f: f.write(json.dumps({"method": "POST_CACHE", "path": self.path, "name": name, "body": body}) + "\n")
+    \\            data = json.dumps({"name": name}).encode()
+    \\            self.send_response(200); self.send_header("Content-Type", "application/json")
+    \\            self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+    \\            return
+    \\        with open(log, "a") as f: f.write(json.dumps({"method": "POST_CHAT", "path": self.path, "body": body}) + "\n")
+    \\        last = body["messages"][-1].get("content")
+    \\        if isinstance(last, list): last = "".join(b.get("text", "") for b in last if isinstance(b, dict))
+    \\        text = "## Objetivo\nresumen vertex cacheado" if isinstance(last, str) and last.startswith("Resume la conversación") else "RESPUESTA VERTEX"
+    \\        resp = {"id": "v1", "object": "chat.completion", "created": 0, "model": body.get("model"),
+    \\                "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+    \\                "usage": {"prompt_tokens": 11000, "completion_tokens": 12, "prompt_tokens_details": {"cached_tokens": 10500}}}
+    \\        data = json.dumps(resp).encode()
+    \\        self.send_response(200); self.send_header("Content-Type", "application/json")
+    \\        self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+    \\http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+;
+
+test "vertex/gemini-4-neon: crea CachedContent explícito, sobrevive pausa >5m sin aviso de expiración y compacta rápido con thinking_level low" {
+    if (!supports_shell) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    miniswe.models.gemini_cache.resetForTests();
+    defer miniswe.models.gemini_cache.resetForTests();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var threaded = std.Io.Threaded.init(alloc, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const repo = try std.process.currentPathAlloc(io, alloc);
+    const dir = try std.fmt.allocPrint(alloc, "{s}/.zig-cache/tmp/{s}", .{ repo, tmp.sub_path[0..] });
+    const script = try std.fmt.allocPrint(alloc, "{s}/srv_vertex_cache.py", .{dir});
+    const log = try std.fmt.allocPrint(alloc, "{s}/vertex_events.jsonl", .{dir});
+    try helpers.writeFile(alloc, script, VERTEX_CACHE_SERVER_SCRIPT);
+
+    const port: u16 = 18819;
+    const port_str = try std.fmt.allocPrint(alloc, "{d}", .{port});
+    var server = try std.process.spawn(io, .{
+        .argv = &.{ "python3", script, port_str, log },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer server.kill(io);
+
+    const root_url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}", .{port});
+    var ready = false;
+    var tries: usize = 0;
+    while (tries < 200 and !ready) : (tries += 1) {
+        if (miniswe.httpclient.get(alloc, try std.fmt.allocPrint(alloc, "{s}/ok", .{root_url}), .{})) |r| {
+            ready = r.status == 200;
+        } else |_| std.Io.sleep(io, std.Io.Duration.fromMilliseconds(50), .awake) catch {};
+    }
+    if (!ready) return error.ServerNotReady;
+
+    const vertex_base = try std.fmt.allocPrint(alloc, "{s}/v1/projects/p1/locations/global/endpoints/openapi", .{root_url});
+    const env = try alloc.create(helpers.EnvMap);
+    env.* = try helpers.makeEnv(alloc, &.{
+        .{ "VERTEX_API_BASE", vertex_base },
+        .{ "THRIFTY_GEMINI_CACHE_MIN_TOKENS", "1024" },
+        .{ "THRIFTY_GEMINI_CACHE_STEP_TOKENS", "8192" },
+    });
+    const ctx = try alloc.create(FactoryCtx);
+    ctx.* = .{ .env = env };
+
+    const name = "vertex/gemini-4-neon";
+    const app = try tui.app.ThriftyApp.init(alloc, .{
+        .model = try makeModel(ctx, alloc, name, "xhigh"),
+        .model_name = name,
+        .model_label = name,
+        .model_factory = .{ .ctx = ctx, .make = makeModel },
+        .context_window = 64_000,
+        .system_prompt = "SYSTEM VERTEX",
+        .sessions_dir = try std.fmt.allocPrint(alloc, "{s}/sessions", .{dir}),
+        .session_cache_key = true,
+        .rows = 30,
+        .cols = 100,
+    });
+    defer app.deinit();
+
+    const filler = try alloc.alloc(u8, 20_000);
+    @memset(filler, 'g');
+    try app.messages.append(alloc, try message(alloc, "user", filler));
+    try app.messages.append(alloc, try message(alloc, "assistant", filler));
+
+    // Turno en xhigh: crea `vtx-1` y manda sólo el sufijo con `cached_content` + `thinking_level: xhigh`.
+    try submit(app, "/effort xhigh");
+    try submit(app, "analiza el pipeline");
+
+    // Simular pausa de 10 minutos (> 5m del cache implícito): con `CachedContent`
+    // activo (TTL 30m), NO debe salir aviso de expiración y el siguiente turno
+    // reusa `vtx-1`.
+    try ageLastCall(alloc, app, 600);
+    try submit(app, "sigue después de 10m");
+    const transcript = try app.transcriptTextForTesting(alloc);
+    try testing.expect(std.mem.indexOf(u8, transcript, "el cache del proveedor probablemente expiró") == null);
+
+    // Compactación tras otra pausa de 10m: sigue viva en `CachedContent`, reusa
+    // el prefijo (`vtx-1`) sin crear un `CachedContent` desechable y baja
+    // `thinking_level` a `"low"` para no colgarse en `xhigh`.
+    app.opts.context_window = 64_000;
+    app.opts.explicit_context_window = 64_000;
+    const big = try alloc.alloc(u8, 30_000);
+    @memset(big, 'z');
+    try app.messages.append(alloc, try message(alloc, "user", big));
+    try app.messages.append(alloc, try message(alloc, "assistant", big));
+    try app.messages.append(alloc, try message(alloc, "user", "cierre"));
+    try ageLastCall(alloc, app, 600);
+    try testing.expect(try app.runCompaction(app.model, null));
+    try testing.expect(std.mem.indexOf(u8, app.compaction_state.summary, "resumen vertex cacheado") != null);
+
+    // `/clear` libera inmediatamente el `CachedContent` vivo con DELETE.
+    try submit(app, "/clear");
+
+    const raw_events = try helpers.readFileAlloc(alloc, log);
+    var post_cache_count: usize = 0;
+    var delete_count: usize = 0;
+    var saw_cached_xhigh = false;
+    var saw_cached_summary_low = false;
+    var lines = std.mem.tokenizeScalar(u8, raw_events, '\n');
+    while (lines.next()) |line| {
+        const ev = try helpers.parseJson(alloc, line);
+        const method = field(ev, "method");
+        if (std.mem.eql(u8, method, "POST_CACHE")) {
+            post_cache_count += 1;
+        } else if (std.mem.eql(u8, method, "DELETE")) {
+            delete_count += 1;
+        } else if (std.mem.eql(u8, method, "POST_CHAT")) {
+            const b = ev.object.get("body").?;
+            const eb = b.object.get("extra_body") orelse continue;
+            const g = eb.object.get("google") orelse continue;
+            const cc = g.object.get("cached_content") orelse continue;
+            if (cc != .string or cc.string.len == 0) continue;
+            const tc = g.object.get("thinking_config") orelse continue;
+            const tl = field(tc, "thinking_level");
+            const chat_msgs = b.object.get("messages").?.array.items;
+            const last_txt = try contentText(alloc, chat_msgs[chat_msgs.len - 1]);
+            if (std.mem.eql(u8, tl, "xhigh")) saw_cached_xhigh = true;
+            if (std.mem.eql(u8, tl, "low") and std.mem.startsWith(u8, last_txt, "Resume la conversación")) {
+                saw_cached_summary_low = true;
+            }
+        }
+    }
+    if (!saw_cached_summary_low) std.debug.print("\n--- vertex_events.jsonl:\n{s}\n", .{raw_events});
+    try testing.expectEqual(@as(usize, 1), post_cache_count);
+    try testing.expect(saw_cached_xhigh);
+    try testing.expect(saw_cached_summary_low);
+    try testing.expect(delete_count >= 1);
+}

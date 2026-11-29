@@ -131,6 +131,23 @@ test "Gemini: no muta el historial en reparación de mojibake y protege STOP/SAF
     const caps = app.resolvedModelCapabilities("gemini-4-hydrogen(xhigh)");
     try testing.expect(caps.supports_implicit_caching);
     try testing.expect(caps.supports_web_search);
+
+    // En Gemini `thinking_level` vive en `generationConfig`: cambiar `/effort`
+    // no rompe el cache ni emite falso aviso de pérdida.
+    try testing.expectEqual(@as(?bool, false), miniswe.tui.cache_meter.effortChangeBreaksCache("vertex/gemini-4-neon", "xhigh", "low"));
+    try submit(app, "hola");
+    try submit(app, "/effort low");
+    try testing.expect(std.mem.indexOf(u8, try app.transcriptTextForTesting(a), "el próximo request se cobra sin cache") == null);
+
+    // Gemini vía OpenRouter recibe marcadores `cache_control`, pero las rutas directas
+    // (`vertex/` y `gemini/`) usan `cachedContents` nativo y no mutan los bloques con `cache_control`.
+    try testing.expect(miniswe.models.usesCacheControlBreakpoints("openrouter/google/gemini-3-flash"));
+    try testing.expect(!miniswe.models.usesCacheControlBreakpoints("vertex/gemini-4-neon"));
+    try testing.expect(!miniswe.models.usesCacheControlBreakpoints("gemini/gemini-3-flash"));
+
+    // Normalización de `total_cached_tokens` en variantes de respuesta Gemini.
+    const tot = usage_tokens.normalize(try usage(a, "{\"prompt_tokens\": 8000, \"completion_tokens\": 40, \"prompt_tokens_details\": {\"total_cached_tokens\": 7500}}"));
+    try testing.expectEqual(@as(u64, 7500), tot.cached);
 }
 
 test "DeepSeek: cache implícito, capacidades vivas, esfuerzo off y no rompe prefijo en mojibake" {

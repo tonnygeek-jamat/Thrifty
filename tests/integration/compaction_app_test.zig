@@ -72,7 +72,7 @@ test "#/compact sin ventana conocida compacta igual: el modelo no cuenta" {
     try testing.expect(sent.len < 4_000);
 }
 
-test "#/compact por debajo de 50K avisa con la regla y no toca el historial" {
+test "#/compact por debajo de 50K compacta sin rechazo ni carteles pegados en el footer" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -85,13 +85,19 @@ test "#/compact por debajo de 50K avisa con la regla y no toca el historial" {
 
     for ("/compact") |b| try app.ingestByte(b);
     try app.ingestByte('\r');
-    try testing.expectEqual(@as(u32, 0), app.compactionGenerations());
+    try testing.expectEqual(@as(u32, 1), app.compactionGenerations());
 
     const text = try app.transcriptTextForTesting(a);
-    try testing.expect(std.mem.indexOf(u8, text, "50K") != null);
-    // El aviso dice la regla; ya no culpa a la ventana ni al presupuesto.
-    try testing.expect(std.mem.indexOf(u8, text, "ventana") == null);
-    try testing.expect(std.mem.indexOf(u8, text, "ya cabe en el presupuesto") == null);
+    try testing.expect(std.mem.indexOf(u8, text, "compactado ×1") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "a partir de") == null);
+    try testing.expect(std.mem.indexOf(u8, text, "ya cabe en lo que se conserva") == null);
+
+    var footer = try app.renderFooter();
+    defer footer.deinit(a);
+    for (footer.rows.items) |row| {
+        try testing.expect(std.mem.indexOf(u8, row.text.items, "No context to compact.") == null);
+        try testing.expect(std.mem.indexOf(u8, row.text.items, "Compaction failed") == null);
+    }
 }
 
 test "#/compact resume el tramo viejo y la vista enviada se encoge" {
@@ -737,23 +743,23 @@ test "#/compact: si no hay nada anterior que resumir lo dice sin inventar fronte
     try testing.expect(std.mem.indexOf(u8, text, "frontera") == null);
 }
 
-test "auto: rebasando 500K con cualquier modelo, aunque no se conozca su ventana" {
+test "auto: rebasando 300K con cualquier modelo, aunque no se conozca su ventana" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
     var app = try newApp(a, null);
     defer app.deinit();
-    try testing.expectEqual(@as(usize, 500_000), app.compactionThreshold());
+    try testing.expectEqual(@as(usize, 300_000), app.compactionThreshold());
 
     try app.messages.append(a, try message(a, "user", "uno"));
-    try app.messages.append(a, try measuredMessage(a, "respuesta", 490_000));
+    try app.messages.append(a, try measuredMessage(a, "respuesta", 290_000));
     try app.messages.append(a, try message(a, "user", "dos"));
-    try app.messages.append(a, try measuredMessage(a, "respuesta", 500_000));
+    try app.messages.append(a, try measuredMessage(a, "respuesta", 300_000));
     try testing.expect(!app.shouldAutoCompact());
 
     try app.messages.append(a, try message(a, "user", "tres"));
-    try app.messages.append(a, try measuredMessage(a, "respuesta", 510_000));
+    try app.messages.append(a, try measuredMessage(a, "respuesta", 310_000));
     try testing.expect(app.shouldAutoCompact());
 }
 
@@ -763,7 +769,7 @@ test "auto: la ventana del catálogo no adelanta el umbral" {
     const a = arena.allocator();
 
     // glm-4.6 declara 204.8K en el catálogo. Con la regla vieja compactaba al
-    // 80% de eso; ahora el modelo no cuenta: 500K, o el límite real cuando el
+    // 80% de eso; ahora el modelo no cuenta: 300K, o el límite real cuando el
     // proveedor lo dé.
     const window = root.models.context_windows.lookup("glm-4.6");
     try testing.expectEqual(@as(?u32, 204_800), window);
@@ -774,7 +780,7 @@ test "auto: la ventana del catálogo no adelanta el umbral" {
         .env = .{ .local = try root.environments.local.LocalEnvironment.init(a, .{}) },
     });
     defer app.deinit();
-    try testing.expectEqual(@as(usize, 500_000), app.compactionThreshold());
+    try testing.expectEqual(@as(usize, 300_000), app.compactionThreshold());
 }
 
 test "auto: con el límite real que dio el proveedor corre al 80% de ese límite" {
@@ -859,27 +865,25 @@ test "escala: con un proveedor que cuenta 1.9× lo conservado se mide en sus tok
     defer arena.deinit();
     const a = arena.allocator();
 
-    // Límite de 1M: compacta al rebasar 500K y conserva 200K, en tokens DEL PROVEEDOR.
+    // Límite de 1M: compacta al rebasar 300K y conserva 100K, en tokens DEL PROVEEDOR.
     var app = try newApp(a, 1_000_000);
     defer app.deinit();
     try app.messages.append(a, try message(a, "user", "revisa los cobros recurrentes"));
-    // 135 pasos = ~270K estimados que el proveedor cuenta como ~513K.
-    try appendSteps(a, app, 135, 19);
+    // 90 pasos = ~180K estimados que el proveedor cuenta como ~342K.
+    try appendSteps(a, app, 90, 19);
 
     try testing.expect(app.shouldAutoCompact());
     try testing.expect(try app.runCompaction(null, null));
     try testing.expectEqual(@as(u32, 1), app.compactionGenerations());
 
     const kept = tui.compaction.budget.estimateMessagesTokens(app.messages.items[app.compaction_state.first_kept..]);
-    // 200K del proveedor son ~105K estimados. Antes se conservaban 200K
-    // ESTIMADOS: ~380K reales, pegados al umbral (fvq5rr77 anunció
-    // «474k → 194k» y el siguiente request midió 367 388).
-    try testing.expect(kept <= 106_000);
-    try testing.expect(kept >= 90_000);
+    // 100K del proveedor son ~52.6K estimados: baja del escalón caro de 200K.
+    try testing.expect(kept <= 55_000);
+    try testing.expect(kept >= 45_000);
     // El estado y el aviso hablan en tokens del proveedor, no en estimados.
     try testing.expect(app.compaction_state.tokens_after >= kept * 18 / 10);
-    try testing.expect(app.compaction_state.tokens_after <= 215_000);
-    try testing.expect(app.estimatedContextTokens() <= 215_000);
+    try testing.expect(app.compaction_state.tokens_after <= 110_000);
+    try testing.expect(app.estimatedContextTokens() <= 110_000);
     try testing.expect(!app.shouldAutoCompact());
 }
 
@@ -954,4 +958,266 @@ test "recompactar sin modelo conserva el resumen anterior" {
     const summary = app.compactionSummary();
     try testing.expect(std.mem.indexOf(u8, summary, "RESUMEN-UNO") != null);
     try testing.expect(std.mem.indexOf(u8, summary, "segunda petición") != null);
+}
+
+const COMPACT_SUMMARY_RESP =
+    \\{"id":"c_sum","object":"chat.completion","created":0,"model":"fake",
+    \\ "choices":[{"index":0,"message":{"role":"assistant","content":"## Objetivo\nRESUMEN-POST-ESC"},"finish_reason":"stop"}],
+    \\ "usage":{"prompt_tokens":1000,"completion_tokens":20}}
+;
+
+const AbortableSummaryTransport = struct {
+    calls: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    in_flight_call: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    abort_on_call: usize = 1,
+    saw_stale_cancel: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    fn call(ctx: *anyopaque, _: std.mem.Allocator, req: root.models.litellm.Request) anyerror!root.models.litellm.Response {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        const n = self.calls.fetchAdd(1, .acq_rel) + 1;
+        if (n != self.abort_on_call) {
+            if (req.cancel) |c| {
+                if (c.load(.acquire)) {
+                    self.saw_stale_cancel.store(true, .release);
+                    return error.Aborted;
+                }
+            }
+            return .{ .status = 200, .body = COMPACT_SUMMARY_RESP };
+        }
+        self.in_flight_call.store(n, .release);
+        var waited: usize = 0;
+        while (waited < 5_000) : (waited += 10) {
+            if (req.cancel) |c| if (c.load(.acquire)) return error.Aborted;
+            var t = std.Io.Threaded.init(std.heap.page_allocator, .{});
+            std.Io.sleep(t.io(), std.Io.Duration.fromMilliseconds(10), .awake) catch {};
+        }
+        return .{ .status = 200, .body = COMPACT_SUMMARY_RESP };
+    }
+};
+
+const EscOnCallHook = struct {
+    app: *app_mod.ThriftyApp = undefined,
+    transport: *AbortableSummaryTransport,
+    target_call: usize = 1,
+    sent: bool = false,
+
+    fn poll(ctx: *anyopaque) bool {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        if (!self.sent and self.transport.in_flight_call.load(.acquire) == self.target_call) {
+            self.sent = true;
+            self.app.handleTurnInput("\x1b");
+        }
+        return false;
+    }
+};
+
+test "/compact tras cancelar un turno con Esc no hereda la cancelación" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var transport: AbortableSummaryTransport = .{ .abort_on_call = 1 };
+    const m = try root.models.litellm.LitellmModel.init(a, .{
+        .model_name = "openai/gpt-test",
+        .cost_tracking = "ignore_errors",
+    }, null, .{ .transport = .{ .ctx = &transport, .call = AbortableSummaryTransport.call } });
+    var hook: EscOnCallHook = .{ .transport = &transport, .target_call = 1 };
+    const app = try app_mod.ThriftyApp.init(a, .{
+        .model = .{ .litellm = m },
+        .context_window = 1_000_000,
+        .explicit_context_window = 1_000_000,
+        .env = .{ .local = try root.environments.local.LocalEnvironment.init(a, .{}) },
+        .cancel_hook = EscOnCallHook.poll,
+        .cancel_ctx = &hook,
+    });
+    defer app.deinit();
+    hook.app = app;
+
+    // Sesión > 500K tokens (por debajo del 80% de 1M para que el turno no auto-compacte).
+    try app.messages.append(a, try message(a, "user", try filler(a, 120_000)));
+    try app.messages.append(a, try measuredMessage(a, try filler(a, 120_000), 520_000));
+
+    // El usuario lanza un turno y lo cancela con Esc.
+    for ("sigue con esto") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+    const after_turn = try app.transcriptTextForTesting(a);
+    try testing.expect(std.mem.indexOf(u8, after_turn, "Cancelled") != null);
+
+    // Acto seguido ejecuta /compact: NO debe fallar con «cancelada (Esc)».
+    for ("/compact") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+
+    try testing.expect(!transport.saw_stale_cancel.load(.acquire));
+    try testing.expectEqual(@as(u32, 1), app.compactionGenerations());
+    const text = try app.transcriptTextForTesting(a);
+    try testing.expect(std.mem.indexOf(u8, text, "cancelada (Esc)") == null);
+    try testing.expect(std.mem.indexOf(u8, text, "compactado ×1") != null);
+    try testing.expect(std.mem.indexOf(u8, app.compactionSummary(), "RESUMEN-POST-ESC") != null);
+}
+
+test "cancelar /compact con Esc deja intacto el historial y el siguiente /compact funciona" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var transport: AbortableSummaryTransport = .{ .abort_on_call = 1 };
+    const m = try root.models.litellm.LitellmModel.init(a, .{
+        .model_name = "openai/gpt-test",
+        .cost_tracking = "ignore_errors",
+    }, null, .{ .transport = .{ .ctx = &transport, .call = AbortableSummaryTransport.call } });
+    var hook: EscOnCallHook = .{ .transport = &transport, .target_call = 1 };
+    const app = try app_mod.ThriftyApp.init(a, .{
+        .model = .{ .litellm = m },
+        .context_window = 1_000_000,
+        .env = .{ .local = try root.environments.local.LocalEnvironment.init(a, .{}) },
+        .cancel_hook = EscOnCallHook.poll,
+        .cancel_ctx = &hook,
+    });
+    defer app.deinit();
+    hook.app = app;
+
+    try app.messages.append(a, try message(a, "user", try filler(a, 120_000)));
+    try app.messages.append(a, try measuredMessage(a, try filler(a, 120_000), 520_000));
+    try app.messages.append(a, try message(a, "user", "petición vigente"));
+
+    // Primer /compact: el usuario pulsa Esc durante el resumen.
+    for ("/compact") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+    try testing.expectEqual(@as(u32, 0), app.compactionGenerations());
+    const after_cancel = try app.transcriptTextForTesting(a);
+    try testing.expect(std.mem.indexOf(u8, after_cancel, "compactar: cancelada (Esc); el historial enviado no cambió") != null);
+
+    // Segundo /compact seguido (sin turno intermedio): debe compactar limpio.
+    for ("/compact") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+    try testing.expect(!transport.saw_stale_cancel.load(.acquire));
+    try testing.expectEqual(@as(u32, 1), app.compactionGenerations());
+    try testing.expect(std.mem.indexOf(u8, app.compactionSummary(), "RESUMEN-POST-ESC") != null);
+}
+
+test "/compact manual a 458K tras cancelar un turno normal con Esc compacta al primer intento" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var transport: AbortableSummaryTransport = .{ .abort_on_call = 1 };
+    const m = try root.models.litellm.LitellmModel.init(a, .{
+        .model_name = "openai/gpt-test",
+        .cost_tracking = "ignore_errors",
+    }, null, .{ .transport = .{ .ctx = &transport, .call = AbortableSummaryTransport.call } });
+    var hook: EscOnCallHook = .{ .transport = &transport, .target_call = 1 };
+    const app = try app_mod.ThriftyApp.init(a, .{
+        .model = .{ .litellm = m },
+        .context_window = 1_000_000,
+        .env = .{ .local = try root.environments.local.LocalEnvironment.init(a, .{}) },
+        .cancel_hook = EscOnCallHook.poll,
+        .cancel_ctx = &hook,
+    });
+    defer app.deinit();
+    hook.app = app;
+
+    // Escenario exacto de la captura (~458.4k tokens: debajo de 500k así que el
+    // turno normal llama directo al modelo sin auto-compactar).
+    try app.messages.append(a, try message(a, "user", try filler(a, 120_000)));
+    try app.messages.append(a, try measuredMessage(a, try filler(a, 120_000), 458_400));
+
+    // El usuario envía un prompt y cancela el turno en vuelo con Esc.
+    for ("Okay, help me figure out how to also use this AI image generation tool") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+    const after_cancel = try app.transcriptTextForTesting(a);
+    try testing.expect(std.mem.indexOf(u8, after_cancel, "Cancelled") != null);
+
+    // Ahora ejecuta /compact: compacta al primer intento sin «cancelada (Esc)».
+    for ("/compact") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+    try testing.expect(!transport.saw_stale_cancel.load(.acquire));
+    try testing.expectEqual(@as(u32, 1), app.compactionGenerations());
+    const text = try app.transcriptTextForTesting(a);
+    try testing.expect(std.mem.indexOf(u8, text, "cancelada (Esc)") == null);
+    try testing.expect(std.mem.indexOf(u8, text, "compactado ×1") != null);
+}
+
+const ReplayRejectTransport = struct {
+    calls: usize = 0,
+    second_had_tools: bool = true,
+    second_had_transcript: bool = false,
+
+    fn call(ctx: *anyopaque, a: std.mem.Allocator, req: root.models.litellm.Request) anyerror!root.models.litellm.Response {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        self.calls += 1;
+        if (self.calls == 1) {
+            return .{
+                .status = 400,
+                .body = try a.dupe(u8, "{\"error\":{\"message\":\"messages: invalid prefix replay\"}}"),
+            };
+        }
+        self.second_had_tools = std.mem.indexOf(u8, req.body, "\"tools\"") != null;
+        self.second_had_transcript = std.mem.indexOf(u8, req.body, "--- TRANSCRIPCIÓN ---") != null;
+        return .{
+            .status = 200,
+            .body = try a.dupe(u8, COMPACT_SUMMARY_RESP),
+        };
+    }
+};
+
+test "/compact recupera con transcripción limpia sin tools si el replay falla con HTTP 400" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var transport: ReplayRejectTransport = .{};
+    const m = try root.models.litellm.LitellmModel.init(a, .{
+        .model_name = "openai/gpt-test",
+        .cost_tracking = "ignore_errors",
+    }, null, .{ .transport = .{ .ctx = &transport, .call = ReplayRejectTransport.call } });
+    const app = try app_mod.ThriftyApp.init(a, .{
+        .model = .{ .litellm = m },
+        .context_window = 1_000_000,
+        .system_prompt = "REGLAS DEL ARNÉS",
+        .env = .{ .local = try root.environments.local.LocalEnvironment.init(a, .{}) },
+    });
+    defer app.deinit();
+
+    try app.messages.append(a, try message(a, "user", try filler(a, 10_000)));
+    try app.messages.append(a, try message(a, "assistant", try filler(a, 10_000)));
+    try app.messages.append(a, try message(a, "user", "continúa con el módulo de pagos"));
+
+    for ("/compact") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+
+    try testing.expectEqual(@as(usize, 2), transport.calls);
+    try testing.expect(!transport.second_had_tools);
+    try testing.expect(transport.second_had_transcript);
+    try testing.expectEqual(@as(u32, 1), app.compactionGenerations());
+    try testing.expect(std.mem.indexOf(u8, app.compactionSummary(), "RESUMEN-POST-ESC") != null);
+}
+
+test "compactación preserva la checklist activa de todo_write en la vista enviada" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var app = try newApp(a, 1_000_000);
+    defer app.deinit();
+    const parsed_todos = try root.todo.parseArgs(a, try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"todos":[
+        \\  {"content":"Auditar presupuesto de compactación","status":"completed"},
+        \\  {"content":"Verificar continuidad tras compactar","status":"in_progress"},
+        \\  {"content":"Correr suite e2e","status":"pending"}
+        \\]}
+    , .{}));
+    app.todos = try root.todo.dupeItems(app.alloc, parsed_todos.ok);
+
+    try app.messages.append(a, try message(a, "user", "optimiza todo el módulo"));
+    try app.messages.append(a, try message(a, "assistant", "revisando archivos"));
+    try app.messages.append(a, try message(a, "user", "sigue adelante"));
+
+    for ("/compact") |b| try app.ingestByte(b);
+    try app.ingestByte('\r');
+
+    try testing.expectEqual(@as(u32, 1), app.compactionGenerations());
+    const sent = try app.queryMessagesJsonForTesting(a);
+    try testing.expect(std.mem.indexOf(u8, sent, "Checklist activa (todo_write)") != null);
+    try testing.expect(std.mem.indexOf(u8, sent, "Verificar continuidad tras compactar") != null);
+    try testing.expect(std.mem.indexOf(u8, sent, "Correr suite e2e") != null);
 }

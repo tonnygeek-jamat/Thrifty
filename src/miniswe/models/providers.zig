@@ -6,6 +6,7 @@ const std = @import("std");
 const Value = std.json.Value;
 const EnvMap = std.process.Environ.Map;
 const litellm = @import("litellm.zig");
+const cache_control = @import("cache_control.zig");
 const usage_tokens = @import("usage_tokens.zig");
 const actions_toolcall = @import("actions_toolcall.zig");
 const actions_toolcall_response = @import("actions_toolcall_response.zig");
@@ -530,20 +531,22 @@ pub const ProviderModel = struct {
         const prepared = try self.prepareMessagesForApi(alloc, messages);
         var body: std.json.ObjectMap = .empty;
         try body.put(alloc, "model", .{ .string = litellm.apiModelName(self.opts.model_name) });
+        const summary_no_tools = cache_control.isSummaryNoTools();
+        const summary_reuse_only = cache_control.isSummaryReuseOnly();
         if (self.spec.response_api) {
             var input_arr = std.json.Array.init(alloc);
             for (prepared) |m| try input_arr.append(m);
             try body.put(alloc, "input", .{ .array = input_arr });
-            var tools = std.json.Array.init(alloc);
-            try tools.append(try actions_toolcall_response.bashToolResponseApi(alloc));
-            if (self.spec.sends_tools) {
+            if (self.spec.sends_tools and !summary_no_tools) {
+                var tools = std.json.Array.init(alloc);
+                try tools.append(try actions_toolcall_response.bashToolResponseApi(alloc));
                 try body.put(alloc, "tools", .{ .array = tools });
             }
         } else {
             var msgs_arr = std.json.Array.init(alloc);
             for (prepared) |m| try msgs_arr.append(m);
             try body.put(alloc, "messages", .{ .array = msgs_arr });
-            if (self.spec.sends_tools) {
+            if (self.spec.sends_tools and !summary_no_tools) {
                 var tools = std.json.Array.init(alloc);
                 try tools.append(try actions_toolcall.bashTool(alloc));
                 try body.put(alloc, "tools", .{ .array = tools });
@@ -561,6 +564,7 @@ pub const ProviderModel = struct {
             var it = self.opts.model_kwargs.object.iterator();
             while (it.next()) |e| {
                 if (litellm.isLitellmInternalParam(e.key_ptr.*)) continue;
+                if ((summary_no_tools or summary_reuse_only) and std.mem.eql(u8, e.key_ptr.*, "tool_choice")) continue;
                 try body.put(alloc, e.key_ptr.*, e.value_ptr.*);
             }
         }

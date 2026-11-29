@@ -2,6 +2,7 @@
 //! archivo (stdout+stderr fusionables), timeout con kill del grupo completo.
 const std = @import("std");
 const builtin = @import("builtin");
+const io_mod = @import("tui/shared/io.zig");
 const fsutil = @import("fsutil.zig");
 const utf8safe = @import("utf8safe.zig");
 
@@ -186,6 +187,9 @@ pub const LiveProgress = struct {
     out_path_buf: [96]u8 = @splat(0),
     child_name_len: usize = 0,
     child_name_buf: [64]u8 = @splat(0),
+    tail_ready: bool = false,
+    tail_len: usize = 0,
+    tail_buf: [2048]u8 = @splat(0),
 
     fn lock(self: *LiveProgress) void {
         while (self.busy.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
@@ -209,6 +213,8 @@ pub const LiveProgress = struct {
         self.running_threads = 0;
         self.out_path_len = 0;
         self.child_name_len = 0;
+        self.tail_ready = false;
+        self.tail_len = 0;
     }
 
     pub fn begin(self: *LiveProgress, pid: std.c.pid_t, out_path: []const u8, start_ms: i64) void {
@@ -227,6 +233,8 @@ pub const LiveProgress = struct {
         @memcpy(self.out_path_buf[0..plen], out_path[0..plen]);
         self.out_path_len = plen;
         self.child_name_len = 0;
+        self.tail_ready = true;
+        self.tail_len = 0;
     }
 
     pub fn finish(self: *LiveProgress) void {
@@ -242,6 +250,30 @@ pub const LiveProgress = struct {
             self.output_bytes = bytes;
             self.last_output_ms = at_ms;
         }
+    }
+
+    pub fn updateOutputAndTail(self: *LiveProgress, bytes: u64, tail: []const u8, at_ms: i64) void {
+        self.lock();
+        defer self.unlock();
+        if (bytes != self.output_bytes) {
+            self.output_bytes = bytes;
+            self.last_output_ms = at_ms;
+        }
+        const n = @min(tail.len, self.tail_buf.len);
+        const src = tail[tail.len - n ..];
+        @memcpy(self.tail_buf[0..n], src);
+        self.tail_len = n;
+        self.tail_ready = true;
+    }
+
+    pub fn copyTail(self: *LiveProgress, dst: []u8) ?[]const u8 {
+        self.lock();
+        defer self.unlock();
+        if (!self.active or !self.tail_ready) return null;
+        const n = @min(self.tail_len, dst.len);
+        const src = self.tail_buf[self.tail_len - n .. self.tail_len];
+        @memcpy(dst[0..n], src);
+        return dst[0..n];
     }
 
     pub fn updateProc(
@@ -321,7 +353,24 @@ pub const RunOptions = struct {
     abort: ?*const std.atomic.Value(bool) = null,
     progress: ?*LiveProgress = null,
     role: LiveRole = .foreground,
+    force_pipe_for_testing: bool = false,
 };
+
+var open_file_limit_raised: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+
+/// En macOS el límite blando heredado de descriptores abiertos suele ser 256,
+/// insuficiente cuando conviven SQLite WAL, sockets HTTP, Grepy y comandos en
+/// paralelo (causando EMFILE -> SpawnFailed y SqliteExec). Se eleva una vez.
+pub fn ensureOpenFileLimit() void {
+    if (builtin.os.tag == .windows) return;
+    if (open_file_limit_raised.cmpxchgStrong(false, true, .acq_rel, .monotonic) != null) return;
+    const limits = std.posix.getrlimit(.NOFILE) catch return;
+    const cap: @TypeOf(limits.cur) = if (builtin.os.tag.isDarwin()) 10_240 else 65_536;
+    const target = if (limits.max == std.posix.RLIM.INFINITY or limits.max > cap) cap else limits.max;
+    if (limits.cur < target) {
+        std.posix.setrlimit(.NOFILE, .{ .cur = target, .max = limits.max }) catch {};
+    }
+}
 
 /// Gracia entre SIGTERM y SIGKILL al abortar (fx 800 ms, maka 2 s): deja a
 /// git/npm soltar locks sin hacer esperar al usuario.
@@ -718,6 +767,180 @@ pub fn inheritedEnvp(alloc: std.mem.Allocator) std.mem.Allocator.Error![]const ?
 
 /// Corre argv en sesión nueva (líder de grupo), cwd opcional, env dado
 /// (slice terminado en null). timeout en segundos; al expirar mata al grupo.
+pub const max_detached_jobs = 32;
+
+pub const DetachedJob = struct {
+    pgid: std.c.pid_t = 0,
+    started_ms: i64 = 0,
+    label_len: usize = 0,
+    label_buf: [120]u8 = @splat(0),
+
+    pub fn label(self: *const DetachedJob) []const u8 {
+        return self.label_buf[0..self.label_len];
+    }
+};
+
+var detached_lock: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+var detached_jobs: [max_detached_jobs]DetachedJob = @splat(.{});
+
+fn lockDetached() void {
+    while (detached_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+}
+
+fn unlockDetached() void {
+    detached_lock.store(false, .release);
+}
+
+fn processGroupAlive(pgid: std.c.pid_t) bool {
+    if (pgid <= 0) return false;
+    const rc = std.c.kill(-pgid, @fromBackingInt(@intCast(0)));
+    if (rc == 0) return true;
+    return switch (std.posix.errno(rc)) {
+        .PERM => true,
+        else => false,
+    };
+}
+
+fn summarizeDetachedCommand(argv: []const []const u8, out: *[120]u8) usize {
+    const raw: []const u8 = if (argv.len >= 3 and (std.mem.eql(u8, argv[1], "-c") or std.mem.eql(u8, argv[1], "-lc")))
+        argv[2]
+    else if (argv.len > 0)
+        argv[0]
+    else
+        "background";
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    var pos: usize = 0;
+    var prev_space = false;
+    for (trimmed) |b| {
+        if (pos >= out.len) break;
+        if (std.ascii.isWhitespace(b)) {
+            if (!prev_space and pos > 0) {
+                out[pos] = ' ';
+                pos += 1;
+                prev_space = true;
+            }
+            continue;
+        }
+        if (b >= 0x20 and b != 0x7f) {
+            out[pos] = b;
+            pos += 1;
+            prev_space = false;
+        }
+    }
+    return pos;
+}
+
+fn registerDetachedGroup(pgid: std.c.pid_t, started_ms: i64, argv: []const []const u8) void {
+    if (pgid <= 0) return;
+    lockDetached();
+    defer unlockDetached();
+    var free_idx: ?usize = null;
+    var oldest_idx: usize = 0;
+    var oldest_ms: i64 = std.math.maxInt(i64);
+    for (&detached_jobs, 0..) |*job, i| {
+        if (job.pgid > 0 and !processGroupAlive(job.pgid)) {
+            job.* = .{};
+        }
+        if (job.pgid == pgid) {
+            job.started_ms = started_ms;
+            job.label_len = summarizeDetachedCommand(argv, &job.label_buf);
+            return;
+        }
+        if (job.pgid == 0 and free_idx == null) free_idx = i;
+        if (job.started_ms < oldest_ms) {
+            oldest_ms = job.started_ms;
+            oldest_idx = i;
+        }
+    }
+    const target = free_idx orelse oldest_idx;
+    detached_jobs[target] = .{
+        .pgid = pgid,
+        .started_ms = started_ms,
+    };
+    detached_jobs[target].label_len = summarizeDetachedCommand(argv, &detached_jobs[target].label_buf);
+}
+
+/// Lista los grupos de procesos en segundo plano que siguen vivos (limpiando
+/// los que ya terminaron). Devuelve cuántos copió en `out`.
+pub fn listDetachedJobs(out: []DetachedJob) usize {
+    lockDetached();
+    defer unlockDetached();
+    var count: usize = 0;
+    for (&detached_jobs) |*job| {
+        if (job.pgid <= 0) continue;
+        if (!processGroupAlive(job.pgid)) {
+            job.* = .{};
+            continue;
+        }
+        if (count < out.len) {
+            out[count] = job.*;
+            count += 1;
+        }
+    }
+    return count;
+}
+
+/// Termina un grupo en segundo plano específico (`target_pgid`) o todos
+/// (`null`). Devuelve cuántos grupos vivos recibió señal de cierre.
+pub fn stopDetachedJobs(target_pgid: ?std.c.pid_t) usize {
+    var targets: [max_detached_jobs]std.c.pid_t = undefined;
+    var count: usize = 0;
+    {
+        lockDetached();
+        defer unlockDetached();
+        for (&detached_jobs) |*job| {
+            if (job.pgid <= 0) continue;
+            if (!processGroupAlive(job.pgid)) {
+                job.* = .{};
+                continue;
+            }
+            if (target_pgid) |want| {
+                if (job.pgid != want) continue;
+            }
+            targets[count] = job.pgid;
+            count += 1;
+            job.* = .{};
+        }
+    }
+    if (count == 0) return 0;
+    for (targets[0..count]) |pgid| {
+        std.posix.kill(-pgid, std.posix.SIG.TERM) catch {};
+    }
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    sleepIoMs(threaded.io(), 80);
+    for (targets[0..count]) |pgid| {
+        if (processGroupAlive(pgid)) {
+            std.posix.kill(-pgid, std.posix.SIG.KILL) catch {};
+        }
+    }
+    return count;
+}
+
+fn resolveTmpBase(sa: std.mem.Allocator, envp: []const ?[*:0]const u8) []const u8 {
+    var candidate: ?[]const u8 = null;
+    for (envp) |entry_opt| {
+        const entry_z = entry_opt orelse break;
+        const entry = std.mem.span(entry_z);
+        if (std.mem.startsWith(u8, entry, "TMPDIR=")) {
+            candidate = entry["TMPDIR=".len..];
+            break;
+        }
+    }
+    if (candidate == null) {
+        if (std.c.getenv("TMPDIR")) |p| candidate = std.mem.span(p);
+    }
+    if (candidate) |raw| {
+        const trimmed = std.mem.trimEnd(u8, raw, "/");
+        // LiveProgress y live_paths guardan hasta 95 bytes (+ NUL); "/minisweagent-proc-<16hex>.out" ocupa 39.
+        if (trimmed.len > 0 and trimmed[0] == '/' and trimmed.len <= 55) {
+            if (dupeZ(sa, trimmed)) |z| {
+                if (std.c.access(z.ptr, std.posix.W_OK | std.posix.X_OK) == 0) return trimmed;
+            } else |_| {}
+        }
+    }
+    return "/tmp";
+}
+
 pub fn runSession(
     alloc: std.mem.Allocator,
     argv: []const []const u8,
@@ -746,6 +969,148 @@ pub fn runSessionAbortable(
     });
 }
 
+const max_capture_bytes: usize = 64 * 1024 * 1024;
+const trunc_window_bytes: usize = 16 * 1024;
+const spawn_eagain_delays_ms = [_]u64{ 10, 25, 50, 100 };
+
+const PipeAccumulator = struct {
+    buf: std.ArrayList(u8) = .empty,
+    tail_ring: [trunc_window_bytes]u8 = undefined,
+    tail_pos: usize = 0,
+    tail_len: usize = 0,
+    total_bytes: u64 = 0,
+    overflowed: bool = false,
+    eof: bool = false,
+
+    fn deinit(self: *PipeAccumulator, alloc: std.mem.Allocator) void {
+        self.buf.deinit(alloc);
+    }
+
+    fn pushTail(self: *PipeAccumulator, data: []const u8) void {
+        if (data.len == 0) return;
+        if (data.len >= trunc_window_bytes) {
+            @memcpy(&self.tail_ring, data[data.len - trunc_window_bytes ..]);
+            self.tail_pos = 0;
+            self.tail_len = trunc_window_bytes;
+            return;
+        }
+        const first = @min(data.len, trunc_window_bytes - self.tail_pos);
+        @memcpy(self.tail_ring[self.tail_pos .. self.tail_pos + first], data[0..first]);
+        const rem = data.len - first;
+        if (rem > 0) {
+            @memcpy(self.tail_ring[0..rem], data[first..]);
+        }
+        self.tail_pos = (self.tail_pos + data.len) % trunc_window_bytes;
+        self.tail_len = @min(trunc_window_bytes, self.tail_len + data.len);
+    }
+
+    fn appendSlice(self: *PipeAccumulator, alloc: std.mem.Allocator, data: []const u8) std.mem.Allocator.Error!void {
+        if (data.len == 0) return;
+        self.total_bytes += data.len;
+        if (!self.overflowed) {
+            if (self.buf.items.len + data.len <= max_capture_bytes) {
+                try self.buf.appendSlice(alloc, data);
+                return;
+            }
+            if (self.buf.items.len < trunc_window_bytes) {
+                const need = @min(data.len, trunc_window_bytes - self.buf.items.len);
+                try self.buf.appendSlice(alloc, data[0..need]);
+            }
+            const seed_start = self.buf.items.len -| trunc_window_bytes;
+            self.pushTail(self.buf.items[seed_start..]);
+            if (self.buf.items.len > trunc_window_bytes) {
+                self.buf.shrinkAndFree(alloc, trunc_window_bytes);
+            }
+            self.overflowed = true;
+        }
+        self.pushTail(data);
+    }
+
+    fn drain(self: *PipeAccumulator, alloc: std.mem.Allocator, fd: std.c.fd_t) RunError!void {
+        if (fd < 0 or self.eof) return;
+        var chunk: [32 * 1024]u8 = undefined;
+        while (true) {
+            const n = std.c.read(fd, &chunk, chunk.len);
+            if (n > 0) {
+                self.appendSlice(alloc, chunk[0..@intCast(n)]) catch return error.OutOfMemory;
+                continue;
+            }
+            if (n == 0) {
+                self.eof = true;
+                return;
+            }
+            switch (std.c.errno(n)) {
+                .INTR => continue,
+                .AGAIN => return,
+                else => {
+                    self.eof = true;
+                    return;
+                },
+            }
+        }
+    }
+
+    fn copyRecentTail(self: *const PipeAccumulator, dst: []u8) []const u8 {
+        if (!self.overflowed) {
+            const n = @min(self.buf.items.len, dst.len);
+            const src = self.buf.items[self.buf.items.len - n ..];
+            @memcpy(dst[0..n], src);
+            return dst[0..n];
+        }
+        var linear: [trunc_window_bytes]u8 = undefined;
+        const tlen = self.tail_len;
+        if (tlen < trunc_window_bytes) {
+            @memcpy(linear[0..tlen], self.tail_ring[0..tlen]);
+        } else {
+            const first = trunc_window_bytes - self.tail_pos;
+            @memcpy(linear[0..first], self.tail_ring[self.tail_pos..trunc_window_bytes]);
+            if (self.tail_pos > 0) @memcpy(linear[first..trunc_window_bytes], self.tail_ring[0..self.tail_pos]);
+        }
+        const n = @min(tlen, dst.len);
+        @memcpy(dst[0..n], linear[tlen - n .. tlen]);
+        return dst[0..n];
+    }
+
+    fn finish(self: *PipeAccumulator, alloc: std.mem.Allocator) RunError![]const u8 {
+        if (!self.overflowed) {
+            return self.buf.toOwnedSlice(alloc) catch return error.OutOfMemory;
+        }
+        defer self.buf.deinit(alloc);
+        var head_end: usize = @min(self.buf.items.len, trunc_window_bytes);
+        if (head_end == trunc_window_bytes and head_end > 0) {
+            var back: usize = head_end - 1;
+            var steps: usize = 0;
+            while (back > 0 and steps < 3 and (self.buf.items[back] & 0xC0) == 0x80) : (steps += 1) {
+                back -= 1;
+            }
+            const seq_len = std.unicode.utf8ByteSequenceLength(self.buf.items[back]) catch 1;
+            if (back + seq_len > head_end) head_end = back;
+        }
+        const head = self.buf.items[0..head_end];
+
+        var tail_buf: [trunc_window_bytes]u8 = undefined;
+        if (self.tail_len < trunc_window_bytes) {
+            @memcpy(tail_buf[0..self.tail_len], self.tail_ring[0..self.tail_len]);
+        } else {
+            const first = trunc_window_bytes - self.tail_pos;
+            @memcpy(tail_buf[0..first], self.tail_ring[self.tail_pos..trunc_window_bytes]);
+            if (self.tail_pos > 0) {
+                @memcpy(tail_buf[first..trunc_window_bytes], self.tail_ring[0..self.tail_pos]);
+            }
+        }
+        const tail_raw = tail_buf[0..self.tail_len];
+        const tail_start = if (self.total_bytes > trunc_window_bytes) utf8safe.forwardBoundary(tail_raw, 0) else 0;
+        const tail = tail_raw[tail_start..];
+        const consumed: u64 = @intCast(head.len + tail.len);
+
+        return std.fmt.allocPrint(
+            alloc,
+            "{s}\n... [output truncated: {d} bytes elided, total {d} bytes] ...\n{s}",
+            .{ head, self.total_bytes -| consumed, self.total_bytes, tail },
+        ) catch (alloc.dupe(u8, "... [output exceeded 64 MiB] ...") catch "");
+    }
+};
+
 pub fn runSessionAbortableOpts(
     alloc: std.mem.Allocator,
     argv: []const []const u8,
@@ -756,14 +1121,39 @@ pub fn runSessionAbortableOpts(
     opts: RunOptions,
 ) RunError!SessionResult {
     if (argv.len == 0) return error.SpawnFailed;
+    ensureOpenFileLimit();
 
     var spawn_arena = std.heap.ArenaAllocator.init(alloc);
     defer spawn_arena.deinit();
     const sa = spawn_arena.allocator();
 
+    const path_z = dupeZ(sa, argv[0]) catch return error.OutOfMemory;
+    const cwd_z: ?[:0]u8 = if (cwd.len > 0) (dupeZ(sa, cwd) catch return error.OutOfMemory) else null;
+
+    // Si el directorio pedido ya no existe (o no es un directorio), devolvemos
+    // salida diagnóstica con rc=127 en vez de abortar el turno con SpawnFailed.
+    if (cwd_z) |dir| {
+        const dir_fd = std.c.open(dir.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true });
+        if (dir_fd >= 0) {
+            _ = std.c.close(dir_fd);
+        } else {
+            const err = std.c.errno(dir_fd);
+            if (err == .NOENT or err == .NOTDIR) {
+                const msg = if (err == .NOTDIR) "Not a directory" else "No such file or directory";
+                return .{
+                    .returncode = 127,
+                    .output = std.fmt.allocPrint(alloc, "chdir: {s}: {s}\n", .{ cwd, msg }) catch return error.OutOfMemory,
+                    .timed_out = false,
+                    .aborted = false,
+                };
+            }
+        }
+    }
+
     var rand_bytes: [8]u8 = undefined;
     randomBytes(&rand_bytes);
-    const printed = try std.fmt.allocPrint(sa, "/tmp/minisweagent-proc-{x}.out", .{&rand_bytes});
+    const tmp_base = resolveTmpBase(sa, envp);
+    const printed = try std.fmt.allocPrint(sa, "{s}/minisweagent-proc-{x}.out", .{ tmp_base, &rand_bytes });
     const out_path = try dupeZ(sa, printed);
 
     var argv_z: std.ArrayList(?[*:0]const u8) = .empty;
@@ -787,60 +1177,118 @@ pub fn runSessionAbortableOpts(
         break :blk @ptrCast(copied.ptr);
     };
 
+    // Pre-abrimos el archivo temporal de salida para limpiarlo siempre incluso
+    // si el spawn falla después (p. ej. E2BIG). Si el disco está lleno (ENOSPC)
+    // o TMPDIR no permite crear archivos, caemos automáticamente a un pipe en
+    // memoria del kernel para que comandos de diagnóstico/limpieza sigan corriendo.
+    var using_file = false;
+    var parent_write_fd: std.c.fd_t = -1;
+    var pipe_read_fd: std.c.fd_t = -1;
+    defer if (parent_write_fd >= 0) {
+        _ = std.c.close(parent_write_fd);
+    };
+    defer if (pipe_read_fd >= 0) {
+        _ = std.c.close(pipe_read_fd);
+    };
+    defer if (using_file) {
+        fsutil.deleteFile(alloc, out_path) catch {};
+    };
+
+    if (!opts.force_pipe_for_testing) {
+        const opened = std.c.open(
+            out_path.ptr,
+            .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+            @as(std.c.mode_t, 0o600),
+        );
+        if (opened >= 0) {
+            using_file = true;
+            parent_write_fd = opened;
+        }
+    }
+    if (!using_file) {
+        var fds: [2]std.c.fd_t = .{ -1, -1 };
+        if (std.c.pipe(&fds) != 0) return error.SpawnFailed;
+        _ = std.c.fcntl(fds[0], std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+        _ = std.c.fcntl(fds[1], std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+        pipe_read_fd = fds[0];
+        parent_write_fd = fds[1];
+    }
+
+    var pipe_acc: PipeAccumulator = .{};
+    errdefer pipe_acc.deinit(alloc);
+
+    const io = io_mod.getIo();
+
     var pid: std.c.pid_t = -1;
-    const path_z = dupeZ(sa, argv[0]) catch return error.OutOfMemory;
-    const cwd_z: ?[:0]u8 = if (cwd.len > 0) (dupeZ(sa, cwd) catch return error.OutOfMemory) else null;
     const argvp: [*:null]const ?[*:0]const u8 = @ptrCast(argv_z.items.ptr);
 
     if (builtin.os.tag == .macos) {
         var actions: std.c.posix_spawn_file_actions_t = undefined;
         var attr: std.c.posix_spawnattr_t = undefined;
         _ = std.c.posix_spawn_file_actions_init(&actions);
+        defer _ = std.c.posix_spawn_file_actions_destroy(&actions);
         _ = std.c.posix_spawnattr_init(&attr);
+        defer _ = std.c.posix_spawnattr_destroy(&attr);
         const flags = std.c.POSIX_SPAWN{ .SETSID = true, .CLOEXEC_DEFAULT = true };
         _ = std.c.posix_spawnattr_setflags(&attr, flags);
 
         // stdin del comando: /dev/null.
         _ = std.c.posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", 0, 0);
-        const o_flags: c_int = @bitCast(std.posix.O{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true });
-        _ = std.c.posix_spawn_file_actions_addopen(&actions, 10, out_path.ptr, o_flags, 0o600);
-        _ = std.c.posix_spawn_file_actions_adddup2(&actions, 10, 1);
+        _ = std.c.posix_spawn_file_actions_adddup2(&actions, parent_write_fd, 1);
         if (merge_stderr) {
-            _ = std.c.posix_spawn_file_actions_adddup2(&actions, 10, 2);
+            _ = std.c.posix_spawn_file_actions_adddup2(&actions, parent_write_fd, 2);
         } else {
-            _ = std.c.posix_spawn_file_actions_addopen(&actions, 11, "/dev/null", 0x1, 0);
-            _ = std.c.posix_spawn_file_actions_adddup2(&actions, 11, 2);
-            _ = std.c.posix_spawn_file_actions_addclose(&actions, 11);
+            const wronly: c_int = @bitCast(std.posix.O{ .ACCMODE = .WRONLY });
+            _ = std.c.posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", wronly, 0);
         }
-        _ = std.c.posix_spawn_file_actions_addclose(&actions, 10);
         if (cwd_z) |dir| {
             _ = std.c.posix_spawn_file_actions_addchdir_np(&actions, dir.ptr);
         }
 
-        const src = std.c.posix_spawnp(&pid, path_z.ptr, &actions, &attr, argvp, envpp);
-        _ = std.c.posix_spawn_file_actions_destroy(&actions);
-        _ = std.c.posix_spawnattr_destroy(&attr);
-        if (src != 0) {
+        var attempt: usize = 0;
+        while (true) {
+            const src = std.c.posix_spawnp(&pid, path_z.ptr, &actions, &attr, argvp, envpp);
+            if (src == 0) break;
+            const aborted_now = if (opts.abort) |flag| flag.load(.acquire) else false;
+            if (!aborted_now and src == @backingInt(std.c.E.AGAIN) and attempt < spawn_eagain_delays_ms.len) {
+                sleepIoMs(io, spawn_eagain_delays_ms[attempt]);
+                attempt += 1;
+                continue;
+            }
             return error.SpawnFailed;
         }
     } else {
-        const fork_res = std.posix.fork() catch return error.SpawnFailed;
+        var fork_res: std.posix.pid_t = 0;
+        var attempt: usize = 0;
+        while (true) {
+            if (std.posix.fork()) |res| {
+                fork_res = res;
+                break;
+            } else |err| {
+                const aborted_now = if (opts.abort) |flag| flag.load(.acquire) else false;
+                if (!aborted_now and err == error.SystemResources and attempt < spawn_eagain_delays_ms.len) {
+                    sleepIoMs(io, spawn_eagain_delays_ms[attempt]);
+                    attempt += 1;
+                    continue;
+                }
+                return error.SpawnFailed;
+            }
+        }
         if (fork_res == 0) {
             _ = std.posix.setsid() catch {};
+            if (parent_write_fd >= 0) {
+                _ = std.posix.dup2(parent_write_fd, 1) catch {};
+                if (merge_stderr) {
+                    _ = std.posix.dup2(parent_write_fd, 2) catch {};
+                }
+                if (parent_write_fd != 1 and parent_write_fd != 2) std.posix.close(parent_write_fd);
+            }
             var fd: c_int = 3;
             while (fd < 4096) : (fd += 1) _ = std.c.close(fd);
             const dev_null_r = std.posix.openZ("/dev/null", .{ .ACCMODE = .RDONLY }, 0) catch -1;
             if (dev_null_r >= 0) {
                 _ = std.posix.dup2(dev_null_r, 0) catch {};
                 if (dev_null_r != 0) std.posix.close(dev_null_r);
-            }
-            const out_fd = std.posix.openZ(out_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600) catch -1;
-            if (out_fd >= 0) {
-                _ = std.posix.dup2(out_fd, 1) catch {};
-                if (merge_stderr) {
-                    _ = std.posix.dup2(out_fd, 2) catch {};
-                }
-                if (out_fd != 1 and out_fd != 2) std.posix.close(out_fd);
             }
             if (!merge_stderr) {
                 const dev_null_w = std.posix.openZ("/dev/null", .{ .ACCMODE = .WRONLY }, 0) catch -1;
@@ -857,19 +1305,29 @@ pub fn runSessionAbortableOpts(
         }
         pid = fork_res;
     }
+
+    // Cerramos el extremo de escritura en el padre inmediatamente tras el spawn.
+    if (parent_write_fd >= 0) {
+        _ = std.c.close(parent_write_fd);
+        parent_write_fd = -1;
+    }
+    if (pipe_read_fd >= 0) {
+        const fl = std.c.fcntl(pipe_read_fd, std.c.F.GETFL);
+        if (fl >= 0) {
+            const o_nonblock: c_int = @bitCast(std.posix.O{ .NONBLOCK = true });
+            _ = std.c.fcntl(pipe_read_fd, std.c.F.SETFL, fl | o_nonblock);
+        }
+    }
+
     // Anotado mientras corre: una señal fatal de la TUI lo termina y borra
     // su temporal en vez de dejarlo huérfano.
-    const live = registerLiveGroup(pid, out_path, opts.role);
+    const live_out_path: []const u8 = if (using_file) out_path else "";
+    const live = registerLiveGroup(pid, live_out_path, opts.role);
     defer unregisterLiveGroup(live);
-    defer fsutil.deleteFile(alloc, out_path) catch {};
 
     const start_ms = nowMs();
-    if (opts.progress) |p| p.begin(pid, out_path, start_ms);
+    if (opts.progress) |p| p.begin(pid, live_out_path, start_ms);
     defer if (opts.progress) |p| p.finish();
-
-    var threaded = std.Io.Threaded.init(alloc, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
 
     var status: c_int = 0;
     var timed_out = false;
@@ -885,6 +1343,7 @@ pub fn runSessionAbortableOpts(
     // timeout se siguen mirando en cada vuelta.
     var poll_ms: u64 = 1;
     while (true) {
+        if (pipe_read_fd >= 0) try pipe_acc.drain(alloc, pipe_read_fd);
         const r = waitpidNoIntr(pid, &status, WNOHANG);
         if (r == pid) break;
         if (r < 0) {
@@ -900,6 +1359,7 @@ pub fn runSessionAbortableOpts(
                 var waited: usize = 0;
                 var reaped = false;
                 while (waited < abort_grace_ms) : (waited += 20) {
+                    if (pipe_read_fd >= 0) try pipe_acc.drain(alloc, pipe_read_fd);
                     if (waitpidNoIntr(pid, &status, WNOHANG) == pid) {
                         reaped = true;
                         break;
@@ -915,9 +1375,26 @@ pub fn runSessionAbortableOpts(
         }
         if (opts.progress) |p| {
             const loop_now_ms = nowMs();
-            if (loop_now_ms - last_io_probe_ms >= 200) {
+            if (loop_now_ms - last_io_probe_ms >= 150) {
                 last_io_probe_ms = loop_now_ms;
-                if (probeOutBytes(io, out_path)) |sz| p.updateOutput(sz, loop_now_ms);
+                if (using_file) {
+                    var tail_tmp: [2048]u8 = undefined;
+                    if (std.Io.Dir.cwd().openFile(io, out_path, .{})) |file| {
+                        defer file.close(io);
+                        const sz = file.length(io) catch 0;
+                        if (sz > 0) {
+                            const rlen: usize = @intCast(@min(sz, tail_tmp.len));
+                            const got = file.readPositionalAll(io, tail_tmp[0..rlen], sz - rlen) catch 0;
+                            p.updateOutputAndTail(sz, tail_tmp[0..got], loop_now_ms);
+                        } else {
+                            p.updateOutputAndTail(0, "", loop_now_ms);
+                        }
+                    } else |_| {}
+                } else {
+                    var tail_tmp: [2048]u8 = undefined;
+                    const recent = pipe_acc.copyRecentTail(&tail_tmp);
+                    p.updateOutputAndTail(pipe_acc.total_bytes, recent, loop_now_ms);
+                }
             }
             const due_proc = (!probed_proc_once and loop_now_ms - start_ms >= 120) or
                 (probed_proc_once and loop_now_ms - last_proc_probe_ms >= 500);
@@ -935,51 +1412,73 @@ pub fn runSessionAbortableOpts(
             _ = waitpidNoIntr(pid, &status, 0);
             break;
         }
-        sleepIoMs(io, poll_ms);
+        if (pipe_read_fd >= 0 and !pipe_acc.eof) {
+            var pfds = [1]std.posix.pollfd{.{
+                .fd = pipe_read_fd,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            _ = std.c.poll(&pfds, 1, @intCast(poll_ms));
+        } else {
+            sleepIoMs(io, poll_ms);
+        }
         poll_ms = @min(poll_ms * 2, 20);
     }
+    if (pipe_read_fd >= 0) {
+        try pipe_acc.drain(alloc, pipe_read_fd);
+        _ = std.c.close(pipe_read_fd);
+        pipe_read_fd = -1;
+    }
+
     // El líder ya se cosechó: su pid puede reciclarse. Desde aquí el handler
-    // solo borra el temporal.
+    // solo borra el temporal. Si era un comando foreground que dejó un
+    // demonio vivo en su grupo (nohup cmd &), queda registrado para /jobs.
     markLiveGroupReaped(live);
+    if (opts.role == .foreground and !timed_out and !aborted and processGroupAlive(pid)) {
+        registerDetachedGroup(pid, start_ms, argv);
+    }
 
-    const output = fsutil.readFileAlloc(alloc, out_path) catch |err| blk: {
-        if (err == error.FileNotFound) break :blk "";
-        if (err == error.FileTooBig) {
-            // Salida de más de 64 MiB: leer cabeza y cola para no agotar memoria ni fallar con ReadFailed
-            const file = std.Io.Dir.cwd().openFile(io, out_path, .{}) catch {
-                break :blk alloc.dupe(u8, "... [output exceeded 64 MiB and could not be read] ...") catch "";
-            };
-            defer file.close(io);
-            const size = file.length(io) catch 64 * 1024 * 1024;
-            var head_buf: [16 * 1024]u8 = undefined;
-            const head_read = file.readPositionalAll(io, &head_buf, 0) catch 0;
-            var head_end = head_read;
-            if (head_read == head_buf.len and head_end > 0) {
-                var back: usize = head_end - 1;
-                var steps: usize = 0;
-                while (back > 0 and steps < 3 and (head_buf[back] & 0xC0) == 0x80) : (steps += 1) {
-                    back -= 1;
+    const output = if (using_file) blk_file: {
+        pipe_acc.deinit(alloc);
+        break :blk_file fsutil.readFileAlloc(alloc, out_path) catch |err| blk: {
+            if (err == error.FileNotFound) break :blk "";
+            if (err == error.FileTooBig) {
+                // Salida de más de 64 MiB: leer cabeza y cola para no agotar memoria ni fallar con ReadFailed
+                const file = std.Io.Dir.cwd().openFile(io, out_path, .{}) catch {
+                    break :blk alloc.dupe(u8, "... [output exceeded 64 MiB and could not be read] ...") catch "";
+                };
+                defer file.close(io);
+                const size = file.length(io) catch max_capture_bytes;
+                var head_buf: [trunc_window_bytes]u8 = undefined;
+                const head_read = file.readPositionalAll(io, &head_buf, 0) catch 0;
+                var head_end = head_read;
+                if (head_read == head_buf.len and head_end > 0) {
+                    var back: usize = head_end - 1;
+                    var steps: usize = 0;
+                    while (back > 0 and steps < 3 and (head_buf[back] & 0xC0) == 0x80) : (steps += 1) {
+                        back -= 1;
+                    }
+                    const seq_len = std.unicode.utf8ByteSequenceLength(head_buf[back]) catch 1;
+                    if (back + seq_len > head_end) head_end = back;
                 }
-                const seq_len = std.unicode.utf8ByteSequenceLength(head_buf[back]) catch 1;
-                if (back + seq_len > head_end) head_end = back;
+                const head = head_buf[0..head_end];
+
+                const tail_offset = @max(head_end, if (size > trunc_window_bytes) size - trunc_window_bytes else 0);
+                var tail_buf: [trunc_window_bytes]u8 = undefined;
+                const tail_read = file.readPositionalAll(io, &tail_buf, tail_offset) catch 0;
+                const tail_raw = tail_buf[0..tail_read];
+                const tail_start = if (tail_offset > 0) utf8safe.forwardBoundary(tail_raw, 0) else 0;
+                const tail = tail_raw[tail_start..];
+
+                break :blk std.fmt.allocPrint(
+                    alloc,
+                    "{s}\n... [output truncated: {d} bytes elided, total {d} bytes] ...\n{s}",
+                    .{ head, size -| (head.len + tail.len), size, tail },
+                ) catch (alloc.dupe(u8, "... [output exceeded 64 MiB] ...") catch "");
             }
-            const head = head_buf[0..head_end];
-
-            const tail_offset = @max(head_end, if (size > 16 * 1024) size - 16 * 1024 else 0);
-            var tail_buf: [16 * 1024]u8 = undefined;
-            const tail_read = file.readPositionalAll(io, &tail_buf, tail_offset) catch 0;
-            const tail_raw = tail_buf[0..tail_read];
-            const tail_start = if (tail_offset > 0) utf8safe.forwardBoundary(tail_raw, 0) else 0;
-            const tail = tail_raw[tail_start..];
-
-            break :blk std.fmt.allocPrint(
-                alloc,
-                "{s}\n... [output truncated: {d} bytes elided, total {d} bytes] ...\n{s}",
-                .{ head, size -| (head.len + tail.len), size, tail },
-            ) catch (alloc.dupe(u8, "... [output exceeded 64 MiB] ...") catch "");
-        }
-        return error.ReadFailed;
-    };
+            return error.ReadFailed;
+        };
+    } else try pipe_acc.finish(alloc);
 
     var rc: i32 = -1;
     if (!timed_out and !aborted) {
@@ -1031,4 +1530,106 @@ pub fn timeoutDict(alloc: std.mem.Allocator, command: []const u8, timeout_s: u32
     ) });
     try o.put(alloc, "extra", .{ .object = extra });
     return .{ .object = o };
+}
+
+test "procrun: respeta TMPDIR y rastrea/detiene procesos lanzados en segundo plano" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var empty = [_]?[*:0]const u8{null};
+
+    // Limpiar cualquier job previo del proceso de test.
+    _ = stopDetachedJobs(null);
+
+    const res = try runSessionAbortableOpts(
+        a,
+        &.{ "/bin/sh", "-c", "nohup sleep 30 >/dev/null 2>&1 &" },
+        "",
+        &empty,
+        5,
+        true,
+        .{ .role = .foreground },
+    );
+    try std.testing.expectEqual(@as(i32, 0), res.returncode);
+
+    var jobs: [8]DetachedJob = undefined;
+    const active = listDetachedJobs(&jobs);
+    try std.testing.expect(active >= 1);
+    try std.testing.expect(std.mem.indexOf(u8, jobs[0].label(), "nohup sleep 30") != null);
+
+    const stopped = stopDetachedJobs(jobs[0].pgid);
+    try std.testing.expectEqual(@as(usize, 1), stopped);
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    sleepIoMs(threaded.io(), 40);
+    try std.testing.expectEqual(@as(usize, 0), listDetachedJobs(&jobs));
+}
+
+test "procrun: fallback a pipe captura stdout/stderr y salidas grandes sin depender de disco" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var empty = [_]?[*:0]const u8{null};
+
+    // Merge stderr = true
+    const merged = try runSessionAbortableOpts(
+        a,
+        &.{ "/bin/sh", "-c", "printf 'out-1\\n'; printf 'err-2\\n' >&2" },
+        "",
+        &empty,
+        10,
+        true,
+        .{ .force_pipe_for_testing = true },
+    );
+    try std.testing.expectEqual(@as(i32, 0), merged.returncode);
+    try std.testing.expect(std.mem.indexOf(u8, merged.output, "out-1\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, merged.output, "err-2\n") != null);
+
+    // Merge stderr = false
+    const stdout_only = try runSessionAbortableOpts(
+        a,
+        &.{ "/bin/sh", "-c", "printf 'solo-out\\n'; printf 'oculto\\n' >&2" },
+        "",
+        &empty,
+        10,
+        false,
+        .{ .force_pipe_for_testing = true },
+    );
+    try std.testing.expectEqual(@as(i32, 0), stdout_only.returncode);
+    try std.testing.expectEqualStrings("solo-out\n", stdout_only.output);
+
+    // >256 KiB supera el buffer del pipe del kernel (64 KiB) sin bloquearse.
+    const large = try runSessionAbortableOpts(
+        a,
+        &.{ "/bin/sh", "-c", "dd if=/dev/zero bs=1024 count=300 2>/dev/null | tr '\\0' 'A'" },
+        "",
+        &empty,
+        15,
+        true,
+        .{ .force_pipe_for_testing = true },
+    );
+    try std.testing.expectEqual(@as(i32, 0), large.returncode);
+    try std.testing.expectEqual(@as(usize, 300 * 1024), large.output.len);
+}
+
+test "procrun: cwd inexistente devuelve rc 127 con diagnóstico en vez de SpawnFailed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var empty = [_]?[*:0]const u8{null};
+
+    const res = try runSessionAbortableOpts(
+        a,
+        &.{ "/bin/sh", "-c", "pwd" },
+        "/nonexistent/thrifty-missing-cwd-9f8e7d6c",
+        &empty,
+        5,
+        true,
+        .{},
+    );
+    try std.testing.expectEqual(@as(i32, 127), res.returncode);
+    try std.testing.expect(std.mem.indexOf(u8, res.output, "chdir:") != null);
+
+    ensureOpenFileLimit();
+    const lim = try std.posix.getrlimit(.NOFILE);
+    try std.testing.expect(lim.cur >= 1024 or lim.cur == lim.max);
 }

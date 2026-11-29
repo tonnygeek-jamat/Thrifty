@@ -57,6 +57,12 @@ pub const SembleSetup = struct {
     cache_dir: []const u8 = "",
     /// HF_HOME del modelo ("" = el default).
     hf_home: []const u8 = "",
+    /// SEMBLE_MODEL_NAME ("" = el default de semble; en sesión real usa blink-code-16M-int8).
+    model: []const u8 = "",
+    /// Socket Unix del daemon caliente de semble ("" = desactivado / CLI directo).
+    sock_path: []const u8 = "",
+    /// Intérprete Python del entorno uv de semble ("" = desconocido).
+    python_bin: []const u8 = "",
     /// El modelo ya está en cache: sin red (HF_HUB_OFFLINE=1).
     offline: bool = false,
 };
@@ -501,13 +507,7 @@ fn exactCore(alloc: std.mem.Allocator, args: Args, opts: BuildOptions, fixed: bo
     // Con `files: true` (`rg -l`), `--null` suprime los `\n`, rompiendo
     // `| head -n {limit}` y ya no hay columnas que desambiguar.
     if (opts.shaped and !json and !args.files) try out.appendSlice(alloc, " -H --null");
-    const explicit_vendor = if (args.path) |p0| blk: {
-        var p = p0;
-        while (std.mem.startsWith(u8, p, "./")) p = p[2..];
-        break :blk std.mem.eql(u8, p, "node_modules") or std.mem.startsWith(u8, p, "node_modules/");
-    } else false;
-    if (!explicit_vendor) try out.appendSlice(alloc, " --glob='!node_modules/**'");
-    try out.appendSlice(alloc, " --glob='!.git/**'");
+    try appendVendorExcludes(alloc, &out, args.path, opts.shaped);
     if (args.count) try out.appendSlice(alloc, " -c");
     if (args.files) try out.appendSlice(alloc, " -l");
     if (args.only_match) try out.appendSlice(alloc, " -o");
@@ -608,11 +608,65 @@ fn appendPathOperand(alloc: std.mem.Allocator, out: *std.ArrayList(u8), p: []con
     try out.appendSlice(alloc, try quoted(alloc, p));
 }
 
-fn buildFilename(alloc: std.mem.Allocator, out: *std.ArrayList(u8), args: Args) !void {
-    // Un `[id]` o un `tui/app` en un glob `*q*` no significan lo que el
-    // modelo quiso: con metacaracteres de glob o `/` se filtra con regex.
+const shaped_noise_dirs = [_][]const u8{
+    "node_modules",
+    ".venv",
+    "venv",
+    ".zig-cache",
+    "zig-cache",
+    "zig-out",
+    ".codegraph",
+    ".codegraph-shadow",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    ".dsh-tmp",
+    ".worktrees",
+    ".claude/worktrees",
+};
+
+fn pathTargetsDir(path_opt: ?[]const u8, dir: []const u8) bool {
+    const p0 = path_opt orelse return false;
+    var p = p0;
+    while (std.mem.startsWith(u8, p, "./")) p = p[2..];
+    if (std.mem.eql(u8, p, dir)) return true;
+    if (std.mem.startsWith(u8, p, dir) and p.len > dir.len and p[dir.len] == '/') return true;
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, p, from, dir)) |at| : (from = at + 1) {
+        if (at == 0 or p[at - 1] != '/') continue;
+        const after = at + dir.len;
+        if (after == p.len or p[after] == '/') return true;
+    }
+    return false;
+}
+
+fn appendVendorExcludes(alloc: std.mem.Allocator, out: *std.ArrayList(u8), path_opt: ?[]const u8, shaped: bool) !void {
+    if (!shaped) {
+        if (!pathTargetsDir(path_opt, "node_modules")) try out.appendSlice(alloc, " --glob='!node_modules/**'");
+        try out.appendSlice(alloc, " --glob='!.git/**'");
+        return;
+    }
+    for (shaped_noise_dirs) |dir| {
+        if (pathTargetsDir(path_opt, dir)) continue;
+        const g = try std.fmt.allocPrint(alloc, " --glob='!{s}/**'", .{dir});
+        try out.appendSlice(alloc, g);
+    }
+    try out.appendSlice(alloc, " --glob='!.git/**'");
+}
+
+fn buildFilename(alloc: std.mem.Allocator, out: *std.ArrayList(u8), args: Args, opts: BuildOptions) !void {
+    // En sesiones con shaping activo (`opts.shaped`), nunca se usa `-g '*q*'`
+    // directo sobre `rg --files`: en ripgrep un `-g` positivo usa Override y,
+    // cuando coincide con un directorio (`.venv`, `.codegraph`), ignora el
+    // `.gitignore`; además, sin `--hidden` nunca entraba en `.github/`.
+    // Listar primero con `--hidden --sort=path` respeta `.gitignore`, incluye
+    // dotfiles legítimos y ordena determinísticamente antes de filtrar con rg.
     const glob_unsafe = std.mem.indexOfAny(u8, args.query, "[]{}*?!/\\") != null;
-    const typed = args.file_type != null or args.include != null or glob_unsafe;
+    const has_type_or_inc = args.file_type != null or args.include != null;
+    const typed = opts.shaped or has_type_or_inc or glob_unsafe;
     if (!typed) {
         try out.appendSlice(alloc, "rg --files");
         const glob = try std.fmt.allocPrint(alloc, "*{s}*", .{args.query});
@@ -629,6 +683,10 @@ fn buildFilename(alloc: std.mem.Allocator, out: *std.ArrayList(u8), args: Args) 
     // rg ignora -t junto a un glob de include (y devolvía archivos de
     // cualquier tipo): se listan los del tipo y se filtra el nombre aparte.
     try out.appendSlice(alloc, "set -o pipefail; rg --files");
+    if (opts.shaped) {
+        try out.appendSlice(alloc, " --hidden --sort=path");
+        try appendVendorExcludes(alloc, out, args.path, true);
+    }
     if (args.include) |g| {
         try out.appendSlice(alloc, " --glob=");
         try out.appendSlice(alloc, try quoted(alloc, g));
@@ -646,7 +704,11 @@ fn buildFilename(alloc: std.mem.Allocator, out: *std.ArrayList(u8), args: Args) 
     try out.appendSlice(alloc, " | rg");
     if (args.ignore_case) try out.appendSlice(alloc, " -i");
     try out.appendSlice(alloc, " -- ");
-    try out.appendSlice(alloc, try quoted(alloc, try nameFilterRegex(alloc, args.query)));
+    const filter_re = if (opts.shaped and !has_type_or_inc and !glob_unsafe)
+        try regexEscape(alloc, args.query)
+    else
+        try nameFilterRegex(alloc, args.query);
+    try out.appendSlice(alloc, try quoted(alloc, filter_re));
     if (limitOf(args)) |n| {
         const head = try std.fmt.allocPrint(alloc, " | head -n {d}", .{n});
         try out.appendSlice(alloc, head);
@@ -745,12 +807,13 @@ fn regexEscape(alloc: std.mem.Allocator, s: []const u8) ![]const u8 {
 /// query, con un aviso para que el modelo sepa qué recibió.
 fn buildConceptFallback(alloc: std.mem.Allocator, out: *std.ArrayList(u8), args: Args) !void {
     try out.appendSlice(alloc, "printf '%s\\n' '[Grepy: the semantic index for concept is still being built in the background; these are the files that mention the words of your query most. Retry concept in a minute, or use exact.]'; ");
-    const stems = try queryStems(alloc, try grepy_query.conceptQueryText(alloc, args.query));
+    const stems = try queryStems(alloc, try grepy_query.conceptEngineQuery(alloc, args.query));
     if (stems.len == 0) {
         try out.appendSlice(alloc, "true");
         return;
     }
-    try out.appendSlice(alloc, "rg -i -c --hidden --glob='!node_modules/**' --glob='!.git/**'");
+    try out.appendSlice(alloc, "rg -i -c --hidden");
+    try appendVendorExcludes(alloc, out, args.path, true);
     for (stems) |st| {
         try out.appendSlice(alloc, " -e ");
         try out.appendSlice(alloc, try quoted(alloc, try regexEscape(alloc, st)));
@@ -794,6 +857,7 @@ fn buildConceptSemble(alloc: std.mem.Allocator, out: *std.ArrayList(u8), args: A
     const s = opts.semble;
     if (s.cache_dir.len > 0) try appendEnvAssign(alloc, out, "SEMBLE_CACHE_LOCATION", s.cache_dir);
     if (s.hf_home.len > 0) try appendEnvAssign(alloc, out, "HF_HOME", s.hf_home);
+    if (s.model.len > 0) try appendEnvAssign(alloc, out, "SEMBLE_MODEL_NAME", s.model);
     if (s.offline) try out.appendSlice(alloc, "HF_HUB_OFFLINE=1 ");
     try out.appendSlice(alloc, "HF_HUB_DISABLE_TELEMETRY=1 TOKENIZERS_PARALLELISM=false ");
     try out.appendSlice(alloc, try quoted(alloc, s.bin));
@@ -804,9 +868,8 @@ fn buildConceptSemble(alloc: std.mem.Allocator, out: *std.ArrayList(u8), args: A
     try out.appendSlice(alloc, k);
     if (sembleContentDocs(args)) try out.appendSlice(alloc, " --content docs");
     try out.appendSlice(alloc, " -- ");
-    // Higiene del query (PLAN_CONCEPT 1.3): un regex o una alternancia de
-    // nombres llega a semble como palabras; una frase limpia no cambia.
-    try out.appendSlice(alloc, try quoted(alloc, try grepy_query.conceptQueryText(alloc, args.query)));
+    // Higiene del query (PLAN_CONCEPT 1.3) + traducción léxica ES->EN si viene en español.
+    try out.appendSlice(alloc, try quoted(alloc, try grepy_query.conceptEngineQuery(alloc, args.query)));
     try out.append(alloc, ' ');
     try out.appendSlice(alloc, try quoted(alloc, if (opts.root.len > 0) opts.root else "."));
 }
@@ -821,7 +884,9 @@ pub fn withSembleK(alloc: std.mem.Allocator, cmd: []const u8, k: u32) ![]const u
     return std.fmt.allocPrint(alloc, "{s}{d}{s}", .{ cmd[0 .. at + marker.len], k, cmd[end..] });
 }
 
-const cbm_exts = [_][]const u8{ ".zig", ".rs" };
+/// Lenguajes soportados por codebase-memory-mcp (además de Zig y Rust, cubre
+/// lenguajes que codegraph no parsea como Kotlin, Swift, Lua, Elixir, Scala, Dart).
+pub const cbm_exts = [_][]const u8{ ".zig", ".rs", ".kt", ".kts", ".swift", ".lua", ".ex", ".exs", ".scala", ".dart", ".gleam", ".nim" };
 const codegraph_exts = [_][]const u8{ ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".mts", ".cts" };
 
 fn hasExt(p: []const u8, exts: []const []const u8) bool {
@@ -849,11 +914,13 @@ pub fn graphEngineFor(args: Args, opts: BuildOptions) GraphEngine {
 /// del contenido actual cuando no hay índice para ese archivo.
 pub const FileMapEngine = enum { codegraph, cbm, native };
 
-/// Lo que codegraph 1.6.x indexa (en TonnyShop: Swift, Kotlin, Rust, TS,
-/// TSX, JS, Python y Java).
+/// Lo que codegraph 1.6.x indexa realmente (TS/JS/Vue, Python, Go, Rust, Java,
+/// C/C++/C#, PHP, Ruby). Lenguajes como Zig, Kotlin, Swift, Lua, Elixir, Scala
+/// y Dart pasan a `cbm_exts`.
 const codegraph_map_exts = [_][]const u8{
-    ".ts", ".tsx", ".js",    ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".vue", ".py",  ".go", ".rs",    ".java",
-    ".kt", ".kts", ".swift", ".c",   ".h",   ".cc",  ".cpp", ".hpp", ".cs",  ".php", ".rb", ".scala", ".dart",
+    ".ts", ".tsx", ".js",   ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".vue", ".py",
+    ".go", ".rs",  ".java", ".c",   ".h",   ".cc",  ".cpp", ".hpp", ".cs",  ".php",
+    ".rb",
 };
 
 /// `graph node` (u op omitida) con la ruta de un archivo como query: el
@@ -941,7 +1008,7 @@ pub fn buildCommandWith(alloc: std.mem.Allocator, args: Args, opts: BuildOptions
     var out: std.ArrayList(u8) = .empty;
     switch (resolveMode(args)) {
         .exact => try buildExact(alloc, &out, args, opts),
-        .filename => try buildFilename(alloc, &out, args),
+        .filename => try buildFilename(alloc, &out, args, opts),
         .concept => if (opts.concept_unavailable)
             try buildConceptFallback(alloc, &out, args)
         else switch (opts.concept) {
@@ -1994,4 +2061,40 @@ pub fn bashSearchViolationIn(alloc: std.mem.Allocator, cmd: []const u8, root: []
         return flagged;
     }
     return if (exempt_any) null else bin;
+}
+
+test "grepy shaped filename: respeta .gitignore (.venv) e incluye .github con orden estable" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const shaped_cmd = try buildCommandWith(a, .{ .query = ".", .mode = .filename }, .{ .shaped = true });
+    try std.testing.expect(std.mem.indexOf(u8, shaped_cmd, "--hidden --sort=path") != null);
+    try std.testing.expect(std.mem.indexOf(u8, shaped_cmd, "!.venv/**") != null);
+    try std.testing.expect(std.mem.indexOf(u8, shaped_cmd, "-g '*.*'") == null);
+
+    // Si path apunta explícitamente dentro de .zig-cache, no se auto-excluye.
+    const cache_scoped = try buildCommandWith(a, .{ .query = "foo", .mode = .exact, .path = ".zig-cache/tmp/abc" }, .{ .shaped = true });
+    try std.testing.expect(std.mem.indexOf(u8, cache_scoped, "!.zig-cache/**") == null);
+    try std.testing.expect(std.mem.indexOf(u8, cache_scoped, "!.venv/**") != null);
+
+    // Verificación real con rg y git: .venv en .gitignore NO entra, .github/workflows/ci.yml SÍ.
+    const envp = try shellEnv(a);
+    const has_rg = procrun.runSession(a, &.{ "/bin/sh", "-c", "command -v rg && command -v git" }, "", envp, 5, true) catch return;
+    if (has_rg.returncode != 0) return;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    _ = try procrun.runSession(a, &.{ "/bin/sh", "-c", "git init -q && mkdir -p .venv .github/workflows src && printf '.venv/\n' > .gitignore && printf 'x' > .venv/leak.py && printf 'name: ci\n' > .github/workflows/ci.yml && printf 'fn f() {}\n' > src/main.zig" }, root, envp, 10, true);
+
+    const dot_cmd = try buildCommandWith(a, .{ .query = ".", .mode = .filename }, .{ .shaped = true });
+    const dot_res = try procrun.runSession(a, &.{ "/bin/sh", "-c", dot_cmd }, root, envp, 10, true);
+    try std.testing.expectEqual(@as(i32, 0), dot_res.returncode);
+    try std.testing.expect(std.mem.indexOf(u8, dot_res.output, ".venv") == null);
+    try std.testing.expect(std.mem.indexOf(u8, dot_res.output, ".github/workflows/ci.yml") != null);
+
+    const ci_cmd = try buildCommandWith(a, .{ .query = "ci.yml", .mode = .filename }, .{ .shaped = true });
+    const ci_res = try procrun.runSession(a, &.{ "/bin/sh", "-c", ci_cmd }, root, envp, 10, true);
+    try std.testing.expectEqual(@as(i32, 0), ci_res.returncode);
+    try std.testing.expect(std.mem.indexOf(u8, ci_res.output, ".github/workflows/ci.yml") != null);
 }

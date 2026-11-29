@@ -15,12 +15,14 @@ const grepy_state = @import("grepy_state.zig");
 const grepy_runtime = @import("grepy_runtime.zig");
 const grepy_indexer = @import("grepy_indexer.zig");
 const grepy_cbm = @import("grepy_cbm.zig");
+const grepy_semble_daemon = @import("grepy_semble_daemon.zig");
 const procrun = @import("procrun.zig");
 const fsutil = @import("fsutil.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const semble_package = "semble==0.7.1";
+pub const semble_package = "semble==0.7.3";
+pub const semble_default_model = "minishlab/blink-code-16M-int8";
 pub const cbm_version = "0.12.1";
 
 /// sha256 publicados del release 0.12.1 de codebase-memory-mcp.
@@ -121,7 +123,7 @@ pub fn ensureSemble(alloc: Allocator, envp: []const ?[*:0]const u8, p: Paths, po
     const declined = std.fmt.allocPrint(alloc, "{s}/.semble-declined", .{p.tools}) catch return false;
     if (fsutil.fileExists(alloc, declined)) return false;
     if (!which(alloc, envp, "uv")) return false;
-    if (!confirm("Grepy's concept engine (semble 0.7.1, local; ~70 MB plus a 33 MB model)", "uv tool install semble==0.7.1   (into ~/.thrifty/tools)", policy)) {
+    if (!confirm("Grepy's concept engine (semble 0.7.3, local; ~70 MB plus a 17 MB int8 model)", "uv tool install semble==0.7.3   (into ~/.thrifty/tools)", policy)) {
         fsutil.makeDirPath(alloc, p.tools) catch {};
         fsutil.writeFile(alloc, declined, "declined\n") catch {};
         std.debug.print("Skipped. Grepy keeps zg for concept searches (delete {s} to be asked again).\n", .{declined});
@@ -286,6 +288,19 @@ pub fn ensureSembleIgnore(alloc: Allocator, root: []const u8) void {
 /// primera descarga cortada dejaba HF_HUB_OFFLINE=1 para siempre.
 pub fn sembleModelOkPath(alloc: Allocator, hf_home: []const u8) ![]const u8 {
     return std.fmt.allocPrint(alloc, "{s}/.thrifty-model-ok", .{hf_home});
+}
+
+/// ¿Está completo en `hf_home` el modelo `want_model`? Si el marcador contiene
+/// otro modelo (p. ej. al actualizar de `potion-code-16M-v2` a
+/// `blink-code-16M-int8`), permite red una vez para descargar los 17 MB nuevos.
+pub fn sembleModelCached(alloc: Allocator, hf_home: []const u8, want_model: []const u8) bool {
+    const mark = sembleModelOkPath(alloc, hf_home) catch return false;
+    defer alloc.free(mark);
+    const body = fsutil.readFileAlloc(alloc, mark) catch return false;
+    defer alloc.free(body);
+    const trimmed = std.mem.trim(u8, body, " \t\r\n");
+    if (want_model.len == 0) return trimmed.len > 0;
+    return std.mem.eql(u8, trimmed, want_model);
 }
 
 /// Raíz de los índices: el primer ancestro con un índice, sin pasar del
@@ -461,21 +476,43 @@ pub fn start(alloc: Allocator, opts: StartOptions) !Started {
     if (opts.semble_ok and !home_or_root) {
         const hf = try std.fmt.allocPrint(gpa, "{s}/hf", .{p.cache});
         const sc = try std.fmt.allocPrint(gpa, "{s}/semble", .{p.cache});
-        rt.semble = .{ .bin = try gpa.dupe(u8, p.semble_bin), .cache_dir = sc, .hf_home = hf };
+        const env_model = if (std.c.getenv("SEMBLE_MODEL_NAME")) |m| std.mem.trim(u8, std.mem.span(m), " \t\r\n") else "";
+        const chosen_model = if (env_model.len > 0) try gpa.dupe(u8, env_model) else semble_default_model;
+        const py_bin = (try grepy_semble_daemon.semblePythonForTools(gpa, p.tools)) orelse "";
+        const sock_p = if (py_bin.len > 0) try grepy_semble_daemon.socketPathFor(gpa, sc) else "";
+        rt.semble = .{
+            .bin = try gpa.dupe(u8, p.semble_bin),
+            .cache_dir = sc,
+            .hf_home = hf,
+            .model = chosen_model,
+            .sock_path = sock_p,
+            .python_bin = py_bin,
+        };
         rt.concept_semble = true;
         setup.use_semble = true;
         setup.semble = rt.semble;
         setup.semble_index_dir = try grepy_state.sembleIndexDir(gpa, sc, root);
-        // Sin red solo cuando un warm anterior terminó bien (#44); un
-        // `hf/hub` a medias ya no basta.
-        if (fsutil.fileExists(alloc, try sembleModelOkPath(alloc, hf))) rt.semble_offline.store(true, .release);
+        // Sin red solo cuando un warm anterior terminó bien para ESTE modelo (#44).
+        if (sembleModelCached(alloc, hf, chosen_model)) rt.semble_offline.store(true, .release);
         // Lo que git excluye localmente no es una respuesta de concept (1.1).
         ensureGitExcludes(alloc, root);
         ensureSembleIgnore(alloc, root);
-        if (fsutil.fileExists(alloc, try std.fmt.allocPrint(alloc, "{s}/metadata.json", .{setup.semble_index_dir}))) {
-            rt.setReady(.semble, true);
-            const stamp = grepy_indexer.readStamp(alloc, setup.semble_stamp_path);
-            semble_state = if (stamp != null and stamp.?.fp == fp and fp != 0) .ready else .stale;
+        const meta_path = try std.fmt.allocPrint(alloc, "{s}/metadata.json", .{setup.semble_index_dir});
+        if (fsutil.fileExists(alloc, meta_path)) {
+            const meta_txt = fsutil.readFileAlloc(alloc, meta_path) catch "";
+            const model_matches = meta_txt.len == 0 or std.mem.indexOf(u8, meta_txt, chosen_model) != null;
+            if (model_matches) {
+                rt.setReady(.semble, true);
+                const stamp = grepy_indexer.readStamp(alloc, setup.semble_stamp_path);
+                semble_state = if (stamp != null and stamp.?.fp == fp and fp != 0) .ready else .stale;
+                var warm_semble = rt.semble;
+                warm_semble.offline = rt.semble_offline.load(.acquire);
+                grepy_semble_daemon.spawnBackground(alloc, envp, warm_semble);
+            } else {
+                // El índice anterior fue creado con otro modelo (p. ej. potion-code-16M-v2):
+                // reindexar con blink-code-16M-int8 antes de declararlo listo.
+                semble_state = .missing;
+            }
         } else semble_state = .missing;
     }
     if (rt.zg_index) rt.setReady(.zg, true);

@@ -401,21 +401,45 @@ fn isGitForceFlag(arg: []const u8) bool {
 }
 
 fn shellInterpreter(word: []const u8) bool {
-    const names = [_][]const u8{ "sh", "bash", "zsh", "dash", "ksh", "python", "python2", "python3" };
+    const names = [_][]const u8{ "sh", "bash", "zsh", "dash", "ksh", "python", "python2", "python3", "node", "bun", "deno", "ruby", "perl" };
     for (names) |name| if (std.mem.eql(u8, word, name)) return true;
     return false;
 }
 
 fn isExecDashCFlag(arg: []const u8) bool {
-    if (std.mem.eql(u8, arg, "-c")) return true;
+    if (std.mem.eql(u8, arg, "-c") or std.mem.eql(u8, arg, "-e") or std.mem.eql(u8, arg, "--eval")) return true;
     if (arg.len >= 2 and arg[0] == '-' and arg[1] != '-') {
-        return std.mem.indexOfScalar(u8, arg[1..], 'c') != null;
+        return std.mem.indexOfScalar(u8, arg[1..], 'c') != null or std.mem.indexOfScalar(u8, arg[1..], 'e') != null;
     }
     return false;
 }
 
+fn hasGlobChars(arg: []const u8) bool {
+    return std.mem.indexOfAny(u8, arg, "*?[") != null;
+}
+
 fn containsDestructiveScript(words: []const ShellWord, depth: u8) bool {
-    const needles = [_][]const u8{ "rm -r", "rm -f", "git reset --hard", "git push --force" };
+    const needles = [_][]const u8{
+        "rm -r",
+        "rm -f",
+        "git reset --hard",
+        "git push --force",
+        "git checkout --",
+        "git checkout -f",
+        "git restore ",
+        "git clean -f",
+        "git branch -D",
+        "git stash clear",
+        "git stash drop",
+        "shutil.rmtree",
+        "os.remove(",
+        "os.unlink(",
+        ".unlink(",
+        "rmSync(",
+        "rmdirSync(",
+        "unlinkSync(",
+        "FileUtils.rm_rf",
+    };
     for (words) |word| {
         const text = word.text;
         for (needles) |needle| if (std.mem.indexOf(u8, text, needle) != null) return true;
@@ -610,7 +634,15 @@ fn checkSegmentWords(words: []const ShellWord, depth: u8, download_source: *bool
         std.mem.eql(u8, command, "shred") or
         std.mem.startsWith(u8, command, "mkfs")) return true;
     if (std.mem.eql(u8, command, "rm")) {
-        for (args) |arg| if (isRecursiveRmFlag(arg.text)) return true;
+        var after_dd = false;
+        for (args) |arg| {
+            if (!after_dd and std.mem.eql(u8, arg.text, "--")) {
+                after_dd = true;
+                continue;
+            }
+            if (!after_dd and isRecursiveRmFlag(arg.text)) return true;
+            if ((after_dd or arg.text.len == 0 or arg.text[0] != '-') and hasGlobChars(arg.text)) return true;
+        }
     }
     if (std.mem.eql(u8, command, "git")) {
         var gi: usize = 0;
@@ -636,6 +668,42 @@ fn checkSegmentWords(words: []const ShellWord, depth: u8, download_source: *bool
                 for (subargs) |arg| if (isGitForceFlag(arg.text)) return true;
             } else if (std.mem.eql(u8, subcommand, "clean")) {
                 for (subargs) |arg| if (isGitForceFlag(arg.text)) return true;
+            } else if (std.mem.eql(u8, subcommand, "checkout")) {
+                for (subargs, 0..) |arg, si| {
+                    if (isGitForceFlag(arg.text)) return true;
+                    if (std.mem.eql(u8, arg.text, "--") and si + 1 < subargs.len) return true;
+                }
+            } else if (std.mem.eql(u8, subcommand, "restore")) {
+                var staged = false;
+                var worktree = false;
+                var has_target = false;
+                for (subargs) |arg| {
+                    if (std.mem.eql(u8, arg.text, "--staged")) {
+                        staged = true;
+                    } else if (std.mem.eql(u8, arg.text, "--worktree")) {
+                        worktree = true;
+                    } else if (arg.text.len >= 2 and arg.text[0] == '-' and arg.text[1] != '-') {
+                        if (std.mem.indexOfScalar(u8, arg.text[1..], 'S') != null) staged = true;
+                        if (std.mem.indexOfScalar(u8, arg.text[1..], 'W') != null) worktree = true;
+                    } else if (!std.mem.eql(u8, arg.text, "--") and (arg.text.len == 0 or arg.text[0] != '-')) {
+                        has_target = true;
+                    }
+                }
+                if (has_target and (!staged or worktree)) return true;
+            } else if (std.mem.eql(u8, subcommand, "branch")) {
+                var force_del = false;
+                var has_del = false;
+                var has_force = false;
+                for (subargs) |arg| {
+                    if (std.mem.eql(u8, arg.text, "-D")) force_del = true;
+                    if (std.mem.eql(u8, arg.text, "-d") or std.mem.eql(u8, arg.text, "--delete")) has_del = true;
+                    if (isGitForceFlag(arg.text)) has_force = true;
+                }
+                if (force_del or (has_del and has_force)) return true;
+            } else if (std.mem.eql(u8, subcommand, "stash")) {
+                if (subargs.len > 0 and (std.mem.eql(u8, subargs[0].text, "drop") or std.mem.eql(u8, subargs[0].text, "clear"))) {
+                    return true;
+                }
             }
         }
     }
@@ -733,4 +801,29 @@ test "command_guard: cierra bypasses de comentarios, flags, wrappers, sustitucio
     try t.expect(!isDestructiveCommand("cat <<'EOF'\ndon't panic\nEOF"));
     try t.expect(!isDestructiveCommand("command -v rm"));
     try t.expect(!isDestructiveCommand("git clean -n"));
+}
+
+test "command_guard: cubre git checkout/restore/branch -D/stash, rm con globs e intérpretes node/python" {
+    const t = std.testing;
+    try t.expect(isDestructiveCommand("git checkout -- ."));
+    try t.expect(isDestructiveCommand("git checkout HEAD -- src/main.zig"));
+    try t.expect(isDestructiveCommand("git checkout -f main"));
+    try t.expect(isDestructiveCommand("git restore ."));
+    try t.expect(isDestructiveCommand("git restore -SW src/app.zig"));
+    try t.expect(isDestructiveCommand("git branch -D feature/old"));
+    try t.expect(isDestructiveCommand("git stash clear"));
+    try t.expect(isDestructiveCommand("git stash drop stash@{0}"));
+    try t.expect(isDestructiveCommand("rm src/*.zig"));
+    try t.expect(isDestructiveCommand("python3 -c 'import shutil; shutil.rmtree(\"src\")'"));
+    try t.expect(isDestructiveCommand("node -e 'fs.rmSync(\"src\", {recursive: true})'"));
+
+    // Operaciones seguras que NO deben pedir confirmación.
+    try t.expect(!isDestructiveCommand("git checkout main"));
+    try t.expect(!isDestructiveCommand("git checkout -b feature/nueva"));
+    try t.expect(!isDestructiveCommand("git restore --staged src/app.zig"));
+    try t.expect(!isDestructiveCommand("git restore -S src/app.zig"));
+    try t.expect(!isDestructiveCommand("git branch -d feature/merged"));
+    try t.expect(!isDestructiveCommand("git stash list"));
+    try t.expect(!isDestructiveCommand("node -e 'console.log(1 + 1)'"));
+    try t.expect(!isDestructiveCommand("python3 -c 'print(42)'"));
 }

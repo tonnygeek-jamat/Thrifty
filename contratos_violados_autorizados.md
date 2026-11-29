@@ -792,3 +792,91 @@ aserciones no cambian: el steering a pedido se comporta como el de antes.
   los mete a media tarea»—, su respuesta: «haz lo recomendado pero quiero que
   visualmente se vean encolados ya sea al terminar cola o tarea tú ahí ve qué
   conviene».
+
+## #60 — compactación automática en 300K (~100K conservados) y compactación manual sin piso ni errores
+
+- **Motivo:** en 500K cada paso arrastraba cientos de miles de tokens en la
+  banda cara (>200K) y cualquier miss de cache costaba la conversación entera;
+  además `/compact` rechazaba contextos ≤50K o ≤20K, dejaba `No context to
+  compact.` fijo en el footer (`RenderContext.now_ms` iba en 0) y no reintentaba
+  por transcripción limpia cuando el proveedor rechazaba el prefijo literal.
+- **Regla (del usuario):** compactación automática al rebasar **300K** tokens
+  (conservando ~100K literales para caer bajo el escalón caro de 200K y
+  preservar continuidad con petición activa, archivos editados y checklist
+  `todo_write`) y compactación manual (`/compact`) libre de piso artificial y
+  de errores en cualquier momento en que exista conversación previa.
+
+### Contratos cambiados
+
+- **`src/miniswe/tui/compaction/budget.zig`** y **`tests/unit/compaction_test.zig`**:
+  `auto_threshold_tokens` `500_000` → `300_000`, `keepBudgetFor` acotado a
+  `threshold / 3` (`100_000` en 300K; 20% para límites menores conocidos) y
+  `manual_min_context_tokens` `50_000` → `0`.
+- **`tests/integration/compaction_app_test.zig`**: umbrales automáticos 500K →
+  300K, escala ×1.9 ajustada a conservar 100K del proveedor (~52.6K estimados)
+  y `/compact` bajo 50K verifica que compacta sin rechazo ni carteles pegados
+  en el footer.
+- **`tests/e2e/tui_compact_test.zig`**: el escenario manual a 30K verifica que
+  `/compact` compacta desde el primer turno (`compactado ×1`) y vuelve a
+  compactar en el siguiente (`compactado ×2`) sin conocer la ventana.
+
+### Contratos nuevos (aditivos)
+
+- **unit `compaction`**: `chooseManual` bajo 20K, validación de prefijo de
+  replay (`isReplayPrefixValid`), guarda contra `tool` huérfanos en la vista,
+  soporte de `response` / `function_call_output` (Responses API) y extracción
+  de petición activa a mitad de turno, archivos editados y checklist `todo_write`.
+- **integration `compaction-app`**: recuperación automática por transcripción
+  de un solo uso sin `tools` cuando el replay devuelve HTTP 400, y preservación
+  de la checklist activa de `todo_write` en la vista enviada tras compactar.
+
+- **Autorización:** orden directa del usuario en sesión («también quiero
+  establecer compactación automática dando los 300k, debes optimizar esa
+  compactación, que al compactar no afecte la tarea y tengamos lo necesario
+  para continuarla… También que cuando yo quiera hacer compactación manual no
+  haya ningún tipo de error» + actualización en vivo «el umbral automatico que
+  sea a las 300k mejor»).
+
+## #61 — modo yolo (`full access`) activado por defecto en `thrifty` y apagable con `/yolo`
+
+- **Motivo:** el usuario pidió que el modo yolo (`full_access`) quede siempre
+  activado por defecto al arrancar `thrifty`, de modo que ningún comando ni la
+  instalación de Grepy pidan confirmación salvo que el usuario lo apague con
+  `/yolo` (o `--no-yolo` al lanzar).
+- **Regla (del usuario):** `src/bin/mini_tui.zig` arranca con
+  `yolo_override = true` (`full_access = true`, `confirm_mode = false`,
+  política Grepy `.assume_yes`); dentro de la sesión, `/yolo` sin argumentos
+  alterna `!self.full_access` (`src/miniswe/tui/app.zig`) para apagarlo o
+  volverlo a encender en caliente.
+
+### Contratos cambiados
+
+- **`tests/e2e/tui_yolo_test.zig`**: verifica que `--help` documenta
+  `--yolo`, `--full-access` y `--no-yolo`, que por defecto (sin banderas) el
+  binario arranca en `full access` ejecutando `rm -rf` e instalando Grepy sin
+  confirmación y `/yolo` lo apaga en caliente (`ask · ` + `Approve command?`),
+  y que `--no-yolo` arranca pidiendo aprobación y `/yolo` lo enciende.
+- **`tests/e2e/tui_approval_card_test.zig`**,
+  **`tests/e2e/tui_resize_esc_test.zig`** y
+  **`tests/e2e/tui_resize_medido_test.zig`**: pasan `--no-yolo` al binario
+  porque prueban la tarjeta `Approve command?` frente a un `rm -rf`.
+- **`tests/e2e/tui_historial_tmux_test.zig`**,
+  **`tests/e2e/tui_resize_medido_test.zig`**,
+  **`tests/e2e/tui_resize_rafaga_tmux_test.zig`**,
+  **`tests/e2e/tui_resize_repite_tmux_test.zig`**,
+  **`tests/e2e/tui_resize_terminales_test.zig`**,
+  **`tests/e2e/tui_resize_turno_test.zig`** y
+  **`tests/e2e/tui_salida_borde_test.zig`**: `isBandRow` reconoce también la
+  fila de estado `full access ·` además de `ask ·`.
+
+### Contratos nuevos (aditivos)
+
+- **`tests/unit/tui_yolo_test.zig`** y
+  **`tests/integration/tui_yolo_test.zig`**: casos que arrancan con
+  `full_access = true, confirm_mode = false` (como el binario por defecto) y
+  verifican que `/yolo` sin argumentos lo apaga (`ask · `) y vuelve a exigir
+  confirmación para `rm -rf`.
+
+- **Autorización:** orden directa del usuario en sesión («haz que el modo yolo
+  siempre este activado por default, ya si el usuario no lo quiere que ejecute
+  "/yolo"»).

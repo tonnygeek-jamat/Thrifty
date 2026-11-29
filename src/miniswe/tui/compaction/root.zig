@@ -25,11 +25,12 @@ pub const Ledger = ledger.Ledger;
 /// conversación delante del último paso, se compacta: ninguno se queda sin
 /// corte por no encontrar un mensaje del usuario.
 pub const Mode = enum {
-    /// `/compact`: la orden del usuario. Trabaja siempre que el contexto
-    /// rebase 50K y conserva ~20K, sin importar el modelo ni su ventana.
+    /// `/compact`: la orden explícita del usuario. Trabaja en cualquier
+    /// tamaño de contexto siempre que haya turnos o pasos previos que resumir,
+    /// conservando hasta ~20K literales sin importar el modelo ni su ventana.
     manual,
-    /// El contexto rebasó el punto de compactación (500K, o el 80% del límite
-    /// real conocido): conserva 250K (o el 20% de ese límite).
+    /// El contexto rebasó el punto de compactación (300K, o el 80% del límite
+    /// real conocido): conserva 100K (o el 20% de ese límite).
     auto,
     /// El proveedor ya rechazó el request por tamaño: recortar al 10% de la
     /// ventana y aceptar cualquier reducción.

@@ -30,6 +30,7 @@ pub const slash_arg_completions = [_]mod_registry.ArgumentCompletion{
     .{ .full = "/thinking off", .description = "hide live thinking preview" },
     .{ .full = "/yolo on", .description = "run all commands without confirmation" },
     .{ .full = "/yolo off", .description = "require confirmation for destructive commands" },
+    .{ .full = "/jobs kill", .description = "stop all background processes started in this session" },
 };
 
 pub const slash_specs = [_]SlashSpec{
@@ -41,6 +42,7 @@ pub const slash_specs = [_]SlashSpec{
     .{ .kind = .compact, .command = "/compact", .help_entry = "/compact [guía]", .completion_description = "summarize old turns into a fresh window", .presentation_category = .session, .has_args = true, .accepts_payload = true },
     .{ .kind = .compact, .command = "/records", .help_entry = "/records [texto]", .completion_description = "search what the last compaction summarized", .presentation_category = .session, .has_args = true, .accepts_payload = true },
     .{ .kind = .undo, .command = "/revert", .help_entry = "/revert", .completion_description = "undo the file edits of the last turn", .presentation_category = .session },
+    .{ .kind = .settings, .command = "/jobs", .help_entry = "/jobs [kill|<pgid>]", .completion_description = "list or stop background processes from this session", .presentation_category = .session, .has_args = true, .accepts_payload = true },
     .{ .kind = .usage, .command = "/usage", .help_entry = "/usage", .completion_description = "session cost, tokens and cache hit", .presentation_category = .account },
     .{ .kind = .model, .command = "/model", .help_entry = "/model <id-or-query>", .completion_description = "choose what model to use", .presentation_category = .model, .has_args = true, .accepts_payload = true },
     .{ .kind = .effort, .command = "/effort", .help_entry = "/effort [auto|low|medium|high]", .completion_description = "choose how hard the model reasons", .presentation_category = .model, .has_args = true, .accepts_payload = true },

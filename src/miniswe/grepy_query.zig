@@ -627,3 +627,330 @@ pub fn orientationQuery(alloc: Allocator, text: []const u8) ![]const u8 {
 }
 /// Una vez por sesión, en la primera nota de respaldo: el motor cambió.
 pub const after_miss_engine_note = " (concept uses a semantic index of this project, refreshed on each call)";
+
+const es_to_en_tech = [_][2][]const u8{
+    .{ "reintento", "retry" },
+    .{ "reintentos", "retry" },
+    .{ "reintentar", "retry" },
+    .{ "cache", "cache" },
+    .{ "compactacion", "compaction" },
+    .{ "compactar", "compact" },
+    .{ "sesion", "session" },
+    .{ "sesiones", "sessions" },
+    .{ "hilo", "thread" },
+    .{ "hilos", "threads" },
+    .{ "bloqueo", "lock" },
+    .{ "candado", "lock" },
+    .{ "plazo", "timeout" },
+    .{ "cola", "queue" },
+    .{ "teclado", "keyboard" },
+    .{ "raton", "mouse" },
+    .{ "pantalla", "screen frame" },
+    .{ "portapapeles", "clipboard" },
+    .{ "plantilla", "template" },
+    .{ "plantillas", "templates" },
+    .{ "herramienta", "tool" },
+    .{ "herramientas", "tools" },
+    .{ "busqueda", "search" },
+    .{ "buscar", "search" },
+    .{ "historial", "history" },
+    .{ "conexion", "connection" },
+    .{ "error", "error" },
+    .{ "errores", "errors" },
+    .{ "excepcion", "exception" },
+    .{ "fallo", "failure" },
+    .{ "construye", "build" },
+    .{ "construir", "build" },
+    .{ "encabezado", "header" },
+    .{ "cabecera", "header" },
+    .{ "legible", "readable" },
+    .{ "muestra", "display show" },
+    .{ "mostrar", "display show" },
+    .{ "modo", "mode" },
+    .{ "modos", "modes" },
+    .{ "ruta", "path" },
+    .{ "rutas", "paths" },
+    .{ "archivo", "file" },
+    .{ "archivos", "files" },
+    .{ "escribe", "write" },
+    .{ "escribir", "write" },
+    .{ "lectura", "read" },
+    .{ "leer", "read" },
+    .{ "edicion", "edit" },
+    .{ "editar", "edit" },
+    .{ "reporte", "report" },
+    .{ "informe", "report" },
+    .{ "agrupa", "group" },
+    .{ "instancias", "instances" },
+    .{ "terminadas", "finished" },
+    .{ "salida", "output exit" },
+    .{ "codigo", "code status" },
+    .{ "manejador", "handler" },
+    .{ "linea", "line" },
+    .{ "lineas", "lines" },
+    .{ "comando", "command" },
+    .{ "comandos", "commands" },
+    .{ "ejecuta", "run execute" },
+    .{ "ejecutar", "run execute" },
+    .{ "corre", "run" },
+    .{ "correr", "run" },
+    .{ "correccion", "fix" },
+    .{ "bandera", "flag" },
+    .{ "banderas", "flags" },
+    .{ "opcion", "option" },
+    .{ "opciones", "options" },
+    .{ "subconjunto", "subset" },
+    .{ "numero", "count number" },
+    .{ "directorio", "directory dir" },
+    .{ "carpeta", "folder dir" },
+    .{ "formatear", "format" },
+    .{ "formato", "format" },
+    .{ "hora", "time" },
+    .{ "actual", "current" },
+    .{ "reloj", "clock" },
+    .{ "milisegundos", "milliseconds" },
+    .{ "segundos", "seconds" },
+    .{ "agente", "agent" },
+    .{ "accion", "action" },
+    .{ "acciones", "actions" },
+    .{ "propuestas", "proposed" },
+    .{ "modelo", "model" },
+    .{ "modelos", "models" },
+    .{ "agrega", "append add" },
+    .{ "mensaje", "message" },
+    .{ "mensajes", "messages" },
+    .{ "observacion", "observation" },
+    .{ "despues", "after" },
+    .{ "turno", "turn step" },
+    .{ "turnos", "turns" },
+    .{ "esquema", "schema" },
+    .{ "exacto", "exact" },
+    .{ "exacta", "exact" },
+    .{ "concepto", "concept" },
+    .{ "significado", "meaning" },
+    .{ "grafo", "graph" },
+    .{ "interfaz", "ui interface" },
+    .{ "usuario", "user" },
+    .{ "repintar", "repaint" },
+    .{ "redibuja", "redraw" },
+    .{ "redibujar", "redraw" },
+    .{ "conserva", "keep" },
+    .{ "entorno", "environment env" },
+    .{ "entornos", "environments" },
+    .{ "aislado", "sandbox" },
+    .{ "configuracion", "config configuration" },
+    .{ "guardar", "save" },
+    .{ "guardarla", "save" },
+    .{ "cargar", "load" },
+    .{ "presupuesto", "budget" },
+    .{ "memoria", "memory" },
+    .{ "fondo", "background" },
+    .{ "indice", "index" },
+    .{ "indexador", "indexer" },
+    .{ "indexar", "index" },
+    .{ "simbolo", "symbol" },
+    .{ "simbolos", "symbols" },
+    .{ "funcion", "function" },
+    .{ "funciones", "functions" },
+    .{ "metodo", "method" },
+    .{ "llamadas", "calls" },
+    .{ "espera", "wait timeout" },
+    .{ "tiempo", "timeout time" },
+    .{ "cancelar", "cancel" },
+    .{ "imagen", "image" },
+    .{ "imagenes", "images" },
+    .{ "contenedor", "container docker" },
+    .{ "registro", "log registry" },
+    .{ "proveedor", "provider" },
+    .{ "proveedores", "providers" },
+    .{ "clave", "key" },
+    .{ "claves", "keys" },
+    .{ "autenticacion", "auth" },
+    .{ "respuesta", "response" },
+    .{ "peticion", "request" },
+    .{ "flujo", "stream" },
+    .{ "fragmento", "chunk snippet" },
+    .{ "ventana", "window" },
+    .{ "radio", "radius" },
+    .{ "impacto", "impact" },
+    .{ "recorte", "cut truncate" },
+    .{ "recortar", "cut truncate" },
+    .{ "colores", "colors" },
+    .{ "tema", "theme" },
+    .{ "pie", "footer" },
+    .{ "barra", "bar" },
+    .{ "progreso", "progress" },
+    .{ "ruleta", "roulette" },
+    .{ "costo", "cost" },
+    .{ "costos", "cost" },
+    .{ "precio", "price" },
+    .{ "precios", "pricing" },
+    .{ "trayectoria", "trajectory" },
+    .{ "datos", "data db" },
+};
+
+const en_tech_keep = [_][]const u8{
+    "retry",      "backoff", "cache",      "stream",    "streaming",  "timeout",
+    "token",      "tokens",  "pool",       "lock",      "mutex",      "socket",
+    "parser",     "prompt",  "prompts",    "session",   "compaction", "footer",
+    "picker",     "cursor",  "scrollback", "resize",    "theme",      "clipboard",
+    "diff",       "revert",  "index",      "indexer",   "graph",      "query",
+    "http",       "sse",     "oauth",      "sqlite",    "sql",        "markdown",
+    "ansi",       "pty",     "tmux",       "json",      "yaml",       "tui",
+    "cli",        "rg",      "git",        "mcp",       "docker",     "swebench",
+    "batch",      "split",   "worker",     "workers",   "timestamp",  "logging",
+    "transcript", "shell",   "string",     "inspector",
+};
+
+fn foldSpanishAscii(alloc: Allocator, s: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < s.len) {
+        if (i + 1 < s.len and s[i] == 0xC3) {
+            const b = s[i + 1];
+            const mapped: ?u8 = switch (b) {
+                0xA1, 0x81 => 'a', // á, Á
+                0xA9, 0x89 => 'e', // é, É
+                0xAD, 0x8D => 'i', // í, Í
+                0xB3, 0x93 => 'o', // ó, Ó
+                0xBA, 0x9A, 0xBC, 0x9C => 'u', // ú, Ú, ü, Ü
+                0xB1, 0x91 => 'n', // ñ, Ñ
+                else => null,
+            };
+            if (mapped) |m| {
+                try out.append(alloc, m);
+                i += 2;
+                continue;
+            }
+        } else if (i + 1 < s.len and s[i] == 0xC2 and (s[i + 1] == 0xBF or s[i + 1] == 0xA1)) {
+            // ¿, ¡
+            try out.append(alloc, ' ');
+            i += 2;
+            continue;
+        }
+        try out.append(alloc, s[i]);
+        i += 1;
+    }
+    return out.items;
+}
+
+fn appendUniqueWords(alloc: Allocator, out: *std.ArrayList([]const u8), phrase: []const u8) !void {
+    var it = std.mem.tokenizeScalar(u8, phrase, ' ');
+    while (it.next()) |w| {
+        const seen = for (out.items) |x| {
+            if (std.ascii.eqlIgnoreCase(x, w)) break true;
+        } else false;
+        if (!seen) try out.append(alloc, w);
+    }
+}
+
+/// Traduce un query de `concept` en español al vocabulario técnico en inglés
+/// que `semble` indexa (R@10 0.071 -> 0.405 y fileR@10 0.286 -> 0.619 en
+/// `concept_thrifty-es.jsonl`). Si el query NO está en español, devuelve
+/// exactamente `conceptQueryText(alloc, q0)` intacto.
+pub fn conceptEngineQuery(alloc: Allocator, q0: []const u8) ![]const u8 {
+    if (langOf(q0) != .es) return conceptQueryText(alloc, q0);
+
+    const folded = try foldSpanishAscii(alloc, q0);
+    var terms: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.tokenizeAny(u8, folded, " \t\r\n?!,;:\"()[]{}<>|/");
+    while (it.next()) |raw0| {
+        const w = std.mem.trim(u8, raw0, "`'.-");
+        if (w.len < 2) continue;
+        const qualified = (std.mem.indexOfScalar(u8, w, '.') != null or std.mem.indexOf(u8, w, "::") != null) and isQualifiedIdentifier(w);
+        if (codeLikeIdent(w) or qualified) {
+            try appendUniqueWords(alloc, &terms, w);
+            continue;
+        }
+        var low_buf: [64]u8 = undefined;
+        if (w.len <= low_buf.len) {
+            const low = std.ascii.lowerString(low_buf[0..w.len], w);
+            var matched = false;
+            for (es_to_en_tech) |pair| {
+                if (std.mem.eql(u8, low, pair[0])) {
+                    try appendUniqueWords(alloc, &terms, pair[1]);
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched and inList(&en_tech_keep, low)) {
+                try appendUniqueWords(alloc, &terms, low);
+            }
+        }
+        if (terms.items.len >= 24) break;
+    }
+    if (terms.items.len < 2) return conceptQueryText(alloc, q0);
+    const joined = try std.mem.join(alloc, " ", terms.items);
+    return conceptQueryText(alloc, joined);
+}
+
+/// Cuando un mensaje en español nombra identificadores reales del código
+/// (`runTransport`, `timeout_s`, `Type::method`) junto con vocabulario técnico,
+/// construye un query en inglés apto para `semble`. Si el mensaje es prosa pura
+/// en español sin identificadores de código, devuelve `null` (preservando la
+/// nota estática de orientación sin degradar recall en semble).
+pub fn spanishCodeOrientationQuery(alloc: Allocator, text: []const u8) !?[]const u8 {
+    const cleaned = try foldSpanishAscii(alloc, try stripMetaPhrases(alloc, text));
+    var out: std.ArrayList(u8) = .empty;
+    var code_idents: usize = 0;
+    var words: usize = 0;
+    var it = std.mem.tokenizeAny(u8, cleaned, " \t\r\n?!,;:\"()[]{}<>");
+    while (it.next()) |raw0| {
+        const w = std.mem.trim(u8, raw0, "`'.");
+        if (w.len < 2) continue;
+        if (std.mem.indexOfScalar(u8, w, '/') != null or w[0] == '@') continue;
+        const qualified = (std.mem.indexOfScalar(u8, w, '.') != null or std.mem.indexOf(u8, w, "::") != null) and isQualifiedIdentifier(w);
+        if (codeLikeIdent(w) or qualified) {
+            code_idents += 1;
+            if (out.items.len > 0) try out.append(alloc, ' ');
+            try out.appendSlice(alloc, w);
+            words += 1;
+        } else {
+            var low_buf: [64]u8 = undefined;
+            if (w.len <= low_buf.len) {
+                const low = std.ascii.lowerString(low_buf[0..w.len], w);
+                if (inList(&en_tech_keep, low)) {
+                    if (out.items.len > 0) try out.append(alloc, ' ');
+                    try out.appendSlice(alloc, low);
+                    words += 1;
+                } else {
+                    for (es_to_en_tech) |pair| {
+                        if (std.mem.eql(u8, low, pair[0])) {
+                            if (out.items.len > 0) try out.append(alloc, ' ');
+                            try out.appendSlice(alloc, pair[1]);
+                            words += 1;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (words >= 24) break;
+    }
+    if (code_idents == 0 or out.items.len < 8) return null;
+    return out.items;
+}
+
+test "spanishCodeOrientationQuery y conceptEngineQuery: español técnico a inglés sin tocar inglés" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Prosa pura en español sin símbolos de código → null (contrato M3 intacto).
+    try std.testing.expect((try spanishCodeOrientationQuery(a, "¿Dónde se decide cuántos archivos muestra la búsqueda por significado y con qué presupuesto?")) == null);
+
+    // Español con identificadores de código → query limpio en inglés para semble.
+    const q = (try spanishCodeOrientationQuery(a, "¿Por qué falla el reintento en runTransport cuando vence timeout_s del socket?")).?;
+    try std.testing.expect(std.mem.indexOf(u8, q, "runTransport") != null);
+    try std.testing.expect(std.mem.indexOf(u8, q, "timeout_s") != null);
+    try std.testing.expect(std.mem.indexOf(u8, q, "retry") != null);
+    try std.testing.expect(std.mem.indexOf(u8, q, "socket") != null);
+
+    // conceptEngineQuery traduce español técnico y deja inglés intacto.
+    try std.testing.expectEqualStrings("retry with exponential backoff", try conceptEngineQuery(a, "retry with exponential backoff"));
+    const es_q = try conceptEngineQuery(a, "¿Cómo construye la herramienta el encabezado legible que muestra el modo de búsqueda y la ruta del archivo?");
+    try std.testing.expect(std.mem.indexOf(u8, es_q, "build") != null);
+    try std.testing.expect(std.mem.indexOf(u8, es_q, "header") != null);
+    try std.testing.expect(std.mem.indexOf(u8, es_q, "search") != null);
+    try std.testing.expect(std.mem.indexOf(u8, es_q, "path") != null);
+}

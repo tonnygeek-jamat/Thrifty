@@ -1,15 +1,14 @@
-//! CONTRATO e2e:tui-yolo — `thrifty --yolo` y `/yolo` en el BINARIO.
+//! CONTRATO e2e:tui-yolo — yolo por defecto, `--no-yolo` y `/yolo` en el BINARIO.
 //!
 //! `zig-out/bin/mini-tui` contra un servidor falso que, a cada mensaje del
 //! usuario, pide `rm -rf victim`:
-//! - `--help` documenta `--yolo` (y su alias `--full-access`); ambas se
-//!   aceptan;
-//! - con `--yolo` el footer dice "full access", el comando corre sin
-//!   "Approve command?" y el directorio desaparece;
-//! - sin `--yolo` el mismo comando pide aprobación (n lo rechaza y el
-//!   directorio sobrevive); `/yolo` desde el menú lo cambia en caliente y el
-//!   turno siguiente ya no pregunta;
-//! - con `--yolo` y Grepy sin instalar, las dependencias se instalan sin el
+//! - `--help` documenta `--yolo` (y su alias `--full-access`) y `--no-yolo`;
+//! - por defecto (sin banderas) el footer dice "full access", el comando corre
+//!   sin "Approve command?" y el directorio desaparece; `/yolo` lo apaga en
+//!   caliente y el turno siguiente pide aprobación (n lo rechaza y sobrevive);
+//! - con `--no-yolo` el footer dice "ask · " y pide aprobación; `/yolo` lo
+//!   enciende en caliente y el turno siguiente ya no pregunta;
+//! - por defecto y con Grepy sin instalar, las dependencias se instalan sin el
 //!   prompt [Y/n] (npm falso en PATH).
 const std = @import("std");
 const builtin = @import("builtin");
@@ -208,7 +207,7 @@ fn quit(alloc: std.mem.Allocator, io: std.Io, master: std.posix.fd_t, captured: 
     try std.testing.expectEqual(@as(c_int, 0), status);
 }
 
-test "e2e: --help documenta --yolo y ambas banderas se aceptan" {
+test "e2e: --help documenta --yolo/--no-yolo y todas las banderas se aceptan" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -226,15 +225,16 @@ test "e2e: --help documenta --yolo y ambas banderas se aceptan" {
     try std.testing.expectEqual(@as(u8, 0), help.code);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "--yolo") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "--full-access") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "--no-yolo") != null);
 
-    for ([_][]const u8{ "--yolo", "--full-access" }) |flag| {
+    for ([_][]const u8{ "--yolo", "--full-access", "--no-yolo" }) |flag| {
         const res = try helpers.runChild(a, &.{ "zig-out/bin/mini-tui", flag, "--version" }, &env);
         try std.testing.expectEqual(@as(u8, 0), res.code);
         try std.testing.expect(std.mem.indexOf(u8, res.stdout, "thrifty ") != null);
     }
 }
 
-test "e2e: --yolo corre el rm -rf del modelo sin pedir confirmación" {
+test "e2e: por defecto yolo corre el rm -rf sin pedir confirmación y /yolo lo apaga" {
     if (!supports_pty) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -256,7 +256,7 @@ test "e2e: --yolo corre el rm -rf del modelo sin pedir confirmación" {
     const slave_file = std.Io.File{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
     const bin = try std.fmt.allocPrint(alloc, "{s}/zig-out/bin/mini-tui", .{ws.repo});
     var child = try std.process.spawn(io, .{
-        .argv = &.{ bin, "--yolo", "--model", "openai/fake" },
+        .argv = &.{ bin, "--model", "openai/fake" },
         .environ_map = &env,
         .cwd = .{ .path = ws.dir },
         .stdin = .{ .file = slave_file },
@@ -270,16 +270,39 @@ test "e2e: --yolo corre el rm -rf del modelo sin pedir confirmación" {
     try waitForAfter(alloc, io, pty.master, &captured, 0, "Run /help for commands");
     try waitForAfter(alloc, io, pty.master, &captured, 0, footer_full_access);
 
-    const turn_at = captured.items.len;
+    var at = captured.items.len;
     send(pty.master, "borra victim\r");
-    try waitForAfter(alloc, io, pty.master, &captured, turn_at, "listo-yolo-1");
+    try waitForAfter(alloc, io, pty.master, &captured, at, "listo-yolo-1");
     try std.testing.expect(std.mem.indexOf(u8, captured.items, "Approve command?") == null);
     try std.testing.expect(!helpers.fileExists(alloc, ws.victim));
+
+    // El usuario ejecuta /yolo para apagar full access en caliente.
+    try helpers.makeDir(alloc, ws.victim);
+    try helpers.writeFile(alloc, try std.fmt.allocPrint(alloc, "{s}/keep.txt", .{ws.victim}), "no me borres\n");
+    at = captured.items.len;
+    send(pty.master, "/yolo");
+    try waitForAfter(alloc, io, pty.master, &captured, at, "/yolo");
+    send(pty.master, "\r");
+    try waitForAfter(alloc, io, pty.master, &captured, at, "full access off");
+    try waitForAfter(alloc, io, pty.master, &captured, at, "ask · ");
+
+    at = captured.items.len;
+    send(pty.master, "borra victim otra vez\r");
+    try waitForAfter(alloc, io, pty.master, &captured, at, "Approve command?");
+    try waitForAfter(alloc, io, pty.master, &captured, at, "[Enter/y] Yes");
+    {
+        const s0 = nowMs(io);
+        while (nowMs(io) - s0 < 200) try pump(alloc, pty.master, &captured, 25);
+    }
+    send(pty.master, "n");
+    try waitForAfter(alloc, io, pty.master, &captured, at, "listo-yolo-2");
+    try waitForAfter(alloc, io, pty.master, &captured, at, "Rejected by user");
+    try std.testing.expect(helpers.fileExists(alloc, ws.victim));
 
     try quit(alloc, io, pty.master, &captured, &child, &exited);
 }
 
-test "e2e: sin --yolo el rm -rf pide aprobación; /yolo lo apaga en caliente" {
+test "e2e: con --no-yolo el rm -rf pide aprobación; /yolo lo prende en caliente" {
     if (!supports_pty) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -301,7 +324,7 @@ test "e2e: sin --yolo el rm -rf pide aprobación; /yolo lo apaga en caliente" {
     const slave_file = std.Io.File{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
     const bin = try std.fmt.allocPrint(alloc, "{s}/zig-out/bin/mini-tui", .{ws.repo});
     var child = try std.process.spawn(io, .{
-        .argv = &.{ bin, "--model", "openai/fake" },
+        .argv = &.{ bin, "--no-yolo", "--model", "openai/fake" },
         .environ_map = &env,
         .cwd = .{ .path = ws.dir },
         .stdin = .{ .file = slave_file },
@@ -320,6 +343,11 @@ test "e2e: sin --yolo el rm -rf pide aprobación; /yolo lo apaga en caliente" {
     var at = captured.items.len;
     send(pty.master, "borra victim\r");
     try waitForAfter(alloc, io, pty.master, &captured, at, "Approve command?");
+    try waitForAfter(alloc, io, pty.master, &captured, at, "[Enter/y] Yes");
+    {
+        const s0 = nowMs(io);
+        while (nowMs(io) - s0 < 200) try pump(alloc, pty.master, &captured, 25);
+    }
     send(pty.master, "n");
     try waitForAfter(alloc, io, pty.master, &captured, at, "listo-yolo-1");
     try waitForAfter(alloc, io, pty.master, &captured, at, "Rejected by user");
@@ -356,7 +384,7 @@ const FAKE_NPM =
     \\
 ;
 
-test "e2e: --yolo instala Grepy sin el prompt [Y/n]" {
+test "e2e: por defecto instala Grepy sin el prompt [Y/n]" {
     if (!supports_pty) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -418,7 +446,7 @@ test "e2e: --yolo instala Grepy sin el prompt [Y/n]" {
     const slave_file = std.Io.File{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
     const bin = try std.fmt.allocPrint(alloc, "{s}/zig-out/bin/mini-tui", .{ws.repo});
     var child = try std.process.spawn(io, .{
-        .argv = &.{ bin, "--yolo", "--model", "openai/fake" },
+        .argv = &.{ bin, "--model", "openai/fake" },
         .environ_map = &env,
         .cwd = .{ .path = proj },
         .stdin = .{ .file = slave_file },

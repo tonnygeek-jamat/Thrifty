@@ -1,6 +1,7 @@
 //! Clon de minisweagent/models/utils/actions_toolcall.py.
 const std = @import("std");
 const grepy_mod = @import("../grepy.zig");
+const todo_mod = @import("../todo.zig");
 const Value = std.json.Value;
 const template = @import("../template.zig");
 const multimodal = @import("openai_multimodal.zig");
@@ -57,6 +58,83 @@ pub fn bashToolDescribed(alloc: std.mem.Allocator) std.mem.Allocator.Error!Value
 /// La descripcion es lo unico de Grepy que llega en todo request (el bloque
 /// del YAML depende del config del usuario): ahi va CUANDO mirar el radio y
 /// que hace cada op, o el modelo nunca sale de exact.
+pub fn editFileTool(alloc: std.mem.Allocator) !Value {
+    const props: []const struct { k: []const u8, v: []const u8 } = &.{
+        .{ .k = "path", .v = "\"type\":\"string\",\"description\":\"File path (relative to the working directory or absolute).\"" },
+        .{ .k = "old_string", .v = "\"type\":\"string\",\"description\":\"Exact text to replace (must match uniquely unless replace_all is true). Pass empty string \\\"\\\" ONLY to create a new file.\"" },
+        .{ .k = "new_string", .v = "\"type\":\"string\",\"description\":\"Replacement text (or full file contents when creating a new file).\"" },
+        .{ .k = "replace_all", .v = "\"type\":\"boolean\",\"description\":\"Replace every occurrence of old_string in the file (default false).\"" },
+        .{ .k = "description", .v = "\"type\":\"string\",\"description\":\"Short title of this edit shown to the user (3-8 words, active voice).\"" },
+    };
+    var properties: std.json.ObjectMap = .empty;
+    for (props) |prop| {
+        const parsed = try std.json.parseFromSliceLeaky(Value, alloc, try std.fmt.allocPrint(alloc, "{{{s}}}", .{prop.v}), .{});
+        try properties.put(alloc, prop.k, parsed);
+    }
+    var required = std.json.Array.init(alloc);
+    try required.append(.{ .string = "path" });
+    try required.append(.{ .string = "old_string" });
+    try required.append(.{ .string = "new_string" });
+    var parameters: std.json.ObjectMap = .empty;
+    try parameters.put(alloc, "type", .{ .string = "object" });
+    try parameters.put(alloc, "properties", .{ .object = properties });
+    try parameters.put(alloc, "required", .{ .array = required });
+    var function: std.json.ObjectMap = .empty;
+    try function.put(alloc, "name", .{ .string = "edit_file" });
+    try function.put(alloc, "description", .{ .string = "Edit a file by exact string replacement or create a new file (old_string = \"\"). Prefer edit_file over sed/python in bash: no shell escaping, atomic diff/revert, and automatic syntax & graph impact checks." });
+    try function.put(alloc, "parameters", .{ .object = parameters });
+    var tool: std.json.ObjectMap = .empty;
+    try tool.put(alloc, "type", .{ .string = "function" });
+    try tool.put(alloc, "function", .{ .object = function });
+    return .{ .object = tool };
+}
+
+pub const todo_write_description =
+    "Record and update a task checklist to plan multi-step work and show live progress in the terminal; " ++
+    "skip it for greetings, quick answers, or trivial single-step tasks. " ++
+    "Add one concise imperative item per concrete step before you start and mark the active step `in_progress` " ++
+    "(mark several `in_progress` only when running steps in parallel). " ++
+    "Send the COMPLETE task list on every call (replaces any previous list) and mark each item `completed` as soon as it finishes.";
+
+pub fn todoWriteTool(alloc: std.mem.Allocator) !Value {
+    const item_schema = try std.json.parseFromSliceLeaky(
+        Value,
+        alloc,
+        \\{"type":"object","additionalProperties":false,"required":["content","status"],"properties":{
+        \\  "content":{"type":"string","description":"What this step is — a short imperative line shown in the checklist UI."},
+        \\  "status":{"type":"string","enum":["pending","in_progress","completed"],"description":"pending (not started) | in_progress (working now) | completed (done)."}
+        \\}}
+    ,
+        .{},
+    );
+    var todos_prop: std.json.ObjectMap = .empty;
+    try todos_prop.put(alloc, "type", .{ .string = "array" });
+    try todos_prop.put(alloc, "description", .{ .string = "The COMPLETE task list, replacing any previous list." });
+    try todos_prop.put(alloc, "items", item_schema);
+
+    var properties: std.json.ObjectMap = .empty;
+    try properties.put(alloc, "todos", .{ .object = todos_prop });
+
+    var required = std.json.Array.init(alloc);
+    try required.append(.{ .string = "todos" });
+
+    var parameters: std.json.ObjectMap = .empty;
+    try parameters.put(alloc, "type", .{ .string = "object" });
+    try parameters.put(alloc, "additionalProperties", .{ .bool = false });
+    try parameters.put(alloc, "properties", .{ .object = properties });
+    try parameters.put(alloc, "required", .{ .array = required });
+
+    var function: std.json.ObjectMap = .empty;
+    try function.put(alloc, "name", .{ .string = "todo_write" });
+    try function.put(alloc, "description", .{ .string = todo_write_description });
+    try function.put(alloc, "parameters", .{ .object = parameters });
+
+    var tool: std.json.ObjectMap = .empty;
+    try tool.put(alloc, "type", .{ .string = "function" });
+    try tool.put(alloc, "function", .{ .object = function });
+    return .{ .object = tool };
+}
+
 pub fn grepyTool(alloc: std.mem.Allocator) !Value {
     // v6d + la frase completa de multiline ("V6R", PLAN_GREPY_INDEXACION
     // §9.4): medido con el request real contra
@@ -140,6 +218,10 @@ pub const ParseOptions = struct {
     /// buscar (`git grep <rev>`, logs fuera del proyecto). "" = sin
     /// exenciones.
     project_root: []const u8 = "",
+    /// Habilita la herramienta nativa `edit_file`.
+    allow_edit_file: bool = false,
+    /// Habilita la herramienta nativa `todo_write`.
+    allow_todo_write: bool = false,
 };
 
 /// Texto del veto: lo mismo que pide la descripción (graph node para un
@@ -228,9 +310,15 @@ pub fn parseToolcallActionsWith(
             .err => |e| try error_msg.appendSlice(alloc, try argsErrorText(alloc, e)),
         }
         const is_grepy = std.mem.eql(u8, name, "Grepy");
+        const is_edit_file = opts.allow_edit_file and std.mem.eql(u8, name, "edit_file");
+        const is_todo_write = opts.allow_todo_write and std.mem.eql(u8, name, "todo_write");
         var grepy_command: ?[]const u8 = null;
         var grepy_label: ?[]const u8 = null;
         var grepy_meta: ?Value = null;
+        var edit_file_meta: ?Value = null;
+        var edit_file_cmd: ?[]const u8 = null;
+        var todo_write_meta: ?Value = null;
+        var todo_write_cmd: ?[]const u8 = null;
         if (is_grepy) {
             if (grepyArgsFrom(alloc, args)) |parsed_args| {
                 const build_opts = opts.grepy orelse grepy_mod.BuildOptions{};
@@ -241,10 +329,48 @@ pub fn parseToolcallActionsWith(
             if (grepy_command == null) {
                 try error_msg.appendSlice(alloc, "Invalid Grepy arguments: 'query' is required and 'mode' must be exact, filename, concept, graph or auto. ");
             }
+        } else if (is_edit_file) {
+            if (args != null and args.? == .object) {
+                const ao = args.?.object;
+                const p_v = ao.get("path");
+                const old_v = ao.get("old_string");
+                const new_v = ao.get("new_string");
+                if (p_v == null or p_v.? != .string or std.mem.trim(u8, p_v.?.string, " \t\r\n").len == 0 or std.mem.indexOfScalar(u8, p_v.?.string, 0) != null) {
+                    try error_msg.appendSlice(alloc, "Invalid edit_file arguments: 'path' must be a non-empty string. ");
+                } else if (old_v == null or old_v.? != .string) {
+                    try error_msg.appendSlice(alloc, "Invalid edit_file arguments: 'old_string' must be a string (use \"\" to create a new file). ");
+                } else if (new_v == null or new_v.? != .string) {
+                    try error_msg.appendSlice(alloc, "Invalid edit_file arguments: 'new_string' must be a string. ");
+                } else {
+                    var em: std.json.ObjectMap = .empty;
+                    try em.put(alloc, "path", p_v.?);
+                    try em.put(alloc, "old_string", old_v.?);
+                    try em.put(alloc, "new_string", new_v.?);
+                    try em.put(alloc, "replace_all", .{ .bool = boolField(ao, "replace_all") });
+                    edit_file_meta = .{ .object = em };
+                    edit_file_cmd = try std.fmt.allocPrint(alloc, "edit_file {s}", .{p_v.?.string});
+                }
+            } else {
+                try error_msg.appendSlice(alloc, "Invalid edit_file arguments: expected JSON object with path, old_string and new_string. ");
+            }
+        } else if (is_todo_write) {
+            if (error_msg.items.len == 0) {
+                switch (try todo_mod.parseArgs(alloc, args)) {
+                    .ok => |items| {
+                        defer todo_mod.freeItems(alloc, items);
+                        todo_write_meta = try todo_mod.toJsonValue(alloc, items);
+                        todo_write_cmd = try todo_mod.formatCommandLabel(alloc, items);
+                    },
+                    .err => |msg| {
+                        try error_msg.appendSlice(alloc, msg);
+                        try error_msg.append(alloc, ' ');
+                    },
+                }
+            }
         } else if (!std.mem.eql(u8, name, "bash")) {
             try error_msg.appendSlice(alloc, try std.fmt.allocPrint(alloc, "Unknown tool '{s}'.", .{name}));
         }
-        if (!is_grepy) {
+        if (!is_grepy and !is_edit_file and !is_todo_write) {
             const command = if (args) |v| (if (v == .object) v.object.get("command") else null) else null;
             if (command == null) {
                 try error_msg.appendSlice(alloc, "Missing 'command' argument in bash tool call.");
@@ -285,6 +411,15 @@ pub fn parseToolcallActionsWith(
             // Lo que el post-proceso del arnés necesita (forma de la salida,
             // cross-check del grafo, notas): metadato, no llega al modelo.
             if (grepy_meta) |meta| try o.put(alloc, "grepy_meta", meta);
+        } else if (edit_file_cmd) |ecmd| {
+            try o.put(alloc, "command", .{ .string = ecmd });
+            try o.put(alloc, "edit_file", edit_file_meta.?);
+            if (args.?.object.get("description")) |d| {
+                if (d == .string and std.mem.trim(u8, d.string, " \t\r\n").len > 0) try o.put(alloc, "description", d);
+            }
+        } else if (todo_write_cmd) |tcmd| {
+            try o.put(alloc, "command", .{ .string = tcmd });
+            try o.put(alloc, "todo_write", todo_write_meta.?);
         } else {
             try o.put(alloc, "command", args.?.object.get("command").?);
             // Título del paso para la TUI (bashToolDescribed); opcional.

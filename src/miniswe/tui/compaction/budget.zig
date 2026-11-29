@@ -1,19 +1,18 @@
 //! Presupuesto de compactación: CUÁNDO compactar y CUÁNTO conservar.
 //!
-//! La regla es del usuario y no depende del modelo (2026-11-04, reafirmada el
-//! 2026-11-11 y ajustada a 500K el 2026-11-16: «la compactación sólo debe
-//! ser manual, o automática rebasando los 500k de contexto»):
+//! La regla es del usuario y no depende del modelo:
 //!
-//! - `/compact` trabaja siempre que el contexto rebase 50K y deja ~20K
-//!   literales.
-//! - La automática corre al rebasar 500K, con cualquier modelo, y deja 250K
-//!   (o 200K cuando el límite real conocido es 1M).
+//! - `/compact` trabaja en cualquier momento en que haya pasos o turnos
+//!   anteriores que resumir (sin piso artificial) y deja hasta ~20K literales.
+//! - La automática corre al rebasar 300K, con cualquier modelo, y deja ~100K
+//!   literales (bajando de golpe por debajo del escalón caro de 200K sin
+//!   perder el hilo reciente).
 //! - Sólo un límite REAL conocido la adelanta: el que el usuario fijó a mano
 //!   (`MSWEA_CONTEXT_WINDOW`, `model.context_window`) o el que dio el
 //!   proveedor al rechazar un request por tamaño. Entonces corre al 80% de
 //!   ese límite. La ventana que declara el catálogo NO cuenta.
 //!
-//!     sin límite real -> 500K      límite 1M   -> 500K
+//!     sin límite real -> 300K      límite 1M   -> 300K
 //!     límite 300K     -> 240K      límite 64K  -> 51.2K
 //!
 //! Todo lo anterior va en tokens DEL PROVEEDOR. El corte se camina sobre la
@@ -23,14 +22,14 @@
 const std = @import("std");
 
 /// Punto de la compactación automática, con cualquier modelo.
-pub const auto_threshold_tokens: usize = 500_000;
+pub const auto_threshold_tokens: usize = 300_000;
 /// Con un límite real conocido, la automática corre a este porcentaje de él.
 pub const limit_percent: usize = 80;
-/// `/compact` trabaja a partir de este contexto.
-pub const manual_min_context_tokens: usize = 50_000;
-/// Lo que `/compact` conserva literal (como pi: `keepRecentTokens`).
+/// `/compact` trabaja sin piso artificial siempre que exista conversación previa.
+pub const manual_min_context_tokens: usize = 0;
+/// Lo que `/compact` conserva literal cuando el historial lo supera (como pi: `keepRecentTokens`).
 pub const manual_keep_tokens: usize = 20_000;
-/// Piso de lo que se conserva intacto tras compactar.
+/// Piso de lo que se conserva intacto tras compactar en modo automático/overflow.
 pub const min_keep_tokens: usize = 8_000;
 /// Presupuesto de entrada del turno de resumen (lo que se le manda al modelo).
 pub const default_summary_input_tokens: usize = 30_000;
@@ -46,15 +45,14 @@ pub fn thresholdFor(real_limit: ?usize) usize {
 }
 
 /// Tokens que la automática conserva literales: 20% del límite real y nunca
-/// más de la mitad del punto de compactación (fx: `after_percent` 20 acotado
-/// por `threshold / 2`). Sin límite real conocido es esa mitad: 250K de 500K.
-/// Compactar profundo de una vez evita romper el cache del proveedor cada
-/// pocos turnos.
+/// más de un tercio del punto de compactación (100K de 300K). Compactar
+/// profundo de una vez baja por debajo del escalón caro de 200K y evita
+/// romper el cache del proveedor cada pocos turnos.
 pub fn keepBudgetFor(real_limit: ?usize, threshold: usize) usize {
-    const half = threshold / 2;
+    const cap = threshold / 3;
     const limit = real_limit orelse 0;
-    if (limit == 0) return @max(half, min_keep_tokens);
-    return @max(@min(limit / 5, half), min_keep_tokens);
+    if (limit == 0) return @max(cap, min_keep_tokens);
+    return @max(@min(limit / 5, cap), min_keep_tokens);
 }
 
 /// Estimación conservadora de tokens para un texto: caracteres / 4, con piso
@@ -179,19 +177,19 @@ pub const Correction = struct {
     }
 };
 
-test "umbral: sin límite real conocido son 500K con cualquier modelo" {
-    try std.testing.expectEqual(@as(usize, 500_000), thresholdFor(null));
-    try std.testing.expectEqual(@as(usize, 500_000), thresholdFor(0));
+test "umbral: sin límite real conocido son 300K con cualquier modelo" {
+    try std.testing.expectEqual(@as(usize, 300_000), thresholdFor(null));
+    try std.testing.expectEqual(@as(usize, 300_000), thresholdFor(0));
 }
 
-test "umbral: un límite real de 1M o más también compacta en 500K" {
-    try std.testing.expectEqual(@as(usize, 500_000), thresholdFor(1_000_000));
-    try std.testing.expectEqual(@as(usize, 500_000), thresholdFor(2_000_000));
-    try std.testing.expectEqual(@as(usize, 500_000), thresholdFor(625_000));
+test "umbral: un límite real de 375K o más también compacta en 300K" {
+    try std.testing.expectEqual(@as(usize, 300_000), thresholdFor(1_000_000));
+    try std.testing.expectEqual(@as(usize, 300_000), thresholdFor(2_000_000));
+    try std.testing.expectEqual(@as(usize, 300_000), thresholdFor(500_000));
+    try std.testing.expectEqual(@as(usize, 300_000), thresholdFor(375_000));
 }
 
 test "umbral: un límite real menor adelanta la compactación al 80%" {
-    try std.testing.expectEqual(@as(usize, 400_000), thresholdFor(500_000));
     try std.testing.expectEqual(@as(usize, 240_000), thresholdFor(300_000));
     try std.testing.expectEqual(@as(usize, 200_000), thresholdFor(250_000));
     try std.testing.expectEqual(@as(usize, 209_680), thresholdFor(262_144));
@@ -205,18 +203,18 @@ test "umbral: un límite ridículo no da un umbral de cero" {
     try std.testing.expectEqual(@as(usize, 1), thresholdFor(1));
 }
 
-test "conservar: 20% del límite real acotado a la mitad del umbral" {
-    // 1M: min(200K, 250K) = 200K.
-    try std.testing.expectEqual(@as(usize, 200_000), keepBudgetFor(1_000_000, 500_000));
-    // 250K: min(50K, 100K) = 50K.
+test "conservar: 20% del límite real acotado a un tercio del umbral" {
+    // 1M con umbral 300K: min(200K, 100K) = 100K.
+    try std.testing.expectEqual(@as(usize, 100_000), keepBudgetFor(1_000_000, 300_000));
+    // 250K con umbral 200K: min(50K, 66.6K) = 50K.
     try std.testing.expectEqual(@as(usize, 50_000), keepBudgetFor(250_000, 200_000));
-    // 128K: min(25.6K, 51.2K) = 25.6K.
+    // 128K con umbral 102.4K: min(25.6K, 34.1K) = 25.6K.
     try std.testing.expectEqual(@as(usize, 25_600), keepBudgetFor(128_000, 102_400));
 }
 
-test "conservar: sin límite real es la mitad del umbral" {
-    try std.testing.expectEqual(@as(usize, 250_000), keepBudgetFor(null, 500_000));
-    try std.testing.expectEqual(@as(usize, 250_000), keepBudgetFor(0, 500_000));
+test "conservar: sin límite real es un tercio del umbral (100K de 300K)" {
+    try std.testing.expectEqual(@as(usize, 100_000), keepBudgetFor(null, 300_000));
+    try std.testing.expectEqual(@as(usize, 100_000), keepBudgetFor(0, 300_000));
 }
 
 test "conservar: nunca por debajo del piso" {

@@ -48,7 +48,7 @@ const utf8safe = @import("../utf8safe.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const Lang = enum { zig, python, javascript, json };
+pub const Lang = enum { zig, python, javascript, json, shell, go };
 
 pub const Issue = struct {
     /// 1-based; 0 si el revisor no da línea (p. ej. bytes nulos en Python).
@@ -102,6 +102,8 @@ pub fn langFor(path: []const u8) ?Lang {
     if (std.ascii.eqlIgnoreCase(ext, ".py")) return .python;
     if (std.ascii.eqlIgnoreCase(ext, ".js") or std.ascii.eqlIgnoreCase(ext, ".mjs") or std.ascii.eqlIgnoreCase(ext, ".cjs")) return .javascript;
     if (std.ascii.eqlIgnoreCase(ext, ".json")) return if (isJsoncByConvention(path, base)) null else .json;
+    if (std.ascii.eqlIgnoreCase(ext, ".sh") or std.ascii.eqlIgnoreCase(ext, ".bash")) return .shell;
+    if (std.ascii.eqlIgnoreCase(ext, ".go")) return .go;
     return null;
 }
 
@@ -141,6 +143,8 @@ pub fn checkerLabel(lang: Lang) []const u8 {
         .python => "python3 ast.parse",
         .javascript => "node --check",
         .json => "JSON parser",
+        .shell => "sh -n",
+        .go => "gofmt -e",
     };
 }
 
@@ -300,6 +304,73 @@ pub fn parsePythonCheck(a: Allocator, output: []const u8) ![]Issue {
         return single(a, line, col, msg);
     }
     return &.{};
+}
+
+// ---------------------------------------------------------------- Shell & Go
+
+fn shellUsesZsh(content: []const u8) bool {
+    const first_nl = std.mem.indexOfScalar(u8, content, '\n') orelse content.len;
+    const line1 = content[0..first_nl];
+    if (!std.mem.startsWith(u8, line1, "#!")) return false;
+    return std.mem.indexOf(u8, line1, "zsh") != null or std.mem.indexOf(u8, line1, "fish") != null;
+}
+
+fn shellWantsBash(content: []const u8) bool {
+    const first_nl = std.mem.indexOfScalar(u8, content, '\n') orelse content.len;
+    const line1 = content[0..first_nl];
+    if (std.mem.startsWith(u8, line1, "#!") and std.mem.indexOf(u8, line1, "bash") != null) return true;
+    return std.mem.indexOf(u8, content, "[[") != null or std.mem.indexOf(u8, content, "declare ") != null or std.mem.indexOf(u8, content, "local -a") != null;
+}
+
+/// Salida de `sh -n` / `bash -n`: `<sh>: line N: <msg>` o `<sh>: N: <msg>`.
+pub fn parseShellCheck(a: Allocator, output: []const u8) ![]Issue {
+    var it = std.mem.splitScalar(u8, output, '\n');
+    while (it.next()) |raw| {
+        const l = std.mem.trim(u8, raw, " \t\r");
+        if (l.len == 0) continue;
+        if (std.mem.indexOf(u8, l, ": line ")) |at| {
+            const rest = l[at + ": line ".len ..];
+            const colon = std.mem.indexOfScalar(u8, rest, ':') orelse continue;
+            const line = std.fmt.parseInt(u32, rest[0..colon], 10) catch continue;
+            const msg = std.mem.trim(u8, rest[colon + 1 ..], " \t");
+            if (msg.len > 0) return single(a, line, 0, msg);
+        }
+        // dash / BSD sh: `sh: 4: Syntax error: ...`
+        const c1 = std.mem.indexOfScalar(u8, l, ':') orelse continue;
+        const after1 = std.mem.trimStart(u8, l[c1 + 1 ..], " ");
+        const c2 = std.mem.indexOfScalar(u8, after1, ':') orelse continue;
+        const line = std.fmt.parseInt(u32, after1[0..c2], 10) catch continue;
+        const msg = std.mem.trim(u8, after1[c2 + 1 ..], " \t");
+        if (msg.len > 0) return single(a, line, 0, msg);
+    }
+    return &.{};
+}
+
+/// Salida de `gofmt -e` por stdin: `<standard input>:L:C: mensaje`.
+pub fn parseGofmtCheck(a: Allocator, output: []const u8) ![]Issue {
+    var out: std.ArrayList(Issue) = .empty;
+    errdefer {
+        freeIssues(a, out.items);
+        out.deinit(a);
+    }
+    const prefix = "<standard input>:";
+    var it = std.mem.splitScalar(u8, output, '\n');
+    while (it.next()) |raw| {
+        const l = std.mem.trimEnd(u8, raw, "\r");
+        if (!std.mem.startsWith(u8, l, prefix)) continue;
+        const rest = l[prefix.len..];
+        const c1 = std.mem.indexOfScalar(u8, rest, ':') orelse continue;
+        const c2 = std.mem.indexOfScalarPos(u8, rest, c1 + 1, ':') orelse continue;
+        const line = std.fmt.parseInt(u32, rest[0..c1], 10) catch continue;
+        const col = std.fmt.parseInt(u32, rest[c1 + 1 .. c2], 10) catch continue;
+        const msg = try cleanMessage(a, rest[c2 + 1 ..]);
+        if (msg.len == 0) {
+            a.free(msg);
+            continue;
+        }
+        try out.append(a, .{ .line = line, .col = col, .message = msg });
+    }
+    return out.toOwnedSlice(a);
 }
 
 // ---------------------------------------------------------------- JavaScript
@@ -736,6 +807,23 @@ fn checkWithProcess(
             if (detected_js) |slot| slot.* = .module;
             return notJsxError((try nodeCheck(a, envp, input, "module", timeout_ms, abort)) orelse return null);
         },
+        .shell => {
+            if (shellUsesZsh(content)) return null;
+            const cmd = if (shellWantsBash(content)) "bash -n" else "sh -n";
+            const res = (try runChecker(a, envp, input, cmd, true, timeout_ms, abort)) orelse return null;
+            if (res.returncode == 0) return &.{};
+            const issues = try parseShellCheck(a, res.output);
+            if (issues.len == 0) return null;
+            return issues;
+        },
+        .go => {
+            const res = (try runChecker(a, envp, input, "gofmt -e", true, timeout_ms, abort)) orelse return null;
+            if (res.returncode == 0) return &.{};
+            if (res.returncode != 2) return null;
+            const issues = try parseGofmtCheck(a, res.output);
+            if (issues.len == 0) return null;
+            return issues;
+        },
         .json => unreachable,
     }
 }
@@ -807,6 +895,8 @@ pub fn checkerAvailableWith(a: Allocator, lang: Lang, envp_opt: ?[]const ?[*:0]c
         .zig => "zig",
         .python => "python3",
         .javascript => "node",
+        .shell => "sh",
+        .go => "gofmt",
         .json => return true,
     };
     var arena_state = std.heap.ArenaAllocator.init(a);
@@ -888,4 +978,26 @@ fn changedSpan(before: []const u8, after: []const u8) Span {
         .first = std.math.cast(u32, first) orelse std.math.maxInt(u32),
         .last = std.math.cast(u32, last) orelse std.math.maxInt(u32),
     };
+}
+
+test "edit_check: revisa Shell (.sh/.bash) con sh/bash -n y parsea gofmt -e (.go)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try std.testing.expectEqual(@as(?Lang, .shell), langFor("scripts/deploy.sh"));
+    try std.testing.expectEqual(@as(?Lang, .shell), langFor("scripts/env.bash"));
+    try std.testing.expectEqual(@as(?Lang, .go), langFor("cmd/server/main.go"));
+
+    const go_issues = try parseGofmtCheck(a, "<standard input>:7:14: expected ';', found '}'\n");
+    try std.testing.expectEqual(@as(usize, 1), go_issues.len);
+    try std.testing.expectEqual(@as(u32, 7), go_issues[0].line);
+    try std.testing.expectEqual(@as(u32, 14), go_issues[0].col);
+
+    if (checkerAvailable(a, .shell)) {
+        const ok = (try runCheck(a, .shell, "#!/bin/sh\nx=1\necho \"$x\"\n", default_timeout_ms)).?;
+        try std.testing.expectEqual(@as(usize, 0), ok.len);
+        const bad = (try runCheck(a, .shell, "#!/bin/sh\nif [ 1 -eq 1 ]; then\n  echo hi\n", default_timeout_ms)).?;
+        try std.testing.expect(bad.len >= 1);
+    }
 }

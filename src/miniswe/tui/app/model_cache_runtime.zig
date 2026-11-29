@@ -28,6 +28,9 @@ pub const ModelProviderFilter = enum {
     xai,
     zai,
     others,
+    /// Thrifty (edición sobre fx): Vertex AI pay per use (`vertex/…`). Al
+    /// final para no mover los índices de las pestañas de fx.
+    vertex,
 };
 
 pub const model_provider_filter_count = @typeInfo(ModelProviderFilter).@"enum".field_names.len;
@@ -165,6 +168,21 @@ pub fn modelMenuFilteredItemCount(
     return count;
 }
 
+pub fn collectFilteredIndices(
+    alloc: Allocator,
+    out: *std.ArrayList(u32),
+    items: []const ModelMenuItem,
+    provider_filter: ModelProviderFilter,
+    query: []const u8,
+) Allocator.Error!void {
+    out.clearRetainingCapacity();
+    for (items, 0..) |item, i| {
+        if (modelMenuItemMatches(item, provider_filter, query)) {
+            try out.append(alloc, @intCast(i));
+        }
+    }
+}
+
 pub fn modelMenuItemAt(
     items: []const ModelMenuItem,
     provider_filter: ModelProviderFilter,
@@ -199,6 +217,8 @@ fn providerFilter(provider: []const u8) ModelProviderFilter {
         .xai
     else if (std.ascii.eqlIgnoreCase(provider, "zai"))
         .zai
+    else if (std.ascii.eqlIgnoreCase(provider, "vertex"))
+        .vertex
     else
         .others;
 }

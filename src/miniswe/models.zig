@@ -13,6 +13,8 @@ pub const usage_tokens = @import("models/usage_tokens.zig");
 pub const context_windows = @import("models/context_windows.zig");
 pub const model_registry = @import("models/model_registry.zig");
 pub const provider_routes = @import("models/provider_routes.zig");
+pub const vertex_auth = @import("models/vertex_auth.zig");
+pub const gemini_cache = @import("models/gemini_cache.zig");
 pub const response_guard = @import("models/response_guard.zig");
 pub const error_text = @import("models/error_text.zig");
 pub const anthropic_utils = @import("models/anthropic_utils.zig");
@@ -207,6 +209,19 @@ pub fn isAnthropicModelName(name: []const u8) bool {
     return false;
 }
 
+/// Proveedores/rutas cuyos hits dependen de marcadores `cache_control`
+/// explícitos en bloques de mensaje: Anthropic y Google Gemini vía OpenRouter
+/// (OpenRouter traduce `cache_control` a `cachedContents` de Google; las rutas
+/// directas `vertex/` y `gemini/` usan `gemini_cache.zig` nativo).
+pub fn usesCacheControlBreakpoints(name: []const u8) bool {
+    if (isAnthropicModelName(name)) return true;
+    const or_prefix = "openrouter/";
+    if (name.len > or_prefix.len and std.ascii.eqlIgnoreCase(name[0..or_prefix.len], or_prefix)) {
+        return model_registry.isGeminiModelName(name);
+    }
+    return false;
+}
+
 // ---------- union Model ----------
 
 pub const Model = union(enum) {
@@ -279,6 +294,30 @@ pub const Model = union(enum) {
         switch (self) {
             .litellm => |m| m.opts.prompt_cache_key = try alloc.dupe(u8, key),
             .litellm_textbased => |m| m.inner.opts.prompt_cache_key = try alloc.dupe(u8, key),
+            else => {},
+        }
+    }
+
+    pub fn promptCacheKey(self: Model) []const u8 {
+        return switch (self) {
+            .litellm => |m| m.opts.prompt_cache_key,
+            .litellm_textbased => |m| m.inner.opts.prompt_cache_key,
+            else => "",
+        };
+    }
+
+    pub fn activeCacheExpirySeconds(self: Model) ?f64 {
+        return switch (self) {
+            .litellm => |m| m.activeCacheExpirySeconds(),
+            .litellm_textbased => |m| m.inner.activeCacheExpirySeconds(),
+            else => null,
+        };
+    }
+
+    pub fn releaseExplicitCache(self: Model, alloc: std.mem.Allocator, force: bool) void {
+        switch (self) {
+            .litellm => |m| m.releaseExplicitCache(alloc, force),
+            .litellm_textbased => |m| m.inner.releaseExplicitCache(alloc, force),
             else => {},
         }
     }
@@ -399,8 +438,8 @@ pub fn getModel(
             try kwargs.put(alloc, e.key_ptr.*, e.value_ptr.*);
         }
     }
-    // inyección anthropic set_cache_control=default_end si no está en el config
-    if (isAnthropicModelName(model_name) and kwargs.get("set_cache_control") == null) {
+    // inyección de marcadores cache_control=default_end (Anthropic y Gemini vía OpenRouter) si no está en el config
+    if (usesCacheControlBreakpoints(model_name) and kwargs.get("set_cache_control") == null) {
         try kwargs.put(alloc, "set_cache_control", .{ .string = "default_end" });
     }
     const kv = Value{ .object = kwargs };
@@ -418,6 +457,8 @@ pub fn getModel(
                 .format_error_template = if (litellm.strOf(kv.object.get("format_error_template")).len > 0) litellm.strOf(kv.object.get("format_error_template")) else litellm.DEFAULT_FORMAT_ERROR_TEMPLATE,
                 .observation_template = if (litellm.strOf(kv.object.get("observation_template")).len > 0) litellm.strOf(kv.object.get("observation_template")) else litellm.DEFAULT_OBSERVATION_TEMPLATE,
                 .multimodal_regex = litellm.strOf(kv.object.get("multimodal_regex")),
+                .edit_tool = if (kv.object.get("edit_tool")) |et| (if (et == .bool) et.bool else false) else false,
+                .todo_tool = if (kv.object.get("todo_tool")) |tt| (if (tt == .bool) tt.bool else false) else false,
                 .multitask = opts.multitask,
                 .replay_reasoning = if (kv.object.get("replay_reasoning")) |r| (if (r == .bool) r.bool else true) else true,
             }, env, runtime);

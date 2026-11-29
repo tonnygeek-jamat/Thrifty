@@ -50,6 +50,8 @@ pub const tool_rows = @import("output/tool_rows.zig");
 pub const approval_card = @import("output/approval_card.zig");
 /// Panel de la cola: mensajes enviados mientras el turno trabaja.
 pub const queue_panel = @import("footer/queue_panel.zig");
+/// Panel vivo de tareas (`todo_write`) sobre el composer.
+pub const todo_panel = @import("footer/todo_panel.zig");
 /// Vista previa del razonamiento en vivo bajo «• Thinking».
 pub const thinking_preview = @import("output/thinking_preview.zig");
 /// Multitask: qué acciones corren en grupo y el ejecutor del grupo.

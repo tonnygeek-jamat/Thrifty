@@ -86,6 +86,7 @@ const debug_trace = @import("shared/debug_trace.zig");
 const io_mod = @import("shared/io.zig");
 const types = @import("shared/types.zig");
 const ui_terminal = @import("terminal/terminal.zig");
+const resize_signal = @import("terminal/resize_signal.zig");
 
 const Layout = types.Layout;
 
@@ -189,6 +190,22 @@ pub const TerminalState = struct {
     }
 
     pub fn pollInput(self: TerminalState, timeout_ms: i32) !PollResult {
+        if (timeout_ms > 0) {
+            if (resize_signal.wakeReadFd()) |wfd| {
+                var fds2 = [_]std.posix.pollfd{
+                    .{ .fd = self.stdin_fd, .events = std.posix.POLL.IN, .revents = 0 },
+                    .{ .fd = wfd, .events = std.posix.POLL.IN, .revents = 0 },
+                };
+                _ = try std.posix.poll(&fds2, timeout_ms);
+                if ((fds2[1].revents & std.posix.POLL.IN) != 0) resize_signal.drainWakePipe();
+                const revents = fds2[0].revents;
+                return .{
+                    .readable = (revents & std.posix.POLL.IN) != 0,
+                    .hung_up = (revents & std.posix.POLL.HUP) != 0,
+                    .has_error = (revents & std.posix.POLL.ERR) != 0,
+                };
+            }
+        }
         var fds = [_]std.posix.pollfd{.{
             .fd = self.stdin_fd,
             .events = std.posix.POLL.IN,

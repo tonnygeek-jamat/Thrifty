@@ -214,7 +214,8 @@ test "instaladores: semble en la carpeta de Thrifty; cbm del release fijado con 
     try testing.expectEqualStrings("/home/u/.thrifty/tools/bin/semble", p.semble_bin);
     const si = try miniswe.grepy_setup.sembleInstallCommand(a, p);
     try testing.expect(std.mem.indexOf(u8, si, "UV_TOOL_DIR='/home/u/.thrifty/tools/uv' UV_TOOL_BIN_DIR='/home/u/.thrifty/tools/bin' uv tool install") != null);
-    try testing.expect(std.mem.indexOf(u8, si, "'semble==0.7.1'") != null);
+    try testing.expect(std.mem.indexOf(u8, si, "'semble==0.7.3'") != null);
+    try testing.expectEqualStrings("minishlab/blink-code-16M-int8", miniswe.grepy_setup.semble_default_model);
     if (try miniswe.grepy_setup.cbmInstallCommand(a, p)) |ci| {
         try testing.expect(std.mem.indexOf(u8, ci, "releases/download/v0.12.1/") != null);
         try testing.expect(std.mem.indexOf(u8, ci, "256") != null);

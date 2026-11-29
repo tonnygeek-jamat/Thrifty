@@ -409,7 +409,7 @@ const PAUSE_SERVER_SCRIPT =
     \\http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
 ;
 
-/// Sin límite explícito: la automática queda en 500K y no dispara en 60K.
+/// Sin límite explícito: la automática queda en 300K y no dispara en 60K.
 const PAUSE_CONFIG =
     \\agent:
     \\  system_template: "You are a helpful assistant."

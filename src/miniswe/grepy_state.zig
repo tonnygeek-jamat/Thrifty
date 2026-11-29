@@ -300,14 +300,16 @@ pub fn countLangs(list: []const u8) LangCounts {
                 break;
             }
         }
-        if (std.mem.endsWith(u8, l, ".zig") or std.mem.endsWith(u8, l, ".rs")) c.cbm += 1;
+        if (for (grepy.cbm_exts) |e| {
+            if (std.mem.endsWith(u8, l, e)) break true;
+        } else false) c.cbm += 1;
         for ([_][]const u8{ ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".mts", ".cts" }) |e| {
             if (std.mem.endsWith(u8, l, e)) {
                 c.codegraph += 1;
                 break;
             }
         }
-        for ([_][]const u8{ ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".mts", ".cts", ".rs", ".py", ".go", ".java", ".kt", ".cs", ".php", ".rb", ".swift", ".c", ".h", ".cc", ".cpp", ".hpp", ".scala", ".dart", ".lua", ".svelte" }) |e| {
+        for ([_][]const u8{ ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".mts", ".cts", ".rs", ".py", ".go", ".java", ".cs", ".php", ".rb", ".c", ".h", ".cc", ".cpp", ".hpp", ".svelte" }) |e| {
             if (std.mem.endsWith(u8, l, e)) {
                 c.cg_code += 1;
                 break;

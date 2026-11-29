@@ -11,14 +11,20 @@
 const std = @import("std");
 const EnvMap = std.process.Environ.Map;
 const model_registry = @import("model_registry.zig");
+const vertex_auth = @import("vertex_auth.zig");
 
-pub const AuthStyle = enum { none, bearer, x_api_key };
+/// `google_oauth`: Bearer con el access token del service account de Vertex
+/// AI (vertex_auth.accessToken), no una clave fija del entorno.
+pub const AuthStyle = enum { none, bearer, x_api_key, google_oauth };
 
 pub const Kind = enum {
     catalog_cliproxy,
     catalog_zai,
     catalog_kimi,
     catalog_deepseek,
+    /// Vertex AI pay per use (`vertex/<modelo>`): endpoint OpenAI-compatible
+    /// del proyecto del service account.
+    catalog_vertex,
     /// Prefijo con tabla propia (zai/, gemini/, openrouter/, openai/…).
     prefix,
     /// Sin prefijo conocido: OPENAI_API_BASE o api.openai.com, sin exigir
@@ -105,7 +111,25 @@ fn fromCatalog(entry: model_registry.Entry, env: *const EnvMap) Resolved {
         // api.kimi.com por un fallback heredado de Maka.
         .kimi => return direct(.catalog_kimi, env, "KIMI_API_BASE", model_registry.kimi_default_base, "KIMI_API_KEY", "Kimi", true),
         .deepseek => return direct(.catalog_deepseek, env, "DEEPSEEK_API_BASE", model_registry.deepseek_default_base, "DEEPSEEK_API_KEY", "DeepSeek", true),
+        .vertex => return vertexRoute(env),
     }
+}
+
+/// Vertex AI: la «clave» es el service account JSON (VERTEX_CREDENTIALS o
+/// GOOGLE_APPLICATION_CREDENTIALS); sin él se corta antes de enviar. Con
+/// VERTEX_API_BASE (proxy o test) la base es esa y no se exige el JSON.
+fn vertexRoute(env: *const EnvMap) Resolved {
+    const overridden = env.get("VERTEX_API_BASE") != null;
+    return .{
+        .kind = .catalog_vertex,
+        .base = vertex_auth.routeBase(env) orelse "",
+        .base_overridden = overridden,
+        .key_env = "VERTEX_CREDENTIALS",
+        .key = vertex_auth.credentialsPath(env) orelse "",
+        .auth = .google_oauth,
+        .require_key = true,
+        .label = "Vertex AI",
+    };
 }
 
 fn routePrefixMatchesCatalog(model_name: []const u8, entry: model_registry.Entry) bool {
@@ -116,6 +140,7 @@ fn routePrefixMatchesCatalog(model_name: []const u8, entry: model_registry.Entry
         .kimi => std.ascii.eqlIgnoreCase(prefix, "kimi"),
         .deepseek => std.ascii.eqlIgnoreCase(prefix, "deepseek"),
         .cliproxy => std.ascii.eqlIgnoreCase(prefix, "cliproxy"),
+        .vertex => std.ascii.eqlIgnoreCase(prefix, "vertex"),
     };
 }
 
@@ -134,6 +159,9 @@ pub fn resolve(model_name: []const u8, env: *const EnvMap) Resolved {
             }
         }
     }
+    // `vertex/<publisher>/<modelo>` fuera del catálogo también es Vertex: sin
+    // esto la búsqueda bare lo mandaba al gateway con el id recortado.
+    if (std.mem.startsWith(u8, model_name, "vertex/")) return vertexRoute(env);
     for (prefix_routes) |r| {
         if (!std.mem.startsWith(u8, model_name, r.prefix)) continue;
         const base = if (r.base_env.len > 0) env.get(r.base_env) else null;
@@ -243,6 +271,7 @@ pub fn isCliproxy(resolved: Resolved, custom_base: ?[]const u8, env: *const EnvM
 /// sugerencia en vez de mandar la conversación al fallback OpenAI.
 pub fn isKnownName(model_name: []const u8) bool {
     if (model_registry.find(model_name) != null) return true;
+    if (std.mem.startsWith(u8, model_name, "vertex/")) return true;
     for (prefix_routes) |r| {
         if (std.mem.startsWith(u8, model_name, r.prefix)) return true;
     }
@@ -318,6 +347,26 @@ test "resolve: catálogo primero, prefijos con su clave, fallback sin exigir" {
     const az = resolve("azure/gpt-deploy", &env);
     try std.testing.expectEqual(Kind.unroutable, az.kind);
     try std.testing.expectEqualStrings("azure/", az.prefix);
+}
+
+test "resolve: vertex/ siempre va a Vertex AI con token OAuth" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = EnvMap.init(a);
+    try env.put("VERTEX_PROJECT_ID", "p1");
+    try env.put("VERTEX_CREDENTIALS", "/cfg/sa.json");
+    for ([_][]const u8{ "vertex/gemini-4-neon", "vertex/gemini-4-carbon", "vertex/google/gemini-3-flash" }) |name| {
+        const r = resolve(name, &env);
+        try std.testing.expectEqual(Kind.catalog_vertex, r.kind);
+        try std.testing.expectEqual(AuthStyle.google_oauth, r.auth);
+        try std.testing.expectEqualStrings("https://aiplatform.googleapis.com/v1/projects/p1/locations/global/endpoints/openapi", r.base);
+        try std.testing.expect(isKnownName(name));
+    }
+    // El Neon de CLIProxy sigue en el gateway local, sin clave.
+    const cp = resolve("cliproxy/gemini-4-neon-xhigh", &env);
+    try std.testing.expectEqual(Kind.catalog_cliproxy, cp.kind);
+    try std.testing.expectEqual(AuthStyle.none, cp.auth);
 }
 
 test "closestCatalogId: sugiere el vecino de un typo" {

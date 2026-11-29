@@ -19,6 +19,7 @@
 //! paleta y el ancho, devuelven bytes listos para el transcript.
 const std = @import("std");
 const diff = @import("diff.zig");
+const todo_mod = @import("../shared/todo_types.zig");
 const display_width = @import("../shared/display_width.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const code_highlight = @import("../agent/presentation/code_highlight.zig");
@@ -222,6 +223,140 @@ pub fn renderCommand(alloc: Allocator, row: CommandRow, cols: u16, pal: Palette)
         },
     }
     if (scratch.items.len > 0) try appendChild(alloc, &out, &first, scratch.items, width, pal);
+    return out.toOwnedSlice(alloc);
+}
+
+pub const todo_rows_max: usize = 6;
+
+pub fn renderTodoList(alloc: Allocator, items: []const todo_mod.Item, cols: u16, pal: Palette) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    const width = usableWidth(cols);
+
+    var first = true;
+    var scratch: std.ArrayList(u8) = .empty;
+    defer scratch.deinit(alloc);
+
+    if (items.len == 0) {
+        try out.appendSlice(alloc, pal.dim);
+        try out.appendSlice(alloc, done_glyph);
+        try out.appendSlice(alloc, pal.reset);
+        try out.append(alloc, ' ');
+        scratch.clearRetainingCapacity();
+        try scratch.appendSlice(alloc, pal.title);
+        try scratch.appendSlice(alloc, "Tasks");
+        try scratch.appendSlice(alloc, pal.dim);
+        try scratch.appendSlice(alloc, " (cleared)");
+        try appendClipped(alloc, &out, scratch.items, width -| 2, pal);
+        try out.appendSlice(alloc, pal.reset);
+        try out.append(alloc, '\n');
+
+        scratch.clearRetainingCapacity();
+        try scratch.appendSlice(alloc, pal.dim);
+        try scratch.appendSlice(alloc, "Task list cleared");
+        try appendChild(alloc, &out, &first, scratch.items, width, pal);
+        return out.toOwnedSlice(alloc);
+    }
+
+    const summary = todo_mod.summarize(items);
+    const bullet = if (summary.done == summary.total) pal.ok else pal.search;
+
+    try out.appendSlice(alloc, bullet);
+    try out.appendSlice(alloc, done_glyph);
+    try out.appendSlice(alloc, pal.reset);
+    try out.append(alloc, ' ');
+
+    scratch.clearRetainingCapacity();
+    try scratch.appendSlice(alloc, pal.title);
+    try scratch.appendSlice(alloc, "Tasks");
+    try scratch.appendSlice(alloc, pal.dim);
+    if (summary.active_content) |active| {
+        if (summary.active_extra > 0) {
+            try appendFmt(alloc, &scratch, " ({d}/{d} completed · ", .{ summary.done, summary.total });
+            try appendSanitizedLine(alloc, &scratch, active);
+            try appendFmt(alloc, &scratch, " +{d})", .{summary.active_extra});
+        } else {
+            try appendFmt(alloc, &scratch, " ({d}/{d} completed · ", .{ summary.done, summary.total });
+            try appendSanitizedLine(alloc, &scratch, active);
+            try scratch.append(alloc, ')');
+        }
+    } else {
+        try appendFmt(alloc, &scratch, " ({d}/{d} completed)", .{ summary.done, summary.total });
+    }
+    try appendClipped(alloc, &out, scratch.items, width -| 2, pal);
+    try out.appendSlice(alloc, pal.reset);
+    try out.append(alloc, '\n');
+
+    var start: usize = 0;
+    var end: usize = items.len;
+    if (items.len > todo_rows_max) {
+        var focus: ?usize = null;
+        for (items, 0..) |it, idx| {
+            if (it.status == .in_progress) {
+                focus = idx;
+                break;
+            }
+        }
+        if (focus == null) {
+            var idx = items.len;
+            while (idx > 0) {
+                idx -= 1;
+                if (items[idx].status == .completed) {
+                    focus = idx;
+                    break;
+                }
+            }
+        }
+        const anchor = focus orelse 0;
+        const before_budget = (todo_rows_max - 1) / 2;
+        start = @min(anchor -| before_budget, items.len - todo_rows_max);
+        end = start + todo_rows_max;
+    }
+
+    if (start > 0) {
+        scratch.clearRetainingCapacity();
+        try scratch.appendSlice(alloc, pal.faint);
+        try appendFmt(alloc, &scratch, "… +{d} {s} above (ctrl+o to view)", .{ start, plural(start, "task", "tasks") });
+        try appendChild(alloc, &out, &first, scratch.items, width, pal);
+    }
+
+    for (items[start..end]) |item| {
+        scratch.clearRetainingCapacity();
+        switch (item.status) {
+            .completed => {
+                try scratch.appendSlice(alloc, pal.ok);
+                try scratch.appendSlice(alloc, "✓");
+                try scratch.appendSlice(alloc, pal.reset);
+                try scratch.append(alloc, ' ');
+                try scratch.appendSlice(alloc, pal.dim);
+            },
+            .in_progress => {
+                try scratch.appendSlice(alloc, pal.search);
+                try scratch.appendSlice(alloc, "●");
+                try scratch.appendSlice(alloc, pal.reset);
+                try scratch.append(alloc, ' ');
+                try scratch.appendSlice(alloc, pal.title);
+            },
+            .pending => {
+                try scratch.appendSlice(alloc, pal.faint);
+                try scratch.appendSlice(alloc, "○");
+                try scratch.appendSlice(alloc, pal.reset);
+                try scratch.append(alloc, ' ');
+                try scratch.appendSlice(alloc, pal.dim);
+            },
+        }
+        try appendSanitizedLine(alloc, &scratch, item.content);
+        try appendChild(alloc, &out, &first, scratch.items, width, pal);
+    }
+
+    if (end < items.len) {
+        const remaining = items.len - end;
+        scratch.clearRetainingCapacity();
+        try scratch.appendSlice(alloc, pal.faint);
+        try appendFmt(alloc, &scratch, "… +{d} more {s} (ctrl+o to view)", .{ remaining, plural(remaining, "task", "tasks") });
+        try appendChild(alloc, &out, &first, scratch.items, width, pal);
+    }
+
     return out.toOwnedSlice(alloc);
 }
 

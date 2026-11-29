@@ -15,6 +15,7 @@ const template = @import("../template.zig");
 pub const ReasoningHook = struct {
     ctx: *anyopaque,
     push: *const fn (ctx: *anyopaque, text: []const u8) void,
+    push_content: ?*const fn (ctx: *anyopaque, text: []const u8) void = null,
 };
 
 /// ¿El cuerpo es un stream SSE? Un JSON empieza con `{` o `[`; un stream,
@@ -203,6 +204,7 @@ pub const Assembler = struct {
             if (strOf(delta.object.get("content"))) |s| {
                 acc.has_content = true;
                 try acc.content.appendSlice(self.alloc, s);
+                self.publishContent(acc, s);
             }
             const rc_delta = strOf(delta.object.get("reasoning_content"));
             const r_delta = strOf(delta.object.get("reasoning"));
@@ -241,6 +243,17 @@ pub const Assembler = struct {
     fn publish(self: *Assembler, text: []const u8) void {
         if (text.len == 0) return;
         if (self.hook) |h| h.push(h.ctx, text);
+    }
+
+    fn publishContent(self: *Assembler, acc: *const ChoiceAcc, text: []const u8) void {
+        if (text.len == 0) return;
+        const h = self.hook orelse return;
+        const push_fn = h.push_content orelse return;
+        const trimmed = std.mem.trimStart(u8, acc.content.items, " \t\r\n");
+        if (std.mem.startsWith(u8, trimmed, "<thought>") and std.mem.indexOf(u8, trimmed, "</thought>") == null) {
+            return;
+        }
+        push_fn(h.ctx, text);
     }
 
     fn onToolDelta(self: *Assembler, acc: *ChoiceAcc, tc: Value) !void {

@@ -89,10 +89,12 @@ pub fn normalize(usage: ?Value) Tokens {
         out.prompt = prompt;
         out.cached = nested(o, "prompt_tokens_details", "cached_tokens") orelse
             nested(o, "prompt_tokens_details", "cachedContentTokenCount") orelse
+            nested(o, "prompt_tokens_details", "total_cached_tokens") orelse
             count(o.get("prompt_cache_hit_tokens")) orelse
-            // Moonshot/Kimi publican el hit al nivel de `usage`.
+            // Moonshot/Kimi y variantes Gemini publican el hit al nivel de `usage`.
             count(o.get("cached_tokens")) orelse
             count(o.get("cachedContentTokenCount")) orelse
+            count(o.get("total_cached_tokens")) orelse
             0;
         out.cache_miss = count(o.get("prompt_cache_miss_tokens")) orelse 0;
         // Escrituras de cache en el dialecto chat (Claude vía cliproxy u

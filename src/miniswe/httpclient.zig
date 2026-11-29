@@ -431,9 +431,17 @@ pub fn get(alloc: std.mem.Allocator, url: []const u8, opts: Options) !Response {
     return clientFetch(alloc, .GET, url, null, opts);
 }
 
+pub fn patch(alloc: std.mem.Allocator, url: []const u8, body: []const u8, opts: Options) !Response {
+    return clientFetch(alloc, .PATCH, url, body, opts);
+}
+
+pub fn delete(alloc: std.mem.Allocator, url: []const u8, opts: Options) !Response {
+    return clientFetch(alloc, .DELETE, url, null, opts);
+}
+
 pub fn post(alloc: std.mem.Allocator, url: []const u8, body: []const u8, opts: Options) !Response {
     if (opts.keep_alive) {
-        if (acquirePool()) |p| {
+        if (acquirePoolFor(url)) |p| {
             defer p.busy.store(false, .release);
             return pooledPost(alloc, p, url, body, opts);
         }
@@ -446,12 +454,11 @@ pub fn post(alloc: std.mem.Allocator, url: []const u8, body: []const u8, opts: O
 /// contratos lo bajan para probar el descarte.
 pub var pool_idle_ttl_ms: i64 = 30_000;
 
-/// Cliente que vive todo el proceso para los POST con `keep_alive` (fx:
-/// HttpPool), con su propio Io: sus conexiones sobreviven entre llamadas.
-/// Atiende una llamada a la vez; si está ocupado, el POST sigue por el
-/// camino de siempre (cliente propio), sin esperar. Guarda UNA conexión
-/// ociosa (free_size = 1), así su origen y su última vez describen todo lo
-/// que el pool tiene para reusar.
+/// Ranuras independientes de keep-alive por origen: alternar entre orígenes
+/// (p. ej. renovación OAuth + proveedor principal, o cambio de modelo) no
+/// invalida la conexión TLS caliente del otro origen.
+pub const pool_slot_count = 4;
+
 const Pool = struct {
     busy: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     ready: bool = false,
@@ -473,19 +480,61 @@ const Pool = struct {
         self.origin_len = origin_now.len;
         self.last_clean_ms = awakeMs(self.threaded.io());
     }
+
+    fn ensureReady(self: *Pool) *Pool {
+        if (!self.ready) {
+            self.threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+            self.client = .{ .allocator = std.heap.smp_allocator, .io = self.threaded.io() };
+            self.client.connection_pool.free_size = 1;
+            self.ready = true;
+        }
+        return self;
+    }
 };
 
-var pool: Pool = .{};
+var pool_slots: [pool_slot_count]Pool = @splat(.{});
 
-fn acquirePool() ?*Pool {
-    if (pool.busy.cmpxchgStrong(false, true, .acquire, .monotonic) != null) return null;
-    if (!pool.ready) {
-        pool.threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
-        pool.client = .{ .allocator = std.heap.smp_allocator, .io = pool.threaded.io() };
-        pool.client.connection_pool.free_size = 1;
-        pool.ready = true;
+fn acquirePoolFor(url: []const u8) ?*Pool {
+    const target = originOf(url);
+    // 1) Afinidad exacta por origen caliente.
+    for (&pool_slots) |*slot| {
+        if (slot.busy.load(.monotonic)) continue;
+        if (slot.ready and slot.origin_len > 0 and std.mem.eql(u8, slot.origin(), target)) {
+            if (slot.busy.cmpxchgStrong(false, true, .acquire, .monotonic) == null) {
+                return slot.ensureReady();
+            }
+        }
     }
-    return &pool;
+    // 2) Ranura vacía disponible.
+    for (&pool_slots) |*slot| {
+        if (slot.busy.load(.monotonic)) continue;
+        if (!slot.ready or slot.origin_len == 0) {
+            if (slot.busy.cmpxchgStrong(false, true, .acquire, .monotonic) == null) {
+                return slot.ensureReady();
+            }
+        }
+    }
+    // 3) Reusar la ranura libre más antigua.
+    var oldest: ?*Pool = null;
+    var oldest_ms: i64 = std.math.maxInt(i64);
+    for (&pool_slots) |*slot| {
+        if (slot.busy.load(.monotonic)) continue;
+        if (slot.last_clean_ms < oldest_ms) {
+            oldest_ms = slot.last_clean_ms;
+            oldest = slot;
+        }
+    }
+    if (oldest) |slot| {
+        if (slot.busy.cmpxchgStrong(false, true, .acquire, .monotonic) == null) {
+            return slot.ensureReady();
+        }
+    }
+    for (&pool_slots) |*slot| {
+        if (slot.busy.cmpxchgStrong(false, true, .acquire, .monotonic) == null) {
+            return slot.ensureReady();
+        }
+    }
+    return null;
 }
 
 /// "https://host:puerto" de una URL (sin ruta): lo que comparte una
@@ -565,4 +614,23 @@ fn pooledPost(alloc: std.mem.Allocator, p: *Pool, url: []const u8, payload: []co
     // hace con `Connection: close`, HTTP/1.0 o un cuerpo sin terminar).
     if (conns.free_len > 0) p.noteClean(target);
     return res;
+}
+
+test "httpclient Pool: conserva afinidad por origen en múltiples ranuras" {
+    const a = acquirePoolFor("https://api.deepseek.com/v1/chat/completions").?;
+    a.noteClean("https://api.deepseek.com");
+    a.busy.store(false, .release);
+
+    const b = acquirePoolFor("https://oauth2.googleapis.com/token").?;
+    try std.testing.expect(b != a);
+    b.noteClean("https://oauth2.googleapis.com");
+    b.busy.store(false, .release);
+
+    const a_again = acquirePoolFor("https://api.deepseek.com/v1/models").?;
+    defer a_again.busy.store(false, .release);
+    try std.testing.expectEqual(a, a_again);
+
+    const b_again = acquirePoolFor("https://oauth2.googleapis.com/token").?;
+    defer b_again.busy.store(false, .release);
+    try std.testing.expectEqual(b, b_again);
 }

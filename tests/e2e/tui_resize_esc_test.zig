@@ -218,7 +218,7 @@ const Session = struct {
 
         const slave_file = std.Io.File{ .handle = slave, .flags = .{ .nonblocking = false } };
         const child = try std.process.spawn(io, .{
-            .argv = &.{ try std.fmt.allocPrint(alloc, "{s}/zig-out/bin/mini-tui", .{repo}), "--model", "openai/fake" },
+            .argv = &.{ try std.fmt.allocPrint(alloc, "{s}/zig-out/bin/mini-tui", .{repo}), "--no-yolo", "--model", "openai/fake" },
             .environ_map = &env,
             .cwd = .{ .path = dir },
             .stdin = .{ .file = slave_file },

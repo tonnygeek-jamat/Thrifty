@@ -36,6 +36,20 @@ pub fn filteredCount(summaries: []const session_store.SessionSummary, query: []c
     return count;
 }
 
+pub fn collectFilteredIndices(
+    alloc: std.mem.Allocator,
+    out: *std.ArrayList(u32),
+    summaries: []const session_store.SessionSummary,
+    query: []const u8,
+) std.mem.Allocator.Error!void {
+    out.clearRetainingCapacity();
+    for (summaries, 0..) |summary, i| {
+        if (matchesQuery(summary, query)) {
+            try out.append(alloc, @intCast(i));
+        }
+    }
+}
+
 pub fn summaryAt(
     summaries: []const session_store.SessionSummary,
     query: []const u8,

@@ -29,9 +29,38 @@ threadlocal var marker_ttl: ?[]const u8 = null;
 /// entrada normal) un prefijo que nadie vuelve a pedir. Quien lo apaga lo
 /// vuelve a encender al terminar su request.
 threadlocal var markers_off: bool = false;
+/// Petición auxiliar de resumen que reusa el prefijo: puede LEER un
+/// `CachedContent` existente pero no debe crear ni reemplazar recursos en
+/// Google (el prefijo completo se descarta en cuanto el resumen termina).
+threadlocal var summary_reuse_only: bool = false;
+/// Petición auxiliar de resumen de un solo uso (transcripción comprimida):
+/// no reusa el prefijo KV, así que omite `tools` y `tool_choice` para ahorrar
+/// tokens de esquema e impedir que el modelo gaste la llamada invocando una
+/// herramienta en vez de devolver el resumen en texto.
+threadlocal var summary_no_tools: bool = false;
 
 pub fn setMarkersOff(off: bool) void {
     markers_off = off;
+}
+
+pub fn isMarkersOff() bool {
+    return markers_off;
+}
+
+pub fn setSummaryReuseOnly(reuse_only: bool) void {
+    summary_reuse_only = reuse_only;
+}
+
+pub fn isSummaryReuseOnly() bool {
+    return summary_reuse_only;
+}
+
+pub fn setSummaryNoTools(no_tools: bool) void {
+    summary_no_tools = no_tools;
+}
+
+pub fn isSummaryNoTools() bool {
+    return summary_no_tools;
 }
 
 fn ephemeral(alloc: std.mem.Allocator) std.mem.Allocator.Error!Value {

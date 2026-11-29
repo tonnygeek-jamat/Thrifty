@@ -332,6 +332,7 @@ fn providerTabLabel(index: usize) []const u8 {
         .xai => "xAI",
         .zai => "Z.AI",
         .others => "Others",
+        .vertex => "Vertex",
     };
 }
 
@@ -361,7 +362,7 @@ fn modelFactsColumn(projection: ModelMenuProjection, width: u16) ?usize {
     var facts_width: usize = 0;
     var longest_name_width: usize = 8;
     for (projection.items) |item| {
-        facts_width = @max(facts_width, compactFactsWidth(item.capabilities));
+        facts_width = @max(facts_width, compactFactsWidth(item.capabilities) + providerFactWidth(item.provider, item.capabilities));
         longest_name_width = @max(longest_name_width, display_width.visibleWidth(item.id));
     }
     if (facts_width == 0 or content_width < indent_width + 8 + 2 + facts_width) return null;
@@ -385,6 +386,7 @@ fn composeTitleRow(
     var facts: std.ArrayList(u8) = .empty;
     defer facts.deinit(alloc);
     try appendCompactFacts(alloc, &facts, item.capabilities);
+    if (providerFact(item.provider)) |fact| try appendMetadataFact(alloc, &facts, fact);
 
     const prefix_width = display_width.visibleWidthIgnoringAnsi(row.items);
     const content_width = @as(usize, width);
@@ -412,6 +414,19 @@ fn appendCompactFacts(
     if (capabilities.max_output_tokens) |tokens| try appendTokenFact(alloc, facts, tokens, "output");
     if (capabilities.supports_fast_mode) try appendMetadataFact(alloc, facts, "Fast");
     if (capabilities.supports_ultrafast_mode) try appendMetadataFact(alloc, facts, "Ultra");
+}
+
+/// Thrifty (edición sobre fx): cómo se cobra la ruta, cuando no es la
+/// suscripción del gateway. Vertex AI factura por token (pay per use).
+fn providerFact(provider: []const u8) ?[]const u8 {
+    if (std.ascii.eqlIgnoreCase(provider, "vertex")) return "pay per use";
+    return null;
+}
+
+fn providerFactWidth(provider: []const u8, capabilities: model_capabilities.Capabilities) usize {
+    const fact = providerFact(provider) orelse return 0;
+    const sep: usize = if (compactFactsWidth(capabilities) > 0) display_width.visibleWidth(" · ") else 0;
+    return sep + display_width.visibleWidth(fact);
 }
 
 fn compactFactsWidth(capabilities: model_capabilities.Capabilities) usize {
@@ -834,6 +849,45 @@ test "model menu header shows only vendor filters represented by the catalog" {
     try std.testing.expect(std.mem.find(u8, header.items, "…") == null);
     try std.testing.expect(std.mem.find(u8, header.items, "Provider ") == null);
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(header.items) <= 60);
+}
+
+test "model menu: pestaña Vertex y «pay per use» en sus filas" {
+    const alloc = std.testing.allocator;
+    const items = [_]model_cache_runtime.ModelMenuItem{
+        .{ .id = @constCast("cliproxy/gemini-4-neon-xhigh"), .provider = "cliproxy", .capabilities = .{ .context_window = 1_048_576, .max_output_tokens = 65_536 } },
+        .{ .id = @constCast("vertex/gemini-4-neon"), .provider = "vertex", .capabilities = .{ .context_window = 1_048_576, .max_output_tokens = 65_536 } },
+    };
+    var projection: ModelMenuProjection = .{
+        .active = true,
+        .load_state = .ready,
+        .items = &items,
+    };
+    var header = try composeModelMenuRow(alloc, projection, 0, 100, 4);
+    defer header.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, header.items, "Vertex") != null);
+    try std.testing.expect(std.mem.find(u8, header.items, "Others") != null);
+
+    const rows = menuRowCount(projection, 100, 6);
+    var saw_vertex = false;
+    var saw_cliproxy = false;
+    for (0..rows) |r| {
+        var row = try composeModelMenuRow(alloc, projection, @intCast(r), 100, rows);
+        defer row.deinit(alloc);
+        if (std.mem.find(u8, row.items, "vertex/gemini-4-neon") != null) {
+            saw_vertex = true;
+            try std.testing.expect(std.mem.find(u8, row.items, "pay per use") != null);
+        }
+        if (std.mem.find(u8, row.items, "cliproxy/gemini-4-neon-xhigh") != null) {
+            saw_cliproxy = true;
+            try std.testing.expect(std.mem.find(u8, row.items, "pay per use") == null);
+        }
+    }
+    try std.testing.expect(saw_vertex and saw_cliproxy);
+
+    // La pestaña Vertex deja solo la fila de Vertex.
+    projection.provider_index = @backingInt(model_cache_runtime.ModelProviderFilter.vertex);
+    try std.testing.expectEqual(@as(usize, 1), projection.filteredItemCount());
+    try std.testing.expectEqualStrings("vertex/gemini-4-neon", projection.itemAt(0).?.id);
 }
 
 test "model menu header hides redundant vendor filters for a single-vendor catalog" {

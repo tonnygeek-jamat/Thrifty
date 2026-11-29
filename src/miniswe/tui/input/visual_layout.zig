@@ -89,6 +89,10 @@ pub const Summary = struct {
 pub const VisibleWindow = struct {
     first_row: usize,
     row_count: usize,
+    /// Optional raw byte offset where `first_row` begins in `source.input`.
+    /// When set for `first_row > 0`, `composeVisibleInputRows` jumps straight
+    /// to `first_row` in O(1) instead of rescanning earlier rows.
+    first_row_raw_start: ?usize = null,
 };
 
 pub const Event = union(enum) {
@@ -385,11 +389,171 @@ pub fn iterator(source: Source) Iterator {
     };
 }
 
-pub fn summarize(source: Source, raw_anchor: ?usize) Summary {
+pub fn iteratorAtRow(source: Source, row_index: usize, raw_start: usize) Iterator {
+    const start = @min(raw_start, source.input.len);
     return .{
-        .total_rows = countRows(source),
-        .cursor = cursorPointAt(source, source.cursor),
-        .anchor = if (raw_anchor) |anchor| cursorPointAt(source, anchor) else null,
+        .source = source,
+        .i = start,
+        .row_index = row_index,
+        .row_start = start,
+        .content_column = 0,
+        .last_cursor_offset = start,
+        .previous_cursor_offset = start,
+        .force_next_positive_wrap = false,
+        .at_word_start = true,
+        .done = false,
+    };
+}
+
+const TargetTracker = struct {
+    target: usize,
+    resolved: ?CursorPoint = null,
+    pending_after: ?CursorPoint = null,
+
+    fn init(input_len: usize, raw_offset: usize) TargetTracker {
+        return .{ .target = @min(raw_offset, input_len) };
+    }
+
+    fn onUnit(self: *TargetTracker, unit: Unit) void {
+        if (self.resolved != null) return;
+        if (pointWithinUnit(unit, self.target)) |point| {
+            self.resolved = point;
+            return;
+        }
+        if (self.target == unit.raw_end) {
+            self.pending_after = pointAfterUnit(unit);
+        }
+    }
+
+    fn onRowEnd(self: *TargetTracker, row: Row) void {
+        if (self.resolved != null) return;
+        if (self.target == row.raw_end) {
+            switch (row.break_kind) {
+                .soft_wrap => self.pending_after = null,
+                .hard_newline, .input_end => self.resolved = pointAtRowEnd(row),
+            }
+        } else if (self.pending_after) |point| {
+            if (pendingResolvesAt(point, row)) {
+                self.resolved = point;
+            }
+        }
+    }
+
+    fn finish(self: TargetTracker) CursorPoint {
+        return self.resolved orelse .{ .raw_offset = self.target, .row_index = 0, .content_column = 0 };
+    }
+};
+
+pub const ComposerLayoutCache = struct {
+    hash: u64 = 0,
+    len: usize = 0,
+    cols: u16 = 0,
+    cursor: usize = 0,
+    anchor: ?usize = null,
+    valid: bool = false,
+    summary: Summary = .{
+        .total_rows = 1,
+        .cursor = .{ .raw_offset = 0, .row_index = 0, .content_column = 0 },
+        .anchor = null,
+    },
+    row_starts: std.ArrayList(usize) = .empty,
+
+    pub fn deinit(self: *ComposerLayoutCache, alloc: std.mem.Allocator) void {
+        self.row_starts.deinit(alloc);
+        self.* = .{};
+    }
+
+    pub fn invalidate(self: *ComposerLayoutCache) void {
+        self.valid = false;
+    }
+
+    pub fn resolve(
+        self: *ComposerLayoutCache,
+        alloc: std.mem.Allocator,
+        source: Source,
+        raw_anchor: ?usize,
+        row_limit: usize,
+    ) struct { summary: Summary, window: VisibleWindow } {
+        const h = std.hash.Wyhash.hash(0x636f_6d70_6c61_7931, source.input);
+        if (!self.valid or
+            self.hash != h or
+            self.len != source.input.len or
+            self.cols != source.terminal_cols or
+            self.cursor != source.cursor or
+            self.anchor != raw_anchor)
+        {
+            self.row_starts.clearRetainingCapacity();
+            var it = iterator(source);
+            var rows: usize = 0;
+            var cursor_tracker = TargetTracker.init(source.input.len, source.cursor);
+            var anchor_tracker: ?TargetTracker = if (raw_anchor) |anchor|
+                TargetTracker.init(source.input.len, anchor)
+            else
+                null;
+            var row_starts_ok = true;
+            while (it.next()) |event| switch (event) {
+                .unit => |unit| {
+                    cursor_tracker.onUnit(unit);
+                    if (anchor_tracker) |*at| at.onUnit(unit);
+                },
+                .row_end => |row| {
+                    if (row_starts_ok) {
+                        self.row_starts.append(alloc, row.raw_start) catch {
+                            row_starts_ok = false;
+                            self.row_starts.clearRetainingCapacity();
+                        };
+                    }
+                    rows += 1;
+                    cursor_tracker.onRowEnd(row);
+                    if (anchor_tracker) |*at| at.onRowEnd(row);
+                },
+            };
+            self.summary = .{
+                .total_rows = rows,
+                .cursor = cursor_tracker.finish(),
+                .anchor = if (anchor_tracker) |at| at.finish() else null,
+            };
+            self.hash = h;
+            self.len = source.input.len;
+            self.cols = source.terminal_cols;
+            self.cursor = source.cursor;
+            self.anchor = raw_anchor;
+            self.valid = true;
+        }
+        const total = @max(self.summary.total_rows, 1);
+        var win = visibleWindow(self.summary.cursor.row_index, total, row_limit);
+        if (win.first_row > 0 and win.first_row < self.row_starts.items.len) {
+            win.first_row_raw_start = self.row_starts.items[win.first_row];
+        }
+        return .{ .summary = self.summary, .window = win };
+    }
+};
+
+pub fn summarize(source: Source, raw_anchor: ?usize) Summary {
+    var it = iterator(source);
+    var rows: usize = 0;
+    var cursor_tracker = TargetTracker.init(source.input.len, source.cursor);
+    var anchor_tracker: ?TargetTracker = if (raw_anchor) |anchor|
+        TargetTracker.init(source.input.len, anchor)
+    else
+        null;
+
+    while (it.next()) |event| switch (event) {
+        .unit => |unit| {
+            cursor_tracker.onUnit(unit);
+            if (anchor_tracker) |*at| at.onUnit(unit);
+        },
+        .row_end => |row| {
+            rows += 1;
+            cursor_tracker.onRowEnd(row);
+            if (anchor_tracker) |*at| at.onRowEnd(row);
+        },
+    };
+
+    return .{
+        .total_rows = rows,
+        .cursor = cursor_tracker.finish(),
+        .anchor = if (anchor_tracker) |at| at.finish() else null,
     };
 }
 

@@ -165,7 +165,7 @@ fn send(master: std.posix.fd_t, bytes: []const u8) void {
 fn isBandRow(line: []const u8) bool {
     const t = std.mem.trim(u8, line, " ");
     return std.mem.startsWith(u8, t, "──────────────────────────────") or std.mem.eql(u8, t, "┃") or
-        std.mem.startsWith(u8, t, "ask ·") or std.mem.indexOf(u8, t, "esc to interrupt") != null;
+        std.mem.startsWith(u8, t, "ask ·") or std.mem.startsWith(u8, t, "full access ·") or std.mem.indexOf(u8, t, "esc to interrupt") != null;
 }
 
 const Session = struct {

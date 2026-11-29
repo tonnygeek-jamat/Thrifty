@@ -18,8 +18,12 @@ pub const yaml = @import("miniswe/yaml.zig");
 pub const template = @import("miniswe/template.zig");
 pub const exceptions = @import("miniswe/exceptions.zig");
 pub const message = @import("miniswe/message.zig");
+pub const edit_file = @import("miniswe/edit_file.zig");
+pub const todo = @import("miniswe/todo.zig");
 pub const grepy = @import("miniswe/grepy.zig");
 pub const grepy_cbm = @import("miniswe/grepy_cbm.zig");
+pub const grepy_cbm_sql = @import("miniswe/grepy_cbm_sql.zig");
+pub const grepy_semble_daemon = @import("miniswe/grepy_semble_daemon.zig");
 pub const grepy_runtime = @import("miniswe/grepy_runtime.zig");
 pub const grepy_shape = @import("miniswe/grepy_shape.zig");
 pub const grepy_read = @import("miniswe/grepy_read.zig");
@@ -76,7 +80,7 @@ pub fn globalConfigFile(alloc: std.mem.Allocator, env: *EnvMap) ![]const u8 {
 /// load_dotenv del .env global (python-dotenv): KEY=VALUE, export, comillas, comentarios en línea.
 pub fn loadGlobalDotenv(alloc: std.mem.Allocator, path: []const u8, env: *EnvMap, override: bool) !void {
     const src = fsutil.readFileAlloc(alloc, path) catch |err| switch (err) {
-        error.FileNotFound => return,
+        error.FileNotFound => return putVertexDefaultCredentials(alloc, path, env),
         else => return err,
     };
     var it = std.mem.splitScalar(u8, src, '\n');
@@ -150,6 +154,32 @@ pub fn loadGlobalDotenv(alloc: std.mem.Allocator, path: []const u8, env: *EnvMap
         if (!override and env.get(key) != null) continue;
         try env.put(key, try alloc.dupe(u8, val));
     }
+    try putVertexDefaultCredentials(alloc, path, env);
+}
+
+/// Credencial nativa de Vertex AI: si junto al `.env` global hay un
+/// `vertex-service-account.json`, su ruta queda en
+/// THRIFTY_VERTEX_DEFAULT_CREDENTIALS (la más baja en precedencia: la pisan
+/// VERTEX_CREDENTIALS y GOOGLE_APPLICATION_CREDENTIALS). Una ruta relativa en
+/// esas dos variables se resuelve contra el directorio de config global, que
+/// es donde vive el `.env` que las define.
+fn putVertexDefaultCredentials(alloc: std.mem.Allocator, env_path: []const u8, env: *EnvMap) !void {
+    const dir = std.fs.path.dirname(env_path) orelse return;
+    for ([_][]const u8{ "VERTEX_CREDENTIALS", "GOOGLE_APPLICATION_CREDENTIALS" }) |key| {
+        const v = env.get(key) orelse continue;
+        if (v.len == 0 or std.fs.path.isAbsolute(v)) continue;
+        const in_dir = try std.fs.path.join(alloc, &.{ dir, v });
+        if (fileExists(alloc, in_dir) and !fileExists(alloc, v)) try env.put(key, in_dir);
+    }
+    if (env.get("THRIFTY_VERTEX_DEFAULT_CREDENTIALS") != null) return;
+    const default_path = try std.fs.path.join(alloc, &.{ dir, models.vertex_auth.default_credentials_file });
+    if (fileExists(alloc, default_path)) try env.put("THRIFTY_VERTEX_DEFAULT_CREDENTIALS", default_path);
+}
+
+fn fileExists(alloc: std.mem.Allocator, path: []const u8) bool {
+    const bytes = fsutil.readFileAlloc(alloc, path) catch return false;
+    alloc.free(bytes);
+    return true;
 }
 
 /// MSWEA_SILENT_STARTUP no vacío silencia el banner de arranque.

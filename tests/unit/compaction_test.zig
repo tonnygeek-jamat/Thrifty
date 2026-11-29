@@ -1,13 +1,13 @@
 //! CONTRATO unit:compactación — presupuesto, corte del historial, resumen y
 //! vista de consulta, a través de la API pública del módulo.
 //!
-//! La regla del usuario (2026-11-04, reafirmada 2026-11-11 y ajustada a 500K
-//! el 2026-11-16) no depende del modelo: `/compact` trabaja siempre que el
-//! contexto rebase 50K y la automática corre al rebasar 500K. Sólo un límite
-//! REAL conocido (config explícita, o el que dio el proveedor al rechazar por
-//! tamaño) la adelanta al 80% de ese límite. Cuando la regla pide compactar,
-//! se compacta: el corte va en un mensaje del usuario o en un paso completo
-//! del asistente, así que no puede partir un par tool_call/resultado.
+//! La regla del usuario no depende del modelo: `/compact` trabaja en cualquier
+//! tamaño de contexto siempre que haya conversación anterior por resumir, y la
+//! automática corre al rebasar 300K (conservando ~100K literales). Sólo un
+//! límite REAL conocido (config explícita, o el que dio el proveedor al
+//! rechazar por tamaño) la adelanta al 80% de ese límite. Cuando la regla pide
+//! compactar, se compacta: el corte va en un mensaje del usuario o en un paso
+//! completo del asistente, así que no puede partir un par tool_call/resultado.
 const std = @import("std");
 const testing = std.testing;
 const tui = @import("miniswe").tui;
@@ -26,28 +26,28 @@ fn filler(alloc: std.mem.Allocator, len: usize, byte: u8) ![]const u8 {
     return buf;
 }
 
-test "presupuesto: 1M compacta en 500K y no espera al 80% de la ventana" {
-    try testing.expectEqual(@as(?usize, 500_000), compaction.thresholdFor(1_000_000));
+test "presupuesto: 1M compacta en 300K y no espera al 80% de la ventana" {
+    try testing.expectEqual(@as(?usize, 300_000), compaction.thresholdFor(1_000_000));
 }
 
-test "presupuesto: con un límite real conocido compacta al 80%, con tope en 500K" {
-    try testing.expectEqual(@as(usize, 400_000), compaction.thresholdFor(500_000));
+test "presupuesto: con un límite real conocido compacta al 80%, con tope en 300K" {
+    try testing.expectEqual(@as(usize, 300_000), compaction.thresholdFor(500_000));
     try testing.expectEqual(@as(usize, 240_000), compaction.thresholdFor(300_000));
     try testing.expectEqual(@as(usize, 200_000), compaction.thresholdFor(250_000));
     try testing.expectEqual(@as(usize, 51_200), compaction.thresholdFor(64_000));
     try testing.expectEqual(@as(usize, 25_600), compaction.thresholdFor(32_000));
-    try testing.expectEqual(@as(usize, 500_000), compaction.thresholdFor(2_000_000));
+    try testing.expectEqual(@as(usize, 300_000), compaction.thresholdFor(2_000_000));
 }
 
-test "presupuesto: sin límite real conocido compacta en 500K, sea cual sea el modelo" {
-    try testing.expectEqual(@as(usize, 500_000), compaction.thresholdFor(null));
-    try testing.expectEqual(@as(usize, 500_000), compaction.thresholdFor(0));
-    // Y lo que se conserva es la mitad de ese umbral.
-    try testing.expectEqual(@as(usize, 250_000), compaction.keepBudgetFor(null, 500_000));
+test "presupuesto: sin límite real conocido compacta en 300K y conserva 100K" {
+    try testing.expectEqual(@as(usize, 300_000), compaction.thresholdFor(null));
+    try testing.expectEqual(@as(usize, 300_000), compaction.thresholdFor(0));
+    // Conserva un tercio del umbral (100K) para bajar del escalón caro de 200K.
+    try testing.expectEqual(@as(usize, 100_000), compaction.keepBudgetFor(null, 300_000));
 }
 
-test "presupuesto: /compact trabaja desde 50K y conserva 20K" {
-    try testing.expectEqual(@as(usize, 50_000), compaction.budget.manual_min_context_tokens);
+test "presupuesto: /compact trabaja sin piso artificial y conserva hasta 20K" {
+    try testing.expectEqual(@as(usize, 0), compaction.budget.manual_min_context_tokens);
     try testing.expectEqual(@as(usize, 20_000), compaction.budget.manual_keep_tokens);
 }
 
@@ -61,8 +61,8 @@ test "escala: lo que se conserva se pasa de tokens del proveedor a la estimació
     try testing.expectEqual(@as(usize, 200_000), (compaction.budget.Correction{}).toEstimate(200_000));
 }
 
-test "presupuesto: lo conservado es el 20% de la ventana, acotado por el umbral" {
-    try testing.expectEqual(@as(usize, 200_000), compaction.keepBudgetFor(1_000_000, 500_000));
+test "presupuesto: lo conservado es el 20% de la ventana, acotado a un tercio del umbral" {
+    try testing.expectEqual(@as(usize, 100_000), compaction.keepBudgetFor(1_000_000, 300_000));
     try testing.expectEqual(@as(usize, 50_000), compaction.keepBudgetFor(250_000, 200_000));
 }
 
@@ -496,4 +496,141 @@ test "vista: sin resumen vigente el prefijo es el historial hasta el corte" {
     try testing.expectEqual(@as(usize, 2), replay.len);
     try testing.expectEqualStrings("system", replay[0].object.get("role").?.string);
     try testing.expectEqualStrings("u1", replay[1].object.get("content").?.string);
+}
+
+test "manual: chooseManual compacta conversaciones cortas por debajo de 20K sin rechazar" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var items: std.ArrayList(std.json.Value) = .empty;
+    try items.append(a, try message(a, "user", "turno 1"));
+    try items.append(a, try message(a, "assistant", "respuesta 1"));
+    try items.append(a, try message(a, "user", "turno 2"));
+    try items.append(a, try message(a, "assistant", "respuesta 2"));
+
+    // La automática no corta cuando todo cabe holgado en `keep_budget`.
+    try testing.expect(compaction.slice.choose(items.items, 20_000) == null);
+    // La orden manual sí corta conservando el turno reciente intacto.
+    const manual_plan = compaction.slice.chooseManual(items.items, 20_000) orelse return error.ExpectedManualPlan;
+    try testing.expectEqual(@as(usize, 2), manual_plan.first_kept);
+    try testing.expectEqual(compaction.slice.Role.user, compaction.slice.roleOf(items.items[manual_plan.first_kept]));
+}
+
+test "replay: detecta prefijos inseguros (usuario final o tool_call sin cerrar)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Prefijo que termina en `user`: añadir la directiva produciría dos `user` seguidos.
+    const ends_user = [_]std.json.Value{
+        try message(a, "system", "SYS"),
+        try message(a, "user", "hola"),
+    };
+    try testing.expect(!compaction.slice.isReplayPrefixValid(&ends_user));
+
+    // Prefijo con `assistant` normal al final: válido.
+    const ends_assistant = [_]std.json.Value{
+        try message(a, "system", "SYS"),
+        try message(a, "user", "hola"),
+        try message(a, "assistant", "listo"),
+    };
+    try testing.expect(compaction.slice.isReplayPrefixValid(&ends_assistant));
+
+    // Prefijo con `tool_call` abierta sin su `tool`: inválido.
+    const open_assistant = try toolCallValue(a, "call_open", "bash", "{\"command\":\"ls\"}");
+    const unclosed = [_]std.json.Value{
+        try message(a, "user", "corre ls"),
+        open_assistant,
+    };
+    try testing.expect(!compaction.slice.isReplayPrefixValid(&unclosed));
+}
+
+test "vista: salta mensajes tool huérfanos en el corte al reconstruir la consulta" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var items: std.ArrayList(std.json.Value) = .empty;
+    try items.append(a, try message(a, "system", "SYS"));
+    try items.append(a, try message(a, "user", "viejo"));
+    try items.append(a, try message(a, "tool", "resultado huérfano"));
+    try items.append(a, try message(a, "user", "nuevo"));
+
+    var state = compaction.State{};
+    state.summary = try a.dupe(u8, "RESUMEN");
+    state.owned = true;
+    state.first_kept = 2; // apunta al tool huérfano
+
+    const view = try compaction.view.buildQueryView(a, items.items, state);
+    try testing.expectEqual(@as(usize, 2), view.len);
+    try testing.expectEqualStrings("system", view[0].object.get("role").?.string);
+    try testing.expectEqualStrings("user", view[1].object.get("role").?.string);
+    try testing.expect(std.mem.indexOf(u8, view[1].object.get("content").?.string, "resultado huérfano") == null);
+    try testing.expect(std.mem.indexOf(u8, view[1].object.get("content").?.string, "nuevo") != null);
+}
+
+test "continuidad: rescata petición activa a mitad de turno, archivos editados y checklist" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const step1 = try toolCallValue(a, "c_edit", "edit_file", "{\"path\":\"src/auth.zig\",\"old_string\":\"a\",\"new_string\":\"b\"}");
+    var tool1: std.json.ObjectMap = .empty;
+    try tool1.put(a, "role", .{ .string = "tool" });
+    try tool1.put(a, "tool_call_id", .{ .string = "c_edit" });
+    try tool1.put(a, "content", .{ .string = "Updated src/auth.zig" });
+
+    const dropped = [_]std.json.Value{
+        try message(a, "user", "refactoriza src/auth.zig sin romper tokens JWT"),
+        try message(a, "user", "<user_steering>\nApply this live update...\n\nmantén soporte para refresh_token\n</user_steering>"),
+        step1,
+        .{ .object = tool1 },
+    };
+    const kept = [_]std.json.Value{
+        try message(a, "assistant", "paso reciente conservado"),
+    };
+
+    const active_prompt = try compaction.summary.extractActiveTurnPrompt(a, &dropped, &kept);
+    try testing.expect(std.mem.indexOf(u8, active_prompt, "refactoriza src/auth.zig sin romper tokens JWT") != null);
+    try testing.expect(std.mem.indexOf(u8, active_prompt, "mantén soporte para refresh_token") != null);
+
+    const edited = try compaction.summary.extractEditedFiles(a, &dropped);
+    try testing.expectEqual(@as(usize, 1), edited.len);
+    try testing.expectEqualStrings("src/auth.zig", edited[0]);
+
+    const anchored = try compaction.summary.ensureContinuityInSummary(
+        a,
+        "## Objetivo\nrefactorizar auth",
+        "Tasks (1/2 completed)\n✓ [completed] Editar auth.zig\n• [in_progress] Correr tests",
+    );
+    try testing.expect(std.mem.indexOf(u8, anchored, "## Checklist activa (todo_write)") != null);
+    try testing.expect(std.mem.indexOf(u8, anchored, "Correr tests") != null);
+}
+
+test "responses api: roleOf y ledger reconocen response y function_call_output" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const resp_msg = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"object":"response","status":"completed","output":[{"type":"function_call","call_id":"fc_1","name":"bash","arguments":"{\"command\":\"zig build\"}"}]}
+    , .{});
+    const out_msg = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"type":"function_call_output","call_id":"fc_1","output":"ok build"}
+    , .{});
+
+    try testing.expectEqual(compaction.slice.Role.assistant, compaction.slice.roleOf(resp_msg));
+    try testing.expectEqual(compaction.slice.Role.tool, compaction.slice.roleOf(out_msg));
+
+    const items = [_]std.json.Value{
+        try message(a, "user", "compila todo"),
+        resp_msg,
+        out_msg,
+    };
+    const built = try compaction.ledger.build(a, &items, .{});
+    try testing.expectEqual(@as(usize, 1), built.turns);
+    try testing.expectEqual(@as(usize, 1), built.calls);
+    try testing.expect(built.has("M1"));
+    try testing.expect(built.has("T1"));
 }

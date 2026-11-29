@@ -201,7 +201,7 @@ test "e2e: la aprobación llega como tarjeta enmarcada; n rechaza y y aprueba" {
     const slave_file = std.Io.File{ .handle = slave, .flags = .{ .nonblocking = false } };
     const bin = try std.fmt.allocPrint(alloc, "{s}/zig-out/bin/mini-tui", .{repo});
     var child = try std.process.spawn(io, .{
-        .argv = &.{ bin, "--model", "openai/fake" },
+        .argv = &.{ bin, "--no-yolo", "--model", "openai/fake" },
         .environ_map = &env,
         .cwd = .{ .path = dir },
         .stdin = .{ .file = slave_file },

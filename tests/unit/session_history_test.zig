@@ -403,6 +403,80 @@ test "una base de una versión más nueva no se toca" {
     try testing.expectError(error.SessionDbTooNew, history.Store.open(alloc, dir));
 }
 
+test "begin limpia una transacción colgada y escrituras concurrentes entre conexiones no fallan con SqliteExec" {
+    const alloc = testing.allocator;
+    const dir = try tmpDir(alloc, "concurrent");
+    defer alloc.free(dir);
+
+    {
+        var store = try history.Store.open(alloc, dir);
+        defer store.close(alloc);
+        // Simula una transacción previa que quedó abierta tras un fallo parcial.
+        try store.db.exec("BEGIN IMMEDIATE");
+        try testing.expect(store.db.inTransaction());
+        try store.write(.{
+            .meta = meta("heal2345", "/w", 10, 1, 1),
+            .create = true,
+            .from = 0,
+            .roles = &.{"user"},
+            .bodies = &.{"\"recuperado\""},
+        });
+        try testing.expect(!store.db.inTransaction());
+    }
+
+    const Worker = struct {
+        dir_path: []const u8,
+        idx: usize,
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            const c_alloc = std.heap.c_allocator;
+            var store = history.Store.open(c_alloc, self.dir_path) catch |e| {
+                self.err = e;
+                return;
+            };
+            defer store.close(c_alloc);
+
+            var id_buf: [8]u8 = undefined;
+            _ = std.fmt.bufPrint(&id_buf, "wk{d:0>6}", .{self.idx}) catch unreachable;
+            var step: usize = 0;
+            while (step < 12) : (step += 1) {
+                store.write(.{
+                    .meta = meta(&id_buf, "/w", @intCast(100 + step), step + 1, 1),
+                    .create = (step == 0),
+                    .from = step,
+                    .roles = &.{"user"},
+                    .bodies = &.{"\"paso\""},
+                }) catch |e| {
+                    self.err = e;
+                    return;
+                };
+            }
+        }
+    };
+
+    var workers: [8]Worker = undefined;
+    var threads: [8]std.Thread = undefined;
+    for (&workers, 0..) |*w, i| {
+        w.* = .{ .dir_path = dir, .idx = i };
+        threads[i] = try std.Thread.spawn(.{}, Worker.run, .{w});
+    }
+    for (&threads) |t| t.join();
+    for (workers) |w| {
+        if (w.err) |e| return e;
+    }
+
+    var verify = try history.Store.open(alloc, dir);
+    defer verify.close(alloc);
+    for (0..workers.len) |i| {
+        var id_buf: [8]u8 = undefined;
+        _ = try std.fmt.bufPrint(&id_buf, "wk{d:0>6}", .{i});
+        var loaded = (try verify.load(alloc, &id_buf)).?;
+        defer loaded.deinit(alloc);
+        try testing.expectEqual(@as(usize, 12), loaded.bodies.len);
+    }
+}
+
 // ---------- listado para la terminal (thrifty sessions) ----------
 
 const list = miniswe.tui.session_list;

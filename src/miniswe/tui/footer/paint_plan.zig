@@ -42,6 +42,7 @@ const resume_menu_presentation = @import("resume_menu_presentation.zig");
 const fork_menu_presentation = @import("fork_menu_presentation.zig");
 const question_ui = @import("question_ui.zig");
 const queue_panel = @import("queue_panel.zig");
+const todo_panel = @import("todo_panel.zig");
 const render_input = @import("render_input.zig");
 const row_text = @import("row_text.zig");
 const vt_emulator = @import("../terminal/engine.zig");
@@ -583,11 +584,23 @@ fn pushSteeringRows(
     ctx: render_input.RenderContext,
     width: u16,
 ) !void {
-    if (ctx.steering_messages.len == 0 or
+    const has_todo = if (ctx.todo_panel) |tv| tv.items.len > 0 else false;
+    if ((!has_todo and ctx.steering_messages.len == 0) or
         !plan.footer.banner_active or
         plan.footer.banner_rows == 0) return;
 
-    if (ctx.queue_panel) |view| return pushQueuePanelRows(alloc, frame, plan, ctx, view, width);
+    if (has_todo and ctx.queue_panel != null and ctx.steering_messages.len > 0) {
+        return pushDualBannerPanels(alloc, frame, plan, ctx, ctx.todo_panel.?, ctx.queue_panel.?, width);
+    }
+    if (ctx.queue_panel) |view| {
+        if (ctx.steering_messages.len > 0) {
+            return pushQueuePanelRows(alloc, frame, plan, ctx, view, width);
+        }
+    }
+    if (has_todo and ctx.steering_messages.len == 0) {
+        return pushTodoPanelRows(alloc, frame, plan, ctx.todo_panel.?, width);
+    }
+    if (ctx.steering_messages.len == 0) return;
 
     const gap_rows: u16 = @intFromBool(plan.footer.banner_rows > 1);
     const steering_row_budget = plan.footer.banner_rows -| gap_rows;
@@ -681,6 +694,93 @@ fn pushQueuePanelRows(
     }
     // Lo que no se usó (y la separación del composer) se pinta en blanco:
     // si no, queda en pantalla lo del frame anterior.
+    while (painted < total) : (painted +|= 1) {
+        var blank: std.ArrayList(u8) = .empty;
+        try pushFooterBandRow(alloc, frame, plan, plan.footer.banner +| painted, &blank);
+    }
+}
+
+fn pushTodoPanelRows(
+    alloc: Allocator,
+    frame: *footer_viewport.ComposedFooterFrame,
+    plan: PaintPlan,
+    view: todo_panel.View,
+    width: u16,
+) !void {
+    const total = plan.footer.banner_rows;
+    const bottom_gap: u16 = @intFromBool(total > 1);
+    const wanted = todo_panel.contentRows(view.items);
+    const top_gap: u16 = @intFromBool(total - bottom_gap > wanted);
+    var panel = try todo_panel.composeRows(alloc, view, width, total - bottom_gap - top_gap);
+    defer panel.deinit(alloc);
+
+    var painted: u16 = 0;
+    if (top_gap > 0) {
+        var blank: std.ArrayList(u8) = .empty;
+        try pushFooterBandRow(alloc, frame, plan, plan.footer.banner, &blank);
+        painted = 1;
+    }
+    for (panel.rows.items) |*row| {
+        if (painted >= total) break;
+        try pushFooterBandRow(alloc, frame, plan, plan.footer.banner +| painted, row);
+        painted +|= 1;
+    }
+    while (painted < total) : (painted +|= 1) {
+        var blank: std.ArrayList(u8) = .empty;
+        try pushFooterBandRow(alloc, frame, plan, plan.footer.banner +| painted, &blank);
+    }
+}
+
+fn pushDualBannerPanels(
+    alloc: Allocator,
+    frame: *footer_viewport.ComposedFooterFrame,
+    plan: PaintPlan,
+    ctx: render_input.RenderContext,
+    todo_view: todo_panel.View,
+    queue_view: queue_panel.View,
+    width: u16,
+) !void {
+    const total = plan.footer.banner_rows;
+    const bottom_gap: u16 = @intFromBool(total > 1);
+    const usable = total - bottom_gap;
+    if (usable <= 3) {
+        return pushQueuePanelRows(alloc, frame, plan, ctx, queue_view, width);
+    }
+    const q_wanted = queue_panel.contentRows(ctx.steering_messages, width);
+    const t_wanted = todo_panel.contentRows(todo_view.items);
+    const q_budget: u16 = @min(q_wanted, @max(@as(u16, 3), usable -| 2));
+    const rem_after_q = usable -| q_budget;
+    const mid_gap: u16 = @intFromBool(rem_after_q > t_wanted);
+    const rem_after_mid = rem_after_q -| mid_gap;
+    const top_gap: u16 = @intFromBool(rem_after_mid > t_wanted);
+    const t_budget: u16 = rem_after_mid -| top_gap;
+
+    var t_panel = try todo_panel.composeRows(alloc, todo_view, width, t_budget);
+    defer t_panel.deinit(alloc);
+    var q_panel = try queue_panel.composeRows(alloc, ctx.steering_messages, queue_view, width, q_budget);
+    defer q_panel.deinit(alloc);
+
+    var painted: u16 = 0;
+    if (top_gap > 0 and painted < total) {
+        var blank: std.ArrayList(u8) = .empty;
+        try pushFooterBandRow(alloc, frame, plan, plan.footer.banner +| painted, &blank);
+        painted +|= 1;
+    }
+    for (t_panel.rows.items) |*row| {
+        if (painted >= total) break;
+        try pushFooterBandRow(alloc, frame, plan, plan.footer.banner +| painted, row);
+        painted +|= 1;
+    }
+    if (mid_gap > 0 and painted < total) {
+        var blank: std.ArrayList(u8) = .empty;
+        try pushFooterBandRow(alloc, frame, plan, plan.footer.banner +| painted, &blank);
+        painted +|= 1;
+    }
+    for (q_panel.rows.items) |*row| {
+        if (painted >= total) break;
+        try pushFooterBandRow(alloc, frame, plan, plan.footer.banner +| painted, row);
+        painted +|= 1;
+    }
     while (painted < total) : (painted +|= 1) {
         var blank: std.ArrayList(u8) = .empty;
         try pushFooterBandRow(alloc, frame, plan, plan.footer.banner +| painted, &blank);

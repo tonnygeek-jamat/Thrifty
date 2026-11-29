@@ -182,6 +182,16 @@ fn zaiPartition(effort: []const u8) []const u8 {
     return "main";
 }
 
+fn containsGeminiIgnoreCase(name: []const u8) bool {
+    const needle = "gemini";
+    if (name.len < needle.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= name.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(name[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
 /// ¿Pasar de `from` a `to` deja el próximo request sin cache? null si el
 /// proveedor no tiene particiones medidas (el llamador avisa por las dudas).
 pub fn effortChangeBreaksCache(model_name: []const u8, from: []const u8, to: []const u8) ?bool {
@@ -189,5 +199,9 @@ pub fn effortChangeBreaksCache(model_name: []const u8, from: []const u8, to: []c
     if (std.mem.startsWith(u8, model_name, "zai/")) {
         return !std.mem.eql(u8, zaiPartition(from), zaiPartition(to));
     }
+    // Google Gemini: `thinking_level` (`generationConfig.thinkingConfig`) es
+    // configuración del decodificador y queda fuera de `CachedContent` y del
+    // prefijo de prompt.
+    if (containsGeminiIgnoreCase(model_name)) return false;
     return null;
 }

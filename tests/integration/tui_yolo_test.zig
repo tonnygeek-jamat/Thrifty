@@ -134,6 +134,10 @@ const Fixture = struct {
     }
 
     fn app(self: *Fixture, port: []const u8, hook: *CountingHook, full_access: bool) !*tui.app.ThriftyApp {
+        return self.appWith(port, hook, true, full_access);
+    }
+
+    fn appWith(self: *Fixture, port: []const u8, hook: *CountingHook, confirm_mode: bool, full_access: bool) !*tui.app.ThriftyApp {
         const alloc = self.alloc;
         var env = try helpers.makeEnv(alloc, &.{
             .{ "OPENAI_API_BASE", try std.fmt.allocPrint(alloc, "http://127.0.0.1:{s}", .{port}) },
@@ -157,7 +161,7 @@ const Fixture = struct {
             .rows = 30,
             .cols = 100,
             .step_limit = 0,
-            .confirm_mode = true,
+            .confirm_mode = confirm_mode,
             .full_access = full_access,
             .confirm_hook = CountingHook.hook,
             .confirm_ctx = hook,
@@ -218,6 +222,31 @@ test "sin full access el rm -rf se frena y /yolo on lo deja pasar" {
     try expectContains(try app.transcriptTextForTesting(alloc), "listo-yolo-2");
     try testing.expectEqual(@as(usize, 1), hook.calls);
     try testing.expect(!helpers.fileExists(alloc, fx.victim));
+}
+
+test "arrancando en yolo por defecto (confirm_mode=false, full_access=true), /yolo exige confirmación" {
+    if (!supports_shell) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fx = try Fixture.init(alloc, tmp.sub_path[0..], "20990");
+    defer fx.deinit();
+
+    var hook = CountingHook{};
+    const app = try fx.appWith("20990", &hook, false, true);
+    defer app.deinit();
+    try expectContains(try hintRow(alloc, app, "fake"), "full access");
+
+    // /yolo sin argumentos lo apaga y pasa a pedir confirmación.
+    try submit(app, "/yolo");
+    try expectContains(try hintRow(alloc, app, "fake"), "ask · ");
+    try submit(app, "borra victim");
+    try expectContains(try app.transcriptTextForTesting(alloc), "listo-yolo-1");
+    try testing.expectEqual(@as(usize, 1), hook.calls);
+    try expectContains(try app.transcriptTextForTesting(alloc), "Rejected by user");
+    try testing.expect(helpers.fileExists(alloc, fx.victim));
 }
 
 const FAKE_NPM =

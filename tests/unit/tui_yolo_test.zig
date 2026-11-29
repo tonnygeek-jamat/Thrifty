@@ -180,6 +180,43 @@ test "/yolo on|off prende y apaga full access en caliente" {
     try testing.expect(app.confirm_mode);
 }
 
+test "arrancando en yolo (full_access=true, confirm_mode=false), /yolo lo apaga y vuelve a prender" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var hook = CountingHook{};
+    const app = try app_mod.ThriftyApp.init(alloc, .{
+        .rows = 12,
+        .cols = 80,
+        .model_label = "gpt-5.1",
+        .confirm_mode = false,
+        .full_access = true,
+        .confirm_hook = CountingHook.hook,
+        .confirm_ctx = &hook,
+    });
+    defer app.deinit();
+
+    try testing.expect(app.full_access);
+    try testing.expect(!app.confirm_mode);
+    try expectContains(try hintRow(alloc, app, "gpt-5.1"), "full access");
+    _ = try app.executeCommandLiveForTesting("rm -rf ./yolo-victim");
+    try testing.expectEqual(@as(usize, 0), hook.calls);
+
+    try typeText(app, "/yolo\n");
+    try testing.expect(!app.full_access);
+    try testing.expect(app.confirm_mode);
+    try expectContains(try hintRow(alloc, app, "gpt-5.1"), "ask · gpt-5.1");
+    try expectContains(try app.transcriptTextForTesting(alloc), "full access off");
+    const outcome = try app.executeCommandLiveForTesting("rm -rf ./yolo-victim");
+    try testing.expectEqual(@as(i64, 130), outcome.out.?.object.get("returncode").?.integer);
+    try testing.expectEqual(@as(usize, 1), hook.calls);
+
+    try typeText(app, "/yolo\n");
+    try testing.expect(app.full_access);
+    try testing.expect(!app.confirm_mode);
+    try expectContains(try hintRow(alloc, app, "gpt-5.1"), "full access");
+}
+
 test "Grepy: full access aprueba la instalación sin preguntar [Y/n]" {
     try testing.expectEqual(@as(?bool, true), grepy.preapprovedInstall(.assume_yes));
     // Sin full access la decisión sigue siendo del usuario (prompt [Y/n]).

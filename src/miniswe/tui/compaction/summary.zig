@@ -21,18 +21,32 @@ const slice = @import("slice.zig");
 const ledger_mod = @import("ledger.zig");
 const utf8safe = @import("../../utf8safe.zig");
 
-/// Instrucción fija del turno de resumen. Deliberadamente corta: el resumen es
-/// una llamada facturada, no una segunda conversación.
+/// Instrucción fija del turno de resumen. Densa y estructurada para preservar
+/// todo lo necesario al continuar una tarea larga sin releer a ciegas.
 pub const prompt_prefix =
-    "Resume la conversación anterior para que otra sesión pueda continuarla sin verla.\n" ++
+    "Resume la conversación anterior para que otra sesión pueda continuarla sin verla ni perder el hilo de la tarea.\n" ++
     "No uses herramientas. No hagas preguntas. Responde sólo con el resumen.\n" ++
+    "Conserva rutas exactas de archivos, símbolos o líneas clave, restricciones del usuario, cambios ya escritos en disco, intentos descartados para no repetirlos y qué verificaciones pasaron o faltan.\n" ++
     "Cita la evidencia con los handles M# (peticiones) y T# (tool calls) que aparecen en la transcripción.\n" ++
-    "Formato exacto, en markdown, máximo 40 líneas:\n" ++
+    "Formato exacto, en markdown, denso y preciso (máximo 90 líneas):\n" ++
     "## Objetivo\n## Decisiones\n## Archivos y comandos tocados\n## Estado actual\n## Pendientes\n";
 
 pub const update_prefix =
-    "Actualiza el resumen existente con lo ocurrido después. Conserva lo que sigue vigente, " ++
-    "corrige lo que cambió y añade lo nuevo. Responde sólo con el resumen completo.\n";
+    "Actualiza el resumen existente con lo ocurrido después. Conserva íntegros el objetivo original, las restricciones vigentes y lo que sigue válido, " ++
+    "corrige lo que cambió y añade los avances y pendientes nuevos. Responde sólo con el resumen completo.\n";
+
+pub const ContinuityContext = struct {
+    /// Petición real activa cuando el corte cae a mitad de un turno largo.
+    active_user_prompt: []const u8 = "",
+    /// Checklist viva de `todo_write` ya formateada en markdown.
+    todos_markdown: []const u8 = "",
+    /// Rutas únicas tocadas con `edit_file` en el tramo resumido.
+    edited_files: []const []const u8 = &.{},
+    /// Rango válido de handles cuando el resumen viaja por prefijo literal (sin etiquetas M#/T# inline).
+    ledger_turns: usize = 0,
+    ledger_calls: usize = 0,
+    include_handle_bounds: bool = false,
+};
 
 /// En inglés, como el resto de los marcadores que viajan al modelo: con un
 /// usuario que escribe en inglés, un marcador en español lo arrastraba de
@@ -61,13 +75,59 @@ pub fn buildDirective(
     previous: []const u8,
     instruction: ?[]const u8,
 ) ![]const u8 {
+    return buildDirectiveWithContext(alloc, previous, instruction, .{});
+}
+
+pub fn buildDirectiveWithContext(
+    alloc: std.mem.Allocator,
+    previous: []const u8,
+    instruction: ?[]const u8,
+    ctx: ContinuityContext,
+) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(alloc, prompt_prefix);
+    if (ctx.include_handle_bounds) {
+        if (ctx.ledger_turns > 0 or ctx.ledger_calls > 0) {
+            try out.appendSlice(alloc, "\nHandles válidos de este tramo: ");
+            if (ctx.ledger_turns > 0) {
+                const m_range = try std.fmt.allocPrint(alloc, "M1..M{d}", .{ctx.ledger_turns});
+                try out.appendSlice(alloc, m_range);
+            } else {
+                try out.appendSlice(alloc, "ningún M#");
+            }
+            try out.appendSlice(alloc, ", ");
+            if (ctx.ledger_calls > 0) {
+                const t_range = try std.fmt.allocPrint(alloc, "T1..T{d}", .{ctx.ledger_calls});
+                try out.appendSlice(alloc, t_range);
+            } else {
+                try out.appendSlice(alloc, "ningún T#");
+            }
+            try out.appendSlice(alloc, " (no cites handles fuera de ese rango).\n");
+        }
+    }
     if (previous.len > 0) {
         try out.appendSlice(alloc, "\n--- RESUMEN ANTERIOR ---\n");
         try out.appendSlice(alloc, previous);
         try out.appendSlice(alloc, "\n");
         try out.appendSlice(alloc, update_prefix);
+    }
+    if (ctx.active_user_prompt.len > 0) {
+        try out.appendSlice(alloc, "\n--- PETICIÓN ACTIVA DEL TURNO EN CURSO (preservar íntegra en Objetivo/Pendientes) ---\n");
+        try out.appendSlice(alloc, ctx.active_user_prompt);
+        try out.appendSlice(alloc, "\n");
+    }
+    if (ctx.edited_files.len > 0) {
+        try out.appendSlice(alloc, "\n--- ARCHIVOS EDITADOS EN ESTE TRAMO ---\n");
+        for (ctx.edited_files) |path| {
+            try out.appendSlice(alloc, "- ");
+            try out.appendSlice(alloc, path);
+            try out.appendSlice(alloc, "\n");
+        }
+    }
+    if (ctx.todos_markdown.len > 0) {
+        try out.appendSlice(alloc, "\n--- CHECKLIST ACTIVA (todo_write) ---\n");
+        try out.appendSlice(alloc, ctx.todos_markdown);
+        if (!std.mem.endsWith(u8, ctx.todos_markdown, "\n")) try out.appendSlice(alloc, "\n");
     }
     if (instruction) |guide| {
         if (guide.len > 0) {
@@ -358,6 +418,131 @@ pub fn unwrapUserText(text: []const u8) []const u8 {
     return std.mem.trim(u8, text, " \t\r\n");
 }
 
+fn appendUniqueString(alloc: std.mem.Allocator, list: *std.ArrayList([]const u8), value: []const u8, max_items: usize) !void {
+    if (value.len == 0 or list.items.len >= max_items) return;
+    for (list.items) |existing| {
+        if (std.mem.eql(u8, existing, value)) return;
+    }
+    try list.append(alloc, try alloc.dupe(u8, value));
+}
+
+fn extractJsonStringField(alloc: std.mem.Allocator, raw_json: []const u8, field: []const u8) ?[]const u8 {
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw_json, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const v = parsed.value.object.get(field) orelse return null;
+    if (v != .string or v.string.len == 0) return null;
+    return alloc.dupe(u8, v.string) catch null;
+}
+
+/// Extrae rutas únicas modificadas con `edit_file` en el tramo descartado.
+pub fn extractEditedFiles(alloc: std.mem.Allocator, messages: []const std.json.Value) ![]const []const u8 {
+    var files: std.ArrayList([]const u8) = .empty;
+    errdefer files.deinit(alloc);
+    for (messages) |msg| {
+        if (msg != .object) continue;
+        if (msg.object.get("tool_calls")) |tc_val| {
+            if (tc_val == .array) {
+                for (tc_val.array.items) |call| {
+                    if (call != .object) continue;
+                    const fn_obj = call.object.get("function") orelse continue;
+                    if (fn_obj != .object) continue;
+                    const name = fn_obj.object.get("name") orelse continue;
+                    if (name != .string or !std.mem.eql(u8, name.string, "edit_file")) continue;
+                    const args = fn_obj.object.get("arguments") orelse continue;
+                    if (args != .string) continue;
+                    if (extractJsonStringField(alloc, args.string, "path")) |path| {
+                        try appendUniqueString(alloc, &files, path, 24);
+                    }
+                }
+            }
+        }
+        if (msg.object.get("output")) |out_val| {
+            if (out_val == .array) {
+                for (out_val.array.items) |item| {
+                    if (item != .object) continue;
+                    const kind = item.object.get("type") orelse continue;
+                    if (kind != .string or !std.mem.eql(u8, kind.string, "function_call")) continue;
+                    const name = item.object.get("name") orelse continue;
+                    if (name != .string or !std.mem.eql(u8, name.string, "edit_file")) continue;
+                    const args = item.object.get("arguments") orelse continue;
+                    if (args != .string) continue;
+                    if (extractJsonStringField(alloc, args.string, "path")) |path| {
+                        try appendUniqueString(alloc, &files, path, 24);
+                    }
+                }
+            }
+        }
+    }
+    return files.toOwnedSlice(alloc);
+}
+
+/// Cuando el corte cae a mitad de un turno largo (`kept` empieza en un paso
+/// `assistant` y no contiene ninguna petición real del usuario), rescata la
+/// última petición real del usuario en `dropped` junto con cualquier steering
+/// posterior de ese mismo turno para que el modelo resuma sin perder las
+/// instrucciones activas.
+pub fn extractActiveTurnPrompt(
+    alloc: std.mem.Allocator,
+    dropped: []const std.json.Value,
+    kept: []const std.json.Value,
+) ![]const u8 {
+    if (slice.hasRealUserTurn(kept)) return "";
+    var last_real_idx: ?usize = null;
+    for (dropped, 0..) |msg, idx| {
+        if (!slice.isRealUserTurn(msg)) continue;
+        const raw = try slice.collectContentText(alloc, msg);
+        defer alloc.free(raw);
+        if (std.mem.startsWith(u8, raw, "<user_steering>")) continue;
+        if (unwrapUserText(raw).len > 0) last_real_idx = idx;
+    }
+    const start_idx = last_real_idx orelse return "";
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    for (dropped[start_idx..]) |msg| {
+        if (!slice.isRealUserTurn(msg)) continue;
+        const raw = try slice.collectContentText(alloc, msg);
+        defer alloc.free(raw);
+        const text = unwrapUserText(raw);
+        if (text.len == 0) continue;
+        if (out.items.len > 0) try out.appendSlice(alloc, "\n\n[Actualización en vivo]: ");
+        const clipped = clip(text, 2_400);
+        try out.appendSlice(alloc, clipped);
+        if (clipped.len < text.len) try out.appendSlice(alloc, "…");
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+/// Garantiza que la checklist viva (`todo_write`) viaje en el resumen final
+/// aunque el modelo la haya omitido o se haya usado el digest determinista.
+pub fn ensureContinuityInSummary(
+    alloc: std.mem.Allocator,
+    summary_text: []const u8,
+    todos_markdown: []const u8,
+) ![]const u8 {
+    const trimmed_todos = std.mem.trim(u8, todos_markdown, " \t\r\n");
+    if (trimmed_todos.len == 0) return summary_text;
+    if (std.mem.indexOf(u8, summary_text, "todo_write") != null or
+        std.mem.indexOf(u8, summary_text, "Checklist activa") != null)
+    {
+        return summary_text;
+    }
+    return std.fmt.allocPrint(
+        alloc,
+        "{s}\n\n## Checklist activa (todo_write)\n{s}",
+        .{ std.mem.trimEnd(u8, summary_text, " \t\r\n"), trimmed_todos },
+    );
+}
+
+fn singleLineClip(alloc: std.mem.Allocator, text: []const u8, limit: usize) ![]const u8 {
+    const clipped = clip(text, limit);
+    const out = try alloc.alloc(u8, clipped.len);
+    for (clipped, 0..) |ch, i| {
+        out[i] = if (ch == '\n' or ch == '\r') ' ' else ch;
+    }
+    return out;
+}
+
 /// Resumen sin modelo: garantiza que la sesión nunca se quede sin contexto
 /// aunque la llamada de resumen falle.
 pub fn deterministicDigest(alloc: std.mem.Allocator, messages: []const std.json.Value) ![]const u8 {
@@ -372,7 +557,8 @@ pub fn deterministicDigest(alloc: std.mem.Allocator, messages: []const std.json.
         const text = unwrapUserText(raw);
         if (text.len == 0) continue;
         requests += 1;
-        const clipped = clip(text, 160);
+        const clipped = try singleLineClip(alloc, text, 280);
+        defer alloc.free(clipped);
         try out.appendSlice(alloc, "- ");
         try out.appendSlice(alloc, clipped);
         if (clipped.len < text.len) try out.appendSlice(alloc, "…");
@@ -383,14 +569,34 @@ pub fn deterministicDigest(alloc: std.mem.Allocator, messages: []const std.json.
         }
     }
     if (requests == 0) try out.appendSlice(alloc, "- (sin peticiones registradas)\n");
+
+    const edited_files = try extractEditedFiles(alloc, messages);
+    if (edited_files.len > 0) {
+        try out.appendSlice(alloc, "\n## Archivos editados\n");
+        for (edited_files) |path| {
+            try out.appendSlice(alloc, "- ");
+            try out.appendSlice(alloc, path);
+            try out.appendSlice(alloc, "\n");
+        }
+    }
+
     try out.appendSlice(alloc, "\n## Trabajo intermedio\n");
     var calls: usize = 0;
     for (messages) |msg| {
         if (msg != .object) continue;
-        const tool_calls = msg.object.get("tool_calls") orelse continue;
-        switch (tool_calls) {
-            .array => |a| calls += a.items.len,
-            else => {},
+        if (msg.object.get("tool_calls")) |tool_calls| {
+            if (tool_calls == .array) calls += tool_calls.array.items.len;
+        }
+        if (msg.object.get("output")) |out_val| {
+            if (out_val == .array) {
+                for (out_val.array.items) |item| {
+                    if (item == .object) {
+                        if (item.object.get("type")) |kind| {
+                            if (kind == .string and std.mem.eql(u8, kind.string, "function_call")) calls += 1;
+                        }
+                    }
+                }
+            }
         }
     }
     var line_buf: [96]u8 = undefined;

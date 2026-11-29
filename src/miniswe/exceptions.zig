@@ -167,6 +167,7 @@ pub const ReasoningTap = struct {
     /// La UI lo enciende (vista previa activa): sin nadie mirando, el
     /// request no pide streaming y queda como siempre.
     listening: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    has_bytes: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     busy: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     buf: [capacity]u8 = undefined,
     len: usize = 0,
@@ -178,6 +179,10 @@ pub const ReasoningTap = struct {
 
     pub fn isListening(self: *const ReasoningTap) bool {
         return self.listening.load(.acquire);
+    }
+
+    pub fn hasData(self: *const ReasoningTap) bool {
+        return self.has_bytes.load(.acquire);
     }
 
     fn lock(self: *ReasoningTap) void {
@@ -193,12 +198,14 @@ pub const ReasoningTap = struct {
         defer self.unlock();
         self.len = 0;
         self.dropped = false;
+        self.has_bytes.store(false, .release);
     }
 
     pub fn append(self: *ReasoningTap, bytes: []const u8) void {
         if (bytes.len == 0) return;
         self.lock();
         defer self.unlock();
+        self.has_bytes.store(true, .release);
         if (bytes.len >= capacity) {
             @memcpy(self.buf[0..capacity], bytes[bytes.len - capacity ..]);
             self.len = capacity;
@@ -242,6 +249,9 @@ pub const InterruptBuffer = struct {
     /// Razonamiento en vivo (vista previa del «Thinking»): lo publica el
     /// transporte en streaming, lo lee la TUI.
     reasoning: ReasoningTap = .{},
+    /// Texto de respuesta en vivo (`delta.content`): permite mostrar los
+    /// tokens de la respuesta conforme llegan por SSE antes del cierre HTTP.
+    content: ReasoningTap = .{},
     /// Progreso vivo del comando en curso (opcional): lo actualiza `procrun`
     /// mientras el proceso corre y lo lee la TUI para mostrar actividad real.
     command_progress: ?*procrun.LiveProgress = null,

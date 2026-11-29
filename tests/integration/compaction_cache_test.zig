@@ -338,7 +338,7 @@ test "resumen: sin mediciones del proveedor va como siempre, por prefijo" {
 
 // ---------- Volver de una pausa: NO se ofrece compactar ni se compacta solo ----------
 
-test "pausa: con el cache vencido y contexto bajo 500K envía directo sin ofrecer compactar" {
+test "pausa: con el cache vencido y contexto bajo 300K envía directo sin ofrecer compactar" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();

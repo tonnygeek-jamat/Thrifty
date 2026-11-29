@@ -13,8 +13,8 @@ const Allocator = std.mem.Allocator;
 
 /// Archivos vigilados por comando y tamaño máximo de cada uno (un diff de un
 /// archivo más grande no se lee de un vistazo).
-pub const max_watched: usize = 24;
-pub const max_file_bytes: usize = 1 << 20;
+pub const max_watched: usize = 128;
+pub const max_file_bytes: usize = 4 << 20;
 
 const Entry = struct {
     abs: []u8,
@@ -23,16 +23,30 @@ const Entry = struct {
     before: ?[]u8,
 };
 
+const WatchedDir = struct {
+    abs: []u8,
+};
+
 pub const Snapshot = struct {
+    cwd_copy: []u8 = &.{},
     entries: std.ArrayList(Entry) = .empty,
+    dirs: std.ArrayList(WatchedDir) = .empty,
 
     pub fn deinit(self: *Snapshot, alloc: Allocator) void {
+        if (self.cwd_copy.len > 0) alloc.free(self.cwd_copy);
         for (self.entries.items) |e| {
             alloc.free(e.abs);
             alloc.free(e.display);
             if (e.before) |b| alloc.free(b);
         }
         self.entries.deinit(alloc);
+        for (self.dirs.items) |d| alloc.free(d.abs);
+        self.dirs.deinit(alloc);
+    }
+
+    fn hasDir(self: *const Snapshot, abs: []const u8) bool {
+        for (self.dirs.items) |d| if (std.mem.eql(u8, d.abs, abs)) return true;
+        return false;
     }
 
     fn has(self: *const Snapshot, abs: []const u8) bool {
@@ -62,7 +76,7 @@ pub const Change = struct {
 /// `cd` del propio comando). Los que aún no existen se vigilan solo si su
 /// carpeta existe y parecen un archivo (llevan extensión o van tras `>`/tee).
 pub fn capture(alloc: Allocator, cwd: []const u8, command: []const u8) !Snapshot {
-    var snap: Snapshot = .{};
+    var snap: Snapshot = .{ .cwd_copy = if (cwd.len > 0) try alloc.dupe(u8, cwd) else &.{} };
     errdefer snap.deinit(alloc);
     var tokens = try scanTokens(alloc, command);
     defer tokens.deinit(alloc);
@@ -102,13 +116,15 @@ pub fn capture(alloc: Allocator, cwd: []const u8, command: []const u8) !Snapshot
 
     for (tokens.items, 0..) |t, k| {
         if (snap.entries.items.len >= max_watched) break;
-        if (t.after_cd or !plausiblePath(t.text)) continue;
+        if (t.after_cd) continue;
         const here = token_base[k];
+        if (plausibleGlob(t.text)) {
+            try captureGlob(alloc, cwd, here, t.text, &snap);
+            continue;
+        }
+        if (!plausiblePath(t.text)) continue;
         // 1) Un archivo que ya existe: primero en la carpeta vigente en ese
         //    punto, después en el cwd y en las demás bases del comando.
-        //    Antes, con `cd src-tauri && … src/x.rs` y un `src/` del
-        //    frontend en el cwd, `cwd/src/x.rs` se tomaba como archivo NUEVO
-        //    y el real nunca se vigilaba.
         var placed = false;
         var tried: usize = 0;
         while (tried < bases.items.len + 1) : (tried += 1) {
@@ -117,6 +133,16 @@ pub fn capture(alloc: Allocator, cwd: []const u8, command: []const u8) !Snapshot
             const abs = try resolveIn(alloc, base, t.text);
             if (snap.has(abs)) {
                 alloc.free(abs);
+                placed = true;
+                break;
+            }
+            if (isWatchableDirectory(abs)) {
+                try captureDirectoryTree(alloc, cwd, abs, 0, &snap);
+                if (!snap.hasDir(abs) and snap.dirs.items.len < 16) {
+                    try snap.dirs.append(alloc, .{ .abs = abs });
+                } else {
+                    alloc.free(abs);
+                }
                 placed = true;
                 break;
             }
@@ -137,8 +163,10 @@ pub fn capture(alloc: Allocator, cwd: []const u8, command: []const u8) !Snapshot
         if (placed) continue;
         // 2) Uno que el comando va a crear: relativo a la carpeta vigente en
         //    ese punto del comando.
-        const abs = try resolveIn(alloc, here, t.text);
-        const creatable = (t.after_redirect or hasExtension(t.text)) and parentExists(alloc, abs);
+        const trimmed_token = std.mem.trimEnd(u8, t.text, "/");
+        if (trimmed_token.len == 0) continue;
+        const abs = try resolveIn(alloc, here, trimmed_token);
+        const creatable = (t.after_redirect or hasExtension(trimmed_token)) and parentExists(alloc, abs);
         if (creatable and !snap.has(abs)) {
             try snap.entries.append(alloc, .{ .abs = abs, .display = try displayPath(alloc, cwd, abs), .before = null });
         } else {
@@ -227,6 +255,10 @@ pub fn changes(alloc: Allocator, snap: *const Snapshot) ![]Change {
             .before = if (e.before) |b| try alloc.dupe(u8, b) else null,
             .after = now,
         });
+    }
+    // Detectar archivos recién creados dentro de carpetas explícitamente nombradas.
+    for (snap.dirs.items) |d| {
+        try collectNewInDir(alloc, snap.cwd_copy, d.abs, 0, snap, &out);
     }
     return out.toOwnedSlice(alloc);
 }
@@ -328,14 +360,168 @@ fn isSeparator(b: u8) bool {
     };
 }
 
-fn plausiblePath(text: []const u8) bool {
+fn plausiblePath(text_raw: []const u8) bool {
+    const text = std.mem.trimEnd(u8, text_raw, "/");
     if (text.len == 0 or text.len > 1024) return false;
     if (text[0] == '-' or text[0] == '$' or text[0] == '~') return false;
     if (std.mem.indexOfAny(u8, text, "*?$\\:") != null) return false;
-    if (std.mem.eql(u8, text, ".") or std.mem.eql(u8, text, "..") or std.mem.endsWith(u8, text, "/")) return false;
-    // Flags pegadas (s/a/b/, 1,10p) y palabras sueltas sin forma de ruta:
-    // la palabra sin "/" ni "." solo cuenta si existe (Makefile, LICENSE).
+    if (std.mem.eql(u8, text, ".") or std.mem.eql(u8, text, "..")) return false;
     return true;
+}
+
+fn plausibleGlob(text: []const u8) bool {
+    if (text.len == 0 or text.len > 1024) return false;
+    if (text[0] == '-' or text[0] == '$' or text[0] == '~') return false;
+    if (std.mem.indexOfAny(u8, text, "$\\:") != null) return false;
+    const base = std.fs.path.basename(text);
+    if (std.mem.indexOfAny(u8, base, "*?") == null) return false;
+    if (std.fs.path.dirname(text)) |dir| {
+        if (std.mem.indexOfAny(u8, dir, "*?") != null) return false;
+    }
+    return true;
+}
+
+fn wildcardMatch(pattern: []const u8, name: []const u8) bool {
+    var pi: usize = 0;
+    var ni: usize = 0;
+    var star_pi: ?usize = null;
+    var star_ni: usize = 0;
+    while (ni < name.len) {
+        if (pi < pattern.len and (pattern[pi] == '?' or pattern[pi] == name[ni])) {
+            pi += 1;
+            ni += 1;
+        } else if (pi < pattern.len and pattern[pi] == '*') {
+            star_pi = pi;
+            pi += 1;
+            star_ni = ni;
+        } else if (star_pi) |sp| {
+            pi = sp + 1;
+            star_ni += 1;
+            ni = star_ni;
+        } else return false;
+    }
+    while (pi < pattern.len and pattern[pi] == '*') pi += 1;
+    return pi == pattern.len;
+}
+
+const ignored_watch_dirs = [_][]const u8{
+    ".git",
+    "node_modules",
+    ".venv",
+    "venv",
+    ".zig-cache",
+    "zig-cache",
+    "zig-out",
+    "target",
+    "dist",
+    "build",
+    ".codegraph",
+    ".codegraph-shadow",
+    ".thrifty",
+    ".claude",
+    "__pycache__",
+};
+
+fn isIgnoredDirName(name: []const u8) bool {
+    if (name.len == 0) return true;
+    for (ignored_watch_dirs) |ig| if (std.mem.eql(u8, name, ig)) return true;
+    return false;
+}
+
+fn isWatchableDirectory(abs: []const u8) bool {
+    if (abs.len <= 1 or std.mem.eql(u8, abs, "/tmp") or std.mem.eql(u8, abs, "/private/tmp")) return false;
+    if (std.c.getenv("HOME")) |h| {
+        if (std.mem.eql(u8, abs, std.mem.span(h))) return false;
+    }
+    const base = std.fs.path.basename(abs);
+    if (isIgnoredDirName(base)) return false;
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    const st = std.Io.Dir.cwd().statFile(threaded.io(), abs, .{}) catch return false;
+    return st.kind == .directory;
+}
+
+fn captureGlob(alloc: Allocator, cwd: []const u8, base: []const u8, pattern_path: []const u8, snap: *Snapshot) !void {
+    const pat = std.fs.path.basename(pattern_path);
+    const parent_rel = std.fs.path.dirname(pattern_path) orelse ".";
+    const dir_abs = try resolveIn(alloc, base, parent_rel);
+    defer alloc.free(dir_abs);
+    if (isIgnoredDirName(std.fs.path.basename(dir_abs))) return;
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    const io = threaded.io();
+    var dir = std.Io.Dir.cwd().openDir(io, dir_abs, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (snap.entries.items.len < max_watched) {
+        const entry = (it.next(io) catch break) orelse break;
+        if (entry.kind != .file) continue;
+        if (entry.name.len > 0 and entry.name[0] == '.' and pat[0] != '.') continue;
+        if (!wildcardMatch(pat, entry.name)) continue;
+        const abs = try std.fs.path.join(alloc, &.{ dir_abs, entry.name });
+        if (snap.has(abs)) {
+            alloc.free(abs);
+            continue;
+        }
+        switch (try readSmallText(alloc, abs)) {
+            .text => |content| try snap.entries.append(alloc, .{ .abs = abs, .display = try displayPath(alloc, cwd, abs), .before = content }),
+            .missing, .skip => alloc.free(abs),
+        }
+    }
+}
+
+fn captureDirectoryTree(alloc: Allocator, cwd: []const u8, dir_abs: []const u8, depth: u8, snap: *Snapshot) !void {
+    if (depth > 4 or snap.entries.items.len >= max_watched) return;
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    const io = threaded.io();
+    var dir = std.Io.Dir.cwd().openDir(io, dir_abs, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (snap.entries.items.len < max_watched) {
+        const entry = (it.next(io) catch break) orelse break;
+        if (isIgnoredDirName(entry.name)) continue;
+        const child_abs = try std.fs.path.join(alloc, &.{ dir_abs, entry.name });
+        if (entry.kind == .directory) {
+            defer alloc.free(child_abs);
+            try captureDirectoryTree(alloc, cwd, child_abs, depth + 1, snap);
+        } else if (entry.kind == .file) {
+            if (snap.has(child_abs)) {
+                alloc.free(child_abs);
+                continue;
+            }
+            switch (try readSmallText(alloc, child_abs)) {
+                .text => |content| try snap.entries.append(alloc, .{ .abs = child_abs, .display = try displayPath(alloc, cwd, child_abs), .before = content }),
+                .missing, .skip => alloc.free(child_abs),
+            }
+        } else {
+            alloc.free(child_abs);
+        }
+    }
+}
+
+fn collectNewInDir(alloc: Allocator, cwd: []const u8, dir_abs: []const u8, depth: u8, snap: *const Snapshot, out: *std.ArrayList(Change)) !void {
+    if (depth > 4 or out.items.len >= max_watched) return;
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    const io = threaded.io();
+    var dir = std.Io.Dir.cwd().openDir(io, dir_abs, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (out.items.len < max_watched) {
+        const entry = (it.next(io) catch break) orelse break;
+        if (isIgnoredDirName(entry.name)) continue;
+        const child_abs = try std.fs.path.join(alloc, &.{ dir_abs, entry.name });
+        defer alloc.free(child_abs);
+        if (entry.kind == .directory) {
+            try collectNewInDir(alloc, cwd, child_abs, depth + 1, snap, out);
+        } else if (entry.kind == .file and !snap.has(child_abs)) {
+            switch (try readSmallText(alloc, child_abs)) {
+                .text => |content| try out.append(alloc, .{
+                    .path = try displayPath(alloc, cwd, child_abs),
+                    .before = null,
+                    .after = content,
+                }),
+                .missing, .skip => {},
+            }
+        }
+    }
 }
 
 fn hasExtension(text: []const u8) bool {
@@ -346,7 +532,9 @@ fn hasExtension(text: []const u8) bool {
 }
 
 /// `text` dentro de `base` (ya resuelta: el cwd o un `cd` del comando).
-fn resolveIn(alloc: Allocator, base: []const u8, text: []const u8) ![]u8 {
+fn resolveIn(alloc: Allocator, base: []const u8, text_raw: []const u8) ![]u8 {
+    const text = std.mem.trimEnd(u8, text_raw, "/");
+    if (text.len == 0) return alloc.dupe(u8, base);
     if (std.fs.path.isAbsolute(text)) return alloc.dupe(u8, text);
     return std.fs.path.resolve(alloc, &.{ base, text });
 }
@@ -399,4 +587,41 @@ fn parentExists(alloc: Allocator, abs: []const u8) bool {
     var dir = std.Io.Dir.cwd().openDir(io, parent, .{}) catch return false;
     dir.close(io);
     return true;
+}
+
+test "edit_watch: expande globs (src/*.zig) y directorios (zig fmt src/) detectando ediciones y archivos nuevos" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    const io = threaded.io();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    const src_dir = try std.fmt.allocPrint(a, "{s}/src", .{root});
+    try std.Io.Dir.cwd().createDirPath(io, src_dir);
+    const f1 = try std.fmt.allocPrint(a, "{s}/uno.zig", .{src_dir});
+    const f2 = try std.fmt.allocPrint(a, "{s}/dos.zig", .{src_dir});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = f1, .data = "const x=1;\n" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = f2, .data = "const y=2;\n" });
+
+    // 1) Glob src/*.zig
+    var snap_glob = try capture(a, root, "sed -i '' 's/const/pub const/' src/*.zig");
+    defer snap_glob.deinit(a);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = f1, .data = "pub const x=1;\n" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = f2, .data = "pub const y=2;\n" });
+    const ch_glob = try changes(a, &snap_glob);
+    defer freeChanges(a, ch_glob);
+    try std.testing.expectEqual(@as(usize, 2), ch_glob.len);
+
+    // 2) Directorio explícito `src/` (ej. zig fmt src/ o generador)
+    var snap_dir = try capture(a, root, "zig fmt src/");
+    defer snap_dir.deinit(a);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = f1, .data = "pub const x = 1;\n" });
+    const f3 = try std.fmt.allocPrint(a, "{s}/generado.zig", .{src_dir});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = f3, .data = "pub const z = 3;\n" });
+    const ch_dir = try changes(a, &snap_dir);
+    defer freeChanges(a, ch_dir);
+    try std.testing.expectEqual(@as(usize, 2), ch_dir.len);
 }

@@ -781,12 +781,17 @@ pub const SlotVisualStatus = enum(u8) {
     cancelled = 4,
 };
 
+pub const default_heavy_limit: usize = 2;
+
 const Slot = struct {
     arena: std.heap.ArenaAllocator,
     cmd: []const u8,
     /// Tope de este comando en segundos (0 = el del entorno). El dueño lo
     /// fija antes de `pump`: las llamadas a Grepy llevan el del arnés.
     timeout_s: u32 = 0,
+    /// Proceso pesado en RAM/CPU (p. ej. `semble` ~1 GB): respeta su propio
+    /// semáforo (`heavy_limit`) sin frenar lecturas ligeras del mismo lote.
+    heavy: bool = false,
     thread: ?std.Thread = null,
     /// Solo lo escribe el dueño.
     state: SlotState = .pending,
@@ -818,14 +823,18 @@ pub const Group = struct {
     env: environments.Environment,
     cwd: []const u8,
     limit: usize,
+    heavy_limit: usize = default_heavy_limit,
     /// Comandos terminados: palabra del futex donde duerme el dueño.
     finished: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    heavy_finished: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     started: usize = 0,
-    next: usize = 0,
+    heavy_started: usize = 0,
+    settled_non_started: usize = 0,
     aborted: bool = false,
     spawn_attempts: usize = 0,
     /// Contratos: los intentos de spawn en [first, first+count) fallan.
     failed_spawns_for_testing: struct { first: usize = 0, count: usize = 0 } = .{},
+    wake_fd: std.c.fd_t = -1,
 
     pub fn init(alloc: Allocator, env: environments.Environment, cwd: []const u8, cmds: []const []const u8, limit: usize) Allocator.Error!Group {
         const slots = try alloc.alloc(Slot, cmds.len);
@@ -849,20 +858,24 @@ pub const Group = struct {
         return self.started - self.finished.load(.acquire);
     }
 
-    /// Arranca los comandos pendientes mientras haya cupo. Si un hilo no se
-    /// puede crear con hermanos en vuelo, se reintenta cuando alguno
-    /// termine; sin nadie en vuelo ya no hay a quién esperar y ese comando
-    /// falla con el error del spawn.
+    fn heavyInFlight(self: *const Group) usize {
+        return self.heavy_started - self.heavy_finished.load(.acquire);
+    }
+
+    /// Arranca los comandos pendientes mientras haya cupo. Los slots `heavy`
+    /// respetan `heavy_limit` sin bloquear el arranque de slots ligeros que
+    /// vengan detrás en el mismo lote.
     pub fn pump(self: *Group) void {
-        while (self.next < self.slots.len) {
-            const slot = &self.slots[self.next];
+        for (self.slots) |*slot| {
+            if (slot.state != .pending) continue;
             if (self.aborted) {
                 slot.state = .cancelled;
-                self.next += 1;
+                self.settled_non_started += 1;
                 continue;
             }
             const in_flight = self.inFlight();
             if (in_flight >= self.limit) return;
+            if (slot.heavy and self.heavyInFlight() >= @max(self.heavy_limit, 1)) continue;
             const attempt_no = self.spawn_attempts;
             self.spawn_attempts += 1;
             const forced = attempt_no >= self.failed_spawns_for_testing.first and
@@ -875,12 +888,12 @@ pub const Group = struct {
                 if (in_flight > 0) return;
                 slot.state = .spawn_failed;
                 slot.err = err;
-                self.next += 1;
+                self.settled_non_started += 1;
                 continue;
             };
             slot.state = .started;
             self.started += 1;
-            self.next += 1;
+            if (slot.heavy) self.heavy_started += 1;
         }
     }
 
@@ -892,12 +905,12 @@ pub const Group = struct {
 
     /// Todos los comandos terminaron o quedaron sin correr.
     pub fn done(self: *const Group) bool {
-        return self.next == self.slots.len and self.finished.load(.acquire) == self.started;
+        return self.settledCount() == self.slots.len;
     }
 
     /// Comandos que ya no corren (terminados o que no arrancarán).
     pub fn settledCount(self: *const Group) usize {
-        return self.finished.load(.acquire) + (self.next - self.started);
+        return self.finished.load(.acquire) + self.settled_non_started;
     }
 
     /// Duerme hasta que termine algún comando o pasen `timeout_ms` (el tick
@@ -972,8 +985,13 @@ fn workerMain(group: *Group, slot: *Slot) void {
         else
             @backingInt(SlotVisualStatus.completed);
         slot.done_status.store(visual_code, .release);
+        if (slot.heavy) _ = group.heavy_finished.fetchAdd(1, .release);
         _ = group.finished.fetchAdd(1, .release);
         std.Io.futexWake(io_mod.getIo(), u32, &group.finished.raw, std.math.maxInt(u32));
+        if (group.wake_fd >= 0) {
+            const one: [1]u8 = .{1};
+            _ = std.c.write(group.wake_fd, &one, 1);
+        }
     }
     if (slot.ib.aborted()) {
         slot.cancelled_before_start = true;
@@ -1120,4 +1138,42 @@ test "leadingParallelGroup forms contiguous read groups and stops at writers" {
     const g3 = leadingParallelGroup(actions[3..]);
     try std.testing.expectEqual(GroupKind.read_only, g3.kind);
     try std.testing.expectEqual(@as(usize, 1), g3.len);
+}
+
+test "Group: slots heavy respetan heavy_limit sin frenar lecturas ligeras" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const local_env = try environments.local.LocalEnvironment.init(alloc, .{ .cwd = "." });
+    const cmds = [_][]const u8{
+        "sleep 0.25 && echo h1",
+        "sleep 0.25 && echo h2",
+        "sleep 0.25 && echo h3",
+        "echo fast1",
+        "echo fast2",
+    };
+    var g = try Group.init(alloc, .{ .local = local_env }, ".", &cmds, 6);
+    defer g.deinit(alloc);
+    g.heavy_limit = 2;
+    g.slots[0].heavy = true;
+    g.slots[1].heavy = true;
+    g.slots[2].heavy = true;
+
+    g.pump();
+    // Los 2 primeros heavy arrancan, el 3ro queda pendiente, pero fast1 y fast2 YA arrancaron.
+    try std.testing.expectEqual(SlotState.started, g.slots[0].state);
+    try std.testing.expectEqual(SlotState.started, g.slots[1].state);
+    try std.testing.expectEqual(SlotState.pending, g.slots[2].state);
+    try std.testing.expectEqual(SlotState.started, g.slots[3].state);
+    try std.testing.expectEqual(SlotState.started, g.slots[4].state);
+
+    while (!g.done()) {
+        g.pump();
+        g.wait(20);
+    }
+    g.join();
+    for (0..cmds.len) |i| {
+        const res = try g.attempt(alloc, i);
+        try std.testing.expect(res == .completed);
+    }
 }

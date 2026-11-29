@@ -200,6 +200,7 @@ fn isSeparator(line: []const u8) bool {
 fn isBandRow(line: []const u8) bool {
     const t = std.mem.trim(u8, line, " ");
     return isSeparator(line) or std.mem.eql(u8, t, "┃") or std.mem.startsWith(u8, t, "ask ·") or
+        std.mem.startsWith(u8, t, "full access ·") or
         std.mem.indexOf(u8, t, "openai/fake ·") != null or std.mem.indexOf(u8, t, "esc to interrupt") != null or
         std.mem.indexOf(u8, t, "Terminal too small") != null;
 }
@@ -392,16 +393,16 @@ test "e2e R5: visor de ctrl+o durante un resize, tabla en un cambio de ancho y a
     var cbuf: [8]u8 = undefined;
     var rbuf: [8]u8 = undefined;
     _ = try t.run(&.{
-        "start-server",              ";",
-        "set-option",                "-g",
-        "history-limit",             "20000",
-        ";",                         "set-option",
-        "-g",                        "window-size",
-        "manual",                    ";",
-        "new-session",               "-d",
-        "-s",                        "h",
-        "-x",                        try std.fmt.bufPrint(&cbuf, "{d}", .{COLS}),
-        "-y",                        try std.fmt.bufPrint(&rbuf, "{d}", .{ROWS}),
+        "start-server",                                                            ";",
+        "set-option",                                                              "-g",
+        "history-limit",                                                           "20000",
+        ";",                                                                       "set-option",
+        "-g",                                                                      "window-size",
+        "manual",                                                                  ";",
+        "new-session",                                                             "-d",
+        "-s",                                                                      "h",
+        "-x",                                                                      try std.fmt.bufPrint(&cbuf, "{d}", .{COLS}),
+        "-y",                                                                      try std.fmt.bufPrint(&rbuf, "{d}", .{ROWS}),
         try std.fmt.allocPrint(alloc, "sh {s}", .{try shQuote(alloc, pane_path)}),
     });
     defer t.kill();

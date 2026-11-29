@@ -20,7 +20,29 @@ pub const Entry = struct {
     /// Formas en minúsculas precalculadas: sin esto cada tecla re-lowercasea.
     lower_path: []u8,
     lower_base: []u8,
+    /// Máscara de presencia de caracteres ASCII (64 bits) sobre `lower_path`
+    /// para descartar en 1 ciclo entradas que ni siquiera contienen las letras
+    /// de la consulta.
+    char_mask: u64 = 0,
 };
+
+fn asciiCharBit(byte: u8) u64 {
+    return switch (byte) {
+        'a'...'z' => @as(u64, 1) << @intCast(byte - 'a'),
+        '0'...'9' => @as(u64, 1) << @intCast(26 + (byte - '0')),
+        '/' => @as(u64, 1) << 36,
+        '.' => @as(u64, 1) << 37,
+        '_' => @as(u64, 1) << 38,
+        '-' => @as(u64, 1) << 39,
+        else => @as(u64, 1) << @intCast(40 + (byte % 24)),
+    };
+}
+
+pub fn computeCharMask(lower_text: []const u8) u64 {
+    var mask: u64 = 0;
+    for (lower_text) |b| mask |= asciiCharBit(b);
+    return mask;
+}
 
 pub const Hit = struct {
     path: []const u8,
@@ -87,6 +109,7 @@ pub const Index = struct {
             .path = owned,
             .lower_path = lower_path,
             .lower_base = lower_base,
+            .char_mask = computeCharMask(lower_path),
         });
     }
 
@@ -141,6 +164,7 @@ pub fn search(
 
     const lower_query = try lowerDupe(alloc, query);
     defer alloc.free(lower_query);
+    const query_mask = computeCharMask(lower_query);
 
     var buckets: [4]std.ArrayList(Hit) = .{
         .empty, .empty, .empty, .empty,
@@ -149,6 +173,7 @@ pub fn search(
 
     var total: usize = 0;
     for (index.entries.items) |entry| {
+        if ((entry.char_mask & query_mask) != query_mask) continue;
         const rank: u8 = if (std.mem.startsWith(u8, entry.lower_base, lower_query))
             0
         else if (containsLower(entry.lower_base, lower_query))

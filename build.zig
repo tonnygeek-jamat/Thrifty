@@ -165,6 +165,7 @@ const contracts = [_]Contract{
     // reintentos persistentes: plazo HTTP por inactividad + reintento automático del paso
     .{ .name = "http-idle-timeout", .path = "tests/unit/http_idle_timeout_test.zig", .kind = .unit },
     .{ .name = "tui-auto-retry", .path = "tests/unit/tui_auto_retry_test.zig", .kind = .unit },
+    .{ .name = "todo-write", .path = "tests/unit/todo_write_test.zig", .kind = .unit },
     // tests in-file del arnés TUI portado (raíz src/miniswe/tui/, PLAN_TUI §4)
     .{ .name = "tui-harness", .path = "src/miniswe/tui/harness_tests.zig", .kind = .unit },
     // suite del TranscriptRuntime en módulo propio (límites de tiempo realistas)
@@ -232,6 +233,7 @@ const contracts = [_]Contract{
     .{ .name = "stream-abort", .path = "tests/integration/stream_abort_test.zig", .kind = .integration },
     .{ .name = "cache-meter", .path = "tests/integration/cache_meter_test.zig", .kind = .integration },
     .{ .name = "tui-auto-retry", .path = "tests/integration/tui_auto_retry_test.zig", .kind = .integration },
+    .{ .name = "todo-write", .path = "tests/integration/todo_write_test.zig", .kind = .integration },
     // ---- e2e ----
     .{ .name = "mini-cli", .path = "tests/e2e/mini_cli_test.zig", .kind = .e2e },
     .{ .name = "exit-statuses", .path = "tests/e2e/exit_statuses_test.zig", .kind = .e2e },

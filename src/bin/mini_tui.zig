@@ -26,8 +26,8 @@ const HELP =
     "                       sin ID abre la lista para elegir\n" ++
     "  --yolo               Full access: ningún comando pide confirmación\n" ++
     "                       (ni rm -rf, git push --force, sudo…) y Grepy se\n" ++
-    "                       instala sin preguntar. Alias: --full-access.\n" ++
-    "                       En la sesión, /yolo [on|off] lo cambia\n" ++
+    "                       instala sin preguntar (default; alias: --full-access).\n" ++
+    "                       --no-yolo lo apaga; en sesión, /yolo [on|off] lo cambia\n" ++
     "  --multitask          Las lecturas de un mismo paso corren en paralelo\n" ++
     "                       (default; lo que escribe va solo y en orden)\n" ++
     "  --no-multitask       Todo en serie. También THRIFTY_MULTITASK=0 o\n" ++
@@ -496,6 +496,7 @@ fn validateTemplate(
 }
 
 pub fn main(init: std.process.Init.Minimal) u8 {
+    miniswe.procrun.ensureOpenFileLimit();
     const a = std.heap.c_allocator;
     return run(a, init) catch |err| {
         std.debug.print("Error: {s}\n", .{@errorName(err)});
@@ -559,7 +560,7 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
 
     var model_name: ?[]const u8 = null;
     var resume_request: ?tui.app.ResumeRequest = null;
-    var yolo_override = false;
+    var yolo_override = true;
     // Multitask: --multitask/--no-multitask > THRIFTY_MULTITASK >
     // agent.multitask > encendido. Un valor que no se entiende avisa y no
     // cambia nada (antes "yes" lo apagaba en silencio).
@@ -803,6 +804,12 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     }
     if (supports_grepy) {
         try model_obj.put(a, "search_tool", .{ .string = if (search_tool == .grepy) "grepy" else "bash" });
+        if (search_tool == .grepy and !std.mem.eql(u8, env.get("MSWEA_EDIT_TOOL") orelse "1", "0")) {
+            try model_obj.put(a, "edit_tool", .{ .bool = true });
+        }
+        if (!std.mem.eql(u8, env.get("MSWEA_TODO_TOOL") orelse "1", "0")) {
+            try model_obj.put(a, "todo_tool", .{ .bool = true });
+        }
     } else {
         _ = model_obj.orderedRemove("search_tool");
     }
@@ -1086,6 +1093,7 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
     tui.resize_signal.install();
     const SizeProbe = struct {
         state: *tui.shell_runtime.TerminalState,
+
         fn signaled(_: *anyopaque) bool {
             return tui.resize_signal.take();
         }
@@ -1093,7 +1101,7 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             if (self.state.queryDimensions()) |dims| {
                 if (dims.rows <= 4) {
-                    return tui.app.Layout{
+                    return .{
                         .rows = dims.rows,
                         .cols = dims.cols,
                         .content_bottom = 0,
@@ -1172,7 +1180,7 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         // Guard destructivo: solo rm -r, sudo, curl|sh y similares piden
         // aprobación. `mode: confirm` ya no frena los comandos benignos.
         .confirm_mode = agent_conf.guard_destructive and !yolo_override,
-        // --yolo: full access, cero confirmaciones y "full access" en el footer.
+        // Full access por defecto (--no-yolo o /yolo lo apagan): cero confirmaciones y "full access" en el footer.
         .full_access = yolo_override,
         // Cola del razonamiento en vivo bajo «• Thinking» (request en
         // streaming); `agent.show_thinking: false` o /thinking off la apagan.
@@ -1216,6 +1224,7 @@ fn run(a: std.mem.Allocator, init: std.process.Init.Minimal) !u8 {
         .env = .{ .local = local_env },
         .system_prompt = system_prompt,
         .initial_harness_note = environment_note,
+        .ui_locale = tui.system_prompt.localeFromVars(template_vars.object),
         // Semántica del original: 0 = SIN límite (default.py step_limit=0).
         .step_limit = if (agent_conf.step_limit > 0) @intCast(agent_conf.step_limit) else 0,
         // max_consecutive_format_errors llega del mini.yaml. Como en el

@@ -189,6 +189,8 @@ pub fn postPlan(in: PostInput) PostPlan {
     p.concept_wait = concept and isConceptFallback(in.text);
     if (eq(in.mode, "exact")) {
         p.shape = if (std.mem.indexOf(u8, in.cmd, "rg --json") != null) .rg_json else if (in.listing) .listing else .lines;
+    } else if (eq(in.mode, "filename") and in.rc == 0) {
+        p.shape = .listing;
     } else if (concept and eq(in.engine, "semble") and in.rc == 0 and !p.concept_wait) {
         p.shape = .semble_brg;
     } else if (graph and eq(in.engine, "cbm")) {
@@ -542,10 +544,15 @@ pub const BrgFilter = struct {
 };
 
 /// Fusión rank + léxico: puntuación = 1/(k + rank_semble) + w · (raíces
-/// presentes / raíces) / k. Con w = 2 un archivo con todas las raíces vale
-/// como subir ~60 puestos; medido mejor que RRF puro en las 42 preguntas.
+/// presentes / raíces) / k + wp · (raíces en la ruta / raíces) / k. Con w = 2
+/// un archivo con todas las raíces vale como subir ~60 puestos; wp = 0,5
+/// premia además las raíces que nombran el propio módulo/archivo (+2,5 pts de
+/// MRR y +2,3 pts de R@1/R@10 medidos sobre los 87 casos de thrifty y oxi-gui).
 pub const rrf_k: f64 = 60.0;
 pub const lex_weight: f64 = 2.0;
+pub const path_lex_weight: f64 = 0.5;
+pub const brg_window_files: usize = 10;
+pub const brg_evidence_files: usize = 5;
 /// Penalización de un archivo fuera de la extensión dominante: equivale a
 /// bajar ~20 puestos de rank (1/60 - 1/80 ≈ 0,004), menos que una raíz
 /// de un query de 4 (2 · 0,25 / 60 ≈ 0,008): el léxico decide, la
@@ -793,6 +800,8 @@ pub fn parseSemble(alloc: Allocator, text: []const u8, f: BrgFilter) !?SembleHit
     // Raíces del query presentes en la ruta o el snippet (1.4).
     var lex: std.ArrayList(u32) = .empty;
     defer lex.deinit(alloc);
+    var path_lex: std.ArrayList(u32) = .empty;
+    defer path_lex.deinit(alloc);
     var dropped: usize = 0;
     for (results.array.items) |r| {
         if (r != .object) continue;
@@ -821,9 +830,12 @@ pub fn parseSemble(alloc: Allocator, text: []const u8, f: BrgFilter) !?SembleHit
         }
         try files.append(alloc, .{ .file = fp.string, .start = s, .end = e });
         try header_only.append(alloc, s <= 1);
-        try lex.append(alloc, try stemHits(alloc, f.stems, fp.string, content));
+        const pm = try stemHits(alloc, f.stems, fp.string, "");
+        const cm = try stemHits(alloc, f.stems, "", content);
+        try path_lex.append(alloc, pm);
+        try lex.append(alloc, pm | cm);
     }
-    const ranked = try rerankFiles(alloc, files.items, lex.items, f);
+    const ranked = try rerankFilesWithPath(alloc, files.items, lex.items, path_lex.items, f);
     return .{ .files = ranked[0..@min(ranked.len, f.max_files)], .total_before_filter = results.array.items.len, .dropped_noise = dropped };
 }
 
@@ -854,10 +866,20 @@ pub fn extPenaltyApplies(f: BrgFilter) bool {
 
 /// Orden final de los archivos de concept (PLAN_CONCEPT 1.4): una
 /// puntuación por archivo = 1/(k + rank_semble) + w · (raíces presentes /
-/// raíces) − penalización si no es de la extensión dominante; empate =
-/// orden de semble. Sin raíces ni extensión devuelve el orden de semble
-/// intacto.
+/// raíces) + wp · (raíces en la ruta / raíces) − penalización si no es de la
+/// extensión dominante; empate = orden de semble. Sin raíces ni extensión
+/// devuelve el orden de semble intacto.
 pub fn rerankFiles(alloc: Allocator, files: []const Chunk, lex_masks: []const u32, f: BrgFilter) ![]Chunk {
+    return rerankFilesWithPath(alloc, files, lex_masks, &.{}, f);
+}
+
+pub fn rerankFilesWithPath(
+    alloc: Allocator,
+    files: []const Chunk,
+    lex_masks: []const u32,
+    path_masks: []const u32,
+    f: BrgFilter,
+) ![]Chunk {
     std.debug.assert(lex_masks.len == files.len);
     const n = files.len;
     const order = try alloc.alloc(usize, n);
@@ -870,7 +892,8 @@ pub fn rerankFiles(alloc: Allocator, files: []const Chunk, lex_masks: []const u3
         defer alloc.free(score);
         for (score, 0..) |*s, i| {
             const frac: f64 = if (f.stems.len > 0) @as(f64, @floatFromInt(@popCount(lex_masks[i]))) / total else 0;
-            s.* = 1.0 / (rrf_k + @as(f64, @floatFromInt(i + 1))) + lex_weight * frac / rrf_k;
+            const pfrac: f64 = if (f.stems.len > 0 and i < path_masks.len) @as(f64, @floatFromInt(@popCount(path_masks[i]))) / total else 0;
+            s.* = 1.0 / (rrf_k + @as(f64, @floatFromInt(i + 1))) + (lex_weight * frac + path_lex_weight * pfrac) / rrf_k;
             if (penalize and !std.mem.endsWith(u8, files[i].file, f.dominant_ext.?)) s.* -= ext_penalty;
         }
         const S = struct {
@@ -936,7 +959,9 @@ fn intOf(v: ?std.json.Value) u32 {
     };
 }
 
-/// Ventana de rg de las raíces del query en los 5 mejores archivos.
+/// Ventana de rg de las raíces del query en los mejores archivos (hasta 10
+/// para precisar el rango de líneas en toda la lista mostrada; la evidencia
+/// impresa sigue acotada a los 5 mejores para respetar el presupuesto).
 pub fn brgCommand(alloc: Allocator, hits: SembleHits, stems: []const []const u8, root: []const u8) !?[]const u8 {
     if (stems.len == 0 or hits.files.len == 0) return null;
     var out: std.ArrayList(u8) = .empty;
@@ -951,7 +976,7 @@ pub fn brgCommand(alloc: Allocator, hits: SembleHits, stems: []const []const u8,
         try out.appendSlice(alloc, try shq(alloc, st));
     }
     try out.appendSlice(alloc, " --");
-    for (hits.files[0..@min(5, hits.files.len)]) |c| {
+    for (hits.files[0..@min(brg_window_files, hits.files.len)]) |c| {
         try out.append(alloc, ' ');
         try out.appendSlice(alloc, try shq(alloc, c.file));
     }
@@ -1061,10 +1086,12 @@ pub fn formatBrg(alloc: Allocator, hits: SembleHits, rg_out: []const u8, stems: 
     }
     try out.appendSlice(alloc, "concept matches, best first (line ranges; the first is where the query's words meet):\n");
     for (hits.files, 0..) |c, k| {
-        const win: ?Window = if (k < 5) try bestWindow(alloc, c.file, rg_out, stems) else null;
+        const win: ?Window = if (k < brg_window_files) try bestWindow(alloc, c.file, rg_out, stems) else null;
         if (win) |w| {
             try out.print(alloc, "{s}:{d}-{d} (chunk {d}-{d})\n", .{ c.file, w.start, w.end, c.start, c.end });
-            try out.print(alloc, "    {d}: {s}\n", .{ w.best_line, try evidenceText(alloc, w.best_text) });
+            if (k < brg_evidence_files) {
+                try out.print(alloc, "    {d}: {s}\n", .{ w.best_line, try evidenceText(alloc, w.best_text) });
+            }
         } else {
             try out.print(alloc, "{s}:{d}-{d}\n", .{ c.file, c.start, c.end });
         }
@@ -1231,12 +1258,16 @@ pub fn crossCheckCommand(alloc: Allocator, q: []const u8) !?[]const u8 {
 }
 
 /// Desde la raíz del proyecto (no el cwd de la sesión). 41 líneas para saber
-/// si hay "más de 40".
+/// si hay "más de 40". Excluye vendor, cachés e índices ocultos y worktrees.
 pub fn crossCheckCommandIn(alloc: Allocator, q: []const u8, root: []const u8) !?[]const u8 {
     const name = bareSymbol(q);
     if (name.len < 3) return null;
     const cd = if (root.len > 0) try std.fmt.allocPrint(alloc, "cd {s} && ", .{try shq(alloc, root)}) else "";
-    return try std.fmt.allocPrint(alloc, "{s}rg -c -w -F --hidden --sort=path --glob='!node_modules/**' --glob='!.git/**' -- {s} | head -n 41", .{ cd, try shq(alloc, name) });
+    return try std.fmt.allocPrint(
+        alloc,
+        "{s}rg -c -w -F --hidden --sort=path --glob='!node_modules/**' --glob='!.venv/**' --glob='!venv/**' --glob='!.zig-cache/**' --glob='!zig-out/**' --glob='!.codegraph/**' --glob='!.codegraph-shadow/**' --glob='!.worktrees/**' --glob='!.claude/worktrees/**' --glob='!.git/**' -- {s} | head -n 41",
+        .{ cd, try shq(alloc, name) },
+    );
 }
 
 /// Archivos donde codegraph ubica las definiciones (`— src/x.ts:12 (0):`):
@@ -1432,4 +1463,37 @@ pub fn usageLine(alloc: std.mem.Allocator, r: UsageRecord) ![]const u8 {
     try std.json.Stringify.value(r, .{}, &out.writer);
     try out.writer.writeByte('\n');
     return out.written();
+}
+
+test "grepy_shape: filename pasa por budgetPlain (.listing) cuando rc == 0" {
+    try std.testing.expectEqual(Shape.listing, postPlan(.{ .mode = "filename", .engine = "rg", .rc = 0 }).shape);
+    try std.testing.expectEqual(Shape.none, postPlan(.{ .mode = "filename", .engine = "rg", .rc = 1 }).shape);
+}
+
+test "grepy_shape: path_lex_weight desempata por ruta y brg localiza ventanas hasta el puesto 10 sin inflar evidencia" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Dos archivos con la misma raíz en snippet, pero el 2º la lleva también en la ruta -> sube al 1º.
+    const json_tie =
+        \\{"results":[
+        \\  {"file_path":"src/misc.zig","start_line":10,"end_line":30,"content":"fn retry() void {}"},
+        \\  {"file_path":"src/retry.zig","start_line":10,"end_line":30,"content":"fn retry() void {}"}
+        \\]}
+    ;
+    const stems = &[_][]const u8{"retry"};
+    const hits = (try parseSemble(a, json_tie, .{ .stems = stems })).?;
+    try std.testing.expectEqualStrings("src/retry.zig", hits.files[0].file);
+
+    // Con 7 archivos, el puesto 6 recibe rango de ventana (chunk ...) pero NO línea de evidencia indentada.
+    var seven: [7]Chunk = undefined;
+    for (&seven, 0..) |*c, i| {
+        c.* = .{ .file = try std.fmt.allocPrint(a, "src/f{d}.zig", .{i}), .start = 1, .end = 100 };
+    }
+    const sh: SembleHits = .{ .files = &seven, .total_before_filter = 7 };
+    const rg_out = "src/f6.zig:55:pub fn retryNow() void {}\n";
+    const formatted = try formatBrg(a, sh, rg_out, stems, .{});
+    try std.testing.expect(std.mem.indexOf(u8, formatted, "src/f6.zig:55-69 (chunk 1-100)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, formatted, "    55:") == null);
 }

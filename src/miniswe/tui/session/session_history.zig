@@ -3,9 +3,10 @@
 //! Cada sesión tiene un id corto (8 caracteres base32, p. ej. `k3f9x2ma`) y
 //! su conversación se guarda MENSAJE A MENSAJE: cada paso del agente agrega
 //! sólo sus filas nuevas en una transacción, así un cierre de terminal, un
-//! kill o un apagón pierden como mucho el paso en curso. La base va en modo
-//! WAL con `synchronous=FULL` (lo confirmado sobrevive a un corte de luz) y
-//! varias terminales pueden escribir a la vez: SQLite las turna.
+//! kill o un crash pierden como mucho el paso en curso. La base va en modo
+//! WAL con `synchronous=NORMAL` (íntegra ante cierres abruptos sin bloquear
+//! con `F_FULLFSYNC` cada paso entre terminales concurrentes) y varias
+//! terminales pueden escribir a la vez: SQLite las turna.
 //!
 //! Los mensajes se guardan tal cual viajan al modelo (JSON por fila); la
 //! transcripción visible se reconstruye de ellos al restaurar.
@@ -135,9 +136,15 @@ pub const Write = struct {
     from: usize,
     roles: []const []const u8,
     bodies: []const []const u8,
+    /// Si no es null, reemplaza el mensaje `seq = 0` sin borrar `1..from`
+    /// (útil al continuar una sesión donde el system prompt vigente se actualiza).
+    head_role: ?[]const u8 = null,
+    head_body: ?[]const u8 = null,
     compaction: ?[]const u8 = null,
     /// null = no tocar la columna (escritores que no la conocen).
     aux_usage: ?[]const u8 = null,
+    /// Historial del composer a persistir en la misma transacción.
+    prompt_history: ?[]const []const u8 = null,
 };
 
 pub const PruneOptions = struct {
@@ -192,16 +199,19 @@ pub const Store = struct {
         std.Io.Dir.cwd().setFilePermissions(io, dir, private_dir, .{}) catch {};
         const path = try std.fs.path.joinZ(alloc, &.{ dir, db_file_name });
         defer alloc.free(path);
-        // 2000 ms para tolerar escrituras concurrentes entre terminales.
-        var db = try sqlite.Db.open(path, 2000);
+        // 15 s para tolerar múltiples terminales activas y checkpoints WAL grandes.
+        var db = try sqlite.Db.open(path, 15_000);
         errdefer db.close();
-        // WAL: los lectores no bloquean al que escribe. FULL: cada commit se
-        // sincroniza al disco antes de volver (sobrevive a un apagón).
+        // WAL + NORMAL: lectores y escritores conviven con integridad completa
+        // sin forzar F_FULLFSYNC en cada paso; temp_store en RAM evita fallar
+        // cuando el disco temporal está lleno y journal_size_limit acota el WAL.
         try db.exec("PRAGMA journal_mode=WAL");
-        try db.exec("PRAGMA synchronous=FULL");
+        try db.exec("PRAGMA synchronous=NORMAL");
         if (builtin.os.tag == .macos) {
-            _ = db.exec("PRAGMA fullfsync=ON") catch {};
+            _ = db.exec("PRAGMA fullfsync=OFF") catch {};
         }
+        _ = db.exec("PRAGMA temp_store=MEMORY") catch {};
+        _ = db.exec("PRAGMA journal_size_limit=4194304") catch {};
         const version = try db.scalarInt("PRAGMA user_version");
         if (version > schema_version) return error.SessionDbTooNew;
         try db.exec("PRAGMA foreign_keys=ON");
@@ -259,6 +269,16 @@ pub const Store = struct {
             try update.run();
             if (w.aux_usage) |aux| try self.setAuxUsage(w.meta.id, aux);
         }
+        if (w.head_body) |hbody| {
+            if (w.from > 0) {
+                var head_stmt = try self.db.prepare("INSERT OR REPLACE INTO messages(session_id, seq, role, body) VALUES(?1, 0, ?2, ?3)");
+                defer head_stmt.deinit();
+                try head_stmt.bindText(1, w.meta.id);
+                try head_stmt.bindText(2, w.head_role orelse "system");
+                try head_stmt.bindText(3, hbody);
+                try head_stmt.run();
+            }
+        }
         var trim = try self.db.prepare("DELETE FROM messages WHERE session_id=?1 AND seq>=?2");
         defer trim.deinit();
         try trim.bindText(1, w.meta.id);
@@ -274,6 +294,11 @@ pub const Store = struct {
                 try insert.bindText(4, body);
                 try insert.run();
             }
+        }
+        if (w.prompt_history) |entries| {
+            var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer arena_state.deinit();
+            try self.setPromptHistory(arena_state.allocator(), w.meta.id, entries);
         }
         try self.db.commit();
     }

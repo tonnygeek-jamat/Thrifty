@@ -1016,7 +1016,10 @@ pub fn composeVisibleInputRows(
     var remaining_cells: usize = 0;
     var omitted_positive_unit = false;
 
-    var it = visual_layout.iterator(source);
+    var it = if (window.first_row > 0 and window.first_row_raw_start != null)
+        visual_layout.iteratorAtRow(source, window.first_row, window.first_row_raw_start.?)
+    else
+        visual_layout.iterator(source);
     while (it.next()) |event| switch (event) {
         .unit => |unit| {
             if (unit.row_index < window.first_row) continue;

@@ -102,8 +102,12 @@ pub fn buildQueryView(
     state: state_mod.State,
 ) ![]const std.json.Value {
     if (!state.active()) return messages;
-    const cut = @min(state.first_kept, messages.len);
+    var cut = @min(state.first_kept, messages.len);
     if (cut == 0) return messages;
+    // Ningún proveedor acepta un `tool` / `function_call_output` huérfano
+    // justo después del mensaje de resumen: si una sesión restaurada o
+    // desplazada cayó en medio de resultados, avanza al siguiente paso válido.
+    while (cut < messages.len and slice.roleOf(messages[cut]) == .tool) : (cut += 1) {}
 
     const block = try summaryBlock(alloc, state.summary);
     // La cabeza (system prompt) no entra en el corte: se reenvía literal.

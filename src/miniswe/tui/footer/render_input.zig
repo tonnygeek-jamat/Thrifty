@@ -46,6 +46,7 @@ const render_request = @import("../render_request.zig");
 const transcript_runtime = @import("../transcript/runtime.zig");
 const interaction_state = @import("interaction_state.zig");
 const queue_panel = @import("queue_panel.zig");
+const todo_panel = @import("todo_panel.zig");
 
 const activity_overlay = render_engine.activity_overlay;
 const StreamState = types.StreamState;
@@ -97,6 +98,8 @@ pub const ModelMenuProjection = struct {
     load_state: model_cache_runtime.ModelMenuLoadState = .loading,
     catalog_state: model_cache_runtime.ModelMenuCatalogState = .{},
     items: []const model_cache_runtime.ModelMenuItem = &.{},
+    actual_indices: []const u32 = &.{},
+    index_ready: bool = false,
     provider_index: usize = 0,
     selected_index: usize = 0,
     window_start: usize = 0,
@@ -107,10 +110,17 @@ pub const ModelMenuProjection = struct {
     }
 
     pub fn filteredItemCount(self: ModelMenuProjection) usize {
+        if (self.index_ready) return self.actual_indices.len;
         return model_cache_runtime.modelMenuFilteredItemCount(self.items, self.providerFilter(), self.query);
     }
 
     pub fn itemAt(self: ModelMenuProjection, display_index: usize) ?*const model_cache_runtime.ModelMenuItem {
+        if (self.index_ready) {
+            if (display_index >= self.actual_indices.len) return null;
+            const actual: usize = self.actual_indices[display_index];
+            if (actual >= self.items.len) return null;
+            return &self.items[actual];
+        }
         return model_cache_runtime.modelMenuItemAt(self.items, self.providerFilter(), self.query, display_index);
     }
 };
@@ -233,6 +243,8 @@ pub const SessionMenuProjection = struct {
     active: bool = false,
     load_state: session_catalog.LoadState = .loading,
     summaries: []const session_store.SessionSummary = &.{},
+    actual_indices: []const u32 = &.{},
+    index_ready: bool = false,
     has_more: bool = false,
     loading_more: bool = false,
     scope: session_catalog.Scope = .current_workspace,
@@ -243,6 +255,7 @@ pub const SessionMenuProjection = struct {
     selection_failure: ?session_catalog.ResumeFailure = null,
 
     pub fn filteredItemCount(self: SessionMenuProjection) usize {
+        if (self.index_ready) return self.actual_indices.len;
         return session_catalog.filteredCount(self.summaries, self.query);
     }
 
@@ -255,6 +268,12 @@ pub const SessionMenuProjection = struct {
     }
 
     pub fn itemAt(self: SessionMenuProjection, display_index: usize) ?*const session_store.SessionSummary {
+        if (self.index_ready) {
+            if (display_index >= self.actual_indices.len) return null;
+            const actual: usize = self.actual_indices[display_index];
+            if (actual >= self.summaries.len) return null;
+            return &self.summaries[actual];
+        }
         return session_catalog.summaryAt(self.summaries, self.query, display_index);
     }
 };
@@ -444,6 +463,8 @@ pub const RenderContext = struct {
     /// Thrifty: la cola se pinta como panel (título, números y teclas) en
     /// vez de las filas sueltas de fx. null = filas de fx.
     queue_panel: ?queue_panel.View = null,
+    /// Thrifty: checklist vivo de `todo_write` sobre el composer.
+    todo_panel: ?todo_panel.View = null,
     fast_indicator_active: bool = false,
     effort: types.ReasoningEffort = .auto,
     model_supports_effort: bool = false,
@@ -621,11 +642,29 @@ pub fn steeringBannerRowsForMessages(
 }
 
 pub fn steeringBannerRows(ctx: RenderContext, width: u16) u16 {
+    const todo_rows: u16 = if (ctx.todo_panel) |tv| todo_panel.contentRows(tv.items) else 0;
     if (ctx.queue_panel != null) {
-        const rows = queue_panel.contentRows(ctx.steering_messages, width);
+        const q_rows = queue_panel.contentRows(ctx.steering_messages, width);
+        if (todo_rows > 0 and q_rows > 0) {
+            return todo_rows +| q_rows +| 1 +| todo_panel.top_gap_rows +| steering_composer_gap_rows;
+        }
+        if (todo_rows > 0) {
+            return todo_rows +| todo_panel.top_gap_rows +| steering_composer_gap_rows;
+        }
         // Una fila de aire arriba (la separa de la fila de actividad) y otra
         // abajo (del composer).
-        return if (rows == 0) 0 else rows +| queue_panel.top_gap_rows +| steering_composer_gap_rows;
+        return if (q_rows == 0) 0 else q_rows +| queue_panel.top_gap_rows +| steering_composer_gap_rows;
+    }
+    if (todo_rows > 0) {
+        const legacy_steering = steeringBannerRowsForMessages(
+            ctx.steering_messages,
+            ctx.steering_waits_for_boundary,
+            width,
+        );
+        if (legacy_steering > 0) {
+            return todo_rows +| 1 +| todo_panel.top_gap_rows +| legacy_steering;
+        }
+        return todo_rows +| todo_panel.top_gap_rows +| steering_composer_gap_rows;
     }
     return steeringBannerRowsForMessages(
         ctx.steering_messages,

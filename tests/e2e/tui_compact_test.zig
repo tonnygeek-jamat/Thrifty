@@ -9,8 +9,8 @@
 //! 1. `/compact` manual sobre un historial grande.
 //! 2. El proveedor responde 413 (contexto desbordado): la app compacta en modo
 //!    emergencia y reintenta el turno en vez de morir.
-//! 3. La regla de la orden manual: por debajo de 50K `/compact` lo dice; por
-//!    encima compacta aunque no se conozca la ventana del modelo.
+//! 3. La orden manual `/compact`: compacta sin piso artificial (también por
+//!    debajo de 50K) y vuelve a compactar sin conocer la ventana del modelo.
 //! 4. Un turno largo (26 pasos de herramienta, ningún mensaje nuevo del
 //!    usuario) cruza el umbral dos veces: la segunda pasada parte de un corte
 //!    a mitad de turno y tiene que compactar igual (sesión fvq5rr77: «no hay
@@ -417,7 +417,7 @@ test "e2e: un 413 del proveedor compacta y reintenta el turno" {
 
 // ---------- La regla del usuario en el binario real ----------
 
-test "e2e: /compact dice la regla por debajo de 50K y compacta por encima sin conocer la ventana" {
+test "e2e: /compact compacta por debajo de 50K y recompacta después sin conocer la ventana" {
     if (!supports_pty) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -426,16 +426,17 @@ test "e2e: /compact dice la regla por debajo de 50K y compacta por encima sin co
     defer threaded.deinit();
 
     const result = try runScenarioWith(alloc, &threaded, 18473, 0, &.{
-        // El proveedor midió 30K: la orden manual todavía no aplica.
+        // El proveedor midió 30K: `/compact` manual funciona sin rechazo ni error.
         .{ .text = "hola\r", .expect = "FIN-DE-RESPUESTA" },
-        .{ .text = "/compact\r", .expect = "a partir de 50K" },
-        // Segundo turno: 60K medidos. Ahora sí, y sin ventana conocida.
-        .{ .text = "sigue\r", .expect = "FIN-DE-RESPUESTA" },
         .{ .text = "/compact\r", .expect = "compactado ×1" },
+        // Segundo turno: recompacta limpio sin conocer la ventana.
+        .{ .text = "sigue\r", .expect = "FIN-DE-RESPUESTA" },
+        .{ .text = "/compact\r", .expect = "compactado ×2" },
     }, .{ .config = NO_WINDOW_CONFIG, .rule_mode = "manual" });
     const captured = result.output;
     try std.testing.expect(std.mem.indexOf(u8, captured, "ventana de contexto desconocida") == null);
     try std.testing.expect(std.mem.indexOf(u8, captured, "no hay frontera") == null);
+    try std.testing.expect(std.mem.indexOf(u8, captured, "Compaction failed") == null);
     // El resumen lo escribió el modelo (la petición de resumen llegó al servidor).
     try std.testing.expect(std.mem.indexOf(u8, result.requests, "\"summary\": true") != null);
 }

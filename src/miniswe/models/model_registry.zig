@@ -16,10 +16,14 @@
 //!   .zai      → open.bigmodel.cn/api/coding/paas/v4 (GLM_API_KEY)
 //!   .kimi     → api.kimi.com/coding/v1 (KIMI_API_KEY)
 //!   .deepseek → api.deepseek.com/v1 (DEEPSEEK_API_KEY)
+//!   .vertex   → Vertex AI pay per use, endpoint OpenAI-compatible del
+//!               proyecto (`…/endpoints/openapi`), con token OAuth del service
+//!               account (vertex_auth.zig). Ids `vertex/<modelo>`; el body
+//!               lleva `google/<modelo>`.
 const std = @import("std");
 const response_guard = @import("response_guard.zig");
 
-pub const Route = enum { cliproxy, zai, kimi, deepseek };
+pub const Route = enum { cliproxy, zai, kimi, deepseek, vertex };
 
 /// Motivo de un fallo REAL, clasificado desde la respuesta del gateway.
 pub const Health = enum {
@@ -186,6 +190,23 @@ pub const entries = [_]Entry{
     .{ .id = "gemini-4-hydrogen-tiered-high", .route = .cliproxy, .context_window = 1048576, .max_output = 262144, .vision = true, .supports_web_search = true, .efforts = &.{ "low", "medium", "high" } },
     .{ .id = "gemini-4-hydrogen-tiered-xhigh", .route = .cliproxy, .context_window = 1048576, .max_output = 262144, .vision = true, .supports_web_search = true, .efforts = &.{ "low", "medium", "high", "extra" } },
     .{ .id = "gemini-4-hydrogen-sonar", .route = .cliproxy, .context_window = 1048576, .max_output = 65536, .vision = true, .supports_web_search = true, .efforts = &.{ "low", "medium", "high" } },
+    // Gemini 4 Neon / Carbon por CLIProxy (antigravity): el gateway expone el
+    // esfuerzo EN EL ID (hoy solo neon-xhigh y carbon-high, ver /v1/models).
+    // Niveles oficiales de Google: Neon low|medium|high|xhigh, Carbon
+    // low|medium|high (test_srt ADR-225). Sin cifra pública de ventana: la de
+    // la familia Gemini 4 (1M) y la salida máxima del gateway (64K).
+    .{ .id = "cliproxy/gemini-4-neon-xhigh", .route = .cliproxy, .context_window = 1048576, .max_output = 65536, .vision = true, .supports_web_search = true, .note = "Gemini 4 Neon por CLIProxy (antigravity)", .efforts = &.{} },
+    .{ .id = "cliproxy/gemini-4-carbon-high", .route = .cliproxy, .context_window = 1048576, .max_output = 65536, .vision = true, .supports_web_search = true, .note = "Gemini 4 Carbon por CLIProxy (antigravity)", .efforts = &.{} },
+    // Gemini 4 Neon / Carbon por Vertex AI, pay per use (cuenta tonnygeek,
+    // service account de test_srt). Niveles OFICIALES de thinking_level
+    // (cloud.google.com/vertex-ai/generative-ai/docs/thinking y
+    // ai.google.dev/gemini-api/docs/thinking, 2026-11-24): Neon
+    // low|medium|high|xhigh (default high), Carbon low|medium|high (default
+    // medium; xhigh da «Thinking level is unsupported»). Viajan como
+    // thinking_level nativo (vertexThinkingLevel en litellm.zig): el campo
+    // OpenAI reasoning_effort de Vertex rechaza `xhigh`. Vision verificada.
+    .{ .id = "vertex/gemini-4-neon", .route = .vertex, .context_window = 1048576, .max_output = 65536, .vision = true, .note = "Vertex AI · pay per use", .efforts = &.{ "low", "medium", "high", "xhigh" } },
+    .{ .id = "vertex/gemini-4-carbon", .route = .vertex, .context_window = 1048576, .max_output = 65536, .vision = true, .note = "Vertex AI · pay per use", .efforts = &.{ "low", "medium", "high" } },
     // zai
     .{ .id = "glm-4.5", .route = .zai, .context_window = 131072, .max_output = 98304, .vision = false, .efforts = &.{} },
     // zai

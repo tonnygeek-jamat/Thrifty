@@ -13,6 +13,8 @@ const c = struct {
     extern "sqlite3" fn sqlite3_exec(db: *Handle, sql: [*:0]const u8, callback: ?*const anyopaque, arg: ?*anyopaque, errmsg: ?*?[*:0]u8) c_int;
     extern "sqlite3" fn sqlite3_errmsg(db: *Handle) [*:0]const u8;
     extern "sqlite3" fn sqlite3_busy_timeout(db: *Handle, ms: c_int) c_int;
+    extern "sqlite3" fn sqlite3_get_autocommit(db: *Handle) c_int;
+    extern "sqlite3" fn sqlite3_sleep(ms: c_int) c_int;
     extern "sqlite3" fn sqlite3_prepare_v2(db: *Handle, sql: [*]const u8, len: c_int, stmt: *?*Statement, tail: ?*?[*]const u8) c_int;
     extern "sqlite3" fn sqlite3_finalize(stmt: *Statement) c_int;
     extern "sqlite3" fn sqlite3_reset(stmt: *Statement) c_int;
@@ -28,6 +30,9 @@ const c = struct {
 };
 
 const ok: c_int = 0;
+const busy: c_int = 5;
+const locked: c_int = 6;
+const full: c_int = 13;
 const row: c_int = 100;
 const done: c_int = 101;
 const open_readwrite: c_int = 0x00000002;
@@ -38,7 +43,18 @@ const column_null: c_int = 5;
 /// llamador puede soltar su buffer en cuanto quiera.
 const transient: ?*const anyopaque = @ptrFromInt(std.math.maxInt(usize));
 
-pub const Error = error{ SqliteOpen, SqliteExec, SqlitePrepare, SqliteBind, SqliteStep };
+const lock_retry_delays_ms = [_]c_int{ 10, 25, 50, 100, 150, 200, 250, 300 };
+
+fn isTransientLockRc(rc: c_int) bool {
+    const base = rc & 0xff;
+    return base == busy or base == locked;
+}
+
+fn isFullRc(rc: c_int) bool {
+    return (rc & 0xff) == full;
+}
+
+pub const Error = error{ SqliteOpen, SqliteExec, SqlitePrepare, SqliteBind, SqliteStep, SqliteFull };
 
 pub const Db = struct {
     handle: *c.Handle,
@@ -68,23 +84,52 @@ pub const Db = struct {
 
     /// Ejecuta uno o varios statements sin resultados (DDL, pragmas, BEGIN).
     pub fn exec(self: Db, sql: [:0]const u8) Error!void {
-        if (c.sqlite3_exec(self.handle, sql.ptr, null, null, null) != ok) return error.SqliteExec;
+        var attempt: usize = 0;
+        while (true) {
+            const rc = c.sqlite3_exec(self.handle, sql.ptr, null, null, null);
+            if (rc == ok) return;
+            if (isTransientLockRc(rc) and attempt < lock_retry_delays_ms.len) {
+                _ = c.sqlite3_sleep(lock_retry_delays_ms[attempt]);
+                attempt += 1;
+                continue;
+            }
+            if (isFullRc(rc)) return error.SqliteFull;
+            return error.SqliteExec;
+        }
     }
 
     pub fn prepare(self: Db, sql: []const u8) Error!Stmt {
         if (sql.len > std.math.maxInt(c_int)) return error.SqlitePrepare;
-        var stmt: ?*c.Statement = null;
-        if (c.sqlite3_prepare_v2(self.handle, sql.ptr, @intCast(sql.len), &stmt, null) != ok) return error.SqlitePrepare;
-        return .{ .handle = stmt orelse return error.SqlitePrepare };
+        var attempt: usize = 0;
+        while (true) {
+            var stmt: ?*c.Statement = null;
+            const rc = c.sqlite3_prepare_v2(self.handle, sql.ptr, @intCast(sql.len), &stmt, null);
+            if (rc == ok) return .{ .handle = stmt orelse return error.SqlitePrepare };
+            if (stmt) |s| _ = c.sqlite3_finalize(s);
+            if (isTransientLockRc(rc) and attempt < lock_retry_delays_ms.len) {
+                _ = c.sqlite3_sleep(lock_retry_delays_ms[attempt]);
+                attempt += 1;
+                continue;
+            }
+            return error.SqlitePrepare;
+        }
+    }
+
+    pub fn inTransaction(self: Db) bool {
+        return c.sqlite3_get_autocommit(self.handle) == 0;
     }
 
     /// BEGIN IMMEDIATE: toma el candado de escritura al empezar, así dos
     /// terminales que guardan a la vez se turnan en vez de chocar a medias.
+    /// Si una operación previa dejó una transacción abierta por un fallo de E/S
+    /// o disco lleno, se revierte antes de abrir la nueva.
     pub fn begin(self: Db) Error!void {
+        if (self.inTransaction()) self.rollback();
         try self.exec("BEGIN IMMEDIATE");
     }
 
     pub fn beginDeferred(self: Db) Error!void {
+        if (self.inTransaction()) self.rollback();
         try self.exec("BEGIN DEFERRED");
     }
 
@@ -93,7 +138,8 @@ pub const Db = struct {
     }
 
     pub fn rollback(self: Db) void {
-        self.exec("ROLLBACK") catch {};
+        if (!self.inTransaction()) return;
+        _ = c.sqlite3_exec(self.handle, "ROLLBACK", null, null, null);
     }
 
     /// Valor entero de un pragma o de una consulta de una sola celda.
@@ -139,11 +185,23 @@ pub const Stmt = struct {
 
     /// true = hay una fila para leer; false = terminó.
     pub fn step(self: *Stmt) Error!bool {
-        return switch (c.sqlite3_step(self.handle)) {
-            row => true,
-            done => false,
-            else => error.SqliteStep,
-        };
+        var attempt: usize = 0;
+        while (true) {
+            const rc = c.sqlite3_step(self.handle);
+            switch (rc) {
+                row => return true,
+                done => return false,
+                else => {
+                    if (isTransientLockRc(rc) and attempt < lock_retry_delays_ms.len) {
+                        _ = c.sqlite3_sleep(lock_retry_delays_ms[attempt]);
+                        attempt += 1;
+                        continue;
+                    }
+                    if (isFullRc(rc)) return error.SqliteFull;
+                    return error.SqliteStep;
+                },
+            }
+        }
     }
 
     /// Ejecuta un statement sin filas de resultado y lo deja listo para reusar.

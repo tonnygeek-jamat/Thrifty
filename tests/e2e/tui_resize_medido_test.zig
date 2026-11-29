@@ -136,7 +136,7 @@ fn send(master: std.posix.fd_t, bytes: []const u8) void {
 fn isBandRow(line: []const u8) bool {
     const t = std.mem.trim(u8, line, " ");
     return std.mem.startsWith(u8, t, "──────────────────────────────") or std.mem.eql(u8, t, "┃") or
-        std.mem.startsWith(u8, t, "ask ·") or std.mem.indexOf(u8, t, "esc to interrupt") != null or
+        (std.mem.startsWith(u8, t, "ask ·") or std.mem.startsWith(u8, t, "full access ·")) or std.mem.indexOf(u8, t, "esc to interrupt") != null or
         std.mem.indexOf(u8, t, "Terminal too small") != null;
 }
 
@@ -239,7 +239,7 @@ const Session = struct {
 
         const slave_file = std.Io.File{ .handle = slave, .flags = .{ .nonblocking = false } };
         const child = try std.process.spawn(io, .{
-            .argv = &.{ try std.fmt.allocPrint(alloc, "{s}/zig-out/bin/mini-tui", .{repo}), "--model", "openai/fake" },
+            .argv = &.{ try std.fmt.allocPrint(alloc, "{s}/zig-out/bin/mini-tui", .{repo}), "--no-yolo", "--model", "openai/fake" },
             .environ_map = &env,
             .cwd = .{ .path = dir },
             .stdin = .{ .file = slave_file },
