@@ -9,52 +9,51 @@
 
 # Thrifty
 
-### Un agente de programación para la terminal, escrito 100 % en Zig.
+### A terminal coding agent, written 100% in Zig.
 
-**Nativo · un solo binario · multiproveedor · pensado para gastar pocos tokens y aprovechar el caché**
+**Native · one binary · multi-provider · built to spend few tokens and make the most of the cache**
 
 [![Zig](https://img.shields.io/badge/Zig-0.17.0-F7A41D?logo=zig&logoColor=white)](https://ziglang.org)
-[![Versión](https://img.shields.io/badge/versi%C3%B3n-2.4.6-6E56CF)](#)
-[![Plataformas](https://img.shields.io/badge/plataformas-macOS%20%C2%B7%20Linux-2EA44F)](#-instalación)
-[![Contratos](https://img.shields.io/badge/contratos-787-0A7EA4)](#-pruebas-desarrollo-guiado-por-contratos)
-[![Arranque](https://img.shields.io/badge/arranque-7%20ms%20%2861%C3%97%20m%C3%A1s%20r%C3%A1pido%29-E11D48)](#-rendimiento-zig-frente-al-original-en-python)
-[![Líneas de Zig](https://img.shields.io/badge/Zig-~287k%20l%C3%ADneas-F7A41D)](#-el-proyecto-en-números)
-[![Dependencias](https://img.shields.io/badge/dependencias-libc%20%2B%20sqlite3-lightgrey)](#-instalación)
-[![Basado en](https://img.shields.io/badge/n%C3%BAcleo-port%20de%20mini--swe--agent-black)](https://github.com/SWE-agent/mini-swe-agent)
+[![Version](https://img.shields.io/badge/version-2.4.6-6E56CF)](#)
+[![Platforms](https://img.shields.io/badge/platforms-macOS%20%C2%B7%20Linux-2EA44F)](#-installation)
+[![Contracts](https://img.shields.io/badge/contracts-787-0A7EA4)](#-tests-contract-driven-development)
+[![Startup](https://img.shields.io/badge/startup-7%20ms%20%2861%C3%97%20faster%29-E11D48)](#-performance-zig-vs-the-python-original)
+[![Lines of Zig](https://img.shields.io/badge/Zig-~287k%20lines-F7A41D)](#-the-project-in-numbers)
+[![Dependencies](https://img.shields.io/badge/dependencies-libc%20%2B%20sqlite3-lightgrey)](#-installation)
+[![Based on](https://img.shields.io/badge/core-mini--swe--agent%20port-black)](https://github.com/SWE-agent/mini-swe-agent)
 
-[Qué es](#-qué-es-thrifty) ·
-[Características](#-características) ·
-[Rendimiento](#-rendimiento-zig-frente-al-original-en-python) ·
-[Arquitectura](#-arquitectura) ·
-[Grepy](#-grepy-búsqueda-de-código-unificada) ·
-[Instalación](#-instalación) ·
-[Uso](#-uso) ·
-[Pruebas](#-pruebas-desarrollo-guiado-por-contratos) ·
-[English](#-english-summary)
+[What it is](#-what-is-thrifty) ·
+[Features](#-features) ·
+[Performance](#-performance-zig-vs-the-python-original) ·
+[Architecture](#-architecture) ·
+[Grepy](#-grepy-unified-code-search) ·
+[Installation](#-installation) ·
+[Usage](#-usage) ·
+[Tests](#-tests-contract-driven-development)
 
 </div>
 
 ---
 
-## 🧭 ¿Qué es Thrifty?
+## 🧭 What is Thrifty?
 
-**Thrifty** (en inglés, *ahorrativo*) es un agente de programación que vive en tu terminal: lee tu repositorio, ejecuta comandos, edita archivos y comprueba sus cambios con tus propios tests, todo dentro de una interfaz de texto rica y rápida.
+**Thrifty** is a coding agent that lives in your terminal. It reads your repository, runs commands, edits files and checks its own changes against your tests, all inside a fast, rich text interface.
 
-Tiene dos capas:
+It has two layers:
 
-1. **Un port completo de [mini-swe-agent](https://github.com/SWE-agent/mini-swe-agent) a Zig.** Es el agente minimalista del equipo de SWE-agent, el que se usa para medir modelos en SWE-bench. Conserva el mismo bucle de agente, las configuraciones YAML, las plantillas tipo Jinja, los entornos (local, Docker, Singularity, bubblewrap), los CLI `mini` / `mini-extra` y los runners de **SWE-bench** y **ProgramBench**. Sin Python ni intérprete: un binario nativo.
-2. **Una TUI completa encima de ese agente.** Agrega búsqueda de código semántica y por grafo (**Grepy**), subagentes en paralelo, modo plan, objetivos autónomos, compactación de contexto, sesiones persistentes en SQLite, `/revert`, sandbox del sistema operativo, terminales PTY persistentes, LSP, imágenes y más de 100 modelos de 10+ proveedores.
+1. **A complete port of [mini-swe-agent](https://github.com/SWE-agent/mini-swe-agent) to Zig.** mini-swe-agent is the minimal agent from the SWE-agent team, the one used to benchmark models on SWE-bench. Thrifty keeps the same agent loop, YAML configs, Jinja-style templates, environments (local, Docker, Singularity, bubblewrap), the `mini` / `mini-extra` CLIs and the **SWE-bench** and **ProgramBench** runners. No Python, no interpreter: one native binary.
+2. **A full TUI on top of that agent.** It adds semantic and call-graph code search (**Grepy**), parallel subagents, plan mode, autonomous goals, context compaction, persistent SQLite sessions, `/revert`, an OS sandbox, persistent PTY terminals, LSP, images and 100+ models from 10+ providers.
 
-El nombre viene de su principio de diseño: **no desperdiciar tokens**. El prefijo del prompt se mantiene idéntico byte a byte entre llamadas para acertar en el KV-cache, el footer muestra en vivo el porcentaje de caché, Gemini usa caché explícito, Grepy devuelve resultados compactos (un radio de impacto de ~1 KB en vez de volcar 20 KB de código) y cada cambio en la descripción de una herramienta se mide con modelos reales antes de adoptarse.
+The name comes from its design principle: **don't waste tokens**. The prompt prefix stays byte-for-byte identical between calls so it hits the KV cache, the footer shows the cache hit rate live, Gemini uses explicit caching, Grepy returns compact results (a ~1 KB impact radius instead of dumping 20 KB of code), and every change to a tool description is measured against real models before it ships.
 
-> **En tres datos:** el CLI `mini` en Zig arranca en **7 ms** frente a 431 ms del original en Python (**61× más rápido**) y usa **24× menos memoria**. El binario diario `thrifty` pesa **6,2 MB** y solo enlaza libc y libsqlite3. Y todo está cubierto por **787 contratos** de prueba, muchos de ellos contra el binario real dentro de un PTY o de un tmux de verdad.
+> **At a glance:** the Zig `mini` CLI starts in **7 ms** versus 431 ms for the Python original (**61× faster**) and uses **24× less memory**. The daily `thrifty` binary is **6.2 MB** and links only libc and libsqlite3. Everything is covered by **787 test contracts**, many of them run against the real binary inside a PTY or a real tmux.
 
-### Así se ve (captura del binario dentro de tmux, con la ruta anonimizada)
+### What it looks like (the binary inside tmux, path anonymized)
 
 ```text
    ▐▌      𝒕hrifty v2.4.6 · full access
 ▗▄████▄▖   ◆ gemini-4-hydrogen
-██ ██ ██   ~/proyectos/mi-app · ⎇ main
+██ ██ ██   ~/projects/my-app · ⎇ main
 ▝▀█▄▄█▀▘   Run /help for commands · /model · /theme · @files
 ────────────────────────────────────────────────────────────────────────────────────────
 ┃ /
@@ -70,189 +69,189 @@ Results 42 · type to filter                                                    
 ↑↓ navigate     enter use     esc close
 ```
 
-La TUI trabaja **en línea** (no ocupa la pantalla alterna): la conversación queda en el scrollback nativo de tu terminal y puedes seguir usando la búsqueda y el scroll de siempre. Se probó en tmux, iTerm2, Ghostty y terminales desconocidos, con soporte del protocolo de teclado de Kitty, detección por `XTVERSION` y manejo de cambios de tamaño a mitad de un turno.
+The TUI runs **inline**: it doesn't take over the alternate screen, so the conversation stays in your terminal's native scrollback and search and scrolling keep working as usual. It is tested on tmux, iTerm2, Ghostty and unknown terminals, with support for the Kitty keyboard protocol, `XTVERSION` detection and resizes in the middle of a turn.
 
 ---
 
-## ✨ Características
+## ✨ Features
 
-| | Característica | Qué hace |
+| | Feature | What it does |
 |---|---|---|
-| ⚡ | **Nativo en Zig** | Un binario `ReleaseSafe` sin runtime. Solo enlaza libc y libsqlite3. No usa paquetes de Zig externos (no hay `build.zig.zon`). |
-| 🔎 | **Grepy** | Un buscador para el modelo con cinco modos: `exact` (ripgrep), `filename`, `concept` (búsqueda semántica), `graph` (callers, callees, impacto) y `auto`. Indexa en segundo plano y se instala solo. |
-| 🧵 | **Multitarea** | Las llamadas a Grepy y los comandos bash de solo lectura de un mismo paso se ejecutan en paralelo (hasta 8 a la vez). Cada escritura va sola y en orden, y funciona como barrera. |
-| 🤖 | **Subagentes** | `spawn` (contexto limpio), `fork` (hereda el contexto del padre y aprovecha su KV-cache), fan-out paralelo, background y `send_message` para continuarlos. Tienen un inspector en vivo con `Ctrl+G`. |
-| 🗺️ | **Modo plan** | `/plan`: explora en solo lectura, pregunta con opciones (`ask_user_question`) y pide aprobar el plan (`exit_plan_mode`) antes de tocar nada. |
-| 🎯 | **Objetivos y Ralph** | `/goal` hace rondas autónomas hasta cumplir los criterios. `/ralph` hace rondas que empiezan con el contexto 100 % limpio y se pasan un *handoff* estructurado. |
-| 🧠 | **Compactación** | Automática al pasar los 300K tokens (conserva ~100K literales) y manual con `/compact` (conserva ~20K). Los turnos recientes no se parafrasean y los originales se pueden buscar con `/records`. |
-| 💾 | **Sesiones** | Cada paso se guarda en SQLite (`~/.thrifty/sessions/sessions.db`) desde un worker en segundo plano. Hay `-c`, `-r`, `/resume`, exportación a Markdown/JSON y poda. |
-| ↩️ | **`/revert`** | Un diario de ediciones deshace los cambios a archivos del último turno, incluidos los de `run_code` y los de `worktree apply`. |
-| 🛡️ | **Seguridad** | Modo `--no-yolo` con tarjeta de aprobación para comandos destructivos, más un sandbox de SO opcional (`--sandbox`: Seatbelt en macOS, bubblewrap en Linux). |
-| 🌳 | **Worktrees** | Copias aisladas en `.thrifty/worktrees/<slug>` con `diff` y `apply`. Los subagentes paralelos pueden editar cada uno en la suya sin pisarse. |
-| 🖥️ | **Terminales y jobs** | Terminales PTY persistentes (REPLs, depuradores, `cd`/`export` que se conservan) y procesos en segundo plano (`bg_job`, `/jobs`) que avisan al terminar. |
-| 🧩 | **Skills** | Detecta archivos `SKILL.md` del proyecto y globales (`~/.agents/skills`, `~/.claude/skills`, `~/.thrifty/skills`) y los carga solo cuando hacen falta. |
-| 🔬 | **LSP y PTC** | `lsp_query` da definición, referencias, implementaciones y hover. `run_code` ejecuta un script Python con un SDK `thrifty` para cruzar muchos archivos en un solo paso. |
-| 🖼️ | **Imágenes** | Puedes pegar imágenes con `Ctrl+V` o usar `/image ruta.png`, y el modelo tiene `read_image`. El catálogo sabe qué modelos aceptan visión. |
-| 🌐 | **Multiproveedor** | 114 modelos en el catálogo y rutas por prefijo para OpenRouter, Gemini, Vertex AI, DeepSeek, Groq, Mistral, xAI, Moonshot/Kimi, z.ai (GLM), Anthropic, OpenAI y cualquier endpoint compatible con OpenAI, incluidos modelos locales. |
-| 📊 | **Costos y caché** | `/usage` muestra costo, tokens y aciertos de caché. `/limits` controla los pasos y el costo. El footer separa los tokens cacheados, los no cacheados y los de salida. |
-| 🔁 | **Resiliencia** | Si el proveedor falla de forma transitoria (timeout, conexión, 5xx), el paso se reintenta solo durante hasta 8 horas, con esperas crecientes. `Esc` lo cancela. |
-| 🎨 | **Temas** | `dark`, `aurora`, `tokyo`, `amber`, `light` y `auto` (lee el fondo del terminal con OSC 11). |
-| 🧪 | **787 contratos** | Pruebas unitarias, de integración y end-to-end contra el binario real (PTY, tmux real, servidores HTTP falsos, disco lleno simulado). |
+| ⚡ | **Native Zig** | A `ReleaseSafe` binary with no runtime. It links only libc and libsqlite3 and uses no external Zig packages (there is no `build.zig.zon`). |
+| 🔎 | **Grepy** | One search tool for the model with five modes: `exact` (ripgrep), `filename`, `concept` (semantic search), `graph` (callers, callees, impact) and `auto`. It indexes in the background and installs itself. |
+| 🧵 | **Multitasking** | Grepy calls and read-only bash commands in the same step run in parallel (up to 8 at a time). Each write runs alone and in order, acting as a barrier. |
+| 🤖 | **Subagents** | `spawn` (clean context), `fork` (inherits the parent's context and reuses its KV cache), parallel fan-out, background runs and `send_message` to continue them. Live inspector with `Ctrl+G`. |
+| 🗺️ | **Plan mode** | `/plan` explores read-only, asks multiple-choice questions (`ask_user_question`) and asks you to approve the plan (`exit_plan_mode`) before touching anything. |
+| 🎯 | **Goals and Ralph** | `/goal` runs autonomous rounds until the criteria are met. `/ralph` runs rounds that each start with a 100% clean context and pass along a structured *handoff*. |
+| 🧠 | **Compaction** | Automatic past 300K tokens (keeps ~100K verbatim) and manual with `/compact` (keeps ~20K). Recent turns are never paraphrased, and the originals stay searchable with `/records`. |
+| 💾 | **Sessions** | Every step is saved to SQLite (`~/.thrifty/sessions/sessions.db`) by a background worker. Includes `-c`, `-r`, `/resume`, Markdown/JSON export and pruning. |
+| ↩️ | **`/revert`** | An edit journal undoes the last turn's file changes, including the ones made by `run_code` and `worktree apply`. |
+| 🛡️ | **Safety** | `--no-yolo` mode with an approval card for destructive commands, plus an optional OS sandbox (`--sandbox`: Seatbelt on macOS, bubblewrap on Linux). |
+| 🌳 | **Worktrees** | Isolated copies in `.thrifty/worktrees/<slug>` with `diff` and `apply`. Parallel subagents can each edit in their own copy without stepping on each other. |
+| 🖥️ | **Terminals and jobs** | Persistent PTY terminals (REPLs, debuggers, `cd`/`export` that stick) and background processes (`bg_job`, `/jobs`) that notify you when they finish. |
+| 🧩 | **Skills** | Discovers project and global `SKILL.md` files (`~/.agents/skills`, `~/.claude/skills`, `~/.thrifty/skills`) and loads them only when needed. |
+| 🔬 | **LSP and PTC** | `lsp_query` gives definitions, references, implementations and hover. `run_code` runs a Python script with a `thrifty` SDK to work across many files in a single step. |
+| 🖼️ | **Images** | Paste images with `Ctrl+V` or use `/image path.png`, and the model has `read_image`. The catalog knows which models accept vision. |
+| 🌐 | **Multi-provider** | 114 catalogued models and prefix routes for OpenRouter, Gemini, Vertex AI, DeepSeek, Groq, Mistral, xAI, Moonshot/Kimi, z.ai (GLM), Anthropic, OpenAI and any OpenAI-compatible endpoint, local models included. |
+| 📊 | **Cost and cache** | `/usage` shows cost, tokens and cache hits. `/limits` controls steps and cost. The footer splits cached, uncached and output tokens. |
+| 🔁 | **Resilience** | If the provider fails transiently (timeout, connection, 5xx), the step retries on its own for up to 8 hours with growing waits. `Esc` cancels it. |
+| 🎨 | **Themes** | `dark`, `aurora`, `tokyo`, `amber`, `light` and `auto` (reads the terminal background via OSC 11). |
+| 🧪 | **787 contracts** | Unit, integration and end-to-end tests against the real binary (PTY, real tmux, fake HTTP servers, simulated full disk). |
 
 ```mermaid
 mindmap
   root((Thrifty))
-    Agente
-      Port de mini-swe-agent
-      Bucle con herramientas
-      Multitarea paralela
-      Subagentes spawn y fork
-      Plan, Goal y Ralph
-    Contexto
+    Agent
+      Port of mini-swe-agent
+      Tool loop
+      Parallel multitasking
+      Spawn and fork subagents
+      Plan, Goal and Ralph
+    Context
       Grepy
-      Compactación
-      Caché de prompt
-      Sesiones en SQLite
-      Mapas de archivo
-    Seguridad
-      Aprobación de comandos
-      Sandbox de SO
-      Revert por turno
-      Worktrees aislados
+      Compaction
+      Prompt caching
+      SQLite sessions
+      File maps
+    Safety
+      Command approval
+      OS sandbox
+      Per-turn revert
+      Isolated worktrees
     Terminal
-      TUI en línea
-      Temas
+      Inline TUI
+      Themes
       Kitty, tmux, iTerm2, Ghostty
-      Imágenes y portapapeles
-    Modelos
-      114 en el catálogo
-      10+ proveedores
-      Vertex con OAuth
-      Endpoints locales
+      Images and clipboard
+    Models
+      114 in the catalog
+      10+ providers
+      Vertex with OAuth
+      Local endpoints
 ```
 
 ---
 
-## ⚡ Rendimiento: Zig frente al original en Python
+## ⚡ Performance: Zig vs. the Python original
 
-Medí el CLI `mini` de Thrifty (Zig, `ReleaseSafe`) contra `mini-swe-agent==2.4.6` instalado desde PyPI. Los dos mostraban su ayuda (`mini --help`) con la misma configuración global, vacía y aislada. Hice 2 corridas de calentamiento y 20 medidas.
+Thrifty's `mini` CLI (Zig, `ReleaseSafe`) was benchmarked against `mini-swe-agent==2.4.6` installed from PyPI. Both printed their help (`mini --help`) with the same empty, isolated global config, after 2 warm-up runs, over 20 measured runs.
 
-| Métrica | mini-swe-agent 2.4.6 (Python 3.12) | Thrifty `mini` (Zig) | Diferencia |
+| Metric | mini-swe-agent 2.4.6 (Python 3.12) | Thrifty `mini` (Zig) | Difference |
 |---|---|---|---|
-| Arranque, mediana | 431,5 ms | **7,1 ms** | **61× más rápido** |
-| Arranque, p95 | 577,1 ms | **10,3 ms** | 56× |
-| Memoria máxima (RSS) | 45,2 MiB | **1,9 MiB** | **24× menos** |
-| Tamaño instalado | 504 MB (venv con dependencias) | **2,5 MB** (un binario) | ~200× menos |
+| Startup, median | 431.5 ms | **7.1 ms** | **61× faster** |
+| Startup, p95 | 577.1 ms | **10.3 ms** | 56× |
+| Peak memory (RSS) | 45.2 MiB | **1.9 MiB** | **24× less** |
+| Install size | 504 MB (venv with dependencies) | **2.5 MB** (one binary) | ~200× smaller |
 
 ```mermaid
 %%{init: {"themeVariables": {"xyChart": {"plotColorPalette": "#E11D48"}}}}%%
 xychart-beta
-    title "Arranque de mini --help: mediana en ms (menos es mejor)"
+    title "mini --help startup: median in ms (lower is better)"
     x-axis ["mini-swe-agent (Python)", "Thrifty mini (Zig)"]
-    y-axis "milisegundos" 0 --> 500
+    y-axis "milliseconds" 0 --> 500
     bar [431.5, 7.1]
 ```
 
 ```mermaid
 %%{init: {"themeVariables": {"xyChart": {"plotColorPalette": "#0A7EA4"}}}}%%
 xychart-beta
-    title "Memoria máxima en MiB (menos es mejor)"
+    title "Peak memory in MiB (lower is better)"
     x-axis ["mini-swe-agent (Python)", "Thrifty mini (Zig)"]
     y-axis "MiB" 0 --> 50
     bar [45.2, 1.9]
 ```
 
-> **Condiciones:** Apple M5, 16 GB de RAM, macOS 26.4, diciembre de 2026. Esto mide el arranque y la memoria del proceso, no la velocidad del modelo, porque en una sesión real la mayor parte del tiempo es la respuesta del proveedor. Lo que cambia en el uso diario es que no hay que esperar a que arranque un intérprete, no hay un entorno de Python que mantener y el binario ocupa unos pocos megas.
+> **Setup:** Apple M5, 16 GB RAM, macOS 26.4, December 2026. This measures process startup and memory, not model speed: in a real session most of the time is spent waiting for the provider. What changes day to day is that there's no interpreter to wait for, no Python environment to maintain, and the binary is a few megabytes.
 
 ---
 
-## 🆚 Thrifty y mini-swe-agent
+## 🆚 Thrifty vs. mini-swe-agent
 
 | | mini-swe-agent (Python) | Thrifty (Zig) |
 |---|---|---|
-| Instalación | `pip` / `uv` con sus dependencias | Un binario: `mini` 2,5 MB · `thrifty` 6,2 MB |
-| Bucle del agente, `DefaultAgent` e `InteractiveAgent` | ✓ | ✓ port fiel |
-| Configuraciones YAML y plantillas | ✓ Jinja2 | ✓ subconjunto de Jinja propio, con contrato |
-| Entornos local, Docker, Singularity y bubblewrap | ✓ | ✓ |
-| `mini`, `mini-extra`, SWE-bench, ProgramBench e inspector | ✓ | ✓ mismos nombres, flags y versión |
-| Cliente de modelos | librería litellm | Cliente HTTP propio con la interfaz de litellm (chat y responses API, SSE) |
-| **Lo que agrega Thrifty** | | TUI en línea, Grepy, multitarea, subagentes, plan, goal, Ralph, compactación, sesiones en SQLite, `/revert`, sandbox de SO, worktrees, terminales PTY, LSP, PTC, imágenes, caché explícito de Gemini, catálogo de 114 modelos |
+| Installation | `pip` / `uv` with its dependencies | One binary: `mini` 2.5 MB · `thrifty` 6.2 MB |
+| Agent loop, `DefaultAgent` and `InteractiveAgent` | ✓ | ✓ faithful port |
+| YAML configs and templates | ✓ Jinja2 | ✓ own Jinja subset, covered by a contract |
+| Local, Docker, Singularity and bubblewrap environments | ✓ | ✓ |
+| `mini`, `mini-extra`, SWE-bench, ProgramBench and the inspector | ✓ | ✓ same names, flags and version |
+| Model client | the litellm library | Its own HTTP client with litellm's interface (chat and responses API, SSE) |
+| **What Thrifty adds** | | Inline TUI, Grepy, multitasking, subagents, plan, goal, Ralph, compaction, SQLite sessions, `/revert`, OS sandbox, worktrees, PTY terminals, LSP, PTC, images, explicit Gemini caching, a 114-model catalog |
 
 ---
 
-## 📈 El proyecto en números
+## 📈 The project in numbers
 
-| Métrica | Valor |
+| Metric | Value |
 |---|---|
-| Código Zig en `src/` | **~287 000 líneas** en 365 archivos |
-| Código de pruebas en `tests/` | **~156 000 líneas** en 795 archivos |
-| Contratos registrados en `build.zig` | **787** (309 unitarios · 239 de integración · 239 e2e) |
-| Herramientas que ve el modelo | **19** (`bash`, `Grepy` y 17 nativas) |
-| Comandos slash de la TUI | **29** |
-| Modelos en el catálogo | **114**, más rutas por prefijo |
-| Binario `thrifty` | **6,2 MB**, enlaza solo libSystem/libc y libsqlite3 |
-| Historial | **134 commits** en todas las ramas desde el 26-oct-2026 |
+| Zig code in `src/` | **~287,000 lines** in 365 files |
+| Test code in `tests/` | **~156,000 lines** in 795 files |
+| Contracts registered in `build.zig` | **787** (309 unit · 239 integration · 239 e2e) |
+| Tools the model sees | **19** (`bash`, `Grepy` and 17 native tools) |
+| TUI slash commands | **29** |
+| Catalogued models | **114**, plus prefix routes |
+| `thrifty` binary | **6.2 MB**, links only libSystem/libc and libsqlite3 |
+| History | **134 commits** across all branches since Oct 26, 2026 |
 
-### Dónde vive el código
+### Where the code lives
 
 ```mermaid
 pie showData
-    title Líneas de Zig por subsistema (src/)
+    title Lines of Zig by subsystem (src/)
     "TUI (render, input, transcript, footer…)" : 233981
-    "Núcleo del agente (herramientas, sesiones, sandbox…)" : 20017
-    "Modelos y proveedores" : 11156
+    "Agent core (tools, sessions, sandbox…)" : 20017
+    "Models and providers" : 11156
     "Grepy" : 10744
-    "AIDER (revisión, menciones, convenciones)" : 4324
-    "CLI y runners (mini, mini-extra, SWE-bench)" : 4817
-    "Agentes y entornos" : 2093
+    "AIDER (checks, mentions, conventions)" : 4324
+    "CLI and runners (mini, mini-extra, SWE-bench)" : 4817
+    "Agents and environments" : 2093
 ```
 
 <details>
-<summary><b>Desglose de la TUI por módulo</b></summary>
+<summary><b>TUI breakdown by module</b></summary>
 
 ```mermaid
 %%{init: {"themeVariables": {"xyChart": {"plotColorPalette": "#F7A41D"}}}}%%
 xychart-beta horizontal
-    title "TUI: miles de líneas por módulo"
+    title "TUI: thousands of lines per module"
     x-axis ["transcript", "footer", "render_engine", "input", "shared", "agent", "terminal", "output", "execution", "assistant", "usage", "compaction"]
-    y-axis "miles de líneas" 0 --> 50
+    y-axis "thousands of lines" 0 --> 50
     bar [49.2, 28.5, 19.8, 18.6, 17.4, 9.9, 8.1, 7.9, 5.5, 4.2, 4.2, 3.3]
 ```
 
-| Módulo | Qué contiene |
+| Module | What it contains |
 |---|---|
-| `transcript/` | Almacén, viewport y pintado de la transcripción, el visor completo de `Ctrl+O` y la poda |
-| `output/` | Filas de herramientas (⏺ título, ⎿ comando, vista previa), diffs lado a lado y por palabra, tarjeta de aprobación y vista previa del razonamiento |
-| `footer/` | El composer en pantalla, menús, pickers, preguntas, cola de prompts y línea de estado |
-| `render_engine/` | Construcción de frames en línea, layout, diff contra el terminal y plan de scroll |
-| `input/` | Decoder de escapes (incluido el protocolo de Kitty), edición del composer, pegado, kill ring, deshacer y autocompletado de archivos |
-| `terminal/` | Detección del terminal y del tema, modelo de resize y restauración segura al salir o fallar |
-| `compaction/` | Presupuesto, corte, resumen, registros y ajuste al caché |
-| `execution/` | Ejecución paralela, guardas, diario de `/revert` y radio de impacto |
+| `transcript/` | Transcript store, viewport and painting, the full-screen `Ctrl+O` viewer, and pruning |
+| `output/` | Tool rows (⏺ title, ⎿ command, preview), side-by-side and word-level diffs, the approval card and the reasoning preview |
+| `footer/` | The on-screen composer, menus, pickers, questions, prompt queue and status line |
+| `render_engine/` | Inline frame building, layout, diffing against the terminal and scroll planning |
+| `input/` | Escape decoder (Kitty protocol included), composer editing, paste, kill ring, undo and file completion |
+| `terminal/` | Terminal and theme detection, the resize model and safe restore on exit or crash |
+| `compaction/` | Budget, cut, summary, records and cache fitting |
+| `execution/` | Parallel execution, guards, the `/revert` journal and the impact radius |
 
 </details>
 
 ---
 
-## 🏗️ Arquitectura
+## 🧱 Architecture
 
 ```mermaid
 flowchart TB
-    U(["👤 Usuario en la terminal"])
-    TUI["🖥️ <b>Carcasa TUI</b><br/>input · event_loop · render_engine<br/>transcript · footer · temas"]
-    APP["⚙️ <b>ThriftyApp</b> · app.zig<br/>comandos slash · ejecución paralela + barrera<br/>guardas de aprobación · compactación"]
-    CORE["🧠 <b>Núcleo</b> · port de mini-swe-agent<br/>agents · config · yaml · template · message"]
-    MODELS["🔌 <b>Modelos</b><br/>litellm · sse_stream · provider_routes<br/>model_registry · cache_control · gemini_cache"]
-    TOOLS["🧰 <b>Herramientas</b><br/>bash · Grepy · 17 nativas"]
-    ENV["📦 <b>Entornos</b><br/>local · docker · singularity · bubblewrap<br/>sandbox SO: Seatbelt / bwrap"]
+    U(["👤 User in the terminal"])
+    TUI["🖥️ <b>TUI shell</b><br/>input · event_loop · render_engine<br/>transcript · footer · themes"]
+    APP["⚙️ <b>ThriftyApp</b> · app.zig<br/>slash commands · parallel execution + barrier<br/>approval guards · compaction"]
+    CORE["🧠 <b>Core</b> · mini-swe-agent port<br/>agents · config · yaml · template · message"]
+    MODELS["🔌 <b>Models</b><br/>litellm · sse_stream · provider_routes<br/>model_registry · cache_control · gemini_cache"]
+    TOOLS["🧰 <b>Tools</b><br/>bash · Grepy · 17 native tools"]
+    ENV["📦 <b>Environments</b><br/>local · docker · singularity · bubblewrap<br/>OS sandbox: Seatbelt / bwrap"]
     DB[("SQLite<br/>sessions.db")]
-    P(["☁️ Proveedores LLM<br/>OpenAI-compatible · Anthropic · Vertex…"])
-    IDX[("Índices Grepy<br/>zg · semble · codegraph")]
+    P(["☁️ LLM providers<br/>OpenAI-compatible · Anthropic · Vertex…"])
+    IDX[("Grepy indexes<br/>zg · semble · codegraph")]
 
     U <--> TUI
     TUI <--> APP
     APP --> CORE
-    APP -- "cada paso" --> DB
+    APP -- "every step" --> DB
     CORE --> MODELS
     CORE --> TOOLS
     MODELS <-- "HTTP + SSE" --> P
@@ -273,650 +272,650 @@ flowchart TB
     class ENV,DB env
 ```
 
-| Capa | Dónde | Responsabilidad |
+| Layer | Where | Responsibility |
 |---|---|---|
-| Carcasa TUI | `src/miniswe/tui/` | Terminal en raw mode, teclado, render en línea, transcripción, menús y temas |
-| ThriftyApp | `src/miniswe/tui/app.zig` | Anfitrión del agente: comandos slash, ejecución de herramientas, aprobaciones, compactación, sesiones |
-| Núcleo | `src/miniswe/*.zig`, `agents/` | Port de mini-swe-agent: agente, configuración, plantillas, mensajes y serialización |
-| Modelos | `src/miniswe/models/` | Cliente HTTP, streaming SSE, rutas por proveedor, catálogo, caché, reintentos y Vertex OAuth |
-| Herramientas | `grepy*.zig`, `native_tools.zig` y módulos propios | Lo que el modelo puede invocar |
-| Entornos | `src/miniswe/environments/`, `sandbox.zig` | Dónde y cómo corren los comandos |
+| TUI shell | `src/miniswe/tui/` | Raw-mode terminal, keyboard, inline rendering, transcript, menus and themes |
+| ThriftyApp | `src/miniswe/tui/app.zig` | Hosts the agent: slash commands, tool execution, approvals, compaction and sessions |
+| Core | `src/miniswe/*.zig`, `agents/` | The mini-swe-agent port: agent, config, templates, messages and serialization |
+| Models | `src/miniswe/models/` | HTTP client, SSE streaming, per-provider routes, catalog, caching, retries and Vertex OAuth |
+| Tools | `grepy*.zig`, `native_tools.zig` and their modules | What the model can call |
+| Environments | `src/miniswe/environments/`, `sandbox.zig` | Where and how commands run |
 
-### Un turno, paso a paso
+### A turn, step by step
 
 ```mermaid
 sequenceDiagram
     autonumber
-    actor U as Usuario
+    actor U as User
     participant T as TUI
     participant A as ThriftyApp
-    participant M as Modelo (SSE)
-    participant X as Ejecución
+    participant M as Model (SSE)
+    participant X as Execution
     participant D as sessions.db
 
-    U->>T: Escribe un prompt (con @archivos o imágenes)
+    U->>T: Types a prompt (with @files or images)
     T->>A: submit
-    A->>A: Nota del turno (convenciones, mapas, orientación de Grepy)
-    loop Hasta la respuesta final o el límite de pasos
-        A->>M: Request con prefijo estable (KV-cache)
-        M-->>T: Streaming de razonamiento y texto en vivo
+    A->>A: Turn note (conventions, file maps, Grepy orientation)
+    loop Until the final answer or the step limit
+        A->>M: Request with a stable prefix (KV cache)
+        M-->>T: Reasoning and text streamed live
         M-->>A: tool_calls
-        alt Tramo de solo lectura
-            A->>X: En paralelo (Grepy y bash de solo lectura, hasta 8)
-        else Escritura o herramienta nativa
-            A->>X: Sola y en orden, con aprobación si hace falta
+        alt Read-only run
+            A->>X: In parallel (Grepy and read-only bash, up to 8)
+        else Write or native tool
+            A->>X: Alone and in order, with approval if needed
         end
-        X-->>A: Observaciones (recortadas, spill a disco si son enormes)
-        A->>D: Guarda el paso (worker en segundo plano)
-        A->>A: ¿Pasa del presupuesto? Compacta
+        X-->>A: Observations (trimmed, spilled to disk if huge)
+        A->>D: Saves the step (background worker)
+        A->>A: Over budget? Compact
     end
-    A-->>T: Respuesta final con markdown, tablas y diffs
-    Note over U,A: Esc corta en cualquier momento la llamada HTTP, el proceso o el turno.<br/>Lo que escribas a mitad de turno se encola como steering.
+    A-->>T: Final answer with markdown, tables and diffs
+    Note over U,A: Esc cancels the HTTP call, the process or the turn at any time.<br/>Anything you type mid-turn is queued as steering.
 ```
 
-### Multitarea con barreras
+### Multitasking with barriers
 
 ```mermaid
 flowchart LR
-    S["tool_calls de un paso"] --> C{"¿Las siguientes<br/>son de solo lectura?"}
-    C -- "sí: Grepy y bash de lectura" --> PAR["Corren en paralelo<br/>hasta 8, cada hilo con su arena"]
-    C -- "no: escritura, nativa o destructiva" --> SER["Corre sola"]
-    PAR --> BAR["Barrera"]
+    S["tool_calls of one step"] --> C{"Are the next ones<br/>read-only?"}
+    C -- "yes: Grepy and read-only bash" --> PAR["Run in parallel<br/>up to 8, each thread with its own arena"]
+    C -- "no: write, native or destructive" --> SER["Runs alone"]
+    PAR --> BAR["Barrier"]
     SER --> BAR
-    BAR --> MORE{"¿Quedan más?"}
-    MORE -- sí --> C
-    MORE -- no --> OBS["Observaciones al modelo"]
+    BAR --> MORE{"Any left?"}
+    MORE -- yes --> C
+    MORE -- no --> OBS["Observations to the model"]
 ```
 
-Un comando destructivo nunca entra en un grupo paralelo, y las herramientas nativas (`edit_file`, `terminal`, `lsp_query`…) corren en el hilo principal. Con `--no-multitask`, `THRIFTY_MULTITASK=0` o `agent.multitask: false` en el `mini.yaml`, todo corre en serie.
+A destructive command never joins a parallel group, and native tools (`edit_file`, `terminal`, `lsp_query`…) run on the main thread. With `--no-multitask`, `THRIFTY_MULTITASK=0` or `agent.multitask: false` in `mini.yaml`, everything runs serially.
 
-### Capas de seguridad
+### Safety layers
 
 ```mermaid
 flowchart TB
-    C["Acción del modelo"] --> G2{"¿Modo yolo?"}
-    C -. "llamadas idénticas" .-> REP["Guarda de repeticiones<br/>recordatorio a las 3, 5 y 8"]
-    G2 -->|"no, con --no-yolo"| G3{"¿Destructiva?<br/>rm -rf, push --force, sudo…"}
-    G3 -- sí --> CARD["Tarjeta de aprobación"]
+    C["Model action"] --> G2{"Yolo mode?"}
+    C -. "identical calls" .-> REP["Repeat guard<br/>reminder at 3, 5 and 8"]
+    G2 -->|"no, with --no-yolo"| G3{"Destructive?<br/>rm -rf, push --force, sudo…"}
+    G3 -- yes --> CARD["Approval card"]
     G3 -- no --> RUN
-    CARD -- aprobada --> RUN
-    G2 -- sí --> RUN["Ejecuta"]
+    CARD -- approved --> RUN
+    G2 -- yes --> RUN["Run"]
     RUN --> SB{"--sandbox"}
-    SB -- activo --> BOX["Seatbelt / bwrap:<br/>solo escribe en el workspace y /tmp"]
-    SB -- inactivo --> HOST["Proceso normal"]
-    BOX -. "sandbox_escalate" .-> HUMAN["Aprobación humana<br/>(siempre, incluso en yolo)"]
-    RUN --> J["Diario de ediciones"] --> REV["/revert deshace el turno"]
+    SB -- on --> BOX["Seatbelt / bwrap:<br/>writes only to the workspace and /tmp"]
+    SB -- off --> HOST["Normal process"]
+    BOX -. "sandbox_escalate" .-> HUMAN["Human approval<br/>(always, even in yolo)"]
+    RUN --> J["Edit journal"] --> REV["/revert undoes the turn"]
 ```
 
-La guarda de repeticiones no bloquea nada. Cuando el modelo repite la misma llamada con los mismos argumentos 3, 5 y 8 veces, agrega un recordatorio al final del contexto, sin tocar el prefijo del caché.
+The repeat guard doesn't block anything. When the model repeats the same call with the same arguments 3, 5 and 8 times, it appends a reminder at the end of the context, without touching the cached prefix.
 
-> **Valores por defecto:** `--yolo` está encendido (ningún comando pide confirmación) y el sandbox y los subagentes están apagados.
+> **Defaults:** `--yolo` is on (no command asks for confirmation), and the sandbox and subagents are off.
 >
-> ⚠️ **Sobre la seguridad:** Thrifty ejecuta comandos con tus permisos de usuario. `--no-yolo` y `--sandbox` son capas de defensa que siguen en desarrollo, no un aislamiento fuerte. Para trabajar con código en el que no confías, ejecuta Thrifty dentro de un contenedor o una máquina virtual.
+> ⚠️ **About safety:** Thrifty runs commands with your user permissions. `--no-yolo` and `--sandbox` are defense layers that are still in development, not strong isolation. To work on code you don't trust, run Thrifty inside a container or a virtual machine.
 
 ---
 
-## 🔎 Grepy: búsqueda de código unificada
+## 🔎 Grepy: unified code search
 
-Grepy es la herramienta de búsqueda que ve el modelo. Junta en una sola llamada lo que normalmente harían `rg`, `find`, un índice semántico y un grafo de código. Cada argumento que manda el modelo se cita con comillas simples antes de llegar al shell, así que un patrón malicioso no hace nada.
+Grepy is the search tool the model sees. A single call covers what `rg`, `find`, a semantic index and a code graph would normally do. Every argument the model sends is single-quoted before it reaches the shell, so a malicious pattern stays inert.
 
 ```mermaid
 flowchart LR
-    Q["Llamada Grepy<br/>query + mode"] --> AUTO{"mode"}
-    AUTO -- exact --> RG["ripgrep<br/>texto literal o regex"]
-    AUTO -- filename --> FN["nombres de<br/>archivo o carpeta"]
-    AUTO -- concept --> SEM["zg / semble<br/>comportamiento descrito en palabras"]
+    Q["Grepy call<br/>query + mode"] --> AUTO{"mode"}
+    AUTO -- exact --> RG["ripgrep<br/>literal text or regex"]
+    AUTO -- filename --> FN["file or folder<br/>names"]
+    AUTO -- concept --> SEM["zg / semble<br/>behavior described in words"]
     AUTO -- graph --> CG["codegraph / codebase-memory-mcp<br/>callers · callees · impact · explore · node · affected"]
-    AUTO -- auto --> R{"Forma del query"}
-    R -- "regex o identificador" --> RG
-    R -- "frase en lenguaje natural" --> SEM
-    R -- "graph_op sin modo" --> CG
-    RG & FN & SEM & CG --> SH["Post-proceso<br/>recorte en líneas enteras,<br/>verificación cruzada, frescura"]
-    SH --> OUT["Resultado compacto<br/>para el contexto"]
+    AUTO -- auto --> R{"Query shape"}
+    R -- "regex or identifier" --> RG
+    R -- "natural-language phrase" --> SEM
+    R -- "graph_op without a mode" --> CG
+    RG & FN & SEM & CG --> SH["Post-processing<br/>whole-line cuts,<br/>cross-checks, freshness"]
+    SH --> OUT["Compact result<br/>for the context"]
 ```
 
-| Modo | Motor | Úsalo para | Ejemplo de query |
+| Mode | Engine | Use it for | Example query |
 |---|---|---|---|
-| `exact` | ripgrep | Texto literal, regex, todas las apariciones | `TODO\(auth\)` |
-| `filename` | búsqueda por ruta | Parte del nombre de un archivo o carpeta | `session_history` |
-| `concept` | zg / semble | Un comportamiento descrito con palabras | `dónde se reintenta una petición HTTP fallida` |
-| `graph` | codegraph / codebase-memory-mcp | Funciones, métodos, clases o tipos por su identificador | `resolveRoute` con `graph_op: callers` |
-| `auto` | el arnés decide | Cuando no está claro cuál usar | |
+| `exact` | ripgrep | Literal text, regex, every occurrence | `TODO\(auth\)` |
+| `filename` | path search | Part of a file or folder name | `session_history` |
+| `concept` | zg / semble | A behavior described in words | `where a failed HTTP request is retried` |
+| `graph` | codegraph / codebase-memory-mcp | Functions, methods, classes or types by identifier | `leadingParallelGroup` with `graph_op: callers` |
+| `auto` | the harness decides | When it's unclear which mode fits | |
 
-En `graph`, si el modelo no pide otra operación, Grepy usa `impact`: el radio de impacto del símbolo, unos 1 KB. `explore` vuelca el código de todo lo que se parece al símbolo, unos 20 KB en un repo mediano, así que solo corre si se pide.
+In `graph` mode, if the model doesn't ask for another operation, Grepy runs `impact`: the symbol's impact radius, about 1 KB. `explore` dumps the code of everything that resembles the symbol, about 20 KB in a medium-sized repo, so it only runs when asked for.
 
-### Ciclo de vida
+### Lifecycle
 
-| Etapa | Qué pasa |
+| Stage | What happens |
 |---|---|
-| Instalación | Si falta, se instala al arrancar: `npm install -g` de `@zvec/zvec-grep` y `@colbymchenry/codegraph`, y en `~/.thrifty/tools`, `semble` (con `uv`) y `codebase-memory-mcp` (descarga con versión fija y sha256 verificado). |
-| Presupuesto | Las instalaciones del arranque tienen **20 s** en total (`MSWEA_GREPY_PREFLIGHT_BUDGET_S`). Con `--yolo` instala sin preguntar y con `--no-yolo` pregunta `[Y/n]`. |
-| Si falla | La sesión sigue con búsqueda por bash y no reintenta por **1 h**, luego por **6 h** y luego por **24 h**. `MSWEA_GREPY_REQUIRED=1` hace que se detenga en vez de seguir. |
-| Primer índice | En un repo chico se espera hasta **12 s** (`MSWEA_GREPY_INITIAL_BUILD_BUDGET_S`). El resto se construye en segundo plano sin bloquear la TUI. |
-| Lectura | Al leer un archivo grande, el modelo recibe primero un mapa de símbolos. Thrifty evita las lecturas repetidas y corta siempre en líneas enteras. |
-| Edición | Si el modelo cambia la firma de una definición, Thrifty le muestra quién la usa (`codegraph impact`) antes de seguir. |
-| Sin Grepy | `MSWEA_SEARCH_TOOL=bash` la apaga del todo, instalaciones incluidas. |
+| Install | If it's missing, it installs at startup: `npm install -g` of `@zvec/zvec-grep` and `@colbymchenry/codegraph`, and in `~/.thrifty/tools`, `semble` (via `uv`) and `codebase-memory-mcp` (pinned download, sha256-verified). |
+| Budget | Startup installs get **20 s** in total (`MSWEA_GREPY_PREFLIGHT_BUDGET_S`). With `--yolo` it installs without asking; with `--no-yolo` it asks `[Y/n]`. |
+| On failure | The session continues with bash search and doesn't retry for **1 h**, then **6 h**, then **24 h**. `MSWEA_GREPY_REQUIRED=1` makes it stop instead. |
+| First index | On a small repo it waits up to **12 s** (`MSWEA_GREPY_INITIAL_BUILD_BUDGET_S`). The rest builds in the background without blocking the TUI. |
+| Reading | When reading a large file, the model first gets a symbol map. Thrifty avoids repeated reads and always cuts at whole lines. |
+| Editing | If the model changes a definition's signature, Thrifty shows it the callers (`codegraph impact`) before going on. |
+| Without Grepy | `MSWEA_SEARCH_TOOL=bash` turns it off entirely, installs included. |
 
-### Decisiones medidas, no intuidas
+### Measured decisions, not hunches
 
-Cada cambio a la descripción de Grepy se mide en `tools/grepy-eval/` con el request real de la TUI y modelos reales, y se adopta solo si mejora sin empeorar otra familia de escenarios. La descripción vigente, **v8a**, salió de esta prueba de primera llamada (396 muestras por brazo, modelo GLM):
+Every change to Grepy's description is measured in `tools/grepy-eval/` with the TUI's real request and real models, and it's adopted only if it improves without hurting another scenario family. The current description, **v8a**, came out of this first-call test (396 samples per arm, GLM model):
 
 ```mermaid
 %%{init: {"themeVariables": {"xyChart": {"plotColorPalette": "#F7A41D"}}}}%%
 xychart-beta
-    title "Elección correcta del modo concept (25 escenarios)"
-    x-axis ["v6r (referencia)", "v8a (adoptada)", "v8b", "v8c"]
-    y-axis "% de aciertos" 0 --> 100
+    title "Correct choice of concept mode (25 scenarios)"
+    x-axis ["v6r (baseline)", "v8a (adopted)", "v8b", "v8c"]
+    y-axis "% correct" 0 --> 100
     bar [72, 84, 88, 77.3]
 ```
 
-| Brazo | `concept` | Δ vs referencia | IC 95 % | p (test de signos) | Peor otra familia | ¿Adoptado? |
+| Arm | `concept` | Δ vs. baseline | 95% CI | p (sign test) | Worst other family | Adopted? |
 |---|---|---|---|---|---|---|
-| v6r (referencia) | 72 % | | | | | |
-| **v8a** | **84 %** | **+12 pts** | [+4, +20.7] | **0.021** | z = 0.95 | ✅ **sí** |
-| v8b | 88 % | +16 pts | [+8.7, +23.3] | 0.001 | z = 1.71 (control) | ❌ no: empeora el control |
-| v8c | 77.3 % | +5.3 pts | [−4, +14.7] | 0.48 | z = 1.88 | ❌ no: no es significativo |
+| v6r (baseline) | 72% | | | | | |
+| **v8a** | **84%** | **+12 pts** | [+4, +20.7] | **0.021** | z = 0.95 | ✅ **yes** |
+| v8b | 88% | +16 pts | [+8.7, +23.3] | 0.001 | z = 1.71 (control) | ❌ no: hurts control |
+| v8c | 77.3% | +5.3 pts | [−4, +14.7] | 0.48 | z = 1.88 (control) | ❌ no: not significant |
 
-v8b acertaba más en `concept`, pero empeoraba la familia de control, así que se eligió v8a.
+v8b scored higher on `concept` but hurt the control family, so v8a was chosen.
 
-Después se midió en **sesiones reales de varios pasos** cuánto usa el modelo la búsqueda por concepto. Antes de este trabajo era el 1 % de 413 búsquedas:
+The next step measured how often the model uses concept search in **real multi-step sessions**. Before this work it was 1% of 413 searches:
 
 ```mermaid
 %%{init: {"themeVariables": {"xyChart": {"plotColorPalette": "#16A34A"}}}}%%
 xychart-beta
-    title "Cuota de búsquedas concept en sesiones reales"
-    x-axis ["Antes (413 búsquedas)", "Tras el plan concept (77)", "Tras la auditoría (118)"]
-    y-axis "% de búsquedas" 0 --> 20
+    title "Share of concept searches in real sessions"
+    x-axis ["Before (413 searches)", "After the concept plan (77)", "After the audit (118)"]
+    y-axis "% of searches" 0 --> 20
     bar [1.0, 14.3, 16.1]
 ```
 
-> Nota de honestidad: los prompts de las sesiones en vivo describían comportamientos, una forma que favorece a `concept`, mientras que la línea base mezclaba trabajo de edición y de análisis. Los detalles están en `tools/grepy-eval/usage/fixtures/`.
+> Honesty note: the live-session prompts described behaviors, a shape that favors `concept`, while the baseline mixed editing and analysis work. The details are in `tools/grepy-eval/usage/fixtures/`.
 
-| Carpeta de `tools/grepy-eval/` | Qué mide |
+| `tools/grepy-eval/` folder | What it measures |
 |---|---|
-| `first_call/` | La primera decisión del modelo (herramienta, modo y operación) con el request real, por brazo |
-| `next_call/` | La decisión n-ésima, con un historial de llamadas previas |
-| `exact_shaping/` | Recall y precisión de `exact` en búsquedas multilínea y con la salida recortada |
-| `graph/` | F1 de callers, callees e impacto por motor, contra una verdad clasificada a mano |
-| `concept/` | Recall de `concept` por motor, contra una verdad clasificada a mano |
-| `usage/` | Qué hace el modelo con cada salida de Grepy en sesiones reales |
+| `first_call/` | The model's first decision (tool, mode and operation) with the real request, per arm |
+| `next_call/` | The n-th decision, with a history of previous calls |
+| `exact_shaping/` | Recall and precision of `exact` on multiline searches and trimmed output |
+| `graph/` | F1 for callers, callees and impact per engine, against hand-labeled ground truth |
+| `concept/` | `concept` recall per engine, against hand-labeled ground truth |
+| `usage/` | What the model does with each Grepy output in real sessions |
 
-Todo es Python de la biblioteca estándar, corre sin red sobre sus fixtures y un contrato (`integration:grepy-eval-sync`) obliga a que el harness y el código manden la misma descripción.
+Everything is standard-library Python that runs offline on its fixtures, and a contract (`integration:grepy-eval-sync`) forces the harness and the code to send the same description.
 
 ---
 
-## 🧰 Herramientas del agente
+## 🧰 Agent tools
 
-| Herramienta | Para qué sirve | Cuándo está | Para apagarla |
+| Tool | What it's for | When it's available | To turn it off |
 |---|---|---|---|
-| `bash` | Tests, builds, git, leer y listar | Siempre | |
-| `Grepy` | Búsqueda exacta, por nombre, por concepto y por grafo | Por defecto | `MSWEA_SEARCH_TOOL=bash` |
-| `edit_file` | Edición precisa de un archivo ya leído | Con Grepy | `MSWEA_EDIT_TOOL=0` |
-| `todo_write` | Lista de tareas visible del turno | Por defecto | `MSWEA_TODO_TOOL=0` |
-| `ask_user_question` | Preguntas con opciones al usuario | Por defecto | `MSWEA_ASK_USER_TOOL=0` |
-| `exit_plan_mode` | Pide aprobar el plan en `/plan` | Por defecto | `MSWEA_PLAN_TOOL=0` |
-| `session_query` | Busca en los registros originales M#/T# tras compactar | Por defecto | `MSWEA_SESSION_QUERY_TOOL=0` |
-| `bg_job` | Servidores dev, watchers y suites largas en segundo plano | Por defecto | `MSWEA_JOBS_TOOL=0` |
-| `goal_update` | Reporta el avance de `/goal` | Por defecto | `MSWEA_GOAL_TOOL=0` |
-| `skill` | Carga un `SKILL.md` bajo demanda | Por defecto | `MSWEA_SKILL_TOOL=0` |
-| `read_image` | Mira imágenes del proyecto | Por defecto | `MSWEA_READ_IMAGE_TOOL=0` |
-| `ralph` | Rondas con contexto limpio y handoff | Por defecto | `MSWEA_RALPH_TOOL=0` |
-| `worktree` | Copias aisladas de git | Por defecto | `MSWEA_WORKTREE_TOOL=0` |
-| `terminal` | PTY persistente (REPL, depurador) | Por defecto | `MSWEA_TERMINAL_TOOL=0` |
-| `lsp_query` | Definición, referencias, implementaciones y hover | Por defecto | `MSWEA_LSP_TOOL=0` |
-| `run_code` | Script Python con el SDK `thrifty` (`files`, `search`, `read`, `shell`) | Por defecto | `MSWEA_PTC_TOOL=0` |
-| `subagent` | Crea subagentes (`spawn` / `fork`) | Con `--subagents` | |
-| `send_message` | Continúa un subagente con su caché | Con `--subagents` | |
-| `subagent_control` | Estado y detención de subagentes | Con `--subagents` | |
+| `bash` | Tests, builds, git, reading and listing | Always | |
+| `Grepy` | Exact, filename, concept and graph search | Default | `MSWEA_SEARCH_TOOL=bash` |
+| `edit_file` | Precise edits to a file that was already read | With Grepy | `MSWEA_EDIT_TOOL=0` |
+| `todo_write` | A visible task list for the turn | Default | `MSWEA_TODO_TOOL=0` |
+| `ask_user_question` | Multiple-choice questions to the user | Default | `MSWEA_ASK_USER_TOOL=0` |
+| `exit_plan_mode` | Asks you to approve the plan in `/plan` | Default | `MSWEA_PLAN_TOOL=0` |
+| `session_query` | Searches the original M#/T# records after compaction | Default | `MSWEA_SESSION_QUERY_TOOL=0` |
+| `bg_job` | Dev servers, watchers and long suites in the background | Default | `MSWEA_JOBS_TOOL=0` |
+| `goal_update` | Reports `/goal` progress | Default | `MSWEA_GOAL_TOOL=0` |
+| `skill` | Loads a `SKILL.md` on demand | Default | `MSWEA_SKILL_TOOL=0` |
+| `read_image` | Looks at images in the project | Default | `MSWEA_READ_IMAGE_TOOL=0` |
+| `ralph` | Fresh-context rounds with a handoff | Default | `MSWEA_RALPH_TOOL=0` |
+| `worktree` | Isolated git copies | Default | `MSWEA_WORKTREE_TOOL=0` |
+| `terminal` | Persistent PTY (REPL, debugger) | Default | `MSWEA_TERMINAL_TOOL=0` |
+| `lsp_query` | Definitions, references, implementations and hover | Default | `MSWEA_LSP_TOOL=0` |
+| `run_code` | Python script with the `thrifty` SDK (`files`, `search`, `read`, `shell`) | Default | `MSWEA_PTC_TOOL=0` |
+| `subagent` | Creates subagents (`spawn` / `fork`) | With `--subagents` | |
+| `send_message` | Continues a subagent with its cache | With `--subagents` | |
+| `subagent_control` | Subagent status and stopping | With `--subagents` | |
 
-La tabla única de herramientas nativas está en `src/miniswe/models/native_tools.zig`, y un contrato comprueba que el parser, el request y el binario coincidan con ella. Cada herramienta que apagas también achica el request, porque su descripción deja de enviarse.
+The single table of native tools lives in `src/miniswe/models/native_tools.zig`, and a contract checks that the parser, the request and the binary all match it. Every tool you turn off also shrinks the request, since its description is no longer sent.
 
-### AIDER: ideas de aider, bajo una bandera
+### AIDER: ideas from aider, behind one flag
 
-Viene encendido por defecto y se apaga con `MSWEA_AIDER=0`.
+AIDER is on by default. `MSWEA_AIDER=0` turns it off.
 
-| Pieza | Qué hace |
+| Piece | What it does |
 |---|---|
-| `edit_check` | Después de editar, revisa la sintaxis del archivo (Zig, Python, JS y JSON). Solo los errores **nuevos** llegan al modelo. |
-| `mentions` | Si nombras un archivo largo en tu mensaje, adjunta su mapa de Grepy en la nota del turno. |
-| `analysis_only` | Si escribes "solo análisis" o "no modifiques nada", agrega un aviso. `MSWEA_AIDER_ANALYSIS_VETO=1` además bloquea los comandos que escriben. |
-| `conventions` | Agrega `AGENTS.md`, `CONVENTIONS.md` o `CLAUDE.md` (recortado) cuando no está ya en el contexto: en el primer turno y en el siguiente a una compactación. |
-| `usage` | Registro local de uso, una línea JSON por evento. Lo resume `tools/aider/usage.py`. |
+| `edit_check` | After an edit, it checks the file's syntax (Zig, Python, JS and JSON). Only **new** errors reach the model. |
+| `mentions` | If you name a long file in your message, its Grepy map is attached to the turn note. |
+| `analysis_only` | If you write "analysis only", "read-only" or "don't change anything" (Spanish phrasings work too), it adds a notice. `MSWEA_AIDER_ANALYSIS_VETO=1` also blocks the commands that write. |
+| `conventions` | Adds `AGENTS.md`, `CONVENTIONS.md` or `CLAUDE.md` (trimmed) when it isn't already in the context: on the first turn and on the turn after a compaction. |
+| `usage` | A local usage log, one JSON line per event, summarized by `tools/aider/usage.py`. |
 
-### Subagentes
+### Subagents
 
 ```mermaid
 flowchart TB
-    O["🧠 Orquestador<br/>modelo principal"]
-    O -- "spawn: contexto limpio,<br/>modelo del pool" --> S1["sub-1<br/>auditar auth"]
-    O -- "spawn" --> S2["sub-2<br/>auditar pagos"]
-    O -- "fork: hereda el contexto<br/>y su KV-cache" --> S3["sub-3<br/>edge cases del cambio"]
-    O -. "background" .-> S4["sub-4<br/>revisar logs"]
-    S1 & S2 & S3 -- "resumen" --> O
-    O -- "send_message<br/>reutiliza su caché" --> S4
+    O["🧠 Orchestrator<br/>main model"]
+    O -- "spawn: clean context,<br/>model from the pool" --> S1["sub-1<br/>audit auth"]
+    O -- "spawn" --> S2["sub-2<br/>audit payments"]
+    O -- "fork: inherits the context<br/>and its KV cache" --> S3["sub-3<br/>edge cases of the change"]
+    O -. "background" .-> S4["sub-4<br/>review logs"]
+    S1 & S2 & S3 -- "summary" --> O
+    O -- "send_message<br/>reuses its cache" --> S4
     S1 -. "worktree: true" .-> W1[(".thrifty/worktrees/…")]
     S2 -. "worktree: true" .-> W2[(".thrifty/worktrees/…")]
 ```
 
-- **`spawn`** arranca un hijo con contexto limpio. Puede usar el modelo del orquestador (`inherit`) o uno del pool autorizado.
-- **`fork`** copia el contexto ya leído y aprovecha el KV-cache del padre, sin ensuciar el hilo principal.
-- **Fan-out paralelo:** varios hijos corren a la vez en hilos aislados y devuelven sus resúmenes en un solo paso.
-- **Background y `send_message`:** un hijo puede seguir trabajando mientras tú editas. Después le mandas instrucciones y reutiliza su caché.
-- **Gobierno de modelos:** `--subagent-model`, `--subagent-effort` y `--subagent-models` (o `/settings`) definen el modelo por defecto, el esfuerzo y qué modelos del catálogo puede elegir el orquestador para cada subtarea.
-- **Inspector:** `Ctrl+G` o `/subagentes ver` abre una vista en vivo con una pestaña por hijo.
+- **`spawn`** starts a child with a clean context. It can use the orchestrator's model (`inherit`) or one from the authorized pool.
+- **`fork`** copies the context that was already read and reuses the parent's KV cache, without cluttering the main thread.
+- **Parallel fan-out:** several children run at once in isolated threads and return their summaries in a single step.
+- **Background and `send_message`:** a child can keep working while you edit. Later you send it instructions and it reuses its cache.
+- **Model governance:** `--subagent-model`, `--subagent-effort` and `--subagent-models` (or `/settings`) set the default model, the effort level and which catalog models the orchestrator may pick for each subtask.
+- **Inspector:** `Ctrl+G` or `/subagents ver` (`ver` is Spanish for *view*) opens a live view with one tab per child.
 
-### Plan, Goal y Ralph
+### Plan, Goal and Ralph
 
-| Modo | Cómo se usa | Qué hace |
+| Mode | How to use it | What it does |
 |---|---|---|
-| Plan | `/plan Migrar autenticación a Ed25519` | Solo lectura: explora, pregunta con opciones y pide aprobar el plan antes de editar. `/plan off` sale. |
-| Goal | `/goal Dejar zig build test en 0 errores` | Rondas autónomas en la misma sesión hasta cumplir todos los criterios. Se puede pausar, reanudar o borrar. |
-| Ralph | `/ralph --rounds 4 Migra los módulos legacy` | Cada ronda nace con el contexto **100 % limpio**. La memoria entre rondas es el disco más un handoff acotado (`status`, `summary`, `evidence`, `next_steps`, `blocker`). |
+| Plan | `/plan Migrate authentication to Ed25519` | Read-only: it explores, asks multiple-choice questions and asks you to approve the plan before editing. `/plan off` leaves plan mode. |
+| Goal | `/goal Get zig build test to 0 errors` | Autonomous rounds in the same session until every criterion is met. It can be paused, resumed or cleared. |
+| Ralph | `/ralph --rounds 4 Migrate the legacy modules` | Each round starts with a **100% clean** context. The memory between rounds is the disk plus a bounded handoff (`status`, `summary`, `evidence`, `next_steps`, `blocker`). |
 
 ---
 
-## 🧠 Contexto, caché y resiliencia
+## 🧠 Context, caching and resilience
 
-### Compactación
+### Compaction
 
 ```mermaid
 flowchart LR
-    H["Historial"] --> B{"¿Supera el<br/>presupuesto?"}
-    B -- no --> SEND["Se envía tal cual<br/>(prefijo estable = cache hit)"]
-    B -- sí --> CUT["Corte en frontera de turno"]
-    CUT --> KEEP["Turnos recientes<br/>intactos"]
-    CUT --> OLD["Turnos viejos"]
-    OLD --> SUM["Resumen que se actualiza<br/>en vez de rehacerse"]
-    OLD --> REC[("Registros M#/T#<br/>/records, session_query")]
+    H["History"] --> B{"Over the<br/>budget?"}
+    B -- no --> SEND["Sent as is<br/>(stable prefix = cache hit)"]
+    B -- yes --> CUT["Cut at a turn boundary"]
+    CUT --> KEEP["Recent turns<br/>untouched"]
+    CUT --> OLD["Old turns"]
+    OLD --> SUM["A summary that is updated<br/>instead of rewritten"]
+    OLD --> REC[("M#/T# records<br/>/records, session_query")]
     SUM & KEEP --> SEND
 ```
 
-Un solo camino cubre `/compact`, la compactación automática y la recuperación cuando el proveedor rechaza un request por tamaño. Los mensajes del usuario y las respuestas finales nunca se parafrasean, y cuando el resumen no cabe, solo se sacrifican las salidas viejas de herramientas.
+One code path covers `/compact`, automatic compaction and recovery when the provider rejects a request for size. User messages and final answers are never paraphrased, and when the summary doesn't fit, only old tool outputs are sacrificed.
 
-| Situación | Cuándo compacta | Qué conserva literal |
+| Situation | When it compacts | What it keeps verbatim |
 |---|---|---|
-| `/compact` manual | En cualquier momento en que haya algo que resumir | ~20K tokens |
-| Automática, sin límite real conocido | Al pasar **300K** tokens, con cualquier modelo | ~100K tokens (queda por debajo del escalón caro de 200K) |
-| Límite fijado a mano o informado por el proveedor | Al **80 %** de ese límite (300K → 240K, 64K → 51,2K) | Proporcional |
+| Manual `/compact` | Any time there is something to summarize | ~20K tokens |
+| Automatic, no known real limit | Past **300K** tokens, with any model | ~100K tokens (dropping below the expensive 200K tier) |
+| A limit set by hand or reported by the provider | At **80%** of that limit (300K → 240K, 64K → 51.2K) | Proportional |
 
-Los tokens se cuentan como los cuenta el proveedor. Thrifty corrige la estimación cuando un proveedor cuenta distinto: uno que contaba 1,9 veces más hacía que se conservaran 380K reales creyendo que eran 200K. La ventana que declara el catálogo no adelanta la compactación. Para fijar un límite real usa `MSWEA_CONTEXT_WINDOW` o `model.context_window`.
+Tokens are counted the way the provider counts them, and Thrifty corrects its estimate when a provider counts differently: one provider that counted 1.9× more had it keeping 380K real tokens while it believed it kept 200K. The context window declared in the catalog doesn't trigger compaction early. To set a real limit, use `MSWEA_CONTEXT_WINDOW` or `model.context_window`.
 
-### Caché de prompt
+### Prompt caching
 
-| Mecanismo | Detalle |
+| Mechanism | Details |
 |---|---|
-| Prefijo estable | Las plantillas del sistema no llevan variables, así que el prefijo es idéntico byte a byte entre llamadas. |
-| Afinidad de sesión | Cada sesión manda su `prompt_cache_key` (`thrifty-<id>`). `THRIFTY_CACHE_SESSION` fija una propia. |
-| Anthropic | Marcas de `cache_control` en el prefijo. `THRIFTY_CACHE_TTL=1h` pide el TTL extendido (opcional). |
-| Gemini y Vertex | Caché explícito con `cachedContents` para el prefijo (instrucciones, herramientas y turnos cerrados), así los contextos de 100K a 500K tokens no se desalojan durante pasos largos de razonamiento. Se crea cuando el prefijo llega a 32 768 tokens (`THRIFTY_GEMINI_CACHE_MIN_TOKENS`), se reemplaza por uno más adelantado cuando el prefijo crece otros 32 768 (`THRIFTY_GEMINI_CACHE_STEP_TOKENS`), dura 30 minutos por defecto y se borra al salir, salvo con `THRIFTY_GEMINI_KEEP_CACHE_ON_EXIT=1`. `THRIFTY_GEMINI_EXPLICIT_CACHE=0` lo apaga. |
-| Medición | El footer y `/usage` separan los tokens cacheados, los no cacheados y los de salida, y muestran el porcentaje de aciertos. |
+| Stable prefix | The system templates carry no variables, so the prefix is byte-for-byte identical between calls. |
+| Session affinity | Each session sends its own `prompt_cache_key` (`thrifty-<id>`). `THRIFTY_CACHE_SESSION` sets your own. |
+| Anthropic | `cache_control` markers on the prefix. `THRIFTY_CACHE_TTL=1h` requests the extended TTL (optional). |
+| Gemini and Vertex | Explicit caching with `cachedContents` for the prefix (instructions, tools and closed turns), so 100K–500K-token contexts aren't evicted during long reasoning steps. The cache is created once the prefix reaches 32,768 tokens (`THRIFTY_GEMINI_CACHE_MIN_TOKENS`) and replaced by a newer one when the prefix grows another 32,768 (`THRIFTY_GEMINI_CACHE_STEP_TOKENS`). It lasts 30 minutes by default and is deleted on exit unless `THRIFTY_GEMINI_KEEP_CACHE_ON_EXIT=1`. `THRIFTY_GEMINI_EXPLICIT_CACHE=0` turns it off. |
+| Measurement | The footer and `/usage` split cached, uncached and output tokens and show the hit rate. |
 
-### Resiliencia ante fallos del proveedor
+### Resilience to provider failures
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Enviando
-    Enviando --> Recibiendo: llegan datos
-    Recibiendo --> [*]: respuesta completa
-    Recibiendo --> Corte: 600 s sin datos o 3600 s en total
-    Enviando --> Corte: timeout, conexión o 5xx
-    Corte --> Esperando: fallo transitorio
-    Esperando --> Enviando: reintenta tras 15 s, 30 s, 1 min, 2 min, 5 min
-    Esperando --> Cancelado: Esc
-    Esperando --> Falla: pasan 8 h sin éxito
-    Cancelado --> [*]
-    Falla --> [*]
+    [*] --> Sending
+    Sending --> Receiving: data arrives
+    Receiving --> [*]: complete response
+    Receiving --> Cut: 600 s without data or 3600 s in total
+    Sending --> Cut: timeout, connection error or 5xx
+    Cut --> Waiting: transient failure
+    Waiting --> Sending: retries after 15 s, 30 s, 1 min, 2 min, 5 min
+    Waiting --> Cancelled: Esc
+    Waiting --> Failed: 8 h without success
+    Cancelled --> [*]
+    Failed --> [*]
 ```
 
-| Variable | Default | Qué controla |
+| Variable | Default | What it controls |
 |---|---|---|
-| `THRIFTY_HTTP_TIMEOUT` | `600` | Segundos sin recibir nada del modelo antes de cortar |
-| `THRIFTY_HTTP_TOTAL_TIMEOUT` | `3600` | Tope total de una respuesta (`0` = sin tope) |
-| `THRIFTY_AUTO_RETRY_WINDOW` | `28800` | Durante cuánto tiempo se reintenta solo (8 h; `0` lo apaga) |
-| `THRIFTY_AUTO_RETRY_BASE_DELAY` | `15` | Espera base, que se multiplica por 1, 2, 4, 8 y 20 |
+| `THRIFTY_HTTP_TIMEOUT` | `600` | Seconds without receiving anything from the model before cutting off |
+| `THRIFTY_HTTP_TOTAL_TIMEOUT` | `3600` | Total cap for one response (`0` = no cap) |
+| `THRIFTY_AUTO_RETRY_WINDOW` | `28800` | How long it keeps retrying on its own (8 h; `0` turns it off) |
+| `THRIFTY_AUTO_RETRY_BASE_DELAY` | `15` | Base wait, multiplied by 1, 2, 4, 8 and 20 |
 
-Los comandos del modelo no tienen límite de tiempo en la TUI, así que los builds y las suites largas terminan normalmente. `Esc` los corta, y `environment.tui_timeout: N` en el `mini.yaml` les pone un tope de N segundos.
+Model commands have no time limit in the TUI, so builds and long test suites finish normally. `Esc` stops them, and `environment.tui_timeout: N` in `mini.yaml` caps them at N seconds.
 
 ---
 
-## 🤝 Modelos y proveedores
+## 🤝 Models and providers
 
 ```mermaid
 pie showData
-    title Catálogo de modelos por ruta
-    "Gateway local (cliproxy)" : 80
+    title Model catalog by route
+    "Local gateway (cliproxy)" : 80
     "z.ai / GLM" : 20
     "Kimi" : 10
     "DeepSeek" : 2
     "Vertex AI" : 2
 ```
 
-| Prefijo / ruta | Proveedor | Clave |
+| Prefix / route | Provider | Key |
 |---|---|---|
-| catálogo `cliproxy` | Gateway local en `127.0.0.1:18317` | sin clave (`CLIPROXY_API_BASE`) |
+| `cliproxy` catalog | Local gateway at `127.0.0.1:18317` | no key (`CLIPROXY_API_BASE`) |
 | `zai/`, `glm-*` | z.ai (GLM coding plan) | `GLM_API_KEY` |
 | `kimi-*`, `k3*` | Kimi | `KIMI_API_KEY` |
 | `deepseek/`, `deepseek-*` | DeepSeek | `DEEPSEEK_API_KEY` |
-| `vertex/<modelo>` | Vertex AI (OAuth de service account) | `VERTEX_CREDENTIALS`, `VERTEX_PROJECT_ID` |
+| `vertex/<model>` | Vertex AI (service account OAuth) | `VERTEX_CREDENTIALS`, `VERTEX_PROJECT_ID` |
 | `gemini/` | Gemini Developer API | `GEMINI_API_KEY` |
 | `openrouter/` | OpenRouter | `OPENROUTER_API_KEY` |
 | `groq/` · `mistral/` · `xai/` · `moonshotai/` | Groq · Mistral · xAI · Moonshot | `GROQ_API_KEY` · `MISTRAL_API_KEY` · `XAI_API_KEY` · `MOONSHOT_API_KEY` |
 | `anthropic…` | Anthropic | `ANTHROPIC_API_KEY` |
-| `openai/` o sin prefijo | OpenAI o **cualquier servidor compatible** (Ollama, vLLM, LM Studio…) | `OPENAI_API_KEY` / `OPENAI_API_BASE` |
+| `openai/` or no prefix | OpenAI or **any compatible server** (Ollama, vLLM, LM Studio…) | `OPENAI_API_KEY` / `OPENAI_API_BASE` |
 
-- Cada ruta acepta su variable `*_API_BASE` para apuntar a tu propio endpoint.
-- La base, la clave y el estilo de autenticación de cada modelo se resuelven en un solo lugar (`provider_routes.zig`). Por eso OpenRouter o Kimi nunca reciben la clave de OpenAI, y en los proveedores que exigen clave la petición se corta antes de enviarse si falta.
-- **Vertex AI sin gcloud:** `VERTEX_CREDENTIALS` apunta al JSON de un service account. Thrifty firma el JWT RS256 con la biblioteca estándar de Zig (sin openssl), lo cambia por un token OAuth2 de una hora y lo renueva 5 minutos antes de que venza. `VERTEX_LOCATION` es `global` por defecto, y el proyecto sale de `VERTEX_PROJECT_ID` o `GCP_PROJECT_ID`.
-- **Búsqueda web nativa:** en los modelos del gateway que la soportan se ofrece la búsqueda web del proveedor. `THRIFTY_NATIVE_WEB_SEARCH=0` la apaga.
-- **Catálogo:** cada modelo declara su ventana de contexto, su salida máxima, sus niveles de esfuerzo y si acepta imágenes. `/model` filtra mientras escribes y `/effort` cambia el esfuerzo en vivo.
+- Each route accepts its own `*_API_BASE` variable to point at your own endpoint.
+- Each model's base URL, key and auth style are resolved in one place (`provider_routes.zig`). That's why OpenRouter or Kimi never receive your OpenAI key, and for providers that require a key, the request is stopped before it's sent if the key is missing.
+- **Vertex AI without gcloud:** `VERTEX_CREDENTIALS` points to a service account JSON. Thrifty signs the RS256 JWT with Zig's standard library (no openssl), exchanges it for a one-hour OAuth2 token and refreshes it 5 minutes before it expires. `VERTEX_LOCATION` defaults to `global`, and the project comes from `VERTEX_PROJECT_ID` or `GCP_PROJECT_ID`.
+- **Native web search:** gateway models that support it are offered the provider's own web search. `THRIFTY_NATIVE_WEB_SEARCH=0` turns it off.
+- **Catalog:** each model declares its context window, max output, effort levels and whether it accepts images. `/model` filters as you type, and `/effort` changes the effort live.
 
 ---
 
-## 📦 Instalación
+## 📦 Installation
 
-### Requisitos
+### Requirements
 
-| Requisito | Para qué |
+| Requirement | What for |
 |---|---|
-| **Zig 0.17.0** | Compilar |
-| **libsqlite3** | Historial de sesiones (macOS ya la trae. En Linux: `libsqlite3-dev`) |
-| macOS (plataforma principal) o Linux x86_64 / aarch64 | La rama de Linux se compila en cada `zig build test` con `check:linux` |
-| *Opcional:* `rg`, Node/npm, `uv` | Grepy (se instala solo la primera vez) |
-| *Opcional:* `python3` | `run_code` y `tools/grepy-eval` |
-| *Opcional:* Docker, Singularity, `bwrap`, `tmux` | Entornos alternativos, sandbox en Linux y algunos e2e |
+| **Zig 0.17.0** | Building |
+| **libsqlite3** | Session history (macOS ships it; on Linux, install `libsqlite3-dev`) |
+| macOS (primary platform) or Linux x86_64 / aarch64 | The Linux build is compiled on every `zig build test` via `check:linux` |
+| *Optional:* `rg`, Node/npm, `uv` | Grepy (it installs itself the first time) |
+| *Optional:* `python3` | `run_code` and `tools/grepy-eval` |
+| *Optional:* Docker, Singularity, `bwrap`, `tmux` | Alternative environments, the Linux sandbox and some e2e tests |
 
-### Compilar
+### Build
 
 ```sh
 git clone https://github.com/tonnygeek-jamat/Thrifty.git
 cd Thrifty
 
-# Binario diario, optimizado (ReleaseSafe) → zig-out/thrifty/bin/thrifty
+# Daily optimized binary (ReleaseSafe) → zig-out/thrifty/bin/thrifty
 zig build install:thrifty
 
-# Opcional: añadirlo al PATH
+# Optional: add it to your PATH
 export PATH="$PWD/zig-out/thrifty/bin:$PATH"
 thrifty --version
 ```
 
-> ⚠️ `zig build` sin argumentos ejecuta **todos** los contratos, porque ese es el paso por defecto. Para solo compilar usa `zig build check` o `zig build install:thrifty`.
+> ⚠️ `zig build` with no arguments runs **all** the contracts, because that's the default step. To only build, use `zig build check` or `zig build install:thrifty`.
 
-| Paso de build | Qué hace |
+| Build step | What it does |
 |---|---|
-| `zig build install:thrifty` | Instala `thrifty` (ReleaseSafe) en `zig-out/thrifty/bin` |
-| `zig build install -Doptimize=ReleaseSafe` | Instala todos los binarios optimizados en `zig-out/bin` |
-| `zig build install:<binario>` | Instala uno solo: `mini`, `mini-extra`, `mini-tui`… |
-| `zig build check` | Compila sin ejecutar pruebas |
-| `zig build check:linux` | Compila los objetos de `thrifty` y `mini` para Linux x86_64 y aarch64, sin enlazar |
-| `zig build fmt` | Verifica el formato de `src/` y `build.zig` |
-| `zig build test` | Corre los 787 contratos |
-| `zig build test:unit` · `test:integration` · `test:e2e` | Corre una capa |
-| `zig build unit:<nombre>` | Corre un contrato, por ejemplo `zig build unit:grepy` |
-| `-Dstrip=true` | Quita los símbolos de depuración de los binarios |
+| `zig build install:thrifty` | Installs `thrifty` (ReleaseSafe) to `zig-out/thrifty/bin` |
+| `zig build install -Doptimize=ReleaseSafe` | Installs every binary, optimized, to `zig-out/bin` |
+| `zig build install:<binary>` | Installs a single one: `mini`, `mini-extra`, `mini-tui`… |
+| `zig build check` | Builds without running tests |
+| `zig build check:linux` | Compiles the `thrifty` and `mini` objects for Linux x86_64 and aarch64, without linking |
+| `zig build fmt` | Checks the formatting of `src/` and `build.zig` |
+| `zig build test` | Runs all 787 contracts |
+| `zig build test:unit` · `test:integration` · `test:e2e` | Runs one layer |
+| `zig build unit:<name>` | Runs one contract, for example `zig build unit:grepy` |
+| `-Dstrip=true` | Strips debug symbols from the binaries |
 
-### Binarios que se generan
+### Binaries
 
-| Binario | Qué es |
+| Binary | What it is |
 |---|---|
-| `thrifty` / `mini-tui` | La TUI (`thrifty` es el build ReleaseSafe de uso diario) |
-| `mini` / `mini-swe-agent` | El CLI clásico de mini-swe-agent |
-| `mini-extra` / `mini-e` | Subcomandos: `config`, `inspect`, `swebench`, `swebench-single`, `programbench` |
-| `mini-hello-world` | Ejemplo mínimo del agente |
+| `thrifty` / `mini-tui` | The TUI (`thrifty` is the ReleaseSafe build for daily use) |
+| `mini` / `mini-swe-agent` | The classic mini-swe-agent CLI |
+| `mini-extra` / `mini-e` | Subcommands: `config`, `inspect`, `swebench`, `swebench-single`, `programbench` |
+| `mini-hello-world` | A minimal agent example |
 
 ---
 
-## 🚀 Uso
+## 🚀 Usage
 
-### Configura una clave
+### Set up a key
 
-Thrifty lee un `.env` global, compatible con mini-swe-agent:
+Thrifty reads a global `.env` file, compatible with mini-swe-agent:
 
 - macOS: `~/Library/Application Support/mini-swe-agent/.env`
-- Linux: `~/.config/mini-swe-agent/.env` (o `$XDG_CONFIG_HOME/mini-swe-agent/.env`)
-- En cualquier sistema, `MSWEA_GLOBAL_CONFIG_DIR` cambia esa carpeta.
+- Linux: `~/.config/mini-swe-agent/.env` (or `$XDG_CONFIG_HOME/mini-swe-agent/.env`)
+- On any OS, `MSWEA_GLOBAL_CONFIG_DIR` changes that folder.
 
 ```sh
-# ejemplo de .env
+# example .env
 MSWEA_MODEL_NAME=glm-5.3
-GLM_API_KEY=tu-clave
-# o, para un modelo local compatible con OpenAI:
+GLM_API_KEY=your-key
+# or, for a local OpenAI-compatible model:
 # OPENAI_API_BASE=http://localhost:11434/v1
 ```
 
-### Arranque
+### Launch
 
 ```sh
-thrifty                                   # abre la TUI en el directorio actual
-thrifty "Revisa los tests que fallan y corrígelos"   # con un prompt inicial
-thrifty -m claude-opus-5-5 -c             # otro modelo y continúa la última sesión
-thrifty -r                                # elige una sesión para restaurar
-thrifty --no-yolo --sandbox               # modo prudente: aprobación + sandbox de SO
+thrifty                                         # open the TUI in the current directory
+thrifty "Review the failing tests and fix them" # with an initial prompt
+thrifty -m claude-opus-5-5 -c                   # another model, continuing the last session
+thrifty -r                                      # pick a session to restore
+thrifty --no-yolo --sandbox                     # careful mode: approvals + OS sandbox
 thrifty --subagents --subagent-model gemini-3.8-flash \
         --subagent-models gemini-3.8-flash,claude-opus-5-5
 ```
 
-| Flag | Qué hace |
+| Flag | What it does |
 |---|---|
-| `-m`, `--model` | Modelo (por defecto, `MSWEA_MODEL_NAME`) |
-| `-c`, `--continue` | Restaura la sesión más reciente de este directorio |
-| `-r`, `--resume [ID]` | Restaura una sesión por ID o prefijo. Sin ID abre la lista |
-| `--yolo` / `--no-yolo` | Acceso total (por defecto) o aprobación para comandos destructivos |
-| `--multitask` / `--no-multitask` | Lecturas en paralelo (por defecto) o todo en serie |
-| `--sandbox` | Sandbox de SO `workspace-write` |
-| `--subagents` | Activa `subagent`, `send_message` y `subagent_control` |
-| `--subagent-model`, `--subagent-effort`, `--subagent-models` | Modelo, esfuerzo y pool de los subagentes |
-| `--version`, `--help` | Versión y ayuda |
+| `-m`, `--model` | Model (defaults to `MSWEA_MODEL_NAME`) |
+| `-c`, `--continue` | Restores the most recent session for this directory |
+| `-r`, `--resume [ID]` | Restores a session by ID or unique prefix; without an ID it opens the list |
+| `--yolo` / `--no-yolo` | Full access (default) or approval for destructive commands |
+| `--multitask` / `--no-multitask` | Parallel reads (default) or everything in series |
+| `--sandbox` | `workspace-write` OS sandbox |
+| `--subagents` | Enables `subagent`, `send_message` and `subagent_control` |
+| `--subagent-model`, `--subagent-effort`, `--subagent-models` | Model, effort and pool for subagents |
+| `--version`, `--help` | Version and help |
 
-La TUI necesita un TTY real en stdin.
+The TUI needs a real TTY on stdin.
 
-### Sesiones desde la línea de comandos
+### Sessions from the command line
 
 ```sh
-thrifty sessions                          # sesiones de este directorio
-thrifty sessions --all -n 50              # de todos los directorios
-thrifty sessions export <id> sesion.md    # a Markdown (o --json)
-thrifty sessions rm <id|prefijo>          # respeta el candado si la sesión está abierta
+thrifty sessions                          # sessions for this directory
+thrifty sessions --all -n 50              # across all directories
+thrifty sessions export <id> session.md   # as Markdown (or --json)
+thrifty sessions rm <id|prefix>           # respects the lock if the session is open
 thrifty sessions prune --days 30 --keep 10 --dry-run
 ```
 
-`THRIFTY_SESSIONS_DIR` cambia la carpeta del historial. Sin `HOME` ni esa variable no hay historial, y Thrifty nunca lo escribe en tu directorio de trabajo.
+`THRIFTY_SESSIONS_DIR` changes the history folder. Without `HOME` or that variable there's no history, and Thrifty never writes it to your working directory.
 
-### Comandos dentro de la TUI
+### Commands inside the TUI
 
 <details open>
-<summary><b>Los 29 comandos slash</b></summary>
+<summary><b>All 29 slash commands</b></summary>
 
-| Categoría | Comando | Descripción |
+| Category | Command | Description |
 |---|---|---|
-| General | `/help [tema]` | Ayuda y recetario (`/help subagentes`, `/help sandbox`…) |
-| | `/clear` | Limpia la conversación |
-| | `/quit` (`/exit`) | Termina la sesión |
-| Sesión | `/new` | Empieza una sesión nueva (la actual queda guardada) |
-| | `/resume [id\|n]` | Restaura una sesión (Tab: todos los directorios) |
-| | `/rename <título>` | Renombra la sesión |
-| | `/compact [guía]` | Resume los turnos viejos |
-| | `/records [texto]` | Busca en lo que resumió la última compactación |
-| | `/revert` | Deshace las ediciones del último turno |
-| Flujos | `/plan [off\|tarea]` | Modo plan de solo lectura |
-| | `/goal [objetivo\|pause\|resume\|clear]` | Objetivo autónomo de varias rondas |
-| | `/ralph [--rounds N] <tarea>` | Rondas con contexto 100 % limpio |
-| | `/skills [nombre]` | Lista o carga skills (`/<skill>` también) |
-| | `/worktree [list\|create\|diff\|apply\|remove]` | Worktrees aislados |
-| | `/terminals [list\|close <id\|all>]` | Terminales PTY persistentes |
-| | `/jobs [kill\|<pgid>]` | Procesos en segundo plano |
-| | `/subagentes [on\|off\|status\|ver\|stop]` | Subagentes en caliente |
-| Modelo | `/model <id-o-filtro>` | Cambia de modelo en vivo (`Ctrl+P`) |
-| | `/effort [auto\|low\|medium\|high]` | Esfuerzo de razonamiento |
-| | `/settings […]` | Modelos y pool de subagentes |
-| Cuenta | `/usage` | Costo, tokens y caché de la sesión |
-| | `/limits [steps N] [cost X]` | Límites de pasos y de costo |
-| Medios | `/image <ruta>` (`/img`) | Adjunta una imagen |
-| | `/paste` | Imagen del portapapeles (`Ctrl+V`) |
-| Vista | `/verbose`, `/tools`, `/thinking` `[on\|off]` | Qué se muestra en vivo |
-| | `/yolo [on\|off]` | Acceso total o con aprobación |
-| | `/theme [dark\|aurora\|tokyo\|amber\|light\|auto]` | Tema de color |
+| General | `/help [topic]` | Help and cookbook (`/help subagents`, `/help sandbox`…) |
+| | `/clear` | Clear the conversation and transcript |
+| | `/quit` (`/exit`) | End the session |
+| Session | `/new` | Start a new session (the current one stays saved) |
+| | `/resume [id\|n]` | Restore a saved session (Tab: every directory) |
+| | `/rename <title>` | Name this session for `/resume` |
+| | `/compact [guidance]` | Summarize old turns into a fresh window |
+| | `/records [text]` | Search what the last compaction summarized |
+| | `/revert` | Undo the file edits of the last turn |
+| Workflows | `/plan [off\|task]` | Enter read-only plan mode before editing |
+| | `/goal [objective\|pause\|resume\|clear]` | Run or manage an autonomous multi-round goal |
+| | `/ralph [--rounds N] <task>` | Multi-round loop where each round gets 100% fresh context |
+| | `/skills [name]` | List or load discovered skills (`/<skill-name>` also works) |
+| | `/worktree [list\|create\|diff\|apply\|remove]` | Manage isolated git worktrees |
+| | `/terminals [list\|close <id\|all>]` | Inspect or close persistent PTY terminals |
+| | `/jobs [kill\|<pgid>]` | List or stop this session's background processes |
+| | `/subagents [on\|off\|status\|ver\|stop]` | Toggle, inspect or stop subagents live (alias of `/subagentes`) |
+| Model | `/model <id-or-query>` | Choose the model, live (`Ctrl+P`) |
+| | `/effort [auto\|low\|medium\|high]` | Choose how hard the model reasons |
+| | `/settings […]` | Subagent catalog models and session preferences |
+| Account | `/usage` | Session cost, tokens and cache hits |
+| | `/limits [steps N] [cost X]` | Show or raise the step and cost limits |
+| Media | `/image <path>` (`/img`) | Attach an image by path |
+| | `/paste` | Attach an image from the clipboard (`Ctrl+V`) |
+| Appearance | `/verbose`, `/tools`, `/thinking` `[on\|off]` | What is shown live |
+| | `/yolo [on\|off]` | Full access, or approval for destructive commands |
+| | `/theme [dark\|aurora\|tokyo\|amber\|light\|auto]` | Choose or preview the color theme |
 
 </details>
 
-### Atajos
+### Shortcuts
 
-| Atajo | Acción |
+| Shortcut | Action |
 |---|---|
-| `Enter` | Enviar |
-| `Alt+Enter` o `Ctrl+J` | Nueva línea en el composer |
-| `Esc` | Corta el turno en vuelo (HTTP, proceso o paso) o cierra un menú |
-| `Ctrl+C` (dos veces) | Salir |
-| `Ctrl+P` | Selector de modelo (conserva tu borrador) |
-| `Ctrl+O` | Visor de la transcripción completa (`PgUp`/`PgDn` para desplazarte) |
-| `Ctrl+G` | Inspector de subagentes |
-| `Ctrl+V` | Pegar una imagen del portapapeles |
-| `Ctrl+K` / `Ctrl+U` / `Ctrl+W` | Borrar hasta el final de la línea, hasta el inicio o la palabra anterior |
-| `Ctrl+Y` | Pegar lo último que borraste con `Ctrl+K` o `Ctrl+U` |
-| `Ctrl+_` | Deshacer en el composer |
-| `Ctrl+←` / `Ctrl+→` | Saltar por palabras |
-| `Ctrl+L` | Redibujar la pantalla |
-| `Ctrl+Z` | Suspender (vuelves con `fg`) |
-| `@ruta/archivo` | Adjunta el mapa de símbolos de un archivo |
-| `@sesion:last` · `@session:<id>` | Trae el contexto reciente de otra sesión del mismo workspace |
+| `Enter` | Send |
+| `Alt+Enter` or `Ctrl+J` | New line in the composer |
+| `Esc` | Cancel the in-flight turn (HTTP, process or step) or close a menu |
+| `Ctrl+C` (twice) | Quit |
+| `Ctrl+P` | Model picker (keeps your draft) |
+| `Ctrl+O` | Full transcript viewer (`PgUp`/`PgDn` to scroll) |
+| `Ctrl+G` | Subagent inspector |
+| `Ctrl+V` | Paste an image from the clipboard |
+| `Ctrl+K` / `Ctrl+U` / `Ctrl+W` | Delete to the end of the line, to the start, or the previous word |
+| `Ctrl+Y` | Paste back what you deleted with `Ctrl+K` or `Ctrl+U` |
+| `Ctrl+_` | Undo in the composer |
+| `Ctrl+←` / `Ctrl+→` | Jump by word |
+| `Ctrl+L` | Redraw the screen |
+| `Ctrl+Z` | Suspend (come back with `fg`) |
+| `@path/to/file` | Attach a file's symbol map |
+| `@session:last` · `@session:<id>` | Bring in the recent context of another session from the same workspace |
 
 ---
 
-## ⚙️ Configuración
+## 🔧 Configuration
 
 <details>
-<summary><b>Variables de entorno principales</b></summary>
+<summary><b>Main environment variables</b></summary>
 
-| Variable | Default | Qué controla |
+| Variable | Default | What it controls |
 |---|---|---|
-| `MSWEA_MODEL_NAME` | | Modelo por defecto |
-| `MSWEA_SEARCH_TOOL` | `grepy` | `bash` desactiva Grepy |
-| `MSWEA_AIDER` | encendido | Revisión de sintaxis tras editar, menciones y convenciones (`0` la apaga) |
-| `MSWEA_AIDER_ANALYSIS_VETO` | apagado | `1`: con "solo análisis", bloquea los comandos que escriben |
-| `MSWEA_<X>_TOOL` | encendido | `0` apaga una herramienta nativa (ver la tabla de herramientas) |
-| `MSWEA_GREPY_REQUIRED` | | `1`: no arranca sin Grepy |
-| `MSWEA_GREPY_PREFLIGHT_BUDGET_S` | `20` | Segundos para instalar Grepy al arrancar |
-| `MSWEA_GREPY_INITIAL_BUILD_BUDGET_S` | `12` | Espera del primer índice |
-| `MSWEA_CONTEXT_WINDOW` | | Límite real de contexto para la compactación |
-| `MSWEA_GLOBAL_CONFIG_DIR` | según el SO | Carpeta del `.env` y del `mini.yaml` globales |
-| `THRIFTY_SESSIONS_DIR` | `~/.thrifty/sessions` | Dónde vive el historial |
-| `THRIFTY_MULTITASK` | `1` | `0`: todo en serie |
-| `THRIFTY_DESCRIBE_COMMANDS` | `1` | `0`: el modelo no titula cada comando |
-| `THRIFTY_CACHE_SESSION` | `thrifty-<id>` | `prompt_cache_key` propia |
-| `THRIFTY_CACHE_TTL` | | `1h`: TTL extendido de caché |
-| `THRIFTY_GEMINI_EXPLICIT_CACHE` | encendido | `0` apaga el caché explícito de Gemini/Vertex |
-| `THRIFTY_NATIVE_WEB_SEARCH` | encendido | `0` apaga la búsqueda web nativa |
-| `THRIFTY_HTTP_TIMEOUT` | `600` | Segundos de silencio del modelo antes de cortar |
-| `THRIFTY_HTTP_TOTAL_TIMEOUT` | `3600` | Tope total de una respuesta |
-| `THRIFTY_AUTO_RETRY_WINDOW` | `28800` | Ventana de reintento automático |
-| `THRIFTY_AUTO_RETRY_BASE_DELAY` | `15` | Espera base entre reintentos |
+| `MSWEA_MODEL_NAME` | | Default model |
+| `MSWEA_SEARCH_TOOL` | `grepy` | `bash` disables Grepy |
+| `MSWEA_AIDER` | on | Syntax checks after edits, mentions and conventions (`0` turns it off) |
+| `MSWEA_AIDER_ANALYSIS_VETO` | off | `1`: with "analysis only", blocks the commands that write |
+| `MSWEA_<X>_TOOL` | on | `0` turns off a native tool (see the tools table) |
+| `MSWEA_GREPY_REQUIRED` | | `1`: refuse to start without Grepy |
+| `MSWEA_GREPY_PREFLIGHT_BUDGET_S` | `20` | Seconds for installing Grepy at startup |
+| `MSWEA_GREPY_INITIAL_BUILD_BUDGET_S` | `12` | How long to wait for the first index |
+| `MSWEA_CONTEXT_WINDOW` | | Real context limit for compaction |
+| `MSWEA_GLOBAL_CONFIG_DIR` | depends on the OS | Folder of the global `.env` and `mini.yaml` |
+| `THRIFTY_SESSIONS_DIR` | `~/.thrifty/sessions` | Where the history lives |
+| `THRIFTY_MULTITASK` | `1` | `0`: everything in series |
+| `THRIFTY_DESCRIBE_COMMANDS` | `1` | `0`: the model doesn't title each command |
+| `THRIFTY_CACHE_SESSION` | `thrifty-<id>` | Your own `prompt_cache_key` |
+| `THRIFTY_CACHE_TTL` | | `1h`: extended cache TTL |
+| `THRIFTY_GEMINI_EXPLICIT_CACHE` | on | `0` turns off explicit Gemini/Vertex caching |
+| `THRIFTY_NATIVE_WEB_SEARCH` | on | `0` turns off native web search |
+| `THRIFTY_HTTP_TIMEOUT` | `600` | Seconds of model silence before cutting off |
+| `THRIFTY_HTTP_TOTAL_TIMEOUT` | `3600` | Total cap for one response |
+| `THRIFTY_AUTO_RETRY_WINDOW` | `28800` | Automatic retry window |
+| `THRIFTY_AUTO_RETRY_BASE_DELAY` | `15` | Base wait between retries |
 | `VERTEX_CREDENTIALS` · `VERTEX_PROJECT_ID` · `VERTEX_LOCATION` | · · `global` | Vertex AI |
-| `TX_THEME` | auto | `light` o `dark` sin preguntarle al terminal |
+| `TX_THEME` | auto | `light` or `dark` without asking the terminal |
 
 </details>
 
-La configuración del agente (plantillas de sistema e instancia, límites, entorno) sigue el formato YAML de mini-swe-agent. Las configuraciones integradas están en `src/miniswe/config/`: `default`, `mini`, `mini_textbased` y, en `benchmarks/`, `swebench*.yaml` y `programbench.yaml`.
+The agent configuration (system and instance templates, limits, environment) follows mini-swe-agent's YAML format. The built-in configs live in `src/miniswe/config/`: `default`, `mini`, `mini_textbased` and, under `benchmarks/`, `swebench*.yaml` and `programbench.yaml`.
 
-- **La TUI** usa el `mini.yaml` de la carpeta de configuración global si existe, y si no, el integrado.
-- **`mini` y `mini-extra`** aceptan `-c` varias veces, con un archivo (`-c mi_config.yaml`) o con un valor suelto (`-c agent.step_limit=50`).
-- **Convenciones del proyecto:** `AGENTS.md`, `CONVENTIONS.md` y `CLAUDE.md` se agregan a la nota del turno cuando no están ya en el contexto.
+- **By default, the TUI** uses the `mini.yaml` in the global config folder if it exists, and the built-in one otherwise.
+- **`mini` and `mini-extra`** accept `-c` several times, either with a file (`-c my_config.yaml`) or with a single value (`-c agent.step_limit=50`).
+- **Project conventions:** `AGENTS.md`, `CONVENTIONS.md` and `CLAUDE.md` are added to the turn note when they aren't already in the context.
 
 ---
 
-## 🧪 Benchmarks y compatibilidad con mini-swe-agent
+## 🏁 Benchmarks and mini-swe-agent compatibility
 
 ```sh
-mini -m glm-5.3 -t "Arregla el bug de paginación"              # agente clásico, sin TUI
-mini-extra swebench --subset verified --split test -w 8 -o resultados/   # lote en paralelo
-mini-extra swebench-single --subset verified --instance <id>    # una sola instancia
-mini-extra programbench -o resultados-pb/                       # ProgramBench
-mini-extra inspect resultados/                                  # explorador de trayectorias
+mini -m glm-5.3 -t "Fix the pagination bug"                      # classic agent, no TUI
+mini-extra swebench --subset verified --split test -w 8 -o results/   # parallel batch
+mini-extra swebench-single --subset verified --instance <id>     # a single instance
+mini-extra programbench -o results-pb/                           # ProgramBench
+mini-extra inspect results/                                      # trajectory browser
 ```
 
-| Subcomando | Flags principales |
+| Subcommand | Main flags |
 |---|---|
 | `swebench` | `--subset`, `--split`, `--slice`, `--filter`, `--shuffle`, `-w/--workers`, `-m/--model-name`, `-c/--config`, `-o/--output-path` |
 | `swebench-single` | `--subset`, `--split`, `--instance`, `-m`, `--model-class`, `--agent-class`, `-y/--yolo`, `-l/--cost-limit`, `-c`, `-o` |
 | `programbench` | `--slice`, `--filter`, `--shuffle`, `-w`, `-m`, `-c`, `-o` |
 | `inspect` | `PATH`, `--reasoning`, `--steps`, `--mode` |
 
-La versión (`2.4.6`) y los nombres de los binarios (`mini-swe-agent`, `mini-e`) siguen a los de upstream para que los scripts existentes funcionen igual.
+The version (`2.4.6`) and the binary names (`mini-swe-agent`, `mini-e`) follow upstream, so existing scripts keep working.
 
 ---
 
-## ✅ Pruebas: desarrollo guiado por contratos
+## ✅ Tests: contract-driven development
 
-Thrifty se construyó **contrato por contrato**. Cada archivo en `tests/` es un contrato registrado en `build.zig`. Al principio importaban módulos que todavía no existían, así que `zig build` fallaba completo y se fue desbloqueando a medida que se implementaba cada módulo.
+Thrifty was built **contract by contract**. Each file in `tests/` is a contract registered in `build.zig`. At first the contracts imported modules that didn't exist yet, so `zig build` failed outright and was unlocked step by step as each module was implemented.
 
 ```mermaid
 %%{init: {"themeVariables": {"xyChart": {"plotColorPalette": "#6E56CF"}}}}%%
 xychart-beta
-    title "Contratos por capa"
-    x-axis ["Unitarios", "Integración", "End-to-end"]
-    y-axis "contratos" 0 --> 350
+    title "Contracts per layer"
+    x-axis ["Unit", "Integration", "End-to-end"]
+    y-axis "contracts" 0 --> 350
     bar [309, 239, 239]
 ```
 
 ```mermaid
 flowchart LR
-    subgraph U["Unitarios · 309"]
-        u1["Módulos puros<br/>yaml, template, grepy, retry…"]
+    subgraph U["Unit · 309"]
+        u1["Pure modules<br/>yaml, template, grepy, retry…"]
     end
-    subgraph I["Integración · 239"]
-        i1["ThriftyApp con transporte<br/>HTTP y shell reales"]
+    subgraph I["Integration · 239"]
+        i1["ThriftyApp with real<br/>HTTP transport and shell"]
     end
     subgraph E["End-to-end · 239"]
-        e1["El binario real en un PTY,<br/>tmux real, servidor HTTP falso,<br/>disco lleno con hdiutil…"]
+        e1["The real binary in a PTY,<br/>real tmux, fake HTTP server,<br/>full disk via hdiutil…"]
     end
     U --> I --> E
 ```
 
-Lo que cubren los e2e va más allá de lo habitual:
+The e2e contracts go well beyond the usual:
 
-- ráfagas de cambios de tamaño en un tmux real, y `Esc` a los 0, 50 y 100 ms después de un resize;
-- salidas de 70 MB y sesiones de más de 1 MiB;
-- disco lleno durante `edit_file` y `/revert` (con un volumen creado con `hdiutil`);
-- subagentes paralelos sobre el mismo archivo;
-- procesos en segundo plano sin huérfanos tras `SIGHUP` y `SIGTERM`;
-- temas en terminales de 256 colores, y cómo se ve todo en iTerm2, Ghostty y terminales desconocidos.
+- bursts of resizes in a real tmux, and `Esc` 0, 50 and 100 ms after a resize;
+- 70 MB outputs and sessions larger than 1 MiB;
+- a full disk during `edit_file` and `/revert` (on a volume created with `hdiutil`);
+- parallel subagents working on the same file;
+- background processes that leave no orphans after `SIGHUP` and `SIGTERM`;
+- themes on 256-color terminals, and how everything looks on iTerm2, Ghostty and unknown terminals.
 
-Varios contratos usan `tests/vt_scrollback.zig`, un emulador VT con scrollback, para comprobar lo que de verdad quedaría en la pantalla y en el historial del terminal.
+Several contracts use `tests/vt_scrollback.zig`, a VT emulator with scrollback, to check what would really end up on the screen and in the terminal's history.
 
-**Regla del proyecto:** ningún contrato se modifica sin una entrada justificada y autorizada en [`contratos_violados_autorizados.md`](contratos_violados_autorizados.md).
+**Project rule:** no contract changes without a justified, authorized entry in [`contratos_violados_autorizados.md`](contratos_violados_autorizados.md), the contract-change log (in Spanish).
 
-### Auditorías adversariales
+### Adversarial audits
 
-Además de los contratos, el proyecto pasa por auditorías periódicas con varios revisores por área y un verificador adversarial para cada hallazgo. La auditoría del 7-dic-2026 usó 26 auditores y conservó 410 de 415 hallazgos (403 confirmados) en las categorías de bugs, regresiones, gaps, seguridad, rendimiento y pruebas. Cada hallazgo corregido entra como contrato de regresión en `build.zig` (los comentarios `// auditoría 2026-12-07 …`).
+Besides the contracts, the project goes through periodic audits with several reviewers per area and an adversarial verifier for each finding. The December 7, 2026 audit used 26 auditors and kept 410 of 415 findings (403 confirmed), across bugs, regressions, gaps, security, performance and tests. Fixed findings are added to `build.zig` as regression contracts (the `// auditoría 2026-12-07 …` comments).
 
 ```sh
-zig build test            # todo
-zig build test:unit       # rápido
-zig build e2e:tui-yolo    # un contrato e2e
+zig build test            # everything
+zig build test:unit       # fast
+zig build e2e:tui-yolo    # a single e2e contract
 ```
 
 ---
 
-## 🗂️ Estructura del repositorio
+## 📁 Repository layout
 
 ```text
 Thrifty/
-├── build.zig                    # binarios, 787 contratos y pasos de build
-├── contratos_violados_autorizados.md
+├── build.zig                    # binaries, 787 contracts and build steps
+├── contratos_violados_autorizados.md   # contract-change log
 ├── src/
-│   ├── bin/                     # puntos de entrada: mini, mini-extra, mini-tui (thrifty)
-│   ├── miniswe.zig              # raíz del módulo (≈ minisweagent/__init__.py)
+│   ├── bin/                     # entry points: mini, mini-extra, mini-tui (thrifty)
+│   ├── miniswe.zig              # module root (≈ minisweagent/__init__.py)
 │   └── miniswe/
 │       ├── agents/              # DefaultAgent, InteractiveAgent
 │       ├── environments/        # local, docker, singularity, bubblewrap
-│       ├── models/              # litellm, proveedores, rutas, SSE, caché, Vertex OAuth
+│       ├── models/              # litellm, providers, routes, SSE, caching, Vertex OAuth
 │       ├── run/                 # CLI, SWE-bench, ProgramBench, inspector
-│       ├── config/              # YAML integrados (default, mini, benchmarks/)
-│       ├── aider/               # revisión de sintaxis, menciones, convenciones
-│       ├── grepy*.zig           # Grepy: rutas, índice, lectura, forma, semble, cbm
+│       ├── config/              # built-in YAML (default, mini, benchmarks/)
+│       ├── aider/               # syntax checks, mentions, conventions
+│       ├── grepy*.zig           # Grepy: routing, index, reading, shaping, semble, cbm
 │       ├── subagent.zig · ralph.zig · goal.zig · worktree.zig · sandbox.zig
 │       ├── bg_jobs.zig · persistent_pty.zig · lsp_bridge.zig · ptc.zig
 │       ├── yaml.zig · template.zig · serialize.zig · httpclient.zig …
-│       └── tui/                 # la carcasa TUI
-│           ├── app.zig          # ThriftyApp: el anfitrión del agente
+│       └── tui/                 # the TUI shell
+│           ├── app.zig          # ThriftyApp: the agent's host
 │           ├── input/ · render_engine/ · terminal/ · event_loop.zig
 │           ├── transcript/ · footer/ · output/ · assistant/
 │           ├── compaction/ · execution/ · permissions/ · session/
@@ -924,111 +923,97 @@ Thrifty/
 ├── tests/
 │   ├── unit/ · integration/ · e2e/
 │   ├── helpers.zig
-│   └── vt_scrollback.zig        # emulador VT con scrollback para los contratos
+│   └── vt_scrollback.zig        # VT emulator with scrollback for the contracts
 └── tools/
-    ├── grepy-eval/              # harness de evaluación de Grepy (Python stdlib)
-    ├── aider/usage.py           # resumen del registro de uso
-    └── debug/                   # utilidades de depuración de requests
+    ├── grepy-eval/              # Grepy evaluation harness (stdlib Python)
+    ├── aider/usage.py           # usage log summary
+    └── debug/                   # request debugging utilities
 ```
 
 ---
 
-## 🧱 Limitaciones conocidas
+## 🚧 Known limitations
 
-- **Windows no está soportado.** Las plataformas son macOS y Linux.
-- **Proxies HTTP:** si hay un proxy configurado en el entorno, Thrifty lo avisa, pero las peticiones al modelo van directas.
-- **MCP:** la carcasa trae los menús y el contrato de datos de MCP, pero el runtime todavía no está portado.
-- **Seguridad:** `--no-yolo` y `--sandbox` siguen en desarrollo. Para código no confiable, usa un contenedor o una máquina virtual.
-- **Tamaño del primer request:** con todas las herramientas encendidas, sus descripciones ocupan varios KB. Apagar las que no uses con `MSWEA_<X>_TOOL=0` lo reduce.
-- **Linux:** se compila en cada `zig build test` (`check:linux`), pero el desarrollo y las pruebas diarias se hacen en macOS. Algunos e2e usan herramientas exclusivas de macOS, como `hdiutil`.
+- **Windows is not supported.** The platforms are macOS and Linux.
+- **HTTP proxies:** if a proxy is configured in the environment, Thrifty warns about it, but model requests go direct.
+- **MCP:** the shell ships the MCP menus and data contract, but the runtime isn't ported yet.
+- **Safety:** `--no-yolo` and `--sandbox` are still in development. For untrusted code, use a container or a virtual machine.
+- **First request size:** with every tool on, their descriptions take up several KB. Turning off the ones you don't use with `MSWEA_<X>_TOOL=0` shrinks it.
+- **Linux:** it's compiled on every `zig build test` (`check:linux`), but day-to-day development and testing happen on macOS. Some e2e contracts use macOS-only tools such as `hdiutil`.
+- **Language:** code comments and commit messages are in Spanish. The interface is mostly in English, with some messages in Spanish.
 
-## 🛠️ Solución de problemas
+## 🩺 Troubleshooting
 
-| Síntoma | Qué hacer |
+| Symptom | What to do |
 |---|---|
-| Grepy no se instala (sin red, sin npm) | La sesión sigue con bash. Para no intentarlo, usa `MSWEA_SEARCH_TOOL=bash`. |
-| "Requiere un TTY real" | Ejecuta `thrifty` directamente en una terminal, no con la entrada redirigida. |
-| El modelo no responde y se corta | Sube `THRIFTY_HTTP_TIMEOUT` para modelos que piensan mucho antes de emitir. |
-| Los colores se ven mal | Fuerza el tema con `TX_THEME=dark` o `TX_THEME=light`, o usa `/theme`. |
-| Falta una clave | El aviso dice qué variable falta y para qué proveedor, por ejemplo `falta GLM_API_KEY para z.ai`. |
-| Quieres empezar de cero | `/new` abre una sesión limpia y `thrifty sessions prune` borra las viejas. |
+| Grepy doesn't install (no network, no npm) | The session continues with bash. To skip it entirely, use `MSWEA_SEARCH_TOOL=bash`. |
+| The TUI won't start | It needs a real TTY on stdin: run `thrifty` directly in a terminal, without redirected input. |
+| The model goes silent and gets cut off | Raise `THRIFTY_HTTP_TIMEOUT` for models that think for a long time before writing anything. |
+| The colors look wrong | Force the theme with `TX_THEME=dark` or `TX_THEME=light`, or use `/theme`. |
+| A key is missing | The message names the missing variable and the provider, for example `falta GLM_API_KEY para z.ai` ("GLM_API_KEY missing for z.ai"). |
+| You want a fresh start | `/new` opens a clean session, and `thrifty sessions prune` deletes old ones. |
 
 ---
 
-## 🛣️ Historia del proyecto
+## 📅 Project history
 
 ```mermaid
 %%{init: {"theme": "base", "themeVariables": {"cScale0": "#6E56CF", "cScaleLabel0": "#ffffff", "cScale1": "#0A7EA4", "cScaleLabel1": "#ffffff", "cScale2": "#16A34A", "cScaleLabel2": "#ffffff"}}}%%
 timeline
-    title De cero a agente completo
-    section Octubre 2026
-        26 oct : Primer commit, la TUI en Zig de mini-swe-agent
-               : Paridad visual con fx y comandos en vivo
-        29 oct : Ejecución paralela de herramientas con semántica de barrera
-               : Persistencia en un worker de fondo
-    section Noviembre 2026
-        1 nov : Grepy v2 con semble, cbm e indexador de fondo
-              : Grepy en la lectura con mapas de archivo
-              : Bandera AIDER
-        7 nov : concept en el día a día con re-rank y orientación del turno
-        13 nov : Mejoras visuales, spinner vivo, temas, pickers y Ctrl+O
-        19 nov : Auditoría integral de backend, TUI, CLI y runners
-        28 nov : todo_write, edit_file, caché Gemini y Vertex, yolo por defecto
-    section Diciembre 2026
-        30 nov a 11 dic : Subagentes, sandbox, Ralph, worktrees, LSP, PTC y terminales
-        7 dic : Auditoría adversarial con 26 auditores
+    title From zero to a full agent
+    section October 2026
+        Oct 26 : First commit, the Zig TUI for mini-swe-agent
+               : Visual parity with fx and live commands
+        Oct 29 : Parallel tool execution with barrier semantics
+               : Persistence in a background worker
+    section November 2026
+        Nov 1 : Grepy v2 with semble, cbm and a background indexer
+              : Grepy in file reads, with file maps
+              : The AIDER flag
+        Nov 7 : Everyday concept search with re-ranking and turn orientation
+        Nov 13 : Visual upgrades, live spinner, themes, pickers and Ctrl+O
+        Nov 19 : Full audit of backend, TUI, CLI and runners
+        Nov 28 : todo_write, edit_file, Gemini and Vertex caching, yolo by default
+    section December 2026
+        Nov 30 to Dec 11 : Subagents, sandbox, Ralph, worktrees, LSP, PTC and terminals
+        Dec 7 : Adversarial audit with 26 auditors
 ```
 
-### Hacia dónde va
+### Where it's headed
 
-- [ ] Releases con binarios precompilados para macOS (arm64/x86_64) y Linux (x86_64/aarch64)
-- [ ] CI en GitHub Actions con `zig build test:unit`, `check:linux` y `fmt`
-- [ ] Una sola puerta de aprobación para todas las herramientas que escriben, incluido el modo `--no-yolo`
-- [ ] Runtime MCP (la carcasa ya trae los menús y el contrato de datos)
-- [ ] Menos bytes en el primer request cuando hay muchas herramientas encendidas
-- [ ] Publicar los resultados de SWE-bench Verified obtenidos con el runner nativo
-
----
-
-## 🤲 Contribuir
-
-1. Abre un issue con lo que quieres cambiar.
-2. Si tu cambio agrega comportamiento, **primero escribe el contrato** en `tests/` y regístralo en `build.zig`.
-3. Verifica con `zig build fmt`, `zig build test:unit` y el contrato de tu área (`zig build unit:<nombre>`, `integration:<nombre>`, `e2e:<nombre>`).
-4. Si necesitas cambiar un contrato existente, agrega la justificación en `contratos_violados_autorizados.md`.
-5. Si tocas la descripción de Grepy, mídela antes en `tools/grepy-eval/` (ver su [README](tools/grepy-eval/README.md)).
-
-Los comentarios y los mensajes de commit del proyecto están en español. Los issues y los PR pueden estar en español o en inglés.
+- [ ] Releases with prebuilt binaries for macOS (arm64/x86_64) and Linux (x86_64/aarch64)
+- [ ] GitHub Actions CI with `zig build test:unit`, `check:linux` and `fmt`
+- [ ] A single approval gate for every tool that writes, including in `--no-yolo` mode
+- [ ] An MCP runtime (the shell already ships the menus and the data contract)
+- [ ] Fewer bytes in the first request when many tools are on
+- [ ] Published SWE-bench Verified results from the native runner
 
 ---
 
-## 🙏 Créditos
+## 🤲 Contributing
 
-- **[mini-swe-agent](https://github.com/SWE-agent/mini-swe-agent)**, del equipo de SWE-agent. El núcleo de Thrifty es un port a Zig de su agente, sus configuraciones y sus CLI.
-- **fx**: la carcasa TUI (raw mode, decoder de teclas, event loop, render en línea, menús) se portó desde fx. Los archivos portados lo dicen en su encabezado.
-- **DeepSeek harness** (`@deepseek-ai/dsh-*`): inspiró el diseño de los subagentes, el sandbox, Ralph, PTC, el puente LSP y la guarda de repeticiones.
-- **[aider](https://github.com/Aider-AI/aider)**: inspiró la revisión de sintaxis tras editar, los mapas de archivos mencionados y las convenciones del proyecto (módulo `aider/`).
-- **Grepy** se apoya en [ripgrep](https://github.com/BurntSushi/ripgrep), `@zvec/zvec-grep`, semble, [`@colbymchenry/codegraph`](https://www.npmjs.com/package/@colbymchenry/codegraph) y [codebase-memory-mcp](https://github.com/DeusData/codebase-memory-mcp).
+1. Open an issue describing what you want to change.
+2. If your change adds behavior, **write the contract first** in `tests/` and register it in `build.zig`.
+3. Check your work with `zig build fmt`, `zig build test:unit` and the contract for your area (`zig build unit:<name>`, `integration:<name>`, `e2e:<name>`).
+4. If you need to change an existing contract, add the justification to `contratos_violados_autorizados.md`.
+5. If you touch Grepy's description, measure it first in `tools/grepy-eval/` (see its [README](tools/grepy-eval/README.md), in Spanish).
+
+Issues and pull requests are welcome in English or Spanish.
 
 ---
 
-## 🌎 English summary
+## 🙏 Credits
 
-**Thrifty** is a terminal coding agent written entirely in **Zig** (~287k lines, no Zig package dependencies, links only libc and libsqlite3). It has two layers:
+- **[mini-swe-agent](https://github.com/SWE-agent/mini-swe-agent)**, by the SWE-agent team. Thrifty's core is a Zig port of its agent, configs and CLIs.
+- **fx:** the TUI shell (raw mode, key decoder, event loop, inline rendering, menus) was ported from fx. The ported files say so in their headers.
+- **DeepSeek harness** (`@deepseek-ai/dsh-*`): inspired the design of the subagents, the sandbox, Ralph, PTC, the LSP bridge and the repeat guard.
+- **[aider](https://github.com/Aider-AI/aider):** inspired the post-edit syntax checks, the maps of mentioned files and the project conventions (the `aider/` module).
+- **Grepy** builds on [ripgrep](https://github.com/BurntSushi/ripgrep), `@zvec/zvec-grep`, semble, [`@colbymchenry/codegraph`](https://www.npmjs.com/package/@colbymchenry/codegraph) and [codebase-memory-mcp](https://github.com/DeusData/codebase-memory-mcp).
 
-- **A complete Zig port of [mini-swe-agent](https://github.com/SWE-agent/mini-swe-agent).** It keeps the agent loop, the YAML configs and templates, the local/Docker/Singularity/bubblewrap environments, the `mini` / `mini-extra` CLIs and the SWE-bench / ProgramBench runners, all in one native binary. The Zig `mini` starts in **7.1 ms** (median) versus 431.5 ms for the Python original (**61× faster**) and uses **1.9 MiB** of peak memory versus 45.2 MiB (24× less). Measured on an Apple M5 with macOS 26.4.
-- **A full inline TUI on top of that agent.** It adds **Grepy**, a single search tool for the model with exact, filename, semantic and call-graph modes. It also adds parallel read-only tool execution with write barriers, subagents (spawn/fork/background, with KV-cache reuse), plan mode, autonomous goals, fresh-context "Ralph" rounds, budget-driven context compaction (300K trigger), SQLite-backed sessions, per-turn `/revert`, an optional OS sandbox (Seatbelt/bwrap), git worktrees, persistent PTYs, LSP queries, image input, explicit Gemini/Vertex context caching, pure-Zig Vertex AI OAuth, and 114 catalogued models across 10+ providers, plus any OpenAI-compatible endpoint.
-
-It is built **contract-first**: 787 registered contracts (309 unit, 239 integration, 239 end-to-end against the real binary in a PTY and in real tmux). Search-tool changes are adopted only after A/B measurement with real models. For example, the current Grepy description improved correct `concept` routing from 72% to 84% (p = 0.021) with no significant regression elsewhere.
-
-```sh
-git clone https://github.com/tonnygeek-jamat/Thrifty.git && cd Thrifty
-zig build install:thrifty        # Zig 0.17.0, macOS or Linux
-./zig-out/thrifty/bin/thrifty
-```
+---
 
 <div align="center">
 
-**Hecho con Zig y con cuidado por [TonnyDev](https://github.com/tonnygeek-jamat).**
+**Built with Zig, and with care, by [TonnyDev](https://github.com/tonnygeek-jamat).**
 
 </div>
